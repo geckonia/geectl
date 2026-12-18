@@ -9,11 +9,13 @@
 //! increment, so a counter never synchronizes with, or blocks, the
 //! operation it counts.
 //!
-//! [`Counters`] is the store; the process-wide instance the library
-//! records into is [`global`], and [`snapshot`] reads it. A caller
-//! that needs isolated totals (a test, an embedding tool running
-//! several operations in one process) builds its own [`Counters`]
-//! and records into it directly. The binary prints the global
+//! [`Counters`] is the store type; the process-wide instance the
+//! library records into is [`global`], and [`snapshot`] reads it.
+//! Library operations always record into the global store — a
+//! caller-built [`Counters`] receives only the `record_*` calls
+//! made on it directly, never the totals of operations the
+//! caller runs, so isolated per-operation totals are not
+//! obtainable from a private store. The binary prints the global
 //! snapshot as one `metrics ...` line on the debug channel when a
 //! command finishes (see [`CountersSnapshot::debug_line`]); stdout
 //! never carries it.
@@ -45,19 +47,23 @@ pub struct Counters {
 /// [`CountersSnapshot::debug_line`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct CountersSnapshot {
-    /// HTTP attempts sent. Each retry is a request, so this counts
-    /// attempts, not calls.
+    /// HTTP attempts sent. Each sent retry is a request, so this
+    /// counts attempts, not calls. An attempt that failed before
+    /// it was sent (an invalid URL, DNS, the connection, the
+    /// proxy, the TLS handshake) counts nowhere here.
     pub http_requests: u64,
-    /// HTTP attempts beyond the first in a retry loop: the subset
-    /// of `http_requests` the retry policy re-issued.
+    /// Sent HTTP attempts beyond the first sent attempt in a
+    /// retry loop: the subset of `http_requests` the retry
+    /// policy re-issued onto the wire.
     pub http_retries: u64,
-    /// HTTP executor calls that returned an error, after any
-    /// retries: one per call through the retry executor, the
-    /// single-attempt executor, a mirror attempt, or an
-    /// event-stream open, including a call the transport guard
-    /// refused before sending. A call that failed an attempt and
-    /// then succeeded counts in `http_retries`, not here.
-    /// Credential resolution before an executor runs is not an
+    /// HTTP calls that returned an error, after any retries: one
+    /// per call through the retry executor, the single-attempt
+    /// executor, a mirror download chain, or an event-stream
+    /// open, including a call refused before sending (the
+    /// transport guard, an invalid byte cap, a mirror chain
+    /// error after a successful hop). A call that failed an
+    /// attempt and then succeeded counts in `http_retries`, not
+    /// here. Credential resolution before a call runs is not an
     /// HTTP call and counts nowhere.
     pub http_errors: u64,
     /// Local-build package-cache hits: a cached package (or the
@@ -109,11 +115,13 @@ impl Counters {
         }
     }
 
-    /// Record one HTTP attempt sent. `retry` marks an attempt
-    /// beyond the first in a retry loop, counted in both
-    /// `http_requests` and `http_retries`. A request that fails
-    /// before it is sent (credentials refused, transport guard)
-    /// records nothing: no attempt reached the wire.
+    /// Record one HTTP attempt sent. `retry` marks a sent
+    /// attempt beyond the first sent attempt in a retry loop,
+    /// counted in both `http_requests` and `http_retries`. A
+    /// request that fails before it is sent (credentials
+    /// refused, transport guard, an invalid URL, DNS, the
+    /// connection, the proxy, the TLS handshake) records
+    /// nothing: no attempt reached the wire.
     pub fn record_http_request(&self, retry: bool) {
         increment(&self.http_requests);
         if retry {

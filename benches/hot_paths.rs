@@ -136,23 +136,13 @@ fn bench_parsers(c: &mut Criterion) {
 }
 
 fn bench_request_paths(c: &mut Criterion) {
-    let url = "https://user:secret@api.example.org/source/example:project/example?rev=0123456789abcdef&expand=1&token=secret";
-    assert!(!sanitize_url_for_error(url).contains("secret"));
     let mut group = c.benchmark_group("request");
-    group.throughput(Throughput::Bytes(url.len() as u64));
-    group.bench_function("sanitize_url_for_error", |b| {
-        b.iter(|| sanitize_url_for_error(black_box(url)))
-    });
-
-    let segment = "example:project/with spaces+plus&and=equals";
-    group.throughput(Throughput::Bytes(segment.len() as u64));
-    group.bench_function("encode_path_segment", |b| {
-        b.iter(|| encode_path_segment(black_box(segment)))
-    });
-
-    // The retry decision every transient failure runs: the
-    // cadence admission over each Retry-After shape, the method
-    // gate, and the backoff computation.
+    // The retry decision processes no bytes, so it runs
+    // before any byte throughput is set on the group: a
+    // throughput set for a neighbouring bench would report
+    // a meaningless GiB/s for a branch decision.
+    // The cadence admission over each Retry-After shape, the
+    // method gate, and the backoff computation.
     group.bench_function("retry_decision", |b| {
         b.iter(|| {
             let floor = Duration::from_secs(5);
@@ -176,6 +166,19 @@ fn bench_request_paths(c: &mut Criterion) {
             }
             total
         })
+    });
+
+    let url = "https://user:secret@api.example.org/source/example:project/example?rev=0123456789abcdef&expand=1&token=secret";
+    assert!(!sanitize_url_for_error(url).contains("secret"));
+    group.throughput(Throughput::Bytes(url.len() as u64));
+    group.bench_function("sanitize_url_for_error", |b| {
+        b.iter(|| sanitize_url_for_error(black_box(url)))
+    });
+
+    let segment = "example:project/with spaces+plus&and=equals";
+    group.throughput(Throughput::Bytes(segment.len() as u64));
+    group.bench_function("encode_path_segment", |b| {
+        b.iter(|| encode_path_segment(black_box(segment)))
     });
     group.finish();
 }

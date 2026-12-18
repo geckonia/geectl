@@ -42,8 +42,9 @@
 //! stall. An HTTP 408 response is not a request timeout: the server
 //! answered, so it retries as a response status on any retry-enabled
 //! path.
-//! Client errors (other 4xx), auth failures, and TLS
-//! failures are returned immediately.
+//! Client errors (other 4xx), auth failures, TLS
+//! failures, and deterministic pre-send refusals (a bad URI,
+//! an invalid proxy URL) are returned immediately.
 
 //!
 //! Proxy: the client honours the process proxy environment.
@@ -277,16 +278,105 @@ pub fn is_retryable_method(method: &str) -> bool {
 }
 
 /// The kind and attempt label for a ureq error that is not TLS, a
-/// timeout, or an io error: pre-send failures (DNS, connection,
-/// proxy) are network errors — the request never left, so nothing
-/// could have applied — and anything else is a server error.
+/// timeout, or an io error: pre-send transport failures (DNS,
+/// connection, proxy) are network errors — the request never
+/// left, so nothing could have applied — a request ureq refused
+/// to build or send (a bad URI, an invalid header, an https-only
+/// refusal) is the caller's invalid input, and anything else is a
+/// server error.
 fn ureq_other_error(error: &ureq::Error) -> (ErrorKind, &'static str) {
     match error {
         ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
-        | ureq::Error::InvalidProxyUrl => (ErrorKind::NetworkError, "network error"),
+        | ureq::Error::InvalidProxyUrl
+        | ureq::Error::ConnectProxyFailed(_) => (ErrorKind::NetworkError, "network error"),
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::RequireHttpsOnly(_) => {
+            (ErrorKind::InvalidInput, "invalid request")
+        }
+        ureq::Error::TlsRequired => (ErrorKind::TlsError, "TLS error"),
         _ => (ErrorKind::ServerError, "server error"),
     }
+}
+
+/// True when a ureq error proves the HTTP request was never sent:
+/// the URI or headers were refused, DNS or the connection (direct
+/// or via proxy) failed, the TLS handshake failed, or the
+/// resolve/connect phase timed out. Such an attempt records no
+/// `http_requests` (see [`crate::metrics`]): counting it would
+/// read a DNS outage as sent requests and retries. Every other
+/// outcome — a response, an io error after connect, a timeout in
+/// a later phase, a protocol error — means the attempt reached
+/// the wire or may have, so it counts as sent.
+/// True when an io error kind proves the connect never
+/// completed: refused, unreachable, or no local address. A
+/// refused connection arrives as an io error, not
+/// `ConnectionFailed`.
+fn io_error_is_pre_send(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+fn ureq_error_is_pre_send(error: &ureq::Error) -> bool {
+    if let ureq::Error::Io(io_error) = error {
+        return io_error_is_pre_send(io_error.kind());
+    }
+    matches!(
+        error,
+        ureq::Error::BadUri(_)
+            | ureq::Error::Http(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::InvalidProxyUrl
+            | ureq::Error::ConnectProxyFailed(_)
+            | ureq::Error::RequireHttpsOnly(_)
+            | ureq::Error::Tls(_)
+            | ureq::Error::Rustls(_)
+            | ureq::Error::Pem(_)
+            | ureq::Error::TlsRequired
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+    )
+}
+
+/// True when a deterministic pre-send refusal makes a retry
+/// pointless: the same URI, headers, proxy URL, or scheme refusal
+/// fails identically on every attempt, like a TLS failure. DNS,
+/// connection, and proxy-connect failures are transient and keep
+/// retrying.
+fn ureq_error_is_deterministic_pre_send(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::BadUri(_)
+            | ureq::Error::Http(_)
+            | ureq::Error::InvalidProxyUrl
+            | ureq::Error::RequireHttpsOnly(_)
+            | ureq::Error::TlsRequired
+    )
+}
+
+/// True when a send outcome counts as a sent attempt (see
+/// [`ureq_error_is_pre_send`]).
+fn send_outcome_was_sent<T>(result: &Result<T, ureq::Error>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => !ureq_error_is_pre_send(error),
+    }
+}
+
+/// Record one attempt in `http_requests` (and `http_retries`
+/// when `retry`) if it was sent; a pre-send failure records
+/// nothing. Returns whether the attempt was sent, so the retry
+/// loop can count retries among sent attempts only.
+fn record_attempt_if_sent<T>(result: &Result<T, ureq::Error>, retry: bool) -> bool {
+    let sent = send_outcome_was_sent(result);
+    if sent {
+        metrics::global().record_http_request(retry);
+    }
+    sent
 }
 
 /// True when a body-read failure may retry within [`RETRY_POLICY`]:
@@ -1099,6 +1189,10 @@ impl UreqClient {
         // definitive refusal — a final 429 must not hide the
         // earlier ambiguous PUT failure.
         let mut earlier_ambiguous = false;
+        // Sent attempts so far: a pre-send failure records no
+        // request, so the first sent attempt is never a retry
+        // even when an earlier attempt failed before sending.
+        let mut sent_attempts = 0u32;
         for attempt in 0..=RETRY_POLICY.max_retries {
             // The wait before the next attempt, when a transient
             // status named one (`Retry-After` floor); `None`
@@ -1106,10 +1200,13 @@ impl UreqClient {
             let mut pending_delay: Option<Duration> = None;
             let started = std::time::Instant::now();
             let result = make_request()?;
-            // The attempt was sent: count it (and the retry, past
-            // the first attempt). A setup failure above returns
-            // before this point and counts no request.
-            metrics::global().record_http_request(attempt > 0);
+            // Count the attempt if it was sent (and the retry,
+            // past the first sent attempt). A setup failure above
+            // returns before this point, and a pre-send failure
+            // records nothing: no attempt reached the wire.
+            if record_attempt_if_sent(&result, sent_attempts > 0) {
+                sent_attempts += 1;
+            }
             match result {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -1384,7 +1481,13 @@ impl UreqClient {
                         );
                     }
                     last_desc = "network error".to_string();
-                    if matches!(io_error_kind, ErrorKind::Timeout | ErrorKind::ServerError) {
+                    // A connect-phase io error never sent the
+                    // request, so it cannot have applied a
+                    // mutation: only a post-connect io error is
+                    // ambiguous.
+                    if !io_error_is_pre_send(e.kind())
+                        && matches!(io_error_kind, ErrorKind::Timeout | ErrorKind::ServerError)
+                    {
                         earlier_ambiguous = true;
                     }
                     last_error = Some(GeectlError::new(io_error_kind, e.to_string()));
@@ -1393,6 +1496,29 @@ impl UreqClient {
                     let (kind, label) = ureq_other_error(&e);
                     if matches!(kind, ErrorKind::Timeout | ErrorKind::ServerError) {
                         earlier_ambiguous = true;
+                    }
+                    // A deterministic pre-send refusal (a bad URI,
+                    // an invalid proxy URL) fails identically on
+                    // every attempt: return at once, like a TLS
+                    // failure, instead of spending the retry
+                    // budget re-issuing a request that cannot be
+                    // sent.
+                    if ureq_error_is_deterministic_pre_send(&e) {
+                        if emit_debug_attempts {
+                            self.debug_attempt(
+                                method,
+                                url,
+                                label,
+                                started.elapsed(),
+                                attempt + 1,
+                                None,
+                            );
+                        }
+                        return Err(flag_mutation_uncertainty(
+                            GeectlError::new(kind, e.to_string()),
+                            earlier_ambiguous,
+                            method,
+                        ));
                     }
                     if emit_debug_attempts {
                         let backoff = RETRY_POLICY.backoff_for(attempt);
@@ -1486,9 +1612,10 @@ impl UreqClient {
         // A single attempt: the method is never retried.
         let started = std::time::Instant::now();
         let result = send()?;
-        // The attempt was sent: count it. A setup failure above
-        // returns before this point and counts no request.
-        metrics::global().record_http_request(false);
+        // Count the attempt if it was sent. A setup failure above
+        // returns before this point, and a pre-send failure
+        // records no request.
+        record_attempt_if_sent(&result, false);
         match result {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -1669,24 +1796,6 @@ impl UreqClient {
         )
     }
 
-    /// One mirror download attempt, counted: one `http_errors`
-    /// increment when the attempt returns an error (see
-    /// [`crate::metrics`]). A redirect hop is a success here; the
-    /// chain it belongs to counts each hop's request inside.
-    fn mirror_attempt(
-        &self,
-        url: &str,
-        credentials: &Credentials,
-        path: &Path,
-        max_bytes: u64,
-    ) -> Result<MirrorHop, GeectlError> {
-        let result = self.mirror_attempt_inner(url, credentials, path, max_bytes);
-        if result.is_err() {
-            metrics::global().record_http_error();
-        }
-        result
-    }
-
     /// One mirror download attempt: a single GET with no retries,
     /// no backoff. A 3xx reports its `Location` for the caller to
     /// follow (see `get_to_file_mirror`); a 2xx streams the body to
@@ -1697,8 +1806,11 @@ impl UreqClient {
     /// `Content-Length` over the cap fails before the file is
     /// created; a body that grows past the cap fails mid-stream.
     /// No `Accept` header: the bytes are a file, not an XML
-    /// document.
-    fn mirror_attempt_inner(
+    /// document. A sent hop counts in `http_requests`; the
+    /// `http_errors` increment for a failed chain lives at the
+    /// `get_to_file_mirror` boundary, once per call, so a chain
+    /// error after a successful hop counts too.
+    fn mirror_attempt(
         &self,
         url: &str,
         credentials: &Credentials,
@@ -1712,11 +1824,12 @@ impl UreqClient {
         // first hop over plain http fails here instead of leaking.
         require_credentials_transport(url, credentials)?;
         let request = self.apply_auth(self.agent.get(url), credentials)?;
-        // The attempt is sent by the call below: count it. The
-        // guard and authentication above already passed, so no
-        // setup failure is counted as a request.
-        metrics::global().record_http_request(false);
-        match request.call() {
+        let result = request.call();
+        // Count the hop if it was sent: the guard and
+        // authentication above already passed, and a pre-send
+        // failure records no request.
+        record_attempt_if_sent(&result, false);
+        match result {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 if resp.status().is_redirection() {
@@ -2074,12 +2187,13 @@ impl UreqClient {
             credentials,
             true, // emit_debug_attempts: PUT always emits attempt lines
             true, // retry_timeouts: PUT always retries a timeout
-            // A socket error after connect: ureq raises connect
-            // failures as ConnectionFailed and DNS failures as
-            // HostNotFound, so an Io error means the request was
-            // sent and the outcome is unknown — the PUT may have
-            // applied while its response was lost. It carries the
-            // signal via a server error, and the probe settles it.
+            // A socket error after connect means the request
+            // was sent and the outcome is unknown — the PUT may
+            // have applied while its response was lost. It
+            // carries the signal via a server error, and the
+            // probe settles it. A connect-phase io error
+            // (refused, unreachable) never sent the request and
+            // does not flag the outcome ambiguous.
             ErrorKind::ServerError,
             |_| false, // a body-read failure never retries: the read is terminal
             || {
@@ -3311,55 +3425,35 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
 }
 
-/// Open one event stream, counted: one `http_errors` increment
-/// when the open returns an error (see [`crate::metrics`]). The
-/// open runs on its own thread (see
-/// [`HttpClient::get_event_stream`]), so the count lands when the
-/// open itself finishes, which can be after the caller stopped
-/// waiting for it.
+/// Open one event stream on a ready agent: one attempt, the
+/// response must be 2xx with a `text/event-stream` content type.
+/// The agent's own timeouts bound the open; the caller bounds
+/// the wait for it (see [`HttpClient::get_event_stream`]). A
+/// sent attempt counts in `http_requests` here; the
+/// `http_errors` increment lives at the `get_event_stream`
+/// boundary, once per call, so a guard refusal or a caller
+/// timeout counts exactly once even when this thread finishes
+/// after the caller stopped waiting.
 fn open_event_stream(
     agent: ureq::Agent,
     url: &str,
 ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
-    let result = open_event_stream_inner(agent, url);
-    if result.is_err() {
-        metrics::global().record_http_error();
-    }
-    result
-}
-
-/// Open one event stream on a ready agent: one attempt, the
-/// response must be 2xx with a `text/event-stream` content type.
-/// The agent's own timeouts bound the open; the caller bounds
-/// the wait for it (see [`HttpClient::get_event_stream`]).
-fn open_event_stream_inner(
-    agent: ureq::Agent,
-    url: &str,
-) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
-    // The attempt is sent by the call below: count it.
-    metrics::global().record_http_request(false);
-    let response = agent
-        .get(url)
-        .header("Accept", "text/event-stream")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Timeout(_) => GeectlError::new(
-                ErrorKind::Timeout,
-                format!("request to {} timed out", sanitize_url_for_error(url)),
-            ),
-            ureq::Error::Io(e) => GeectlError::new(ErrorKind::NetworkError, e.to_string()),
-            ureq::Error::Tls(msg) => {
-                GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}"))
-            }
-            ureq::Error::Rustls(e) => {
-                GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}"))
-            }
-            ureq::Error::Pem(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-            e => {
-                let (kind, _) = ureq_other_error(&e);
-                GeectlError::new(kind, e.to_string())
-            }
-        })?;
+    let result = agent.get(url).header("Accept", "text/event-stream").call();
+    record_attempt_if_sent(&result, false);
+    let response = result.map_err(|e| match e {
+        ureq::Error::Timeout(_) => GeectlError::new(
+            ErrorKind::Timeout,
+            format!("request to {} timed out", sanitize_url_for_error(url)),
+        ),
+        ureq::Error::Io(e) => GeectlError::new(ErrorKind::NetworkError, e.to_string()),
+        ureq::Error::Tls(msg) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}")),
+        ureq::Error::Rustls(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
+        ureq::Error::Pem(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
+        e => {
+            let (kind, _) = ureq_other_error(&e);
+            GeectlError::new(kind, e.to_string())
+        }
+    })?;
     let status = response.status();
     if !(200..300).contains(&status.as_u16()) {
         // A 429 is the server throttling, not failing: it maps to
@@ -3515,6 +3609,10 @@ impl HttpClient for UreqClient {
         // limit is not a bigger read — it is a request the transport
         // cannot serve.
         if max_bytes == 0 || max_bytes > MAX_BODY_BYTES {
+            // A caller-side refusal is still this call returning
+            // an error: count it like an executor error (see
+            // [`crate::metrics`]), with no request sent.
+            metrics::global().record_http_error();
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("byte cap must be between 1 and {MAX_BODY_BYTES}"),
@@ -3636,51 +3734,62 @@ impl HttpClient for UreqClient {
             Some(auth) => auth.credentials()?,
             None => Credentials::None,
         };
-        require_credentials_transport(url, &credentials)?;
-        let stream_agent = build_agent(
-            self.timeout.connect,
-            EVENT_STREAM_READ_TIMEOUT,
-            None,
-            self.proxy.clone(),
-            Some(self.timeout.connect),
-            Some(open_timeout),
-        );
-        let url = url.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let thread_url = url.clone();
-        // A thread that cannot start is a failed open, not a
-        // panic: the caller falls back to polling.
-        if std::thread::Builder::new()
-            .spawn(move || {
-                let _ = tx.send(open_event_stream(stream_agent, &thread_url));
-            })
-            .is_err()
-        {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "event feed {} could not start its open thread",
-                    sanitize_url_for_error(&url)
-                ),
-            ));
+        // Counted from here: credential resolution above is not
+        // an HTTP call, but the transport guard, a failed thread
+        // spawn, a caller timeout, and the open itself are this
+        // call returning an error — one `http_errors` increment
+        // per call, at the boundary (see [`crate::metrics`]).
+        let result = (|| {
+            require_credentials_transport(url, &credentials)?;
+            let stream_agent = build_agent(
+                self.timeout.connect,
+                EVENT_STREAM_READ_TIMEOUT,
+                None,
+                self.proxy.clone(),
+                Some(self.timeout.connect),
+                Some(open_timeout),
+            );
+            let url = url.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread_url = url.clone();
+            // A thread that cannot start is a failed open, not a
+            // panic: the caller falls back to polling.
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = tx.send(open_event_stream(stream_agent, &thread_url));
+                })
+                .is_err()
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "event feed {} could not start its open thread",
+                        sanitize_url_for_error(&url)
+                    ),
+                ));
+            }
+            match rx.recv_timeout(open_timeout) {
+                Ok(result) => result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "event feed {} did not answer within {open_timeout:?}",
+                        sanitize_url_for_error(&url)
+                    ),
+                )),
+                // The open errors arrive as `Ok`: a disconnect means
+                // the open thread died without answering, an internal
+                // failure, not a network one.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("event feed {} open failed", sanitize_url_for_error(&url)),
+                )),
+            }
+        })();
+        if result.is_err() {
+            metrics::global().record_http_error();
         }
-        match rx.recv_timeout(open_timeout) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
-                ErrorKind::Timeout,
-                format!(
-                    "event feed {} did not answer within {open_timeout:?}",
-                    sanitize_url_for_error(&url)
-                ),
-            )),
-            // The open errors arrive as `Ok`: a disconnect means
-            // the open thread died without answering, an internal
-            // failure, not a network one.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!("event feed {} open failed", sanitize_url_for_error(&url)),
-            )),
-        }
+        result
     }
 
     fn get_to_file_mirror(
@@ -3696,7 +3805,7 @@ impl HttpClient for UreqClient {
         // host. The trait documents the rule; this is where it is
         // enforced.
         let mut first_hop = true;
-        follow_mirror_redirects(url, |current| {
+        let result = follow_mirror_redirects(url, |current| {
             let hop_credentials = if first_hop {
                 first_hop = false;
                 credentials
@@ -3704,7 +3813,15 @@ impl HttpClient for UreqClient {
                 &Credentials::None
             };
             self.mirror_attempt(current, hop_credentials, path, max_bytes)
-        })
+        });
+        // One `http_errors` increment per call, at the boundary:
+        // a hop failure and a chain error after a successful hop
+        // (the redirect limit, an invalid target) each count
+        // once (see [`crate::metrics`]).
+        if result.is_err() {
+            metrics::global().record_http_error();
+        }
+        result
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, GeectlError> {
@@ -3925,6 +4042,110 @@ mod tests {
         assert_eq!(
             ureq_other_error(&ureq::Error::RedirectFailed),
             (ErrorKind::ServerError, "server error")
+        );
+        // A request ureq refused to build is the caller's invalid
+        // input, not a server error; a failed proxy CONNECT never
+        // reached the origin, so it is a network error.
+        assert_eq!(
+            ureq_other_error(&ureq::Error::BadUri("bad".to_string())),
+            (ErrorKind::InvalidInput, "invalid request")
+        );
+        assert_eq!(
+            ureq_other_error(&ureq::Error::ConnectProxyFailed("no".to_string())),
+            (ErrorKind::NetworkError, "network error")
+        );
+    }
+
+    #[test]
+    fn pre_send_failures_do_not_count_as_sent_attempts() {
+        // The `http_requests` boundary: an attempt that never
+        // reached the wire (a bad URI, DNS, the connection, the
+        // proxy, the TLS handshake, a resolve/connect timeout)
+        // records no request; a response, an io error after
+        // connect, and a later-phase timeout count as sent.
+        let sent = |result: &Result<(), ureq::Error>| send_outcome_was_sent(result);
+        assert!(sent(&Ok(())));
+        for error in [
+            ureq::Error::BadUri("bad".to_string()),
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::InvalidProxyUrl,
+            ureq::Error::ConnectProxyFailed("no".to_string()),
+            ureq::Error::RequireHttpsOnly("http".to_string()),
+            ureq::Error::Tls("no"),
+            ureq::Error::TlsRequired,
+            ureq::Error::Timeout(ureq::Timeout::Resolve),
+            ureq::Error::Timeout(ureq::Timeout::Connect),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::HostUnreachable,
+                "unreachable",
+            )),
+        ] {
+            assert!(!sent(&Err(error)), "pre-send must not count as sent");
+        }
+        for error in [
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+            ureq::Error::Timeout(ureq::Timeout::PerRead),
+            ureq::Error::Timeout(ureq::Timeout::Global),
+            ureq::Error::RedirectFailed,
+            ureq::Error::StatusCode(500),
+        ] {
+            assert!(sent(&Err(error)), "sent attempt must count");
+        }
+        // Deterministic pre-send refusals never retry; transient
+        // ones keep the retry budget.
+        assert!(ureq_error_is_deterministic_pre_send(&ureq::Error::BadUri(
+            "bad".to_string()
+        )));
+        assert!(!ureq_error_is_deterministic_pre_send(
+            &ureq::Error::HostNotFound
+        ));
+        assert!(!ureq_error_is_deterministic_pre_send(
+            &ureq::Error::ConnectionFailed
+        ));
+    }
+
+    #[test]
+    fn caller_side_http_errors_record_in_the_global_counters() {
+        // Errors raised around the executors count once per call:
+        // the capped read's cap validation and the event
+        // stream's transport guard. Deltas of at least, like the
+        // wiring pin above: other tests record in parallel.
+        let before = metrics::snapshot();
+        let client = UreqClient::with_auth_and_proxy(Timeout::default(), None, None).unwrap();
+        let err = client
+            .get_bytes_with_headers("http://127.0.0.1/", &Credentials::None, &[], 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let guarded = UreqClient::with_auth_and_proxy(
+            Timeout::default(),
+            Some(Box::new(FixedAuth(Credentials::Basic {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }))),
+            None,
+        )
+        .unwrap();
+        let err = match guarded
+            .get_event_stream("http://example.com/feed", std::time::Duration::from_secs(5))
+        {
+            Ok(_) => panic!("the guard should refuse cleartext credentials"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let after = metrics::snapshot();
+        assert!(
+            after.http_errors >= before.http_errors + 2,
+            "errors {} -> {}",
+            before.http_errors,
+            after.http_errors
         );
     }
 

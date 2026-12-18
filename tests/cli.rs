@@ -1325,6 +1325,27 @@ fn debug_flag_emits_startup_and_config_lines() {
 }
 
 #[test]
+fn debug_metrics_close_the_stream_on_a_format_error() {
+    // A format-resolution failure returns after the debug
+    // startup lines: the counters summary still closes the
+    // stream, so the debug transcript never ends mid-run.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["--debug", "version"])
+        .env("GEECTL_FORMAT", "yaml")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "metrics http_requests=0 http_retries=0 http_errors=0 cache_hits=0 cache_misses=0"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn debug_env_enables_without_flag() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
