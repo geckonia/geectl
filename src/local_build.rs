@@ -4580,6 +4580,12 @@ impl<'a> LocalBuild<'a> {
                         Err(warm)
                             if warm.kind() == ErrorKind::Timeout
                                 && warm_attempts + 1 < WARM_RETRY_ATTEMPTS
+                                && crate::http::cadence_retry_delay(
+                                    warm.retry_after_signal(),
+                                    warm.kind(),
+                                    self.warm_retry_delay,
+                                )
+                                .is_some()
                                 && self.take_warm_retry() =>
                         {
                             warm_attempts += 1;
@@ -4587,7 +4593,15 @@ impl<'a> LocalBuild<'a> {
                                 "local-build: warming dependency {} timed out (warm attempt {} of {}); retrying",
                                 dep.name, warm_attempts, WARM_RETRY_ATTEMPTS
                             ));
-                            std::thread::sleep(self.warm_retry_delay);
+                            // Floored by any named Retry-After;
+                            // unusable/past-cap refuses above.
+                            let delay = crate::http::cadence_retry_delay(
+                                warm.retry_after_signal(),
+                                warm.kind(),
+                                self.warm_retry_delay,
+                            )
+                            .unwrap_or(self.warm_retry_delay);
+                            std::thread::sleep(delay);
                         }
                         Err(warm) => break Err(warm),
                     }
@@ -4668,7 +4682,9 @@ impl<'a> LocalBuild<'a> {
                                 "warming dependency {} timed out after {} warm {}; the download 404'd and the binary never landed",
                                 dep.name, attempts, attempt_word
                             ),
-                        ))
+                        )
+                        .with_status_opt(warm.status())
+                        .with_retry_after_signal(warm.retry_after_signal()))
                     }
                     Err(warm) => {
                         self.debug.emit(&format!(
@@ -23795,6 +23811,75 @@ exit 0
                 http.get_bytes_calls()
                     .iter()
                     .filter(|(url, _)| url == &download_url)
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        fn download_dep_warm_unusable_retry_after_refuses_and_keeps_signal() {
+            // A warm listing timing out with an unusable
+            // Retry-After refuses the cadence retry (one warm
+            // call) and the terminal wrap keeps the signal.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let download_url = format!(
+                "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
+            );
+            let warm_url = format!(
+                "https://api.opensuse.org/build/testproject/standard/{arch}/_repository?view=binaryversions&binary=glibc"
+            );
+            let http = FakeHttp::new()
+                .with_get_bytes_error_sequence(&download_url, &[ErrorKind::NotFound])
+                .with_get_error_retry_after_signal(
+                    &warm_url,
+                    ErrorKind::Timeout,
+                    crate::error::RetryAfterSignal::Unusable,
+                );
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman)
+                .with_warm_retry_delay(Duration::from_millis(1));
+            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let dep = BuildDep {
+                name: "glibc".to_string(),
+                project: Some("testproject".to_string()),
+                repository: Some("standard".to_string()),
+                package: None,
+                binary: None,
+                version: None,
+                release: None,
+                arch: None,
+                epoch: None,
+                hdrmd5: None,
+                preinstall: true,
+                vminstall: false,
+                runscripts: false,
+                noinstall: false,
+                repoarch: None,
+                installonly: false,
+                sysroot: false,
+            };
+            let err = vertical
+                .download_dep(
+                    &req,
+                    &empty_info(),
+                    &dep,
+                    "testproject",
+                    &format!("glibc-2.38-1.{arch}.rpm"),
+                    dir.path(),
+                    &std::sync::Mutex::new(std::collections::HashSet::new()),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Timeout);
+            assert_eq!(
+                err.retry_after_signal(),
+                crate::error::RetryAfterSignal::Unusable
+            );
+            assert_eq!(
+                http.get_calls()
+                    .iter()
+                    .filter(|(url, _)| url == &warm_url)
                     .count(),
                 1
             );

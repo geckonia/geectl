@@ -125,6 +125,9 @@ type HeaderCall = (String, Vec<(String, String)>);
 /// (name, value) header pairs it carried, and the byte cap.
 type CappedBytesCall = (String, Vec<(String, String)>, usize);
 
+/// One canned GET answer carrying a Retry-After signal on error.
+type SignalResult = Result<String, (ErrorKind, RetryAfterSignal)>;
+
 /// A fake HTTP client with canned responses, for fixtures. GET,
 /// POST, PATCH, and DELETE are keyed separately by URL; a URL with
 /// no canned response is a transport error. Calls are recorded so
@@ -139,6 +142,7 @@ pub(crate) struct FakeHttp {
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     get_result_sequences: Mutex<HashMap<String, VecDeque<Result<String, ErrorKind>>>>,
+    get_signal_result_sequences: Mutex<HashMap<String, VecDeque<SignalResult>>>,
     /// The canned event-stream body for `get_event_stream`.
     event_stream: Mutex<Option<String>>,
     /// Bodies for successive `get_event_stream` opens, in order.
@@ -162,6 +166,8 @@ pub(crate) struct FakeHttp {
     post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
     post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     post_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
+    post_error_retry_after_sequences:
+        Mutex<HashMap<String, VecDeque<(ErrorKind, RetryAfterSignal)>>>,
     patches: Mutex<HashMap<String, String>>,
     patch_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     deletes: Mutex<HashMap<String, String>>,
@@ -221,6 +227,7 @@ impl FakeHttp {
             get_error_sequences: Mutex::new(HashMap::new()),
             get_error_texts: Mutex::new(HashMap::new()),
             get_result_sequences: Mutex::new(HashMap::new()),
+            get_signal_result_sequences: Mutex::new(HashMap::new()),
             event_stream: Mutex::new(None),
             event_stream_sequence: Mutex::new(VecDeque::new()),
             event_stream_delay: std::time::Duration::ZERO,
@@ -233,6 +240,7 @@ impl FakeHttp {
             post_error_statuses: Mutex::new(HashMap::new()),
             post_error_texts: Mutex::new(HashMap::new()),
             post_error_retry_afters: Mutex::new(HashMap::new()),
+            post_error_retry_after_sequences: Mutex::new(HashMap::new()),
             patches: Mutex::new(HashMap::new()),
             patch_errors: Mutex::new(HashMap::new()),
             deletes: Mutex::new(HashMap::new()),
@@ -457,6 +465,25 @@ impl FakeHttp {
         self
     }
 
+    /// The signal-carrying twin of `with_get_result_sequence`:
+    /// successive reads answer bodies or errors carrying a
+    /// `Retry-After` signal, so a throttled secondary read can
+    /// be modelled after a successful primary read.
+    pub(crate) fn with_get_signal_result_sequence(
+        self,
+        url: &str,
+        results: &[Result<&str, (ErrorKind, RetryAfterSignal)>],
+    ) -> Self {
+        self.get_signal_result_sequences.lock().unwrap().insert(
+            url.to_string(),
+            results
+                .iter()
+                .map(|r| r.map(|body| body.to_string()))
+                .collect(),
+        );
+        self
+    }
+
     /// Answer the next byte GETs of `url` with these errors, in order;
     /// once the queue is empty the canned `get_bytes` body answers.
     /// The byte twin of `with_get_error_sequence`: lets a test model
@@ -669,6 +696,21 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), (kind, signal));
+        self
+    }
+
+    /// Answer the next POSTs of `url` with these signal-carrying
+    /// errors, in order; once the queue is empty the canned
+    /// `posts` body answers. Combines with the status sequence.
+    pub(crate) fn with_post_error_retry_after_sequence(
+        self,
+        url: &str,
+        errors: &[(ErrorKind, RetryAfterSignal)],
+    ) -> Self {
+        self.post_error_retry_after_sequences
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), errors.iter().copied().collect());
         self
     }
 
@@ -983,6 +1025,22 @@ impl HttpClient for FakeHttp {
             .unwrap()
             .push((url.to_string(), bearer));
         if let Some(result) = self
+            .get_signal_result_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            return match result {
+                Ok(body) => Ok(body),
+                Err((kind, signal)) => Err(GeectlError::new(
+                    kind,
+                    format!("canned GET error for {url}"),
+                )
+                .with_retry_after_signal(signal)),
+            };
+        }
+        if let Some(result) = self
             .get_result_sequences
             .lock()
             .unwrap()
@@ -1012,22 +1070,29 @@ impl HttpClient for FakeHttp {
         if let Some((kind, message)) = self.get_error_texts.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(kind, message));
         }
-        if let Some((kind, status)) = self.get_error_statuses.lock().unwrap().get(url).cloned() {
-            return Err(
-                GeectlError::new(kind, format!("canned GET error for {url}")).with_status(status),
-            );
-        }
-        if let Some((kind, signal)) = self
+        // Status and Retry-After combine: a fixture registering
+        // both models a throttled status answer, so neither map
+        // shadows the other.
+        let get_status = self.get_error_statuses.lock().unwrap().get(url).cloned();
+        let get_signal = self
             .get_error_retry_afters
             .lock()
             .unwrap()
             .get(url)
-            .copied()
-        {
-            return Err(
-                GeectlError::new(kind, format!("canned GET error for {url}"))
-                    .with_retry_after_signal(signal),
-            );
+            .copied();
+        if get_status.is_some() || get_signal.is_some() {
+            let kind = get_signal
+                .map(|(kind, _)| kind)
+                .or(get_status.map(|(kind, _)| kind))
+                .unwrap();
+            let mut err = GeectlError::new(kind, format!("canned GET error for {url}"));
+            if let Some((_, status)) = get_status {
+                err = err.with_status(status);
+            }
+            if let Some((_, signal)) = get_signal {
+                err = err.with_retry_after_signal(signal);
+            }
+            return Err(err);
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(
@@ -1465,28 +1530,39 @@ impl HttpClient for FakeHttp {
         if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(kind, message));
         }
-        if let Some((kind, signal)) = self
-            .post_error_retry_afters
-            .lock()
-            .unwrap()
-            .get(url)
-            .copied()
-        {
-            return Err(
-                GeectlError::new(kind, format!("canned POST error for {url}"))
-                    .with_retry_after_signal(signal),
-            );
-        }
-        if let Some((kind, status)) = self
-            .post_error_statuses
+        // Status and Retry-After combine, as on the GET side.
+        let post_signal = self
+            .post_error_retry_after_sequences
             .lock()
             .unwrap()
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
-        {
-            return Err(
-                GeectlError::new(kind, format!("canned POST error for {url}")).with_status(status),
-            );
+            .or_else(|| {
+                self.post_error_retry_afters
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .copied()
+            });
+        let post_status = self
+            .post_error_statuses
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front());
+        if post_status.is_some() || post_signal.is_some() {
+            let kind = post_signal
+                .map(|(kind, _)| kind)
+                .or(post_status.map(|(kind, _)| kind))
+                .unwrap();
+            let mut err = GeectlError::new(kind, format!("canned POST error for {url}"));
+            if let Some((_, status)) = post_status {
+                err = err.with_status(status);
+            }
+            if let Some((_, signal)) = post_signal {
+                err = err.with_retry_after_signal(signal);
+            }
+            return Err(err);
         }
         if let Some(kind) = self
             .post_errors

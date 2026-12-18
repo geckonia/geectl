@@ -10406,6 +10406,8 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
     let deadline = Instant::now() + timeout;
     let mut last_err: Option<String>;
     loop {
+        let mut wait = POLL_INTERVAL;
+        let mut named_wait = None;
         match client.scmsync_commit(&wc.project, &wc.package) {
             Ok(synced) => {
                 // A successful read clears the last error: a stale
@@ -10415,7 +10417,29 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
                     return Ok(());
                 }
             }
-            Err(e) => last_err = Some(e.to_string()),
+            Err(e) => {
+                // The shared cadence admission, as in the convert
+                // poll: a headerless 429, an unusable header, or
+                // a wait past the cap returns at once instead of
+                // re-reading sooner than the server asked.
+                let Some(admitted) = crate::http::cadence_retry_delay(
+                    e.retry_after_signal(),
+                    e.kind(),
+                    POLL_INTERVAL,
+                ) else {
+                    return Err(e);
+                };
+                wait = wait.max(admitted);
+                named_wait = e.retry_after();
+                last_err = Some(e.to_string());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if named_wait.is_some_and(|named| named > remaining) {
+            // The named wait cannot fit before the deadline:
+            // sleep out the remainder and time out without
+            // another read, which would re-ask sooner than asked.
+            std::thread::sleep(remaining);
         }
         if Instant::now() >= deadline {
             return Err(GeectlError::new(
@@ -10431,7 +10455,7 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
                 },
             ));
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -28135,6 +28159,33 @@ mod tests {
             .to_string();
         assert_eq!(origin_head, head);
         let _ = dir;
+    }
+
+    #[test]
+    fn poll_scmsync_head_headerless_429_returns_at_once() {
+        // A headerless 429 on the sync read refuses the cadence
+        // retry: the poll returns the throttling error after one
+        // read instead of re-reading every POLL_INTERVAL.
+        let dir = TempDirGuard::new("git-poll-429");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        let http = http.with_get_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::RateLimited,
+            crate::error::RetryAfterSignal::Absent,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = poll_scmsync_head(&client, &wc, "0123456789abcdef0123456789abcdef01234567")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url.ends_with("_scmsync.obsinfo"))
+                .count(),
+            1
+        );
     }
 
     #[test]

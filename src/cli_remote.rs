@@ -6963,6 +6963,7 @@ fn convert_poll_sync_with_clock(
                     };
                     wait = wait.max(admitted);
                     named_wait = named_wait.max(err.retry_after());
+                    last_err = Some(err.to_string());
                 }
             }
         }
@@ -7041,10 +7042,16 @@ fn convert_poll_timeout(
     // the wire names another repo.
     let (message, remediation) = match (&last_seen, &last_err) {
             (Some(seen), _) => {
-                let message = format!(
-                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
-                    timeout.as_secs()
-                );
+                let message = match last_err {
+                    Some(last) => format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head; the last sync read failed: {last}",
+                        timeout.as_secs()
+                    ),
+                    None => format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
+                        timeout.as_secs()
+                    ),
+                };
                 // The wire is re-checked at timeout time: the
                 // fail-fast re-reads run only on successful
                 // reads, so a foreign wire can reach this arm
@@ -17968,6 +17975,42 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn convert_poll_sync_secondary_named_wait_timeout_names_the_throttle() {
+        // The primary read succeeds unrelated; the secondary
+        // wire re-read names a wait that cannot fit before the
+        // deadline. The timeout names that throttling error,
+        // not a generic did-not-sync.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new().with_get_signal_result_sequence(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &[
+                Ok("mtime: 1763900000\ncommit: cccccccccccccccccccccccccccccccccccccccc\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+                Err((
+                    ErrorKind::RateLimited,
+                    crate::error::RetryAfterSignal::Wait(Duration::from_secs(30)),
+                )),
+            ],
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("canned GET error"),
+            "timeout names the secondary throttle: {err}"
+        );
         assert_eq!(http.get_calls().len(), 2);
     }
 

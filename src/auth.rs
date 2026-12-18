@@ -2389,7 +2389,7 @@ impl EnvObsAuth {
         )
     }
 
-    /// The optional form of [`credentials_for_url`]: `None` when
+    /// The optional form of [`Self::credentials_for_url`]: `None` when
     /// nothing is configured at all (see
     /// [`resolve_obs_for_url_optional`]), for a caller that must
     /// tell absent from misconfigured. Never a credential-less
@@ -2632,7 +2632,7 @@ impl EnvGiteaAuth {
         )
     }
 
-    /// The optional form of [`credentials_for_url`]: `None` when
+    /// The optional form of [`Self::credentials_for_url`]: `None` when
     /// nothing is configured at all (see
     /// [`resolve_gitea_bearer_for_url_optional`]), for a caller
     /// that must tell absent from misconfigured. Never a

@@ -5468,12 +5468,31 @@ impl<'a> GiteaClient<'a> {
         loop {
             match self.http.post_json_with(&url, &body, &self.credentials) {
                 Ok(_) => return Ok(Some(())),
-                Err(err) if err.status() == Some(405) && attempt < MERGE_RETRY_ATTEMPTS => {
+                Err(err)
+                    if err.status() == Some(405)
+                        && attempt < MERGE_RETRY_ATTEMPTS
+                        && crate::http::cadence_retry_delay(
+                            err.retry_after_signal(),
+                            err.kind(),
+                            MERGE_RETRY_DELAY,
+                        )
+                        .is_some() =>
+                {
                     attempt += 1;
                     self.debug.emit(&format!(
                         "retry: merge {owner}/{repo}#{number} answered 405 (mergeability not settled), attempt {attempt}/{MERGE_RETRY_ATTEMPTS}"
                     ));
-                    std::thread::sleep(MERGE_RETRY_DELAY);
+                    // Floored by any named Retry-After wait; an
+                    // unusable or past-cap header never reaches
+                    // here — the guard refuses the retry and the
+                    // terminal arm below returns the 405.
+                    let delay = crate::http::cadence_retry_delay(
+                        err.retry_after_signal(),
+                        err.kind(),
+                        MERGE_RETRY_DELAY,
+                    )
+                    .unwrap_or(MERGE_RETRY_DELAY);
+                    std::thread::sleep(delay);
                     match self.merge_recheck(owner, repo, number, &checked_head) {
                         Ok(MergeRecheck::Proceed) => {}
                         Ok(MergeRecheck::AlreadyMerged) => return Ok(Some(())),
@@ -5492,7 +5511,9 @@ impl<'a> GiteaClient<'a> {
                                 // as the exhaustion refusal always
                                 // has.
                                 return Err(if err.status() == Some(409) {
-                                    refusal.with_status_opt(err.status())
+                                    refusal
+                                        .with_status_opt(err.status())
+                                        .with_retry_after_signal(err.retry_after_signal())
                                 } else {
                                     refusal
                                 });
@@ -6907,13 +6928,15 @@ impl<'a> GiteaClient<'a> {
     /// caller that forks into the project at once can fail on a
     /// parent that is about to exist. Only a not-found retries —
     /// a 410 maps to the same kind — and the retry sleeps 500 ms
-    /// between attempts, so a project that never registers still
+    /// between attempts (floored by any named `Retry-After` wait;
+    /// an unusable or past-cap header refuses the retry), so a
+    /// project that never registers still
     /// fails loudly once the budget runs out instead of hanging.
     /// The budget is a parameter so tests can pass a zero budget
     /// for the never-registers case instead of waiting out the
     /// 30 s the branch passes. The budget governs retry admission,
     /// not cancellation of an in-flight read: a retry is admitted
-    /// only when the full 500 ms delay still fits inside the
+    /// only when the full delay still fits inside the
     /// budget, and the deadline is re-checked on wake, so no read
     /// starts past the deadline. Either way the original
     /// not-found is returned. The decision is the shared
@@ -13019,6 +13042,71 @@ mod tests {
     }
 
     #[test]
+    fn pr_merge_405_with_unusable_retry_after_does_not_repost() {
+        // A 405 carrying an unusable Retry-After refuses the
+        // cadence retry: re-posting on the 1s cadence would
+        // re-ask sooner than the server asked.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post_error_retry_after_signal(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                crate::error::RetryAfterSignal::Unusable,
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(405));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_405_named_retry_after_floors_the_repost() {
+        // A 405 naming a wait floors the repost delay: the
+        // second POST goes out only after the named wait.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post_error_retry_after_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                &[(
+                    ErrorKind::InvalidInput,
+                    crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(1)),
+                )],
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let started = std::time::Instant::now();
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 2);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "repost waited the named second: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn pr_merge_405_exhaustion_is_bounded_and_names_the_state() {
         // A permanent 405 retries the bounded attempts, then
         // re-reads the PR: still open and mergeable, so the
@@ -13210,12 +13298,21 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
                 ErrorKind::AlreadyExists,
                 409,
+            )
+            .with_post_error_retry_after_signal(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::AlreadyExists,
+                crate::error::RetryAfterSignal::Unusable,
             );
         let err = client(&http)
             .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
             .expect_err("a 409 head mismatch must refuse");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(err.status(), Some(409));
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
         assert!(err.to_string().contains("head changed"), "got {err}");
         assert_eq!(http.post_calls().len(), 1);
     }
