@@ -3571,6 +3571,7 @@ impl<'a> LocalBuild<'a> {
         let fresh_download: bool;
         if path.exists() && file_is_tarball(&path) {
             stats.pkg_hits += 1;
+            crate::metrics::global().record_cache_hit();
             touch(&path);
             fresh_download = false;
         } else {
@@ -3581,6 +3582,7 @@ impl<'a> LocalBuild<'a> {
                 let _ = fs::remove_file(&path);
             }
             stats.pkg_misses += 1;
+            crate::metrics::global().record_cache_miss();
             fresh_download =
                 self.download_preinstall_image(project, image_package, repo, arch, filename, &path);
             if !fresh_download {
@@ -4355,6 +4357,7 @@ impl<'a> LocalBuild<'a> {
             match self.verify_hdrmd5(&path, Self::effective_hdrmd5(dep, None)) {
                 Ok(()) => {
                     stats.pkg_hits += 1;
+                    crate::metrics::global().record_cache_hit();
                     touch(&path);
                     return Ok(path);
                 }
@@ -4370,6 +4373,7 @@ impl<'a> LocalBuild<'a> {
             }
         }
         stats.pkg_misses += 1;
+        crate::metrics::global().record_cache_miss();
         match self.download_dep(req, info, dep, project, filename, &dir, dead_mirrors)? {
             DownloadedDep::InMemory(bytes, warmed_hdrmd5) => {
                 write_atomic(&path, &bytes).map_err(|e| {

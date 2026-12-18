@@ -1286,12 +1286,13 @@ fn config_show_text_format_renders_an_auth_error() {
 
 // --- debug channel ---
 
-/// The two debug lines for an isolated `version` run: the startup
-/// line for the given arguments, then the config line for the
-/// default endpoints with no credentials.
+/// The debug lines for an isolated `version` run: the startup
+/// line for the given arguments, the config line for the default
+/// endpoints with no credentials, then the counters summary —
+/// all zero, a version run sends no request and touches no cache.
 fn expected_debug_lines(args: &str) -> String {
     format!(
-        "geectl {} {args}\nconfig: obs api.opensuse.org (auth: none), gitea src.opensuse.org (auth: none)\n",
+        "geectl {} {args}\nconfig: obs api.opensuse.org (auth: none), gitea src.opensuse.org (auth: none)\nmetrics http_requests=0 http_retries=0 http_errors=0 cache_hits=0 cache_misses=0\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -1357,7 +1358,7 @@ fn dotenv_debug_enables_without_flag() {
     // flag: the startup line, the loaded-file line, then the config
     // line, all on stderr.
     let expected = format!(
-        "geectl {} version\nloaded .env\nconfig: obs api.opensuse.org (auth: none), gitea src.opensuse.org (auth: none)\n",
+        "geectl {} version\nloaded .env\nconfig: obs api.opensuse.org (auth: none), gitea src.opensuse.org (auth: none)\nmetrics http_requests=0 http_retries=0 http_errors=0 cache_hits=0 cache_misses=0\n",
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
