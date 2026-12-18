@@ -171,11 +171,14 @@ pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
 /// The system temporary directory, as [`std::env::temp_dir`]:
 /// production is the standard lookup unchanged (`TMPDIR` on
 /// Unix, the `TMP`/`TEMP` chain on Windows). Under `cfg(test)`
-/// a pinned `TMPDIR` (Unix) or `TMP`/`TEMP` (Windows) wins:
-/// the Windows chain resolves per name, so pinning `TMP` unset
-/// skips it and `TEMP` answers, and pinning the whole chain
-/// unset reads as the platform default, so a test can pin the
-/// temporary directory like any other variable.
+/// a pinned `TMPDIR` (Unix) wins. On Windows a pin on any
+/// name the lookup reads — `TMP`, `TEMP`, `USERPROFILE`,
+/// `SystemRoot`, or `WINDIR` — triggers the pinned branch:
+/// the `TMP`/`TEMP` chain resolves per name, so pinning `TMP`
+/// unset skips it and `TEMP` answers; an empty chain falls
+/// back to `USERPROFILE`, then the Windows directory from
+/// `SystemRoot` or `WINDIR`, then `C:\Windows`. A test can
+/// pin the temporary directory like any other variable.
 pub(crate) fn temp_dir() -> PathBuf {
     #[cfg(all(test, unix))]
     {
@@ -188,7 +191,7 @@ pub(crate) fn temp_dir() -> PathBuf {
     }
     #[cfg(all(test, windows))]
     {
-        if pinned("TMP").is_some() || pinned("TEMP").is_some() || pinned("USERPROFILE").is_some() {
+        if windows_temp_dir_triggered(|name| pinned(name).is_some()) {
             // std::env::temp_dir cannot answer here, it
             // would read the ambient values the pins removed.
             return windows_temp_dir_chain(pinned("TMP"), pinned("TEMP"), |name| {
@@ -204,6 +207,16 @@ pub(crate) fn temp_dir() -> PathBuf {
         }
     }
     std::env::temp_dir()
+}
+
+/// True when a test pin names a variable the Windows
+/// temporary-directory lookup reads, so the pinned branch
+/// answers instead of `std::env::temp_dir`.
+#[cfg(test)]
+fn windows_temp_dir_triggered(pinned: impl Fn(&str) -> bool) -> bool {
+    ["TMP", "TEMP", "USERPROFILE", "SystemRoot", "WINDIR"]
+        .iter()
+        .any(|name| pinned(name))
 }
 
 /// Resolve the Windows `TMP`/`TEMP` temporary-directory chain
@@ -491,6 +504,17 @@ mod tests {
         let unset = set_override("TMPDIR", None);
         assert_eq!(temp_dir(), PathBuf::from("/tmp"));
         restore_override("TMPDIR", unset);
+    }
+
+    #[test]
+    fn windows_temp_dir_trigger_covers_every_lookup_name() {
+        for name in ["TMP", "TEMP", "USERPROFILE", "SystemRoot", "WINDIR"] {
+            assert!(
+                windows_temp_dir_triggered(|pinned| pinned == name),
+                "pinning {name} alone must trigger the pinned branch"
+            );
+        }
+        assert!(!windows_temp_dir_triggered(|_| false));
     }
 
     #[test]
