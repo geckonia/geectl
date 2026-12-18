@@ -2533,12 +2533,18 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn write_generated_entry_propagates_an_unreadable_file() {
-        // Runs as the invoking user; root bypasses permissions.
+        // DAC override (root, capabilities) reads through mode
+        // 0000: probe first and skip where the fixture cannot
+        // fail.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.changes");
         std::fs::write(&path, "original\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
         let err = write_generated_entry(&path, ENTRY, &Debug::disabled())
             .expect_err("unreadable file errors");
         assert!(err.context.contains("cannot read"));
