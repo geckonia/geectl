@@ -21,4 +21,4 @@ jobs:
         with:
           persist-credentials: false
       # Config auto-discovered from typos.toml.
-      - uses: geckonia/shared-ci-actions/typos@49ed8f8d0cf02ba5e00ddff141cf4c9ea91a4bea # v1.0.0
+      - uses: geckonia/shared-ci-actions/typos@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0

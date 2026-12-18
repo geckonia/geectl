@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       # The toolchain is derived from Cargo.toml `rust-version` (the single
       # source of truth) by the shared read-rust-version step; see test.yml.
-      - uses: ./.github/actions/read-rust-version
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -47,11 +47,8 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin geectl-gen` and commit the result.
-      - name: Regenerate man pages and completions
+      - uses: geckonia/shared-ci-actions/assets-drift@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         env:
           RUSTFLAGS: -D warnings
-        run: cargo run --locked --features gen --bin geectl-gen -- /tmp/geectl-gen-assets
-      - name: Fail on drift
-        run: |
-          diff -r man /tmp/geectl-gen-assets/man
-          diff -r completions /tmp/geectl-gen-assets/completions
+        with:
+          gen-bin: geectl-gen

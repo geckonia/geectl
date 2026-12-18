@@ -138,26 +138,16 @@ jobs:
           persist-credentials: false
       # Derive the release toolchain from Cargo.toml `rust-version` —
       # the single source of truth; updating `rust-version` is the one
-      # line that moves the release toolchain. The channel in
-      # rust-toolchain.toml already agrees with the derived version,
-      # so exporting it as RUSTUP_TOOLCHAIN is belt-and-braces to make
-      # it stick, not a fix for a gap. $GITHUB_ENV, not job-level env:
-      # job-level env cannot see step outputs. Same extraction as the
-      # freshcrab release derivation.
-      - name: Derive the release toolchain from Cargo.toml
+      # line that moves the release toolchain. The shared
+      # read-rust-version step exports RUSTUP_TOOLCHAIN so the
+      # derived version outranks rust-toolchain.toml.
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
-        # sed needs bash: the Windows runner defaults to PowerShell.
-        shell: bash
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           # Derived from Cargo.toml rust-version, not floating stable:
           # release artifacts must be reproducible.
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       # Releases are built hermetically — no cargo cache, so restored build
       # state can never influence published artifacts.
       - name: Build
@@ -365,16 +355,11 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - name: Derive the release toolchain from Cargo.toml
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
@@ -468,18 +453,13 @@ jobs:
           fi
       # Same derivation as the build job, for the same reason: the
       # lockfile the bump writes must come from the release toolchain.
-      - name: Derive the release toolchain from Cargo.toml
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
         if: steps.current.outputs.bump
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         if: steps.current.outputs.bump
         with:
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       - name: Bump every version surface
         if: steps.current.outputs.bump
         env:

@@ -34,7 +34,7 @@ jobs:
       # shared read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived toolchain outranks rust-toolchain.toml; the
       # assert below proves the derived toolchain is the one in use.
-      - uses: ./.github/actions/read-rust-version
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -45,7 +45,7 @@ jobs:
           TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
         run: |
           rustc --version
-          rustc --version | grep -Fq "$TOOLCHAIN"
+          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
       # Pinned to the v2 tag's commit; Dependabot tracks SHA pins and
       # proposes updates. Plain cache (no OS-release scoping): geectl
       # is pure Rust with no bindgen or system libraries, so the cache
@@ -155,7 +155,7 @@ jobs:
       - name: Assert beta toolchain
         run: |
           rustc --version
-          rustc --version | grep -q beta
+          grep -q beta <<< "$(rustc --version)"
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run the test suite
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/read-rust-version
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: msrv
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -184,7 +184,7 @@ jobs:
           MSRV: ${{ steps.msrv.outputs.value }}
         run: |
           rustc --version
-          rustc --version | grep -Fq "$MSRV"
+          grep -Fq "$MSRV" <<< "$(rustc --version)"
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor.
@@ -207,7 +207,7 @@ jobs:
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; the assert below proves the
       # derived toolchain is the one in use.
-      - uses: ./.github/actions/read-rust-version
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -218,7 +218,7 @@ jobs:
           TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
         run: |
           rustc --version
-          rustc --version | grep -Fq "$TOOLCHAIN"
+          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
@@ -244,7 +244,7 @@ jobs:
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; the assert below proves the
       # derived toolchain is the one in use.
-      - uses: ./.github/actions/read-rust-version
+      - uses: geckonia/shared-ci-actions/read-rust-version@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -258,7 +258,7 @@ jobs:
         shell: bash
         run: |
           rustc --version
-          rustc --version | grep -Fq "$TOOLCHAIN"
+          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
