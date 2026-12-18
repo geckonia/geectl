@@ -10,8 +10,9 @@
 //! aliases, re-exports, macro expansion, and included files
 //! to the same definition — and the scan in
 //! `crate::test_scan` catches the plain shapes under
-//! `cargo test` and flags an allow of the lint outside this
-//! file.
+//! `cargo test`, flags an allow covering the lint outside
+//! this file, and parses the lint config so it cannot be
+//! weakened silently.
 //!
 //! Production reads are the process environment, unchanged.
 //! Under `cfg(test)` a thread may pin overrides (see
