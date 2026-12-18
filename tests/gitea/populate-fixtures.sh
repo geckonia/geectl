@@ -118,20 +118,29 @@ post_json() {
         -d "$2" "$1" >/dev/null
 }
 
-if [ "$(status "$BASE_URL/api/v1/orgs/pool")" = "200" ]; then
+org_code="$(status "$BASE_URL/api/v1/orgs/pool")" || org_code=000
+if [ "$org_code" = "000" ]; then
+    echo "org pool check failed: transport error" >&2
+    exit 1
+fi
+if [ "$org_code" = "200" ]; then
     echo "org pool already exists"
 else
     post_json "$BASE_URL/api/v1/orgs" '{"username":"pool"}'
     echo "org pool created"
 fi
 
-code="$(status "$BASE_URL/api/v1/repos/pool/systemd")"
+code="$(status "$BASE_URL/api/v1/repos/pool/systemd")" || code=000
+if [ "$code" = "000" ]; then
+    echo "repo pool/systemd check failed: transport error" >&2
+    exit 1
+fi
 if [ "$code" = "200" ]; then
     # The repo exists: its default branch must be the mirrored one.
     # A repo of the same name with another default branch is a
     # different fixture, not this one.
     body="$(curl --max-time 10 -fsS -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/repos/pool/systemd")"
-    if printf '%s' "$body" | grep -q '"default_branch"[[:space:]]*:[[:space:]]*"factory"'; then
+    if grep -q '"default_branch"[[:space:]]*:[[:space:]]*"factory"' <<<"$body"; then
         echo "repo pool/systemd already exists (default branch factory)"
     else
         echo "repo pool/systemd exists with a different default branch; expected factory" >&2

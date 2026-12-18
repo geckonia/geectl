@@ -391,10 +391,10 @@ jobs:
           # reads as "not published yet": a transient failure (timeout,
           # 429, 5xx) retries, and any other status fails loudly
           # instead of publishing over an unknown state.
+          # A failed transfer reads as 000 and retries; its printed
+          # status is not a confirmed answer.
           code=""
           for attempt in 1 2 3; do
-            # A failed transfer retries even when curl already printed
-            # a status: dispatch only on a completed lookup.
             code=$(curl -sS --connect-timeout 10 --max-time 30 -A "geectl-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/geectl/$version") || code=000
             case "$code" in
               200|404) break ;;

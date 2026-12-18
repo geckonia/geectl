@@ -1625,7 +1625,11 @@ deadline=$((SECONDS + READINESS_TIMEOUT_SECONDS))
 # Explicit 200 check (curl -f without -L returns 0 on a 3xx) and
 # per-attempt bounds (a single hung curl must not exceed the
 # outer deadline: the deadline is only checked between probes).
-until [ "$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "$BASE_URL/about" 2>/dev/null)" = "200" ]; do
+while true; do
+    readiness_code="$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "$BASE_URL/about" 2>/dev/null)" || readiness_code=000
+    if [ "$readiness_code" = "200" ]; then
+        break
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
         echo "API did not come up within ${READINESS_TIMEOUT_SECONDS}s" >&2
         $COMPOSE "${COMPOSE_FILES[@]}" logs frontend | tail -50 >&2
