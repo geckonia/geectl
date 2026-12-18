@@ -5412,9 +5412,11 @@ static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a zypper stderr reports a repository metadata
 /// retrieval failure: the refresh failed, so no provider of the
-/// requested packages is known. Only this failure retries
-/// against the fallback mirror — a package-not-found or other
-/// install failure reports as-is.
+/// requested packages is known. Only this failure — and a
+/// package download failure, see
+/// [`is_repo_download_failure`] — retries against the fallback
+/// mirror; a package-not-found or other install failure reports
+/// as-is.
 ///
 /// The match is robust to the two ways the live text varies:
 /// zypper wraps long lines, so the English phrase is matched on
@@ -5434,6 +5436,83 @@ fn is_repo_metadata_failure(stderr: &str) -> bool {
     }
     flat.split_whitespace()
         .any(|token| token.contains("./repodata/") && token.contains("-appdata.xml.gz"))
+}
+
+/// Whether a zypper install output reports a package download
+/// failure: the repository answered metadata, but a package
+/// file could not be fetched from the mirror. Zypper prints
+/// the per-package download errors to stdout and only the
+/// summary (`Installation has completed with error.`) to
+/// stderr — proven live in a Tumbleweed container with the
+/// network cut after refresh, and the shape of the geectl#1277
+/// rootless e2e failure — so both streams are read, and the
+/// summary alone never triggers: a scriptlet failure carries
+/// the same summary and must report as-is. The match is
+/// anchored to download shapes: a `Preloading:` line carrying
+/// a bracketed fetch error (never the `[done]` / `[already in
+/// cache]` success brackets), the `[files missing]` preload
+/// summary, a curl download error, or a package file not
+/// found on the medium.
+fn is_repo_download_failure(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}");
+    // Zypper wraps long lines, so every shape matches on
+    // whitespace-normalized text, like the metadata classifier.
+    let flat: String = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.contains("Download (curl) error")
+        || flat.contains("Failed to download")
+        || flat.contains("Preload finished. [files missing]")
+        || (flat.contains("not found on medium") && flat.contains(".rpm"))
+    {
+        return true;
+    }
+    // A `Preloading:` line whose bracket carries a fetch error.
+    // The success brackets — `[done]`, `[already in cache]` —
+    // never trigger: a scriptlet failure after a successful
+    // preload carries them and must report as-is, not retry
+    // against the fallback and risk masking the failure.
+    flat.split("Preloading:").skip(1).any(|segment| {
+        let Some(open) = segment.find('[') else {
+            return false;
+        };
+        let Some(close) = segment[open..].find(']') else {
+            return false;
+        };
+        let bracket = segment[open + 1..open + close].trim();
+        !bracket.is_empty() && bracket != "done" && bracket != "already in cache"
+    })
+}
+
+/// Whether a failed install is a repository-side failure the
+/// fallback mirror can cure: metadata retrieval or package
+/// download. Both streams are read for both shapes — zypper
+/// splits its detail across them.
+fn is_install_repo_failure(output: &std::process::Output) -> bool {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    is_repo_metadata_failure(&stdout)
+        || is_repo_metadata_failure(&stderr)
+        || is_repo_download_failure(&stdout, &stderr)
+}
+
+/// The detail a failed container install reports: zypper
+/// prints download detail to stdout and only the summary to
+/// stderr, so a stderr-only tail hides the cause (the
+/// geectl#1277 rootless e2e failure reported nothing but
+/// `Installation has completed with error.`). Both tails,
+/// stdout first, empty streams omitted.
+fn install_failure_detail(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut parts: Vec<String> = Vec::new();
+    let out_tail = last_lines(&stdout, 20).join("\n");
+    if !out_tail.trim().is_empty() {
+        parts.push(out_tail);
+    }
+    let err_tail = last_lines(&stderr, 20).join("\n");
+    if !err_tail.trim().is_empty() && !parts.iter().any(|p| p == &err_tail) {
+        parts.push(err_tail);
+    }
+    parts.join("\n")
 }
 
 /// The argv that re-points the container's `repo-oss` at the
@@ -5483,7 +5562,7 @@ type ContainerExec<'a> =
 
 /// Run a zypper install in a container, retrying once against the
 /// fallback mirror when the install fails because the repository
-/// metadata cannot be retrieved. Any other failure — or a failed
+/// metadata or a package file cannot be retrieved from it. Any other failure — or a failed
 /// re-point command — reports the original install's output, so the
 /// caller's error keeps the failure that actually happened. A
 /// re-point the exec cannot run at all (a transport error)
@@ -5503,12 +5582,11 @@ fn install_with_repo_fallback(
     if install.status.success() {
         return Ok(install);
     }
-    let stderr = String::from_utf8_lossy(&install.stderr);
-    if !is_repo_metadata_failure(&stderr) {
+    if !is_install_repo_failure(&install) {
         return Ok(install);
     }
     debug.emit(&format!(
-        "local-build: repository metadata fetch failed; re-pointing repo-oss at {fallback_url} and retrying the install once"
+        "local-build: repository fetch failed; re-pointing repo-oss at {fallback_url} and retrying the install once"
     ));
     for argv in swap_argv {
         let swap = exec(argv, deadline)?;
@@ -5517,7 +5595,7 @@ fn install_with_repo_fallback(
                 "local-build: re-pointing repo-oss at {fallback_url} failed: {} exited {}: {}",
                 argv.join(" "),
                 swap.status.code().unwrap_or(-1),
-                last_lines(&String::from_utf8_lossy(&swap.stderr), 5).join(" ")
+                install_failure_detail(&swap).replace('\n', " ")
             ));
             return Ok(install);
         }
@@ -5816,7 +5894,7 @@ impl BuildContainer {
             ErrorKind::ImageUnavailable,
             format!(
                 "cannot install the build engine in the container: {}",
-                last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
+                install_failure_detail(&output)
             ),
         ))
     }
@@ -10751,7 +10829,7 @@ impl<'a> LocalBuild<'a> {
                 ErrorKind::SpecCleanerFailed,
                 format!(
                     "cannot install spec-cleaner in the service container: {}",
-                    last_lines(&String::from_utf8_lossy(&install.stderr), 20).join("\n")
+                    install_failure_detail(&install)
                 ),
             ));
         }
@@ -10987,7 +11065,7 @@ impl<'a> LocalBuild<'a> {
             ErrorKind::ServiceFailed,
             format!(
                 "cannot install curl in the service container: {}",
-                last_lines(&String::from_utf8_lossy(&install.stderr), 20).join("\n")
+                install_failure_detail(&install)
             ),
         ))
     }
@@ -11033,7 +11111,7 @@ impl<'a> LocalBuild<'a> {
                 format!(
                     "cannot install {} in the service container: {}",
                     packages.join(", "),
-                    last_lines(&String::from_utf8_lossy(&install.stderr), 20).join("\n")
+                    install_failure_detail(&install)
                 ),
             ));
         }
@@ -21852,6 +21930,73 @@ exit 0
             assert!(!is_repo_metadata_failure(""));
         }
 
+        #[test]
+        fn repo_download_failure_is_the_zypper_download_error_only() {
+            // Live shape: per-package errors on stdout, summary
+            // only on stderr.
+            assert!(is_repo_download_failure(
+                "Preloading: cargo-1.100.1-1.1.x86_64.rpm [Could not resolve host: cdn.opensuse.org]\ndone]",
+                "Installation has completed with error."
+            ));
+            assert!(is_repo_download_failure(
+                "Download (curl) error for 'https://cdn.opensuse.org/tumbleweed/repo/oss/x86_64/cargo.rpm':\nError code: Connection failed",
+                "Installation has completed with error."
+            ));
+            assert!(is_repo_download_failure(
+                "File './x86_64/cargo-1.100.1-1.1.x86_64.rpm' not found on medium 'https://cdn.opensuse.org/tumbleweed/repo/oss/'",
+                ""
+            ));
+            // The summary alone is not a download failure: a
+            // scriptlet failure carries it too.
+            assert!(!is_repo_download_failure(
+                "Installing: cargo-1.100.1-1.1.x86_64 [done]",
+                "Installation has completed with error."
+            ));
+            assert!(!is_repo_download_failure(
+                "",
+                "No provider of 'obs-service-cargo_vendor' found."
+            ));
+            assert!(!is_repo_download_failure("", ""));
+            // Successful preloads carry bracketed success text:
+            // a scriptlet failure after them is not a download
+            // failure and must not consume the fallback retry.
+            assert!(!is_repo_download_failure(
+                "Preloading: cargo-1.100.1-1.1.x86_64.rpm [done]\nPreloading: rust-1.100.1-1.1.x86_64.rpm [already in cache]\nPreload finished. [success]",
+                "Installation has completed with error."
+            ));
+            // Zypper wraps long lines: the wrapped shapes still
+            // match.
+            assert!(is_repo_download_failure(
+                "Preloading: cargo-1.100.1-1.1.x86_64.rpm [Could not resolve host:\ncdn.opensuse.org]",
+                "Installation has completed with error."
+            ));
+            assert!(is_repo_download_failure(
+                "File './x86_64/cargo-1.100.1-1.1.x86_64.rpm' not found on\nmedium 'https://cdn.opensuse.org/tumbleweed/repo/oss/'",
+                ""
+            ));
+            assert!(is_repo_download_failure(
+                "Preload finished. [files missing]",
+                "Installation has completed with error."
+            ));
+        }
+
+        #[test]
+        fn install_failure_detail_carries_stdout_and_stderr() {
+            let status = std::process::Command::new("false")
+                .output()
+                .expect("false runs")
+                .status;
+            let output = std::process::Output {
+                status,
+                stdout: b"Preloading: cargo.rpm [Could not resolve host: cdn.opensuse.org]\n"
+                    .to_vec(),
+                stderr: b"Installation has completed with error.\n".to_vec(),
+            };
+            let detail = install_failure_detail(&output);
+            assert!(detail.contains("Could not resolve host"), "{detail}");
+            assert!(detail.contains("Installation has completed"), "{detail}");
+        }
+
         /// The transport error the container exec reports when a
         /// command cannot run at all, for the
         /// `install_with_repo_fallback` pins: the production shape
@@ -22002,6 +22147,51 @@ exit 0
                     .contains("cannot run a command in the build container"),
                 "error: {err}"
             );
+        }
+
+        #[test]
+        fn repo_fallback_retries_a_package_download_failure() {
+            // Live CI shape (geectl#1277 rootless e2e): zypper
+            // prints the per-package download errors to stdout
+            // and only the summary to stderr. The fallback must
+            // still trigger: the mirror, not the package set,
+            // failed.
+            let (debug, _lines) = Debug::captured(true, false);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let install_argv = vec![
+                "zypper".to_string(),
+                "install".to_string(),
+                "obs-service-cargo_vendor".to_string(),
+            ];
+            let swap_argv = swap_repo_oss_to_fallback_argv(DEFAULT_REPO_OSS_FALLBACK_URL);
+            let calls = std::cell::Cell::new(0);
+            let out = install_with_repo_fallback(
+                &|argv, _| {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    if n == 0 {
+                        let status = std::process::Command::new("false")
+                            .output()
+                            .expect("false runs")
+                            .status;
+                        return Ok(std::process::Output {
+                            status,
+                            stdout: b"Preloading: obs-service-cargo-7.4.0-1.1.x86_64.rpm [Could not resolve host: cdn.opensuse.org]\ndone]\n".to_vec(),
+                            stderr: b"Installation has completed with error.\n".to_vec(),
+                        });
+                    }
+                    let _ = argv;
+                    Ok(successful_exec())
+                },
+                &install_argv,
+                &swap_argv,
+                DEFAULT_REPO_OSS_FALLBACK_URL,
+                deadline,
+                &debug,
+            )
+            .expect("fallback retry succeeds");
+            assert!(out.status.success());
+            assert_eq!(calls.get(), 4, "install, two swap commands, retry");
         }
 
         #[test]
