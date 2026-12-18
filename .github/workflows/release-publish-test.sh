@@ -94,9 +94,11 @@ run_case "timeout exhausts without publishing" \
 # transfer: no `|| true`/`|| :` after an http_code capture, and no
 # status compare/dispatch inside a [ ]/test/case (the capture must
 # come first so its exit status can be checked). Comment
-# stripping is quote-aware: a `#` inside a quoted header value
-# is data, not a comment, and must not delete the rest of the
-# line before matching.
+# stripping is quote- and backquote-aware, with the quote state
+# carried across lines: a `#` inside a quoted header value, a
+# backquote capture, or a multiline quoted string is data, not
+# a comment, and must not delete the rest of the line before
+# matching.
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 for guard_root in .github tests scripts; do
   [ -d "${REPO_ROOT}/${guard_root}" ] || {
@@ -107,13 +109,24 @@ done
 # shellcheck disable=SC2016 # awk program, not shell expansion
 curl_guard_scan() {
   awk '
-    function strip_comment(line,   out, i, c, n, prev, single, double, depth) {
-      out = ""; single = 0; double = 0; depth = 0
+    # Quote state is global and carried across lines: single,
+    # double, backquote, and the $( )/${ } depth stack. It
+    # resets at each new file.
+    function strip_comment(line,   out, i, c, n, prev) {
+      out = ""
       for (i = 1; i <= length(line); i++) {
         c = substr(line, i, 1); n = substr(line, i + 1, 1)
         if (single) {
           out = out c
           if (c == "\047") single = 0
+          continue
+        }
+        if (backquote) {
+          if (c == "\\" && (n == "$" || n == "`" || n == "\\")) {
+            out = out c n; i++; continue
+          }
+          out = out c
+          if (c == "`") backquote = 0
           continue
         }
         if (double) {
@@ -131,6 +144,7 @@ curl_guard_scan() {
         if (c == "\\") { out = out c n; i++; continue }
         if (c == "\047") { single = 1; out = out c; continue }
         if (c == "\"") { double = 1; out = out c; continue }
+        if (c == "`" && depth == 0) { backquote = 1; out = out c; continue }
         if (c == "$" && n == "(") {
           depth++; parens[depth] = 0; braces[depth] = 0; saved[depth] = 0
           out = out c n; i++; continue
@@ -166,12 +180,14 @@ curl_guard_scan() {
     FILENAME != file {
       if (line != "") print file ":" start ":" line
       file = FILENAME; line = ""
+      single = 0; double = 0; backquote = 0; depth = 0
     }
     {
       if (line == "") start = FNR
       $0 = strip_comment($0)
       if ($0 ~ /^[[:space:]]*$/) next
-      cont = ($0 ~ /(\\|\|\||&&|[^|]\|)[[:space:]]*$/)
+      cont = ($0 ~ /(\\|\|\||&&|[^|]\|)[[:space:]]*$/) \
+        || single || double || backquote || depth > 0
       sub(/\\[[:space:]]*$/, "")
       line = line $0
       if (cont) next
@@ -182,10 +198,10 @@ curl_guard_scan() {
   ' "$@" \
     | grep -vE ':[0-9]+:[[:space:]]*#' \
     | grep -E \
-        -e '(http_code|response_code).*\|\|[[:space:]]*(true|:)([[:space:]);&]|$)' \
+        -e '(http_code|response_code).*\|\|[[:space:]]*(true|:)([[:space:]);&`"}]|$)' \
         -e '\[[[:space:]]*"?\$\((curl|status)' \
         -e '(case|test)[[:space:]]+"?\$\((curl|status)' \
-        -e '\$\((curl|status)[^)]*\|\|[[:space:]]*(true|:)([[:space:]);&]|$)' \
+        -e '\$\((curl|status)[^)]*\|\|[[:space:]]*(true|:)([[:space:]);&`"}]|$)' \
         -e '\$\((curl|status).*)"?[[:space:]]*\|\|[[:space:]]*(true|:)' \
     || true
 }
@@ -218,6 +234,24 @@ guard_case "catches || true after a single-quoted hash header" hit \
 # shellcheck disable=SC2016
 guard_case "catches || true in a quoted capture with a hash header" hit \
   'code="$(curl -H "X: #y" -w "%{http_code}" https://x || true)"'
+# shellcheck disable=SC2016
+guard_case "catches || true in a backquote capture with a hash header" hit \
+  'code=`curl -H "X: #y" -w "%{http_code}" https://x || true`'
+# shellcheck disable=SC2016
+guard_case "catches || true after a multiline quoted hash header" hit \
+  "$(printf 'code="$(curl -H \\"X:\n#y\\" -w "%%{http_code}" https://x || true)"')"
+# shellcheck disable=SC2016
+guard_case "catches || true after a multiline single-quoted hash header" hit \
+  "$(printf "code=\$(curl -H 'X:\n#y' -w '%%{http_code}' https://x || true)")"
+# shellcheck disable=SC2016
+guard_case "catches || true in a multiline backquote capture" hit \
+  "$(printf 'code=`curl -H "X: #y" -w "%%{http_code}" https://x\n|| true`')"
+# shellcheck disable=SC2016
+guard_case "leaves || code=000 in a backquote capture" miss \
+  'code=`curl -H "X: #y" -w "%{http_code}" https://x` || code=000'
+# shellcheck disable=SC2016
+guard_case "leaves || code=000 after a multiline quoted hash header" miss \
+  "$(printf 'code="$(curl -H \\"X:\n#y\\" -w "%%{http_code}" https://x)" || code=000')"
 # shellcheck disable=SC2016
 guard_case "leaves || code=000 with a hash header" miss \
   'code=$(curl -H "X: #y" -w "%{http_code}" https://x) || code=000'
