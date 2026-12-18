@@ -3920,6 +3920,7 @@ impl<'a> PullRequestClient<'a> {
                 options,
             } => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                refuse_factory_base(owner, &options.base)?;
                 let created = gitea.pr_create(owner, repo, options, dry_run)?;
                 let Some(created) = created else {
                     return Ok((None, Vec::new(), Vec::new()));
@@ -4019,6 +4020,7 @@ impl<'a> PullRequestClient<'a> {
                 options,
             } => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                refuse_factory_base(owner, &options.base)?;
                 verify_maintenance_base(gitea, owner, repo, &options.base)?;
                 let created = gitea.pr_create(owner, repo, options, dry_run)?;
                 let Some(created) = created else {
@@ -4195,7 +4197,7 @@ impl<'a> PullRequestClient<'a> {
         }
         // The flags validate before any backend is contacted: the
         // parts build parses --repo, refuses a bare head and refuses
-        // a factory base, all pure — so a malformed flag reports
+        // a pool factory base, all pure — so a malformed flag reports
         // InvalidInput before any request. The credential gate sits
         // at client construction, before this function runs.
         let parts = git_submit_parts(None, filing, base_url)?;
@@ -5457,8 +5459,8 @@ pub(crate) struct GitSubmitParts {
 /// when it has one. The origin is read whether or not `--repo`
 /// names the target: the default path resolves the parent from
 /// it, and the explicit path qualifies the head with it (phase
-/// two). The `factory` base is refused here when it is already
-/// known; a defaulted base is refused in phase two. A bare `--head`
+/// two). A `factory` base on an explicit `pool` target is
+/// refused here; other targets resolve in phase two. A bare `--head`
 /// is refused here too when there is no working copy to qualify it
 /// from.
 pub(crate) fn git_submit_parts(
@@ -5542,8 +5544,8 @@ pub(crate) fn git_submit_parts(
             }
         },
     };
-    if let Some(base) = &base {
-        refuse_factory_base(base)?;
+    if let (Some((owner, _)), Some(base)) = (&repo, &base) {
+        refuse_factory_base(owner, base)?;
     }
     let title = filing.title.as_deref().ok_or_else(|| {
         GeectlError::new(
@@ -5579,14 +5581,12 @@ pub(crate) fn git_submit_parts(
     })
 }
 
-/// Refuse a pull request onto the `factory` branch: it does not
-/// take pull requests. The Factory leg is an OBS submit request,
-/// never a Gitea PR — the devel branch takes the PR instead. The
-/// match is case-insensitive: the rule names the Factory leg, not
-/// a case-sensitive branch spelling, so `Factory` is refused like
-/// `factory`.
-fn refuse_factory_base(base: &str) -> Result<(), GeectlError> {
-    if base.eq_ignore_ascii_case("factory") {
+/// Refuse a pull request onto a `pool` repo's `factory` branch:
+/// the Factory leg is an OBS submit request, never a Gitea PR.
+/// Other owners may use `factory` as their devel branch. Owner
+/// and branch matches are case-insensitive.
+fn refuse_factory_base(owner: &str, base: &str) -> Result<(), GeectlError> {
+    if owner.eq_ignore_ascii_case("pool") && base.eq_ignore_ascii_case("factory") {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "the factory branch does not take pull requests: target the devel branch with --base instead, and file the Factory leg as an OBS submit request (`pull-request submit` or `request file`)",
@@ -5648,8 +5648,8 @@ pub(crate) fn split_flags_head(head: &str) -> Result<(&str, &str), GeectlError> 
 /// the base repo, so a bare
 /// branch that also exists on the target would file from the
 /// target's branch — or fail head-not-found when it does not. A
-/// parentless origin is not a fork and names no target; a default
-/// branch of `factory` is refused like an explicit one.
+/// parentless origin is not a fork and names no target; a
+/// `factory` base is refused only for a `pool` target.
 pub(crate) fn resolve_git_submit_target(
     parts: GitSubmitParts,
     gitea: &GiteaClient,
@@ -5694,12 +5694,9 @@ pub(crate) fn resolve_git_submit_target(
     };
     let base = match base {
         Some(base) => base,
-        None => {
-            let target = gitea.repo_get(&owner, &repo)?;
-            refuse_factory_base(&target.default_branch)?;
-            target.default_branch
-        }
+        None => gitea.repo_get(&owner, &repo)?.default_branch,
     };
+    refuse_factory_base(&owner, &base)?;
     // The head lives on the fork: qualify it with the origin
     // owner whenever the target is not the origin repo. When the
     // origin is the target repo itself, the head lives on the
@@ -13646,6 +13643,30 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert!(
             err.to_string()
                 .contains("the base branch main does not exist on openSUSE/geectl"),
+            "err: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_refuses_a_pool_factory_base() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "pool".to_string(),
+                    repo: "foo".to_string(),
+                    options: PrCreateOptions::new("someone:branch", "Factory", "Update foo")
+                        .unwrap(),
+                },
+                &DryRun::new(true),
+            )
+            .expect_err("a maintenance submission to pool/factory must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("the factory branch does not take pull requests"),
             "err: {err}"
         );
         assert!(http.post_calls().is_empty());
