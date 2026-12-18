@@ -2584,6 +2584,32 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// Record a successful build in the root marker: the image
+    /// digest an eviction must protect and the last-build time
+    /// eviction orders by. Best-effort like
+    /// [`Self::record_verified_rpmlist`] — losing the update must
+    /// not fail a build that already succeeded — but every
+    /// failure is traced on the debug channel. A silently dropped
+    /// update would leave the digest unprotected while the build
+    /// reported green.
+    fn record_last_success(&self, root: &Path, image_digest: Option<String>) {
+        let marker_path = root.join(ROOT_MARKER);
+        let recorded = (|| -> Result<(), String> {
+            let text = fs::read_to_string(&marker_path).map_err(|e| e.to_string())?;
+            let mut marker: RootMarker = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            marker.last_success_digest = image_digest;
+            marker.last_build_unix = now_unix();
+            let text = serde_json::to_string(&marker).map_err(|e| e.to_string())?;
+            write_atomic(&marker_path, text.as_bytes()).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = recorded {
+            self.debug.emit(&format!(
+                "local-build: cannot record last successful build in {}: {e}",
+                marker_path.display()
+            ));
+        }
+    }
+
     /// Canonicalize `path`, falling back to the nearest existing
     /// ancestor when the path itself does not exist yet: the
     /// ancestor canonicalizes, the remainder re-appends. A
@@ -5016,19 +5042,9 @@ impl<'a> LocalBuild<'a> {
         }
         // The marker records the last successful build's digest: an
         // image digest is superseded only once a newer digest has a
-        // successful build behind it. The marker is re-read from
-        // disk here (it may have been refreshed since the build
-        // started) rather than trusting the in-memory copy.
+        // successful build behind it.
         if record.verdict == "green" {
-            if let Ok(text) = fs::read_to_string(root.join(ROOT_MARKER)) {
-                if let Ok(mut marker) = serde_json::from_str::<RootMarker>(&text) {
-                    marker.last_success_digest = image.digest.clone();
-                    marker.last_build_unix = now_unix();
-                    if let Ok(text) = serde_json::to_string(&marker) {
-                        let _ = write_atomic(&root.join(ROOT_MARKER), text.as_bytes());
-                    }
-                }
-            }
+            self.record_last_success(root, image.digest.clone());
         }
         // Touch the sccache store: eviction orders stores by last
         // use. This runs before the timeout/failure returns below,
@@ -19982,6 +19998,122 @@ exit 0
                 "debug lines:\n{}",
                 lines.join("\n")
             );
+        }
+
+        #[test]
+        fn record_last_success_round_trips_through_the_marker() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            let marker = RootMarker {
+                project: "testproject".to_string(),
+                package: "foo".to_string(),
+                repo: "standard".to_string(),
+                arch: host_arch().to_string(),
+                flavor: None,
+                image_digest: None,
+                engine_version: None,
+                created_unix: 0,
+                last_build_unix: 0,
+                last_success_digest: None,
+                verified_rpmlist_digest: None,
+                invocation: false,
+            };
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            vertical.record_last_success(&root, Some("sha256:abc".to_string()));
+            let marker: RootMarker =
+                serde_json::from_str(&fs::read_to_string(root.join(ROOT_MARKER)).unwrap()).unwrap();
+            assert_eq!(marker.last_success_digest.as_deref(), Some("sha256:abc"));
+            assert!(marker.last_build_unix > 0);
+        }
+
+        #[test]
+        fn record_last_success_logs_a_corrupt_or_missing_marker() {
+            // The digest protection the marker exists for must not
+            // vanish silently when the marker cannot be read or
+            // parsed after a green build.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            vertical.record_last_success(&root, Some("sha256:abc".to_string()));
+            fs::write(root.join(ROOT_MARKER), "not json at all\n").unwrap();
+            vertical.record_last_success(&root, Some("sha256:abc".to_string()));
+            let lines = lines.lock().expect("debug lines readable");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("cannot record last successful build"))
+                    .count(),
+                2,
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn record_last_success_logs_a_marker_write_failure() {
+            use std::os::unix::fs::PermissionsExt;
+
+            // The write arm itself: a valid marker in a read-only
+            // root cannot be replaced, and that failure is traced
+            // instead of swallowed.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            let marker = RootMarker {
+                project: "testproject".to_string(),
+                package: "foo".to_string(),
+                repo: "standard".to_string(),
+                arch: host_arch().to_string(),
+                flavor: None,
+                image_digest: None,
+                engine_version: None,
+                created_unix: 0,
+                last_build_unix: 0,
+                last_success_digest: None,
+                verified_rpmlist_digest: None,
+                invocation: false,
+            };
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            vertical.record_last_success(&root, Some("sha256:abc".to_string()));
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            let lines = lines.lock().expect("debug lines readable");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("cannot record last successful build"))
+                    .count(),
+                1,
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
+            let marker: RootMarker =
+                serde_json::from_str(&fs::read_to_string(root.join(ROOT_MARKER)).unwrap()).unwrap();
+            assert_eq!(marker.last_success_digest, None);
         }
 
         #[test]
