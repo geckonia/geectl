@@ -1683,8 +1683,9 @@ impl XmlDoc {
         // newline between declaration and root — the ordinary
         // pretty-printed shape — reads as no root at all. A
         // processing instruction whose target starts with `xml`
-        // (any case) is not a prolog: `<?xmlfoo?>` is refused, as
-        // `skip_xml_prolog` refuses it.
+        // (any case) is not a prolog: `<?xmlfoo?>` is refused. The
+        // exact `xml-stylesheet` target is the standard exception
+        // and is accepted like any other instruction.
         match &event {
             Some(Ok((_, _, Event::Decl(_)))) => {
                 event = walk.next_event();
@@ -4515,12 +4516,14 @@ mod tests {
         }
         // Non-whitespace junk after the prolog still refuses, NBSP
         // is not XML whitespace, and an `xml*` instruction target
-        // is not a prolog.
+        // other than exact `xml-stylesheet` is not a prolog.
         for xml in [
             "<?xml version=\"1.0\"?>junk<package/>",
             "<?xml version=\"1.0\"?>\u{a0}<package/>",
             "<?xmlfoo?><package/>",
             "<?XMLfoo?><package/>",
+            "<?xml-stylesheetx?><package/>",
+            "<?xml-styleshee?><package/>",
             "\u{a0}<package/>",
             "<package/>\u{a0}",
             "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><package/>",
@@ -4743,6 +4746,7 @@ mod tests {
             "<?xm\u{301}l?><package/>",
             "<?xml-stylesheet type='text/xsl' href='a'?>\n<package/>",
             "<?XML-STYLESHEET type='text/xsl' href='a'?>\n<package/>",
+            "<?Xml-StyleSheet type='text/xsl' href='a'?>\n<package/>",
         ] {
             assert_eq!(
                 XmlDoc::parse(xml).unwrap().render(),
