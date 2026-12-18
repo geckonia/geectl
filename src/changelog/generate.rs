@@ -664,7 +664,11 @@ pub struct PrependedEntry {
 /// legacy encodings transcoded to UTF-8 — so the suffix check runs
 /// on the normalized text, not the raw bytes, and bytes no known
 /// encoding decodes refuse the write instead of being kept as
-/// U+FFFD. The composed file ends with exactly one newline.
+/// U+FFFD. The old file's ending is preserved: a single blank
+/// line closing its last entry stays (it is optional at EOF, and
+/// dropping it put an unrelated deletion hunk into the tmux 3.8a
+/// submission), excess blank lines collapse to that one, and a
+/// missing final newline is added.
 pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, String> {
     let report = normalize_changes_content_checked(old_bytes);
     if report.had_undecodable_bytes {
@@ -674,29 +678,25 @@ pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, St
         );
     }
     let old_content = report.text;
-    // The composed file ends with exactly one newline; a blank-only old file reads as empty.
+    // Preserve the old file's ending: one optional blank line
+    // closing the last entry stays, excess blank lines collapse
+    // to it, a missing final newline is added. A blank-only old
+    // file reads as empty.
     let old_content = {
         let trimmed = old_content.trim_end_matches('\n');
         if trimmed.is_empty() {
             String::new()
+        } else if old_content.ends_with("\n\n") {
+            format!("{trimmed}\n\n")
         } else {
             format!("{trimmed}\n")
         }
     };
     let source_encoding = report.source_encoding;
     let guessed_single_byte = report.guessed_single_byte;
-    // A fresh file ends with exactly one newline: the entry's
-    // trailing blank line separates it from older entries, and with
-    // no older entries there is nothing to separate from — leaving
-    // it would fail the changes-file-format end-of-file check on the file just
-    // written.
-    let entry = if old_content.is_empty() && entry.ends_with("\n\n") {
-        // Drop the blank line only: the last bullet keeps its
-        // newline, so the fresh file ends with exactly one.
-        &entry[..entry.len() - 1]
-    } else {
-        entry
-    };
+    // A fresh file keeps the entry's closing blank line: it is
+    // the entry's trailing blank, optional at EOF and accepted by
+    // the changes-file-format end-of-file check.
     let new_content = format!("{entry}{old_content}");
     let old_seps = old_content
         .lines()
@@ -748,6 +748,13 @@ mod tests {
     fn assert_single_trailing_newline(content: &str, last_line: &str) {
         assert!(content.ends_with(&format!("{last_line}\n")));
         assert!(!content.ends_with("\n\n"));
+    }
+
+    /// The written file ends with the given last line, its closing
+    /// blank line, and nothing after it.
+    fn assert_trailing_blank_line(content: &str, last_line: &str) {
+        assert!(content.ends_with(&format!("{last_line}\n\n")));
+        assert!(!content.ends_with("\n\n\n"));
     }
 
     /// The file just written passes validate's end-of-file check.
@@ -912,12 +919,12 @@ mod tests {
             format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
-        assert_single_trailing_newline(&new.content, "- Old");
+        assert_trailing_blank_line(&new.content, "- Old");
         assert_eq!(new.source_encoding, None);
     }
 
     #[test]
-    fn prepend_entry_drops_trailing_blank_lines_from_the_old_file() {
+    fn prepend_entry_preserves_the_old_files_trailing_blank_line() {
         let sep = "-".repeat(67);
         let old =
             format!("{sep}\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Old\n\n");
@@ -925,8 +932,82 @@ mod tests {
             format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
-        assert_single_trailing_newline(&new.content, "- Old");
+        // The inherited closing blank line survives: dropping it
+        // is the unrelated bottom hunk Tom flagged on tmux 3.8a.
+        assert_trailing_blank_line(&new.content, "- Old");
         assert_passes_changes_file_format_end_of_file(&new.content);
+    }
+
+    #[test]
+    fn prepend_entry_preserves_a_unicode_whitespace_last_line() {
+        // An NBSP-only last line is content normalize preserves;
+        // prepend keeps it and the written file passes the
+        // end-of-file check, which counts blank lines ASCII-only.
+        let sep = "-".repeat(67);
+        let old = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Old\n\n\u{a0}\n"
+        );
+        let entry =
+            format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
+        let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
+        assert!(new.content.ends_with("- Old\n\n\u{a0}\n"));
+        assert_passes_changes_file_format_end_of_file(&new.content);
+    }
+
+    #[test]
+    fn prepend_entry_onto_a_unicode_whitespace_only_file_validates_clean() {
+        // A fresh prepend onto an NBSP-only old file preserves
+        // that line as content; the written file passes validate
+        // whole, not only the end-of-file check.
+        let sep = "-".repeat(67);
+        let entry =
+            format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
+        let new = prepend_entry("\u{a0}\n".as_bytes(), &entry).expect("prepend succeeds");
+        assert!(new.content.ends_with("\n\n\u{a0}\n"));
+        let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &new.content)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| { f.rule == crate::changelog::validate::Rule::ChangesFileFormat }),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn prepend_entry_onto_a_unicode_whitespace_separator_validates_clean() {
+        // The old entry's separator carries a trailing NBSP,
+        // which normalize preserves; the written file validates
+        // clean with the format lint reaching that entry, and
+        // the older entry still matches the target byte for byte.
+        let sep = "-".repeat(67);
+        let old = format!(
+            "{sep}\u{a0}\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Old\n\n"
+        );
+        let entry =
+            format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
+        let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
+        assert!(new.content.ends_with(&old));
+        let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &new.content)]);
+        let target = snapshot(&[("foo.spec", SPEC_V1), ("foo.changes", &old)]);
+        let report = validate(
+            &local,
+            Some(&target),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| { f.rule == crate::changelog::validate::Rule::ChangesFileFormat }),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]
@@ -955,7 +1036,7 @@ mod tests {
             format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
-        assert_single_trailing_newline(&new.content, "- Old Meego change");
+        assert_trailing_blank_line(&new.content, "- Old Meego change");
         assert_eq!(new.source_encoding, None);
     }
 
@@ -971,7 +1052,7 @@ mod tests {
             format!("{sep}\nThu May 28 10:00:00 UTC 2026 - Jane <jane@example.com>\n\n- New\n\n");
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
-        assert_single_trailing_newline(&new.content, "- Older change");
+        assert_trailing_blank_line(&new.content, "- Older change");
         assert_eq!(new.source_encoding, None);
     }
 
@@ -1220,7 +1301,7 @@ mod tests {
         let written_content = prepend_entry(b"", &gen.entry)
             .expect("prepend onto an empty file runs")
             .content;
-        assert!(written_content.ends_with('\n') && !written_content.ends_with("\n\n"));
+        assert!(written_content.ends_with("\n\n") && !written_content.ends_with("\n\n\n"));
         let written = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &written_content)]);
         let report = validate(
             &written,

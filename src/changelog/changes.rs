@@ -380,7 +380,7 @@ pub(crate) fn same_entry(
     }
     let a = normalize_changes_content(a.join("\n").as_bytes());
     let b = normalize_changes_content(b.join("\n").as_bytes());
-    // Only the final entry carries the blank lines dropped by generate --write.
+    // Only the final entry may differ by its optional closing blank line.
     if last {
         a.trim_end_matches('\n') == b.trim_end_matches('\n')
     } else {
@@ -433,7 +433,7 @@ pub fn separator_line() -> String {
 /// returns) from one line. Unicode whitespace (NBSP, U+3000) is
 /// content, not trailing whitespace, and a lone `\r` inside a line
 /// is kept — only a trailing `\r` (the CRLF half) goes.
-fn trim_trailing_ascii_whitespace(line: &str) -> &str {
+pub(crate) fn trim_trailing_ascii_whitespace(line: &str) -> &str {
     line.trim_end_matches([' ', '\t', '\r'])
 }
 

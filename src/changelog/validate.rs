@@ -25,8 +25,8 @@
 use super::files::needs_no_source_line;
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
-    added_parsed_spans, normalize_changes_content, parse_borrowed, same_entry, Entry,
-    ParsedChanges, ARCHIVE_SUFFIXES, SEPARATOR_LEN,
+    added_parsed_spans, normalize_changes_content, parse_borrowed, same_entry,
+    trim_trailing_ascii_whitespace, Entry, ParsedChanges, ARCHIVE_SUFFIXES, SEPARATOR_LEN,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -1521,8 +1521,13 @@ fn check_entry_format(
         return;
     }
     for (k, entry) in file.entries.iter().take(entries).enumerate() {
-        // Separator dash count.
-        let sep = &file.lines[entry.separator_line - 1];
+        // Separator dash count. Trailing whitespace after the
+        // dashes is the parser's separator definition
+        // (`is_separator` trims it): normalize preserves a
+        // Unicode-whitespace tail as content, so counting it
+        // here would flag a written file for keeping the
+        // target's separator byte-identical.
+        let sep = file.lines[entry.separator_line - 1].trim_end();
         if sep.len() != SEPARATOR_LEN || !sep.chars().all(|c| c == '-') {
             report.findings.push(Finding {
                 rule: Rule::ChangesFileFormat,
@@ -1531,7 +1536,7 @@ fn check_entry_format(
                 upper_line: None,
                 message: format!(
                     "separator is {} dashes, must be exactly {SEPARATOR_LEN}",
-                    sep.trim_end().len()
+                    sep.len()
                 ),
             });
         }
@@ -1626,7 +1631,10 @@ fn check_entry_format(
         // so one bad bullet does not cascade onto the next.
         let mut last_bullet: Option<(u8, usize)> = None;
         for (line_no, line) in &entry.body {
-            if line != &line.trim_end().to_string() {
+            // Trailing whitespace is the ASCII set normalize strips
+            // (space/tab/CR): Unicode whitespace is content it
+            // preserves, never a finding on a written file.
+            if line.as_str() != trim_trailing_ascii_whitespace(line) {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
@@ -3182,14 +3190,23 @@ fn is_unfilled_slot(line: &str) -> bool {
     line.contains("reason: TODO") || line.contains("TODO:")
 }
 
-/// changes-file-format (file-global): the file ends with exactly one newline — the
-/// skill's `--all` end-of-file checks, in the gate. A missing final
-/// newline and trailing blank lines are findings; a trailing line
-/// holding only whitespace counts as a blank line. An empty file is
-/// already a changes-file-format finding in `check_entry_format`, so it is skipped
-/// here. `lines()` cannot see the ending, so this reads the raw
-/// snapshot text (the load normalization keeps the trailing-newline
-/// state, so the check sees what the file holds).
+/// changes-file-format (file-global): the file ends with a newline, and
+/// at most one blank line after the last entry. That single trailing
+/// blank line is the last entry's closing blank line — optional at
+/// EOF (Tom, 2026-11-10), so keeping the target's is never a
+/// finding and trimming it is never required; forcing the trim put
+/// an unrelated deletion hunk at the bottom of every submission
+/// whose devel file ends blank (tmux 3.8a, 2026-12-18). A missing
+/// final newline and excess trailing blank lines are findings; a
+/// trailing line holding only ASCII whitespace counts as a blank
+/// line — the same definition `normalize_changes_content` strips
+/// by, so a Unicode-whitespace line (NBSP, U+3000) is content the
+/// write path preserves and this check never counts.
+/// An empty file is already a changes-file-format finding in
+/// `check_entry_format`, so it is skipped here. `lines()` cannot
+/// see the ending, so this reads the raw snapshot text (the load
+/// normalization keeps the trailing-newline state, so the check
+/// sees what the file holds).
 fn check_file_ending(
     changes_name: &str,
     file: &ParsedChanges<'_>,
@@ -3207,11 +3224,12 @@ fn check_file_ending(
             upper_line: None,
             message: "missing newline at end of file".to_string(),
         });
-    } else if text.ends_with("\n\n")
-        || text
-            .lines()
-            .last()
-            .is_some_and(|line| !line.is_empty() && line.trim().is_empty())
+    } else if text
+        .lines()
+        .rev()
+        .take_while(|line| trim_trailing_ascii_whitespace(line).is_empty())
+        .count()
+        > 1
     {
         report.findings.push(Finding {
             rule: Rule::ChangesFileFormat,
@@ -8909,12 +8927,11 @@ mod tests {
 
     #[test]
     fn target_rules_old_entries_match_when_only_the_trailing_blank_line_is_trimmed() {
-        // The target's .changes ends in a blank line, the form the
-        // previous client wrote. Trimming that blank line — exactly
-        // what `generate --write` does — is the sanctioned repair,
-        // not an altered entry: changes-file-format stays silent over the older
-        // entries, and the file-ending check passes on the trimmed
-        // file.
+        // The target's .changes ends in a blank line and the local
+        // file does not (the EOF blank line is optional either
+        // way). The difference is not an altered entry:
+        // changes-file-format stays silent over the older entries,
+        // and the file-ending check passes on both forms.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -8939,11 +8956,12 @@ mod tests {
     }
 
     #[test]
-    fn target_rules_trailing_blank_line_still_flags_when_the_target_ends_the_same_way() {
-        // Keeping the target's trailing blank line does not hide
-        // the file-ending finding: the file as submitted still ends
-        // in a blank line, and the trim is the repair. The older
-        // entries themselves match — only the ending fires.
+    fn target_rules_trailing_blank_line_is_kept_without_a_finding() {
+        // Keeping the target's trailing blank line is not a
+        // finding: the single blank line closing the last entry is
+        // optional at EOF, and requiring its trim put an unrelated
+        // deletion hunk into the submission (tmux 3.8a). The older
+        // entries match and the ending is accepted as inherited.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -8962,7 +8980,7 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report.findings.iter().any(
+        assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
         assert!(!report.findings.iter().any(
@@ -9031,9 +9049,9 @@ mod tests {
     #[test]
     fn target_rules_old_entries_match_when_the_local_ends_in_a_whitespace_only_line() {
         // Symmetric: the local file's trailing whitespace-only line
-        // is the same blank line after normalization, so the older
-        // entries match — while the file-ending check still fires on
-        // the submitted file.
+        // is the same single blank line after normalization, so the
+        // older entries match and the file-ending check accepts it
+        // as the optional closing blank line.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -9055,7 +9073,7 @@ mod tests {
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
         ));
-        assert!(report.findings.iter().any(
+        assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
         ));
     }
@@ -10295,33 +10313,31 @@ mod tests {
     }
 
     #[test]
-    fn changes_file_format_flags_trailing_blank_lines_at_end_of_file() {
-        // The skill's `--all` end-of-file check: blank lines after
-        // the last entry are a changes-file-format finding on the last line.
+    fn changes_file_format_accepts_one_trailing_blank_line_at_end_of_file() {
+        // The single blank line closing the last entry is optional
+        // at EOF: a file ending that way (the tmux devel form) is
+        // not a finding, so no submission is forced to trim it.
         let text = format!(
             "{}\n",
             changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let eof: Vec<&Finding> = report
-            .findings
-            .iter()
-            .filter(|f| {
+        assert!(
+            !report.findings.iter().any(|f| {
                 f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
-            })
-            .collect();
-        assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
-        assert_eq!(eof[0].line, 11);
+            }),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]
-    fn changes_file_format_flags_a_trailing_whitespace_only_line_at_end_of_file() {
-        // A last line holding only whitespace is a trailing blank
-        // line even before the load normalization collapses it: the
-        // file-ending check fires on the raw snapshot text.
+    fn changes_file_format_flags_excess_trailing_blank_lines_at_end_of_file() {
+        // More than the one optional closing blank line is still a
+        // finding, on the last line.
         let text = format!(
-            "{}   \n",
+            "{}\n\n",
             changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
@@ -10334,6 +10350,77 @@ mod tests {
             })
             .collect();
         assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(eof[0].line, 12);
+    }
+
+    #[test]
+    fn changes_file_format_accepts_a_trailing_whitespace_only_line_at_end_of_file() {
+        // A last line holding only whitespace is the single
+        // optional closing blank line once normalized: accepted,
+        // like a truly empty one.
+        let text = format!(
+            "{}   \n",
+            changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| {
+                f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_treats_a_unicode_whitespace_last_line_as_content() {
+        // Normalize keeps NBSP as content (ASCII-only strip), so
+        // the ending check counts blank lines the same way: a
+        // blank line plus an NBSP-only last line is not excess —
+        // counting it blank would flag a file `generate --write`
+        // just wrote preserving that line.
+        let text = format!(
+            "{}\n\u{a0}\n",
+            changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| {
+                f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_unicode_whitespace_line_is_not_trailing_whitespace() {
+        // The body trailing-whitespace check shares normalize's
+        // ASCII definition: an NBSP-only line closing the oldest
+        // entry is content, clean even when the format lint
+        // reaches that entry.
+        let sep = "-".repeat(67);
+        let text = format!(
+            "{sep}\nThu May 28 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n\n\u{a0}\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
+        let report = validate(
+            &local,
+            None,
+            &ValidateOptions {
+                entries: 3,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report.findings.iter().any(|f| {
+                f.rule == Rule::ChangesFileFormat && f.message.contains("trailing whitespace")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]
