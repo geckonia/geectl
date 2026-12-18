@@ -346,6 +346,7 @@ HASH_LANG = {
     ".sh": "sh",
     ".bash": "sh",
     ".zsh": "sh",
+    ".ksh": "sh",
     ".fish": "fish",
     ".toml": "toml",
     ".yml": "yaml",
@@ -805,9 +806,175 @@ HEREDOC_PATTERNS = {
     "php": re.compile(r"<<<[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1"),
     "tf": re.compile(r"<<-?[ \t]*([A-Za-z_][A-Za-z0-9_]*)"),
     "rb": re.compile(r"<<([-~])?(['\"`]?)([A-Za-z_][A-Za-z0-9_]*)\2"),
-    "pl": re.compile(r"<<(~)?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"),
+    "pl": re.compile(
+        r"<<(~)?(?:(['\"`])([A-Za-z_][A-Za-z0-9_]*)\2"
+        r"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))"
+    ),
 }
-SHELL_HEREDOC = re.compile(r"<<(-)?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
+SHELL_SUBSCRIPT_ASSIGN = re.compile(
+    r"\s*(?:(?:do|then|else|time|command|builtin)\s+)*"
+    r"(?:(?:declare|typeset|local|readonly|export)\s+(?:-\w+\s+)*)?"
+    r"[A-Za-z_]\w*\[[^\]]*$"
+)
+
+
+def _lt_run(line, i):
+    """Length of the < run at i; 0 when i is inside a run.
+
+    A run is one operator sequence: consuming it whole stops a
+    declined prefix from leaving a suffix that lexes as a heredoc.
+    """
+    if i and line[i - 1] == "<":
+        return 0
+    j = i
+    while j < len(line) and line[j] == "<":
+        j += 1
+    return j - i
+
+
+def _quoted_segment(line, i):
+    """Quote-removed text and end index for a quoted segment at i."""
+    if line[i] == "'":
+        end = line.find("'", i + 1)
+        if end < 0:
+            return None
+        return line[i + 1 : end], end + 1
+    # Double quotes: backslash keeps its meaning only before
+    # $, `, ", \, and newline.
+    text = []
+    j = i + 1
+    while j < len(line):
+        ch = line[j]
+        if ch == '"':
+            return "".join(text), j + 1
+        if ch == "\\" and j + 1 < len(line) and line[j + 1] in '$`"\\':
+            text.append(line[j + 1])
+            j += 2
+            continue
+        text.append(ch)
+        j += 1
+    return None
+
+
+def _ansi_c_segment(line, i):
+    """Decoded text and end index for a dollar-quoted segment at i."""
+    escapes = {
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+    }
+    text = []
+    j = i + 2
+    while j < len(line):
+        ch = line[j]
+        if ch == "'":
+            return "".join(text), j + 1
+        if ch == "\\" and j + 1 < len(line):
+            nxt = line[j + 1]
+            if nxt in escapes:
+                text.append(escapes[nxt])
+                j += 2
+                continue
+            if nxt == "x":
+                digits = ""
+                k = j + 2
+                while (
+                    k < len(line)
+                    and len(digits) < 2
+                    and line[k] in "0123456789abcdefABCDEF"
+                ):
+                    digits += line[k]
+                    k += 1
+                if digits:
+                    text.append(chr(int(digits, 16)))
+                    j = k
+                    continue
+            text.append(nxt)
+            j += 2
+            continue
+        text.append(ch)
+        j += 1
+    return None
+
+
+def _shell_heredoc_word(line, i):
+    """Delimiter word at i as (marker, width), or None.
+
+    The delimiter is a shell word with quote removal and no
+    expansion: a quoted segment, an escaped character, and a
+    dollar sign are literal marker text. An unquoted
+    metacharacter ends the word.
+    """
+    marker = []
+    j = i
+    while j < len(line):
+        ch = line[j]
+        if ch in " \t;|&<>()":
+            break
+        if ch == "\\":
+            if j + 1 >= len(line):
+                return None
+            marker.append(line[j + 1])
+            j += 2
+            continue
+        if ch in "'\"":
+            segment = _quoted_segment(line, j)
+            if segment is None:
+                return None
+            text, j = segment
+            marker.append(text)
+            continue
+        if ch == "$" and j + 1 < len(line) and line[j + 1] == "'":
+            segment = _ansi_c_segment(line, j)
+            if segment is None:
+                return None
+            text, j = segment
+            marker.append(text)
+            continue
+        if ch == "$" and j + 1 < len(line) and line[j + 1] == '"':
+            segment = _quoted_segment(line, j + 1)
+            if segment is None:
+                return None
+            text, j = segment
+            marker.append(text)
+            continue
+        if ch == "$" and j + 1 < len(line) and line[j + 1] in "({":
+            close = ")" if line[j + 1] == "(" else "}"
+            depth = 0
+            k = j + 1
+            while k < len(line):
+                if line[k] == line[j + 1]:
+                    depth += 1
+                elif line[k] == close:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            if k >= len(line):
+                return None
+            marker.append(line[j : k + 1])
+            j = k + 1
+            continue
+        if ch == "`":
+            end = line.find("`", j + 1)
+            if end < 0:
+                return None
+            marker.append(line[j : end + 1])
+            j = end + 1
+            continue
+        marker.append(ch)
+        j += 1
+    if j == i:
+        return None
+    return "".join(marker), j - i
 
 
 def _heredoc_at(lang, family, line, i, prev):
@@ -815,8 +982,21 @@ def _heredoc_at(lang, family, line, i, prev):
 
     A queued heredoc starts its literal lines after the opener line;
     a PHP or HCL heredoc takes the rest of its opener line as well.
+    A frame of None consumes width as an operator with no literal
+    lines: a here-string, or a < run with no heredoc form.
     """
+    run = _lt_run(line, i)
     if family == "slash" and lang == "php":
+        if run >= 4:
+            # A shift by a heredoc is five characters; other
+            # runs of four or more have no heredoc form.
+            if (
+                run == 5
+                and prev == "operand"
+                and HEREDOC_PATTERNS["php"].match(line, i + 2)
+            ):
+                return None
+            return None, run, False
         match = HEREDOC_PATTERNS["php"].match(line, i)
         if match:
             frame = {
@@ -826,8 +1006,12 @@ def _heredoc_at(lang, family, line, i, prev):
                 "rest": True,
             }
             return frame, match.end() - i, False
+        if run == 3:
+            return None, run, False
         return None
     if family == "slash" and lang == "tf":
+        if run >= 3:
+            return None, run, False
         match = HEREDOC_PATTERNS["tf"].match(line, i)
         if match:
             frame = {
@@ -841,6 +1025,16 @@ def _heredoc_at(lang, family, line, i, prev):
     if family != "hash":
         return None
     if lang == "rb":
+        if run >= 3:
+            # Append plus heredoc is four characters; other
+            # runs of three or more have no heredoc form.
+            if (
+                run == 4
+                and prev == "operand"
+                and HEREDOC_PATTERNS["rb"].match(line, i + 2)
+            ):
+                return None
+            return None, run, False
         match = HEREDOC_PATTERNS["rb"].match(line, i)
         if not match:
             return None
@@ -853,41 +1047,63 @@ def _heredoc_at(lang, family, line, i, prev):
         frame = {"t": "heredoc", "marker": marker, "strip": strip, "rest": False}
         return frame, match.end() - i, True
     if lang == "pl":
+        if run >= 3:
+            return None, run, False
         match = HEREDOC_PATTERNS["pl"].match(line, i)
         if not match:
             return None
-        modifier, quote, marker = match.groups()
-        if prev == "operand" and not modifier and not quote:
+        modifier, quote, quoted, escaped, bare = match.groups()
+        marker = quoted or escaped or bare
+        if prev == "operand" and not modifier and not quote and not escaped:
             return None
         strip = "space" if modifier else "exact"
         frame = {"t": "heredoc", "marker": marker, "strip": strip, "rest": False}
         return frame, match.end() - i, True
     if lang in SHELL_HASH_LANGS or lang == "fish":
-        if lang == "fish":
-            return None
-        if line.startswith("<<<", i):
+        if run >= 3:
+            # A here-string is one operator; its word is not a
+            # heredoc marker. Fish has no heredoc form.
+            return None, run, False
+        if lang == "fish" or run != 2:
             return None
         prefix = line[:i]
         if prefix.count("((") > prefix.count("))"):
             return None
         if prefix.count("[[") > prefix.count("]]"):
             return None
-        match = SHELL_HEREDOC.match(line, i)
-        if not match:
+        if prefix.count("${") > prefix.count("}"):
             return None
-        strip = "tabs" if match.group(1) else "exact"
+        if prefix.count("$[") > prefix.count("]"):
+            return None
+        segment = re.split(r"[;|&(){}]", prefix)[-1]
+        if SHELL_SUBSCRIPT_ASSIGN.match(segment):
+            return None
+        j = i + 2
+        strip = "exact"
+        if j < len(line) and line[j] == "-":
+            strip = "tabs"
+            j += 1
+        while j < len(line) and line[j] in " \t":
+            j += 1
+        word = _shell_heredoc_word(line, j)
+        if word is None:
+            return None
+        marker, width = word
+        if lang in ("mk", "just"):
+            # Recipe indentation is stripped before the shell
+            # reads the terminator line.
+            strip = "space"
         frame = {
             "t": "heredoc",
-            "marker": match.group(3),
+            "marker": marker,
             "strip": strip,
             "rest": False,
         }
         if lang == "dockerfile" and line.lstrip().upper().startswith("RUN"):
             frame["shell"] = True
             frame["shell_state"] = {}
-        return frame, match.end() - i, True
+        return frame, j + width - i, True
     return None
-
 
 def _hash_comment_at(lang, line, i):
     """True when a # at i starts a comment in this hash language."""
@@ -952,6 +1168,10 @@ def _lex_line(line, family, lang, state):
         # A blank line inside a block comment is a blank comment line.
         if stack and stack[-1]["t"] in ("block", "block_end", "block_line"):
             return [""], state
+        if stack and stack[-1]["t"] == "heredoc" and not stack[-1]["marker"]:
+            # An empty delimiter ends at the blank line.
+            stack.pop()
+            state["prev"] = "operand"
         return segments, state
     i = 0
     while i < len(line):
@@ -1387,6 +1607,10 @@ def _lex_line(line, family, lang, state):
             heredoc = _heredoc_at(lang, family, line, i, state.get("prev"))
             if heredoc:
                 frame, width, queue = heredoc
+                if frame is None:
+                    i += width
+                    state["prev"] = "operator"
+                    continue
                 if queue:
                     heredocs.append(frame)
                     i += width
@@ -2166,6 +2390,8 @@ def self_test():
         ("scripts/tool.sh", [r"x=$'it\'s # for now'"]),
         ("scripts/tool.sh", ["cat <<EOF", "# for now", "EOF"]),
         ("scripts/tool.sh", ["echo a' # for now 'b"]),
+        ("scripts/tool.sh", ['cat <<<"for now"']),
+        ("scripts/tool.sh", ["cat <<<'for now'"]),
         ("scripts/tool.fish", [r"echo 'it\'s # for now'"]),
         ("src/app.rb", ["x = %q{# for now}"]),
         ("src/app.rb", ["x = <<~EOS", "# for now", "EOS"]),
@@ -2263,6 +2489,390 @@ def self_test():
             {"src/lib.rs": ["/* Cache shape.", "  interim shim", "*/"]},
         ),
     ]
+    # Exact finding lines: a here-string word is not a heredoc
+    # marker, and a heredoc body is literal until its terminator.
+    exact = [
+        (
+            "scripts/tool.sh",
+            [
+                'read -r value <<< "hello"',
+                "# for now",
+                'echo "$value"',
+                "# temporary fix",
+            ],
+            [2, 4],
+        ),
+        ("scripts/tool.sh", ["cat <<<EOF", "# for now", "# temporary fix"], [2, 3]),
+        ("scripts/tool.sh", ["cat <<< EOF", "# for now", "# temporary fix"], [2, 3]),
+        (
+            "scripts/tool.sh",
+            ["cat <<<'hello'", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.sh",
+            ['cat <<<"hello" # temporary fix', "# for now"],
+            [1, 2],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<< 'a # for now' # temporary fix", "# for now"],
+            [1, 2],
+        ),
+        (
+            "scripts/tool.sh",
+            ["read -r value 0<<<hello", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<<$hello", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<<$'hello'", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<<$(echo hello)", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.zsh",
+            ['cat <<<"hello"', "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.ksh",
+            ['cat <<<"hello"', "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.fish",
+            ["echo <<< hello", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "scripts/tool.fish",
+            ["cat <<EOF", "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        (
+            "Makefile",
+            ["x:", '\tcat <<<"hello"', "# for now", "# temporary fix"],
+            [3, 4],
+        ),
+        (
+            "justfile",
+            ["x:", '    cat <<<"hello"', "    # for now", "# temporary fix"],
+            [3, 4],
+        ),
+        (
+            "packaging/tool.spec",
+            ['cat <<<"hello"', "# for now", "# temporary fix"],
+            [2, 3],
+        ),
+        ("Dockerfile", ['RUN cat <<<"hello"', "# for now"], [2]),
+        (
+            ".github/workflows/x.yml",
+            [
+                "steps:",
+                "  - run: |",
+                '    cat <<<"hello"',
+                "    # for now",
+                "    # temporary fix",
+            ],
+            [4, 5],
+        ),
+        (
+            "Dockerfile",
+            [
+                "RUN <<EOF",
+                'cat <<<"hello"',
+                "# for now",
+                "EOF",
+                "# temporary fix",
+            ],
+            [3, 5],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<EOF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<-EOF", "\t# for now", "\tEOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<'EOF'", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['cat <<"EOF"', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            [r"cat <<\EOF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            [r"cat <<E\OF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<'E'OF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['cat <<E"O"F', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<$EOF", "# for now", "$EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<EOF#x", "# for now", "EOF#x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<'E OF'", "# for now", "E OF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<$'EOF'", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat << EOF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<- EOF", "\t# for now", "\tEOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<EOF>/dev/null", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            [
+                "cat <<EOF <<EOF2",
+                "# for now",
+                "EOF",
+                "# temporary fix",
+                "EOF2",
+                "# for now",
+            ],
+            [6],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<EOF <<<word", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<<word <<EOF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<EOF # for now", "body", "EOF", "# temporary fix"],
+            [1, 4],
+        ),
+        ("scripts/tool.sh", ["echo ${a[i<<j]}", "# for now"], [2]),
+        ("scripts/tool.sh", ["a[i<<j]=x", "# for now"], [2]),
+        ("scripts/tool.sh", ["echo $[i<<j]", "# for now"], [2]),
+        ("scripts/tool.sh", ["x=$((i<<j))", "# for now"], [2]),
+        ("scripts/tool.sh", ["((i<<j))", "# for now"], [2]),
+        (
+            "Makefile",
+            ["x:", "\tcat <<EOF", "\t# for now", "\tEOF", "# temporary fix"],
+            [5],
+        ),
+        (
+            "justfile",
+            [
+                "x:",
+                "    cat <<EOF",
+                "    # for now",
+                "    EOF",
+                "# temporary fix",
+            ],
+            [5],
+        ),
+        (
+            "src/app.rb",
+            ["x = <<~EOS", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["x = <<-EOS", "# for now", "  EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["x = <<'EOS'", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ['x = <<"EOS"', "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["x = <<`EOS`", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["arr <<<<~EOS", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["arr << <<~EOS", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["arr <<<<'EOS'", "# for now", "EOS", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.rb",
+            ["x = <<<EOS", "# for now", "EOS", "# temporary fix"],
+            [2, 4],
+        ),
+        ("src/app.rb", ["arr << ITEM", "# for now"], [2]),
+        (
+            "src/app.pl",
+            ["print <<EOF;", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["print <<~EOF;", "  # for now", "  EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["print <<'EOF';", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ['print <<"EOF";', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            [r"print <<\EOF;", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["print <<`EOF`;", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["my $x = <<<EOF;", "# for now", "EOF", "# temporary fix"],
+            [2, 4],
+        ),
+        ("src/app.pl", ["my $x = $a << 2;", "# for now"], [2]),
+        (
+            "src/app.php",
+            ["<?php $s = <<<EOT;", "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ["<?php $s = <<<'EOT';", "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ['<?php $s = <<<"EOT";', "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ["<?php $x = $a << <<<EOT;", "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ["<?php $x = $a <<<<<EOT;", "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ["<?php $x = $a <<<<EOT;", "// for now", "EOT;", "// temporary fix"],
+            [2, 4],
+        ),
+        (
+            "src/app.tf",
+            ["x = <<EOT", "# for now", "EOT", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.tf",
+            ["x = <<-EOT", "# for now", "EOT", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.tf",
+            ["x = <<<EOT", "# for now", "EOT", "# temporary fix"],
+            [2, 4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["diff <(cat <<<a) <(cat <<<b) # for now", "# temporary fix"],
+            [1, 2],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <file # for now", "# temporary fix"],
+            [1, 2],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<''", "# for now", "", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["declare -A a; a[i<<j]=x # for now", "# temporary fix"],
+            [1, 2],
+        ),
+        (
+            "scripts/tool.sh",
+            ["for i in x; do a[i<<j]=x; done # for now", "# temporary fix"],
+            [1, 2],
+        ),
+    ]
     failures = []
     # Invalid UTF-8 scans with replacement, never skipped.
     import tempfile
@@ -2270,7 +2880,7 @@ def self_test():
     with tempfile.NamedTemporaryFile(
         "wb", suffix=".rs", delete=False
     ) as handle:
-        handle.write(b"// caf\xe9 for now\n")
+        handle.write(b"// cafe\xe9 for now\n")
         probe_path = handle.name
     try:
         probe_lines = _read_lines(probe_path)
@@ -2297,11 +2907,27 @@ def self_test():
         found = scan_diff(diff, contents)
         if found:
             failures.append(f"false positive: diff sample -> {found}")
+    for path, lines, expected in exact:
+        found = [
+            line_no
+            for _, line_no, _, _ in scan_diff(
+                sample_diff(path, lines), {path: lines}
+            )
+        ]
+        if found != expected:
+            failures.append(
+                f"exact lines: {path}: {lines[0]} -> {found}, want {expected}"
+            )
     if failures:
         for failure in failures:
             print(f"self-test: {failure}", file=sys.stderr)
         return 1
-    flagged_count = len(flagged) + len(flagged_diffs) + len(flagged_diffs_with_contents)
+    flagged_count = (
+        len(flagged)
+        + len(flagged_diffs)
+        + len(flagged_diffs_with_contents)
+        + len(exact)
+    )
     clean_count = len(clean) + len(clean_diffs)
     print(f"self-test: {flagged_count} flagged, {clean_count} clean, all as expected")
     return 0
