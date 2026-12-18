@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod create;
-pub use create::{create, CreatePtf, CreatedPtf};
+pub use create::{CreatePtf, CreatedPtf, create};
 
 /// The release location holding the source RPM used as build evidence.
 pub struct ReleasedBuild<'a> {
@@ -165,7 +165,7 @@ fn match_build_counter(
         _ => {
             return Err(detection_error(
                 "OBS build configuration has no unambiguous build-counter template",
-            ))
+            ));
         }
     };
     let builds: BTreeSet<_> = history
@@ -573,7 +573,7 @@ fn scan_macro_nesting(line: &[u8], depths: &mut [usize; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     #[test]
     fn detects_a_copied_release_by_its_origin_and_full_source_manifest() {
@@ -585,10 +585,14 @@ mod tests {
         let build = "https://api.opensuse.org/build";
         let source = "https://api.opensuse.org/source";
         let listing = |digest, file| {
-            format!("<directory srcmd5=\"{digest}\"><entry name=\"example.spec\" md5=\"{file}\"/></directory>")
+            format!(
+                "<directory srcmd5=\"{digest}\"><entry name=\"example.spec\" md5=\"{file}\"/></directory>"
+            )
         };
         let entry = |count| {
-            format!("<entry rev=\"5\" srcmd5=\"{origin}\" versrel=\"2.0-4.2\" bcnt=\"{count}\" time=\"1\"/>")
+            format!(
+                "<entry rev=\"5\" srcmd5=\"{origin}\" versrel=\"2.0-4.2\" bcnt=\"{count}\" time=\"1\"/>"
+            )
         };
         for (copy_file, release, history, expected) in [
             (file, "product.4.2.7", entry(7), Some(7)),
@@ -638,14 +642,16 @@ mod tests {
         };
         let first = entry(1, 23);
         let second = entry(12, 3);
-        assert!(match_build_counter(
-            &[first.clone(), second],
-            &first.srcmd5,
-            "2.0",
-            "123",
-            "Release: <CI_CNT><B_CNT>",
-        )
-        .is_err());
+        assert!(
+            match_build_counter(
+                &[first.clone(), second],
+                &first.srcmd5,
+                "2.0",
+                "123",
+                "Release: <CI_CNT><B_CNT>",
+            )
+            .is_err()
+        );
     }
 
     #[test]

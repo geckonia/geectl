@@ -32,28 +32,28 @@ use crate::auth::{alias_for_url, same_api_url};
 use crate::branch_marker::validate_git_branch_name_for_clone;
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
-    entry_sequence_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
+    PackageSnapshot, Rule, ValidateOptions, entry_sequence_finding_refuses, validate,
 };
+pub use crate::checkout_record::{Backend, Base, FileMtime, WorkingCopy, open, open_read};
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_get_many, git_config_set, git_config_unset,
     parse_base_message, root_commit, root_message,
 };
-pub use crate::checkout_record::{open, open_read, Backend, Base, FileMtime, WorkingCopy};
 use crate::config::{Config, Identity};
 use crate::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use crate::git_runner::classify_git_failure;
-use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
+use crate::git_runner::{GIT_TIMEOUT, git_command, git_error, run_git, run_git_inner};
 use crate::gitea::{
-    looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1,
-    scmsync_tracking_branch, validate_gitea_name, GiteaClient,
+    GiteaClient, looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1,
+    scmsync_tracking_branch, validate_gitea_name,
 };
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
-    parse_directory, parse_directory_rev, parse_link, valid_obs_filename, CommitFileEntry,
-    CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, LinkRef, ObsClient,
-    RevisionSpec, ServiceCode, MAX_LINK_DEPTH,
+    CommitFileEntry, CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, LinkRef,
+    MAX_LINK_DEPTH, ObsClient, RevisionSpec, ServiceCode, parse_directory, parse_directory_rev,
+    parse_link, valid_obs_filename,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::plan::truncate_plan_text;
@@ -69,10 +69,9 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The timeout for network git operations (clone, fetch, push),
@@ -1922,11 +1921,7 @@ fn pr_base_instance_host(instance: &str) -> Result<String, GeectlError> {
 fn scp_like_user(origin: &str) -> Option<&str> {
     let left = origin.split_once(':')?.0;
     let (user, _) = left.rsplit_once('@')?;
-    if user.is_empty() {
-        None
-    } else {
-        Some(user)
-    }
+    if user.is_empty() { None } else { Some(user) }
 }
 
 /// The explicit port of an `ssh://` authority, if it names one:
@@ -10450,7 +10445,10 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
                         timeout.as_secs()
                     ),
                     None => {
-                        format!("the push landed (head {head}), but the OBS side did not sync it within {} seconds", timeout.as_secs())
+                        format!(
+                            "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
+                            timeout.as_secs()
+                        )
                     }
                 },
             ));
@@ -13761,7 +13759,7 @@ mod tests {
     use crate::changelog::validate::Finding;
     use crate::http::HttpClient;
     use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar,
+        FakeHttp, RestoreVar, basic_credentials, run_test_in_subprocess,
     };
     use crate::pull_request::PullRequestClient;
     use crate::pull_request_handle::PullRequestEndpoint;
@@ -14116,19 +14114,21 @@ mod tests {
         .unwrap();
         write_file(&dir.path, "foo.spec", "Name: foo\n");
         git_ok(&dir.path, &["add", "-A"]);
-        assert!(git(
-            &dir.path,
-            "commit",
-            &["-m", "plain user commit"],
-            &[
-                ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("EMAIL", "jane@example.com"),
-                ("GIT_CONFIG_COUNT", "1"),
-                ("GIT_CONFIG_KEY_0", "user.useConfigOnly"),
-                ("GIT_CONFIG_VALUE_0", "true"),
-            ],
-        )
-        .is_err());
+        assert!(
+            git(
+                &dir.path,
+                "commit",
+                &["-m", "plain user commit"],
+                &[
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                    ("EMAIL", "jane@example.com"),
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", "user.useConfigOnly"),
+                    ("GIT_CONFIG_VALUE_0", "true"),
+                ],
+            )
+            .is_err()
+        );
         // The synthesized commit still carries the synthetic
         // author — per-invocation, not from config.
         git_synth(
@@ -15191,18 +15191,20 @@ mod tests {
                 srcmd5: SRCMD5_1.to_string()
             }
         );
-        assert!(dir
-            .path
-            .join("home%3Aalice")
-            .join("foo")
-            .join("foo.spec")
-            .exists());
-        assert!(dir
-            .path
-            .join("home%3Aalice")
-            .join("bar")
-            .join("bar.spec")
-            .exists());
+        assert!(
+            dir.path
+                .join("home%3Aalice")
+                .join("foo")
+                .join("foo.spec")
+                .exists()
+        );
+        assert!(
+            dir.path
+                .join("home%3Aalice")
+                .join("bar")
+                .join("bar.spec")
+                .exists()
+        );
     }
 
     #[test]
@@ -15236,12 +15238,13 @@ mod tests {
         assert_eq!(report.skipped[0].package, "foo:flavor1");
         assert_eq!(report.skipped[0].reason, "multibuild flavor of foo");
         assert_eq!(report.skipped[1].package, "foo:flavor2");
-        assert!(dir
-            .path
-            .join("home%3Aalice")
-            .join("foo")
-            .join("foo.spec")
-            .exists());
+        assert!(
+            dir.path
+                .join("home%3Aalice")
+                .join("foo")
+                .join("foo.spec")
+                .exists()
+        );
     }
 
     #[test]
@@ -15360,9 +15363,10 @@ mod tests {
         git_config_set(&dir.path, "base-srcmd5", SRCMD5_1).unwrap();
         let err = open(&dir.path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
-        assert!(err
-            .to_string()
-            .contains("pairs a git backend with a base srcmd5"));
+        assert!(
+            err.to_string()
+                .contains("pairs a git backend with a base srcmd5")
+        );
     }
 
     #[test]
@@ -16048,10 +16052,11 @@ mod tests {
                 srcmd5: SRCMD5_1.to_string()
             }
         );
-        assert!(http
-            .get_calls()
-            .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/bar"));
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/bar")
+        );
         let _ = dir;
     }
 
@@ -16088,8 +16093,7 @@ mod tests {
             <entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1282047303\" name=\"inherited.txt\" size=\"4\" />\
             </directory>"
         );
-        let branch_link =
-            "<link project=\"home:alice\" package=\"bar\" baserev=\"7\"><patches><branch/></patches></link>";
+        let branch_link = "<link project=\"home:alice\" package=\"bar\" baserev=\"7\"><patches><branch/></patches></link>";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
@@ -17493,10 +17497,11 @@ mod tests {
             }
         );
         // The target listing at the baserev pin was actually read.
-        assert!(http
-            .get_calls()
-            .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=7"));
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=7")
+        );
         let _ = dir;
     }
 
@@ -17581,10 +17586,11 @@ mod tests {
         let (dir, wc) = checkout_linked(&http, "foo-link", RevisionSpec::Rev(1));
         assert_eq!(read_file(&wc.root, "bar.spec"), "Name: bar\n");
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
-        assert!(http
-            .get_calls()
-            .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"));
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo")
+        );
         let _ = dir;
     }
 
@@ -17596,14 +17602,17 @@ mod tests {
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
         // The target listing at the pinned rev was actually read,
         // not the target's latest.
-        assert!(http
-            .get_calls()
-            .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=9"));
-        assert!(!http
-            .get_calls()
-            .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"));
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=9")
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo")
+        );
         let _ = dir;
     }
 
@@ -18049,9 +18058,11 @@ mod tests {
         );
         assert!(puts[0].1.contains("<title>A foo package</title>"));
         assert!(puts[0].1.contains("<url>https://example.com/foo</url>"));
-        assert!(puts[0]
-            .1
-            .contains("<description>Foo does foo things.</description>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<description>Foo does foo things.</description>")
+        );
         let _ = dir;
     }
 
@@ -18203,10 +18214,11 @@ mod tests {
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(!dry
-            .plan()
-            .iter()
-            .any(|line| line.contains("update package meta of home:alice/foo from spec")));
+        assert!(
+            !dry.plan()
+                .iter()
+                .any(|line| line.contains("update package meta of home:alice/foo from spec"))
+        );
         let _ = dir;
     }
 
@@ -18364,10 +18376,11 @@ mod tests {
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(!dry
-            .plan()
-            .iter()
-            .any(|line| line.contains("update package meta of alice/foo from spec")));
+        assert!(
+            !dry.plan()
+                .iter()
+                .any(|line| line.contains("update package meta of alice/foo from spec"))
+        );
         let _ = dir;
     }
 
@@ -24207,10 +24220,12 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would push main to origin/")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would push main to origin/"))
+        );
         let _ = origin;
     }
 
@@ -24776,13 +24791,15 @@ mod tests {
             url: "https://src.opensuse.org",
             ssh_key: Some(key),
         };
-        assert!(require_gitea_auth_for_origin(
-            Some(&key_only),
-            || Ok(Some("ssh://git@src.opensuse.org/adamm/gsl.git".to_string())),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&key_only),
+                || Ok(Some("ssh://git@src.opensuse.org/adamm/gsl.git".to_string())),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
         let err = match require_gitea_auth_for_origin(
             Some(&key_only),
             || Ok(Some("https://src.opensuse.org/adamm/gsl.git".to_string())),
@@ -24817,38 +24834,46 @@ mod tests {
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
-        assert!(require_gitea_auth_for_origin(
-            Some(&with_token),
-            || Ok(Some("https://src.opensuse.org/adamm/gsl.git".to_string())),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&with_token),
+                || Ok(Some("https://src.opensuse.org/adamm/gsl.git".to_string())),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
         // With no credential at all the origin is never read: the
         // call fails on the credential first.
-        assert!(require_gitea_auth_for_origin(
-            None,
-            || panic!("the origin must not be read without a credential"),
-            "commit",
-            "the push authenticates",
-        )
-        .is_err());
+        assert!(
+            require_gitea_auth_for_origin(
+                None,
+                || panic!("the origin must not be read without a credential"),
+                "commit",
+                "the push authenticates",
+            )
+            .is_err()
+        );
         // No origin remote: either credential passes — there is no
         // transport URL to judge.
-        assert!(require_gitea_auth_for_origin(
-            Some(&key_only),
-            || Ok(None),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
-        assert!(require_gitea_auth_for_origin(
-            Some(&with_token),
-            || Ok(None),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&key_only),
+                || Ok(None),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&with_token),
+                || Ok(None),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
         // A token does not cover an origin whose raw path only
         // looks under the instance URL: Git matches the scoped
         // header against the normalized path.
@@ -24957,35 +24982,41 @@ mod tests {
     fn refuse_unsupported_push_destinations_needs_one_credential_set() {
         // Zero or one destination always passes.
         assert!(refuse_unsupported_push_destinations(&[], None, "commit").is_ok());
-        assert!(refuse_unsupported_push_destinations(
-            &["git@src.opensuse.org:bob/foo.git".to_string()],
-            None,
-            "commit",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &["git@src.opensuse.org:bob/foo.git".to_string()],
+                None,
+                "commit",
+            )
+            .is_ok()
+        );
         // Several destinations on one scheme, host, and port
         // pass: one token header or one SSH key covers them.
         // An scp-like remote and its `ssh://` spelling name the
         // same host, and an explicit default port folds into the
         // implicit one.
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "git@src.opensuse.org:bob/foo.git".to_string(),
-                "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
-            ],
-            None,
-            "push",
-        )
-        .is_ok());
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://src.opensuse.org/bob/foo.git".to_string(),
-                "https://src.opensuse.org:443/bob/bar.git".to_string(),
-            ],
-            None,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "git@src.opensuse.org:bob/foo.git".to_string(),
+                    "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
+                ],
+                None,
+                "push",
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://src.opensuse.org/bob/foo.git".to_string(),
+                    "https://src.opensuse.org:443/bob/bar.git".to_string(),
+                ],
+                None,
+                "push",
+            )
+            .is_ok()
+        );
         // Mixed schemes refuse: an SSH-first, HTTPS-second remote
         // would partially update before the HTTPS leg fails.
         let err = refuse_unsupported_push_destinations(
@@ -25088,8 +25119,8 @@ mod tests {
     }
 
     #[test]
-    fn refuse_unsupported_push_destinations_rejects_above_root_traversal_with_a_valid_second_destination(
-    ) {
+    fn refuse_unsupported_push_destinations_rejects_above_root_traversal_with_a_valid_second_destination()
+     {
         // Plusky CR6: `/gitea/../../gitea/repo` only looks under
         // the scope — Git exits 128 on it — so the set refuses it
         // in either position, while two valid destinations pass.
@@ -25110,15 +25141,17 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError);
             assert!(err.context.contains("token scope"), "{}", err.context);
         }
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://forge.example/gitea/bob/foo.git".to_string(),
-                "https://forge.example/gitea/bob/bar.git".to_string(),
-            ],
-            scope,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://forge.example/gitea/bob/foo.git".to_string(),
+                    "https://forge.example/gitea/bob/bar.git".to_string(),
+                ],
+                scope,
+                "push",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -25265,15 +25298,17 @@ mod tests {
                 err.context
             );
         }
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://forge.example/team//bob/foo.git".to_string(),
-                "https://forge.example/team//bob/bar.git".to_string(),
-            ],
-            scope,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://forge.example/team//bob/foo.git".to_string(),
+                    "https://forge.example/team//bob/bar.git".to_string(),
+                ],
+                scope,
+                "push",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -25319,15 +25354,17 @@ mod tests {
         assert_eq!(probe("/team/"), Some("probe".to_string()));
         assert_eq!(probe("/team//repo"), Some("probe".to_string()));
         assert_eq!(probe("/team/repo"), None);
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://forge.example/team".to_string(),
-                "https://forge.example/team//bob/foo.git".to_string(),
-            ],
-            Some("https://forge.example/team//"),
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://forge.example/team".to_string(),
+                    "https://forge.example/team//bob/foo.git".to_string(),
+                ],
+                Some("https://forge.example/team//"),
+                "push",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -25394,15 +25431,17 @@ mod tests {
         // token, so the set refuses.
         let scope = Some("https://src.opensuse.org/gitea");
         // Both destinations under the scope pass.
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
-                "https://src.opensuse.org/gitea/bob/bar.git".to_string(),
-            ],
-            scope,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                    "https://src.opensuse.org/gitea/bob/bar.git".to_string(),
+                ],
+                scope,
+                "push",
+            )
+            .is_ok()
+        );
         // A second destination under a different path refuses,
         // naming the destination by index, never by URL.
         let err = refuse_unsupported_push_destinations(
@@ -25446,40 +25485,46 @@ mod tests {
         assert!(err.context.contains("destination 1"), "{}", err.context);
         // An SSH destination needs no scope check: the key is
         // host-scoped, not path-scoped.
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "git@src.opensuse.org:bob/foo.git".to_string(),
-                "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
-            ],
-            scope,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "git@src.opensuse.org:bob/foo.git".to_string(),
+                    "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
+                ],
+                scope,
+                "push",
+            )
+            .is_ok()
+        );
         // Without a token there is no scope to check.
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
-                "https://src.opensuse.org/other/bob/foo.git".to_string(),
-            ],
-            None,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                    "https://src.opensuse.org/other/bob/foo.git".to_string(),
+                ],
+                None,
+                "push",
+            )
+            .is_ok()
+        );
         // A reserved escape with different hex case is the same
         // scope: git matches `%2f` and `%2F` spellings, so a token
         // for `foo%2fbar` covers destinations under `foo%2Fbar/`
         // (mimi1vx CR 6398596579, B5: the older matcher compared
         // the raw spellings and refused the set).
         let pct_scope = Some("https://forge.example/foo%2fbar");
-        assert!(refuse_unsupported_push_destinations(
-            &[
-                "https://forge.example/foo%2Fbar/a.git".to_string(),
-                "https://forge.example/foo%2Fbar/b.git".to_string(),
-            ],
-            pct_scope,
-            "push",
-        )
-        .is_ok());
+        assert!(
+            refuse_unsupported_push_destinations(
+                &[
+                    "https://forge.example/foo%2Fbar/a.git".to_string(),
+                    "https://forge.example/foo%2Fbar/b.git".to_string(),
+                ],
+                pct_scope,
+                "push",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -26166,15 +26211,17 @@ mod tests {
                 err.context
             );
         }
-        assert!(require_gitea_auth_for_origin(
-            Some(&auth),
-            || Ok(Some(
-                "https://forge.example/gitea/foo/../gitea/repo.git".to_string()
-            )),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&auth),
+                || Ok(Some(
+                    "https://forge.example/gitea/foo/../gitea/repo.git".to_string()
+                )),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -26217,13 +26264,15 @@ mod tests {
         ));
         let mut auth = test_auth();
         auth.url = "https://forge.example/foo%2fbar";
-        assert!(require_gitea_auth_for_origin(
-            Some(&auth),
-            || Ok(Some("https://forge.example/foo%2Fbar/repo.git".to_string())),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&auth),
+                || Ok(Some("https://forge.example/foo%2Fbar/repo.git".to_string())),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
         // A reserved escape never decodes into its byte on
         // either side: `%3A` is not a colon.
         let mut auth = test_auth();
@@ -26270,15 +26319,17 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError, "{origin}");
             assert!(err.context.contains("escapes"), "{origin}: {}", err.context);
         }
-        assert!(require_gitea_auth_for_origin(
-            Some(&auth),
-            || Ok(Some(
-                "https://forge.example/gitea/foo/../gitea/repo.git".to_string()
-            )),
-            "commit",
-            "the push authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&auth),
+                || Ok(Some(
+                    "https://forge.example/gitea/foo/../gitea/repo.git".to_string()
+                )),
+                "commit",
+                "the push authenticates",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -26301,13 +26352,15 @@ mod tests {
             ),
             Err(err) if err.kind() == ErrorKind::MissingCredentials
         ));
-        assert!(require_gitea_auth_for_origin(
-            Some(&auth),
-            || Ok(Some("https://forge.example/team//repo.git".to_string())),
-            "update",
-            "the fetch authenticates",
-        )
-        .is_ok());
+        assert!(
+            require_gitea_auth_for_origin(
+                Some(&auth),
+                || Ok(Some("https://forge.example/team//repo.git".to_string())),
+                "update",
+                "the fetch authenticates",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -28808,9 +28861,11 @@ mod tests {
         );
         assert!(puts[0].1.contains("<title>A foo package</title>"));
         assert!(puts[0].1.contains("<url>https://example.com/foo</url>"));
-        assert!(puts[0]
-            .1
-            .contains("<description>Foo does foo things.</description>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<description>Foo does foo things.</description>")
+        );
         let _ = dir;
     }
 
@@ -32836,7 +32891,9 @@ mod tests {
             ErrorKind::AuthFailed
         );
         assert_eq!(
-            classify_git_failure("fatal: unable to access 'https://example.com/': The requested URL returned error: 403"),
+            classify_git_failure(
+                "fatal: unable to access 'https://example.com/': The requested URL returned error: 403"
+            ),
             ErrorKind::AuthFailed
         );
         assert_eq!(
@@ -34804,12 +34861,14 @@ mod tests {
             .trim()
             .to_string();
         assert!(submodule_commit_present(&dir.path, "vendor/sub", &target).unwrap());
-        assert!(!submodule_commit_present(
-            &dir.path,
-            "vendor/sub",
-            "1111111111111111111111111111111111111111"
-        )
-        .unwrap());
+        assert!(
+            !submodule_commit_present(
+                &dir.path,
+                "vendor/sub",
+                "1111111111111111111111111111111111111111"
+            )
+            .unwrap()
+        );
         let _ = dir;
     }
 
@@ -37329,25 +37388,19 @@ mod tests {
         };
         record_submitted_pull_request(&dir.path, &reference, Some(&first)).unwrap();
         // The decided pair clears.
-        assert!(clear_submitted_pull_request_if_equal(
-            &dir.path,
-            &reference,
-            Some(&first),
-            "update"
-        )
-        .unwrap());
+        assert!(
+            clear_submitted_pull_request_if_equal(&dir.path, &reference, Some(&first), "update")
+                .unwrap()
+        );
         assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
         // The same handle with new provenance survives a clear
         // of the old pair.
         record_submitted_pull_request(&dir.path, &reference, Some(&first)).unwrap();
         record_submitted_pull_request(&dir.path, &reference, Some(&second)).unwrap();
-        assert!(!clear_submitted_pull_request_if_equal(
-            &dir.path,
-            &reference,
-            Some(&first),
-            "update"
-        )
-        .unwrap());
+        assert!(
+            !clear_submitted_pull_request_if_equal(&dir.path, &reference, Some(&first), "update")
+                .unwrap()
+        );
         assert_eq!(
             submitted_pull_request_snapshot(&dir.path).unwrap(),
             Some(SubmittedRecord {
@@ -37356,13 +37409,10 @@ mod tests {
             })
         );
         // And the new pair clears.
-        assert!(clear_submitted_pull_request_if_equal(
-            &dir.path,
-            &reference,
-            Some(&second),
-            "update"
-        )
-        .unwrap());
+        assert!(
+            clear_submitted_pull_request_if_equal(&dir.path, &reference, Some(&second), "update")
+                .unwrap()
+        );
         assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
         // A handle without provenance is a different pair from
         // one with it.
@@ -38879,10 +38929,12 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would push main to origin/main (force-with-lease)")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would push main to origin/main (force-with-lease)"))
+        );
         let _ = origin;
     }
 
@@ -38902,10 +38954,12 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would push main to origin/main (force-with-lease)")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would push main to origin/main (force-with-lease)"))
+        );
         // The origin still has the checkout head.
         let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
             .unwrap()
@@ -38971,10 +39025,12 @@ mod tests {
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would push main to origin/main (force-with-lease)")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would push main to origin/main (force-with-lease)"))
+        );
         let _ = origin;
     }
 
@@ -41692,10 +41748,12 @@ esac
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would fetch origin and rebase onto the upstream head"))
+        );
         let _ = origin;
     }
 
@@ -41900,8 +41958,8 @@ esac
     }
 
     #[test]
-    fn update_git_plan_and_live_agree_on_config_error_for_pinned_checkout_with_mismatched_client_and_no_git_credentials(
-    ) {
+    fn update_git_plan_and_live_agree_on_config_error_for_pinned_checkout_with_mismatched_client_and_no_git_credentials()
+     {
         // A pinned checkout with a mismatched OBS client and no
         // Git credentials refuses ConfigError in both modes: the
         // shared preflight proves the matched client before the
@@ -42186,10 +42244,12 @@ esac
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would fetch origin and rebase onto the upstream head"))
+        );
         let _ = origin;
     }
 
@@ -42541,10 +42601,12 @@ esac
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would fetch origin and rebase onto the upstream head"))
+        );
         let _ = origin;
     }
 
@@ -42581,10 +42643,12 @@ esac
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would fetch origin and rebase onto the upstream head"))
+        );
         let _ = origin;
     }
 
@@ -43665,10 +43729,11 @@ esac
         assert!(wc.root.join("foo.tar.gz").exists());
         assert!(!wc.root.join(".osc").exists());
         // The mtimes record names the package files, not `.osc/`.
-        assert!(wc
-            .mtimes
-            .iter()
-            .all(|mtime| !mtime.name.starts_with(".osc/")));
+        assert!(
+            wc.mtimes
+                .iter()
+                .all(|mtime| !mtime.name.starts_with(".osc/"))
+        );
         assert!(wc.mtimes.iter().any(|mtime| mtime.name == "foo.spec"));
         // The checkout opens again: the record round-trips.
         let reopened = open(&wc.root).unwrap();
@@ -44251,9 +44316,11 @@ esac
             dir.as_path() == Path::new("broken-pkg") && outcome.contains("conflicted")
         }));
         let nested = Path::new("proj").join("nested-pkg");
-        assert!(outcomes
-            .iter()
-            .any(|(dir, outcome)| dir.as_path() == nested.as_path() && outcome == "clean"));
+        assert!(
+            outcomes
+                .iter()
+                .any(|(dir, outcome)| dir.as_path() == nested.as_path() && outcome == "clean")
+        );
         // Dry-run converts nothing.
         assert!(clean.join(".osc").exists());
         assert!(!clean.join(".git").exists());

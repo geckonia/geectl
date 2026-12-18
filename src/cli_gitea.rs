@@ -42,32 +42,32 @@
 
 use crate::cli_pull_request::payload_json;
 use crate::config::DEFAULT_GITEA_URL;
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    convert_scmsync_url, parse_gitea_repo, parse_scmsync_url, validate_gitea_name,
-    validate_scmsync_base, write_permission_denied, CleanupForkEntry, CleanupForkOutcome,
-    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
-    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, PoolResolution,
-    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, TruncationReason,
-    POOL_ORG,
+    CleanupForkEntry, CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch,
+    GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree,
+    GiteaTreeEntry, GiteaUser, POOL_ORG, PoolResolution, RepoCreateFromTemplateOptions,
+    RepoCreateOptions, ShippedHistoryGuardBypass, TruncationReason, convert_scmsync_url,
+    parse_gitea_repo, parse_scmsync_url, validate_gitea_name, validate_scmsync_base,
+    write_permission_denied,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::maintainership::{MaintainerInfo, Maintainership};
-use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::DryRun;
+use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::{
-    package_show_url, CreatePackageOptions, MaintenanceBranchOptions, ObsClient, ResultsQuery,
-    FACTORY_PROJECT,
+    CreatePackageOptions, FACTORY_PROJECT, MaintenanceBranchOptions, ObsClient, ResultsQuery,
+    package_show_url,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::add_plan;
 use crate::plan::mutation_result;
-use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
+use crate::pull_request::{PullRequestClient, PullRequestRef, ReviewComment, build_comment_body};
 use crate::table::{render_table, with_header};
 use crate::url::{normalize_authority, sanitize_url_for_display, sanitize_url_for_error};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `gitea` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun.
@@ -2743,9 +2743,9 @@ mod tests {
         GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions,
         GiteaTeamOrg, GiteaTree, GiteaTreeEntry,
     };
-    use crate::obs::maintenance::NO_MAINTAINED_INSTANCES_DIAGNOSIS;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::DevelGuardBypass;
+    use crate::obs::maintenance::NO_MAINTAINED_INSTANCES_DIAGNOSIS;
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     use crate::obs::{DevelRecord, DevelSource};
     use crate::url::build_url;
     use clap::Parser;
@@ -3247,10 +3247,12 @@ mod tests {
         assert!(!remediation.contains("credentials"), "got {remediation}");
         let rendered = err.to_json();
         assert_eq!(rendered["error"]["code"], "auth_failed");
-        assert!(rendered["error"]["remediation"]
-            .as_str()
-            .unwrap()
-            .contains("admin team"));
+        assert!(
+            rendered["error"]["remediation"]
+                .as_str()
+                .unwrap()
+                .contains("admin team")
+        );
         // No OBS package was created: the refusal happened at the
         // Gitea generate, before any OBS write.
         assert!(http.put_calls().is_empty());
@@ -5898,8 +5900,11 @@ mod tests {
         assert!(text.contains("10 0\u{2026}644"));
         assert!(text.contains("bl\u{2026}ob "));
         // The newline inside the SHA flattens to a space mid-cell.
-        assert!(text
-            .contains("d876a935\u{2026}87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0 1b0"));
+        assert!(
+            text.contains(
+                "d876a935\u{2026}87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0 1b0"
+            )
+        );
     }
 
     #[test]

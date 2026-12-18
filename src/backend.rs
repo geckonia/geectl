@@ -37,7 +37,9 @@ impl Arm {
     /// and the text note: the arm had no credentials configured.
     pub fn skipped_reason(&self) -> &'static str {
         match self {
-            Arm::Obs => "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            Arm::Obs => {
+                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+            }
             Arm::Gitea => {
                 "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
             }

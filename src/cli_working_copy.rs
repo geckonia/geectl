@@ -21,7 +21,7 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{dispatch_for_call, AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey};
+use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey, dispatch_for_call};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -36,7 +36,7 @@ use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
     StatusCode, UpdateReport, WorkingCopy,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// The resolved endpoints: the OBS base URL, the config file's
@@ -2454,8 +2454,11 @@ mod tests {
         let (_, text) = resolve_result(&wc(), Some(&[]), true, false, None);
         assert!(text.contains("adopted the parked update target in home:alice/foo"));
         let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), true, false, None);
-        assert!(text
-            .contains("resolved foo.spec in home:alice/foo and adopted the parked update target"));
+        assert!(
+            text.contains(
+                "resolved foo.spec in home:alice/foo and adopted the parked update target"
+            )
+        );
     }
 
     #[test]
@@ -2591,9 +2594,11 @@ mod tests {
                 build_repo_oss_fallback_url: None,
             },
         };
-        assert!(obs_client(&http, &endpoints, &Debug::disabled())
-            .unwrap()
-            .has_auth());
+        assert!(
+            obs_client(&http, &endpoints, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
     }
 
     #[test]
@@ -2677,8 +2682,11 @@ mod tests {
         assert_eq!(payload["resolved"], json!(["foo.spec"]));
         assert_eq!(payload["stash_remaining"], json!(false));
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
-        assert!(text
-            .contains("updated home:alice/foo to base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert!(
+            text.contains(
+                "updated home:alice/foo to base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )
+        );
     }
 
     #[test]
@@ -2741,7 +2749,9 @@ mod tests {
         let (payload, text) = commit_result(&wc(), Some(&failed_read), false, None);
         assert_eq!(
             payload["worktree_state_error"],
-            json!("the worktree state could not be read: git diff: fatal: bad object; run update, then check status")
+            json!(
+                "the worktree state could not be read: git diff: fatal: bad object; run update, then check status"
+            )
         );
         assert!(text.contains("the worktree state could not be read"));
     }

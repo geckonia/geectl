@@ -81,20 +81,20 @@
 //! The JSON payload remains the complete record in every case.
 
 use crate::auth::{
-    dispatch_for_call, read_secret_file_production, resolve_scm_token, snapshot_env, Credentials,
-    EnvGiteaAuth, FileReader, VarLookup, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    Credentials, EnvGiteaAuth, FileReader, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    VarLookup, dispatch_for_call, read_secret_file_production, resolve_scm_token, snapshot_env,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
 use crate::config;
-use crate::debug::{flatten_one_line, strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, flatten_one_line, strip_terminal_controls_marked};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
-    convert_scmsync_url, looks_like_full_commit_sha, parse_scmsync_url, scmsync_ref,
-    validate_gitea_name, validate_gitea_team_name, validate_scmsync_base, GiteaAccess,
-    GiteaAccessMode, GiteaClient, GiteaTeam, RepoCreateOptions, ScmsyncRef, ScmsyncUrl,
-    TeamCreateOptions, GITEA_TEAM_DESCRIPTION_MAX_LEN,
+    GITEA_TEAM_DESCRIPTION_MAX_LEN, GiteaAccess, GiteaAccessMode, GiteaClient, GiteaTeam,
+    RepoCreateOptions, ScmsyncRef, ScmsyncUrl, TeamCreateOptions, convert_scmsync_url,
+    looks_like_full_commit_sha, parse_scmsync_url, scmsync_ref, validate_gitea_name,
+    validate_gitea_team_name, validate_scmsync_base,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{
@@ -106,31 +106,31 @@ use crate::obs::remote::{
     add_channels_option_suffix, aggregate_option_suffix, assert_obs_revision, release_option_suffix,
 };
 use crate::obs::{
+    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
+    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
+    DeleteProjectOptions, DevelGuardBypass, DevelRecord, DownloadMaster, DryRun, ExpandedLink,
+    FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
+    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
+    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
+    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
+    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
     validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
-    validate_meta_url, validate_role, AddChannelsOptions, AddContainersOptions,
-    AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions,
-    CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DevelRecord,
-    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
-    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
-    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
-    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    FACTORY_PROJECT,
+    validate_meta_url, validate_role,
 };
-use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
+use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
 };
 use crate::table::{render_table, with_header};
 use crate::url::normalize_authority;
 use crate::working_copy::{
-    check_file_names, commit_identity, download_verified, git_with_identity, token_env, GiteaAuth,
+    GiteaAuth, check_file_names, commit_identity, download_verified, git_with_identity, token_env,
 };
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
 use clap::Subcommand;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -3027,9 +3027,13 @@ fn repo_add_result_line(
     } else if matches!(outcome, AddRepositoryOutcome::Added) {
         format!("added repository {name} to project {project}{definition}{suffix}")
     } else if matches!(outcome, AddRepositoryOutcome::PublishDisabled) {
-        format!("repository {name} already present in project {project} with the same definition{definition}{suffix}; publish-disable entry written")
+        format!(
+            "repository {name} already present in project {project} with the same definition{definition}{suffix}; publish-disable entry written"
+        )
     } else {
-        format!("repository {name} already present in project {project} with the same definition{definition}{suffix}")
+        format!(
+            "repository {name} already present in project {project} with the same definition{definition}{suffix}"
+        )
     }
 }
 
@@ -4516,7 +4520,9 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
     }
     Err(GeectlError::new(
         ErrorKind::MissingCredentials,
-        format!("cannot set {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+        format!(
+            "cannot set {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+        ),
     ))
 }
 
@@ -5349,7 +5355,9 @@ fn plan_project_removals(
         if !kept_maintainer {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("refusing to remove the last maintainer of project {project}: the project would have no maintainer left; grant a maintainer role to someone who is not being removed first"),
+                format!(
+                    "refusing to remove the last maintainer of project {project}: the project would have no maintainer left; grant a maintainer role to someone who is not being removed first"
+                ),
             ));
         }
     }
@@ -6190,7 +6198,9 @@ fn resolve_whois_login(
                 // cannot authenticate HTTP either.
                 _ => Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    format!("remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair"),
+                    format!(
+                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair"
+                    ),
                 )),
             },
         },
@@ -7041,64 +7051,64 @@ fn convert_poll_timeout(
     // timeout time and names the orphan repo only when
     // the wire names another repo.
     let (message, remediation) = match (&last_seen, &last_err) {
-            (Some(seen), _) => {
-                let message = match last_err {
-                    Some(last) => format!(
-                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head; the last sync read failed: {last}",
-                        timeout.as_secs()
-                    ),
-                    None => format!(
-                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
-                        timeout.as_secs()
-                    ),
-                };
-                // The wire is re-checked at timeout time: the
-                // fail-fast re-reads run only on successful
-                // reads, so a foreign wire can reach this arm
-                // when every re-read failed — and a wire that
-                // still names this repo reaches it whenever a
-                // foreign commit landed on the repo mid-poll.
-                // Only a re-read naming another repo earns the
-                // orphan remediation; a wire naming this repo,
-                // no scmsync info at all, or a re-read that
-                // fails means the package synced an unexpected
-                // commit on this repository, so the fix is
-                // re-pushing the head.
-                let wired_elsewhere = reread_wire
-                    && matches!(
-                        client.package_scmsync_with_obsinfo(None, project, package),
-                        Ok(Some((url, _))) if url != expected_scmsync
-                    );
-                let remediation = if wired_elsewhere {
-                    format!(
-                        "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
-                    )
-                } else {
-                    format!(
-                        "the OBS side synced commit {seen}, not the pushed head {head}: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                    )
-                };
-                (message, remediation)
-            }
-            (_, Some(last)) => (
-                format!(
-                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
+        (Some(seen), _) => {
+            let message = match last_err {
+                Some(last) => format!(
+                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head; the last sync read failed: {last}",
                     timeout.as_secs()
                 ),
-                format!(
-                    "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                ),
-            ),
-            (_, None) => (
-                format!(
-                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
+                None => format!(
+                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
                     timeout.as_secs()
                 ),
+            };
+            // The wire is re-checked at timeout time: the
+            // fail-fast re-reads run only on successful
+            // reads, so a foreign wire can reach this arm
+            // when every re-read failed — and a wire that
+            // still names this repo reaches it whenever a
+            // foreign commit landed on the repo mid-poll.
+            // Only a re-read naming another repo earns the
+            // orphan remediation; a wire naming this repo,
+            // no scmsync info at all, or a re-read that
+            // fails means the package synced an unexpected
+            // commit on this repository, so the fix is
+            // re-pushing the head.
+            let wired_elsewhere = reread_wire
+                && matches!(
+                    client.package_scmsync_with_obsinfo(None, project, package),
+                    Ok(Some((url, _))) if url != expected_scmsync
+                );
+            let remediation = if wired_elsewhere {
                 format!(
-                    "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                ),
+                    "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
+                )
+            } else {
+                format!(
+                    "the OBS side synced commit {seen}, not the pushed head {head}: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                )
+            };
+            (message, remediation)
+        }
+        (_, Some(last)) => (
+            format!(
+                "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
+                timeout.as_secs()
             ),
-        };
+            format!(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+            ),
+        ),
+        (_, None) => (
+            format!(
+                "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
+                timeout.as_secs()
+            ),
+            format!(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+            ),
+        ),
+    };
     GeectlError::new(ErrorKind::Timeout, message).with_remediation(remediation)
 }
 
@@ -8204,7 +8214,9 @@ fn convert_to_gitea_result(
             Some((name, _)) => format!(", team {name}"),
             None => String::new(),
         };
-        format!("dry-run: would convert package {package} in project {project} to git-backed {repo} (branch {branch}){team_line}")
+        format!(
+            "dry-run: would convert package {package} in project {project} to git-backed {repo} (branch {branch}){team_line}"
+        )
     } else {
         let head = head.unwrap_or("?");
         let lag = sync_lag_secs
@@ -8214,7 +8226,9 @@ fn convert_to_gitea_result(
             Some((name, members)) => format!(", team {name} (members {})", members.join(", ")),
             None => String::new(),
         };
-        format!("converted package {package} in project {project} to git-backed {repo}#{branch} (head {head:.12}{lag}){team_line}")
+        format!(
+            "converted package {package} in project {project} to git-backed {repo}#{branch} (head {head:.12}{lag}){team_line}"
+        )
     };
     mutation_result(
         payload,
@@ -8573,12 +8587,12 @@ mod tests {
     use crate::auth::{GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR};
     use crate::changelog::spec::extract_spec_version;
     use crate::cli::{Cli, Command};
-    use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
-    };
     use crate::obs::BuildFlag;
     use crate::obs::DevelSource;
     use crate::obs::DirectoryListing;
+    use crate::obs::test_support::{
+        FakeHttp, RestoreVar, TestTempDir, basic_credentials, run_test_in_subprocess,
+    };
     use clap::Parser;
 
     fn parse(args: &[&str]) -> RemoteCommand {
@@ -9272,7 +9286,9 @@ mod tests {
             None,
             DevelGuardBypass::Enforce,
             true,
-            Some(vec!["[dry-run] would: upload file P/K/vim.spec".to_string()]),
+            Some(vec![
+                "[dry-run] would: upload file P/K/vim.spec".to_string(),
+            ]),
         );
         assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["rev"], Value::Null);
@@ -9308,15 +9324,17 @@ mod tests {
             } if title == "Alice" && description == "Alice's project"
         ));
         assert!(Cli::try_parse_from(["geectl", "remote", "create-project", "home:alice"]).is_err());
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "remote",
-            "create-project",
-            "home:alice",
-            "--title",
-            "Alice"
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "create-project",
+                "home:alice",
+                "--title",
+                "Alice"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -9343,7 +9361,7 @@ mod tests {
             "A very long description",
             true,
             Some(vec![
-                "[dry-run] would: create project home:alice".to_string()
+                "[dry-run] would: create project home:alice".to_string(),
             ]),
         );
         assert_eq!(payload["dry_run"], true);
@@ -9939,7 +9957,9 @@ mod tests {
             "foo.spec",
             DevelGuardBypass::Bypass,
             true,
-            Some(vec!["[dry-run] would: delete file P/K/foo.spec".to_string()]),
+            Some(vec![
+                "[dry-run] would: delete file P/K/foo.spec".to_string(),
+            ]),
         );
         assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["project"], "P");
@@ -10158,8 +10178,8 @@ mod tests {
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
     #[test]
-    fn set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
-    ) {
+    fn set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on_subprocess_helper()
+     {
         if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
@@ -10245,16 +10265,18 @@ mod tests {
             remove_person: vec!["alice".to_string()],
         };
         let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
-        assert!(apply_package_person_changes(
-            &client,
-            "devel:tools",
-            "foo",
-            &removals,
-            &flags,
-            &DryRun::new(false),
-            DevelGuardBypass::Bypass,
-        )
-        .is_ok());
+        assert!(
+            apply_package_person_changes(
+                &client,
+                "devel:tools",
+                "foo",
+                &removals,
+                &flags,
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass,
+            )
+            .is_ok()
+        );
         // One PUT per person change: the removal, then the add.
         assert_eq!(http.put_calls().len(), 2);
     }
@@ -10670,11 +10692,10 @@ mod tests {
 
     #[test]
     fn validate_person_roles_rejects_an_unknown_role() {
-        assert!(validate_person_roles(
-            &[RoleGrant::person("alice", "maintainer")],
-            "project \"P\""
-        )
-        .is_ok());
+        assert!(
+            validate_person_roles(&[RoleGrant::person("alice", "maintainer")], "project \"P\"")
+                .is_ok()
+        );
         let err = validate_person_roles(&[RoleGrant::person("alice", "admin")], "project \"P\"")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -11999,8 +12020,11 @@ mod tests {
             None,
             None,
         );
-        assert!(text
-            .contains("dry-run: would set project meta of openSUSE:Factory (from-file: meta.xml)"));
+        assert!(
+            text.contains(
+                "dry-run: would set project meta of openSUSE:Factory (from-file: meta.xml)"
+            )
+        );
     }
 
     #[test]
@@ -12183,23 +12207,27 @@ mod tests {
         });
         // Removing both maintainers leaves none, even though each
         // removal alone looks fine against the current meta.
-        assert!(plan_project_removals(
-            "openSUSE:Factory",
-            &meta,
-            &["alice".to_string(), "bob".to_string()],
-            &[]
-        )
-        .is_err());
+        assert!(
+            plan_project_removals(
+                "openSUSE:Factory",
+                &meta,
+                &["alice".to_string(), "bob".to_string()],
+                &[]
+            )
+            .is_err()
+        );
         // A maintainer grant to a person being removed does not cure
         // it: the removal runs before that grant could apply.
         let adds = vec![RoleGrant::person("alice", "maintainer")];
-        assert!(plan_project_removals(
-            "openSUSE:Factory",
-            &meta,
-            &["alice".to_string(), "bob".to_string()],
-            &adds
-        )
-        .is_err());
+        assert!(
+            plan_project_removals(
+                "openSUSE:Factory",
+                &meta,
+                &["alice".to_string(), "bob".to_string()],
+                &adds
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -12356,16 +12384,18 @@ mod tests {
         };
         let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
         let dry_run = DryRun::new(true);
-        assert!(apply_package_person_changes(
-            &client,
-            "P",
-            "vim",
-            &removals,
-            &flags,
-            &dry_run,
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            apply_package_person_changes(
+                &client,
+                "P",
+                "vim",
+                &removals,
+                &flags,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -12454,16 +12484,18 @@ mod tests {
         };
         let removals = vec![("alice".to_string(), vec!["bugowner".to_string()])];
         let dry_run = DryRun::new(false);
-        assert!(apply_package_person_changes(
-            &client,
-            "P",
-            "vim",
-            &removals,
-            &flags,
-            &dry_run,
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            apply_package_person_changes(
+                &client,
+                "P",
+                "vim",
+                &removals,
+                &flags,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 3);
         assert!(puts[2].1.contains("userid=\"alice\" role=\"bugowner\""));
@@ -12920,7 +12952,7 @@ mod tests {
             DevelGuardBypass::Bypass,
             true,
             Some(vec![
-                "[dry-run] would: restore deleted package P/K".to_string()
+                "[dry-run] would: restore deleted package P/K".to_string(),
             ]),
         );
         assert_eq!(payload["bypass_devel_guard"], true);
@@ -12956,7 +12988,7 @@ mod tests {
             "P",
             true,
             Some(vec![
-                "[dry-run] would: restore deleted project P".to_string()
+                "[dry-run] would: restore deleted project P".to_string(),
             ]),
         );
         assert_eq!(payload["dry_run"], true);
@@ -13441,15 +13473,17 @@ mod tests {
         ));
         // The modes exclude each other at parse time, like the
         // library refuses them at the call.
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "remote",
-            "add-channels",
-            "P",
-            "--enable-all",
-            "--skip-disabled",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "add-channels",
+                "P",
+                "--enable-all",
+                "--skip-disabled",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -13474,7 +13508,7 @@ mod tests {
             &AddChannelsOptions::default(),
             true,
             Some(vec![
-                "[dry-run] would: add channels to project P".to_string()
+                "[dry-run] would: add channels to project P".to_string(),
             ]),
         );
         assert_eq!(payload["package"], Value::Null);
@@ -13542,7 +13576,7 @@ mod tests {
             &AddContainersOptions::default(),
             true,
             Some(vec![
-                "[dry-run] would: add containers to package P/K".to_string()
+                "[dry-run] would: add containers to package P/K".to_string(),
             ]),
         );
         assert_eq!(payload["extend_package_names"], false);
@@ -13562,20 +13596,24 @@ mod tests {
         // clap enforces at least one `--arch` and one `--path`:
         // the library refuses an empty arch or path list, so the
         // flags must fail at parse time, not at the call.
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "remote",
-            "repo-add",
-            "P",
-            "standard",
-            "--path",
-            "openSUSE:Factory/standard",
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "geectl", "remote", "repo-add", "P", "standard", "--arch", "x86_64",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "repo-add",
+                "P",
+                "standard",
+                "--path",
+                "openSUSE:Factory/standard",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "geectl", "remote", "repo-add", "P", "standard", "--arch", "x86_64",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -15658,11 +15696,27 @@ mod tests {
         let arch = vec!["x86_64".to_string(), "aarch64".to_string()];
         let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, true, AddRepositoryOutcome::Unchanged),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                false,
+                true,
+                AddRepositoryOutcome::Unchanged
+            ),
             "dry-run: would add repository standard to project P (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, false, AddRepositoryOutcome::Added),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                false,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         // Already present reads as such, never as an add — the
@@ -15670,11 +15724,27 @@ mod tests {
         // saying `changed: false`. With publishing disabled the
         // suffix reads the same way as on the added line.
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, false, AddRepositoryOutcome::Unchanged),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                false,
+                false,
+                AddRepositoryOutcome::Unchanged
+            ),
             "repository standard already present in project P with the same definition (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, false, AddRepositoryOutcome::Unchanged),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                true,
+                false,
+                AddRepositoryOutcome::Unchanged
+            ),
             "repository standard already present in project P with the same definition (arch: x86_64, aarch64; paths: openSUSE:Factory/standard) (publish disabled)"
         );
         // A retry that only wrote the publish-disable entry says so:
@@ -15730,12 +15800,28 @@ mod tests {
         let arch = vec!["x86_64".to_string()];
         let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, false, AddRepositoryOutcome::Added),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                true,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P (arch: x86_64; paths: openSUSE:Factory/standard) (publish disabled)"
         );
         // The dry-run result line carries no suffix: the plan names it.
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, true, AddRepositoryOutcome::Unchanged),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                true,
+                true,
+                AddRepositoryOutcome::Unchanged
+            ),
             "dry-run: would add repository standard to project P (arch: x86_64; paths: openSUSE:Factory/standard)"
         );
     }
@@ -16433,8 +16519,7 @@ mod tests {
         </owner>\
         </collection>";
 
-    const CONVERT_PERSON_ALICE: &str =
-        "<person><login>alice</login><email>alice@example.com</email><state>confirmed</state></person>";
+    const CONVERT_PERSON_ALICE: &str = "<person><login>alice</login><email>alice@example.com</email><state>confirmed</state></person>";
     const CONVERT_PERSON_BOB: &str =
         "<person><login>bob</login><email>bob@example.com</email><state>confirmed</state></person>";
     const CONVERT_GROUP_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
@@ -16449,8 +16534,7 @@ mod tests {
         </owner>\
         </collection>";
 
-    const CONVERT_PERSON_CAROL: &str =
-        "<person><login>carol</login><email>carol@example.com</email><state>confirmed</state></person>";
+    const CONVERT_PERSON_CAROL: &str = "<person><login>carol</login><email>carol@example.com</email><state>confirmed</state></person>";
 
     const CONVERT_GROUP_INVALID_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
         <person userid=\"alice\"/><person userid=\"al ice\"/></group>";
@@ -16462,8 +16546,7 @@ mod tests {
         </owner>\
         </collection>";
 
-    const CONVERT_PERSON_ALICE_UPPER: &str =
-        "<person><login>Alice</login><email>alice@example.com</email><state>confirmed</state></person>";
+    const CONVERT_PERSON_ALICE_UPPER: &str = "<person><login>Alice</login><email>alice@example.com</email><state>confirmed</state></person>";
 
     const CONVERT_GROUP_CASE_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
         <person userid=\"alice\"/></group>";
@@ -17815,7 +17898,9 @@ mod tests {
         );
         assert_eq!(
             err.remediation_opt(),
-            Some("the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            Some(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"
+            ),
             "the timeout must name the re-trigger as its fix; remediation: {:?}",
             err.remediation_opt()
         );
@@ -18241,7 +18326,9 @@ mod tests {
         );
         assert_eq!(
             err.remediation_opt(),
-            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            Some(
+                "the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"
+            ),
             "the timeout must name the re-push, not the orphan repo; remediation: {:?}",
             err.remediation_opt()
         );
@@ -18285,7 +18372,9 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Timeout);
         assert_eq!(
             err.remediation_opt(),
-            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package is wired to another repository; delete the created repository instead of re-triggering the sync"),
+            Some(
+                "the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
+            ),
             "the timeout must name the orphan repo when the timeout re-read names another repo; remediation: {:?}",
             err.remediation_opt()
         );
@@ -18324,7 +18413,9 @@ mod tests {
         );
         assert_eq!(
             err.remediation_opt(),
-            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            Some(
+                "the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"
+            ),
             "the timeout must name the re-push when the wire cannot be re-read; remediation: {:?}",
             err.remediation_opt()
         );
@@ -18509,7 +18600,9 @@ mod tests {
         );
         assert_eq!(
             wrapped.remediation_opt(),
-            Some("the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            Some(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"
+            ),
             "the wrapped error must carry the trigger as its remediation; remediation: {:?}",
             wrapped.remediation_opt()
         );
@@ -18629,8 +18722,8 @@ mod tests {
     }
 
     #[test]
-    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_meta_scmsync(
-    ) {
+    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_meta_scmsync()
+     {
         // Plusky CR on #1255: the already-git-backed refusal
         // interpolates the stored scmsync URL verbatim, so a
         // pre-existing credentialed meta value echoes even though
@@ -18674,8 +18767,8 @@ mod tests {
     }
 
     #[test]
-    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_obsinfo_scmsync(
-    ) {
+    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_obsinfo_scmsync()
+     {
         // The obsinfo source of the same refusal: the
         // `_scmsync.obsinfo` `url` + `revision` reach the refusal
         // verbatim too.

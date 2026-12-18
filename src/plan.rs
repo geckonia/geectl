@@ -1,9 +1,9 @@
 //! Shared plan-text helpers every leaf and CLI result line reuses.
 //! Option suffixes live with their option structs in `obs`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::debug::{flatten_one_line, Debug};
+use crate::debug::{Debug, flatten_one_line};
 use crate::obs::types::{DevelGuardBypass, DryRun};
 
 /// The mutation result: the payload with `dry_run` (and the plan,
@@ -86,11 +86,7 @@ pub(crate) fn truncate_plan_text(text: &str) -> String {
 
 /// The plan part naming a force confirmation: empty without force.
 pub(crate) fn force_suffix(force: bool) -> &'static str {
-    if force {
-        " (force)"
-    } else {
-        ""
-    }
+    if force { " (force)" } else { "" }
 }
 
 /// The plan suffix naming a devel-guard bypass, appended after any option suffix.
@@ -193,7 +189,7 @@ mod tests {
         );
         // A would-do plan is a write, not a skip.
         let plan = Some(vec![
-            "[dry-run] would: set project meta of home:alice".to_string()
+            "[dry-run] would: set project meta of home:alice".to_string(),
         ]);
         assert_eq!(dry_run_skip_result_line(&plan), None);
         // A mixed plan still writes, so it keeps the would-do line.

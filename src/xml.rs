@@ -58,9 +58,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use quick_xml::escape::{resolve_xml_entity, EscapeError};
-use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Reader;
+use quick_xml::escape::{EscapeError, resolve_xml_entity};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 
 use crate::error::{ErrorKind, GeectlError};
 
@@ -348,14 +348,14 @@ fn markup_scan_direct(text: &str, at: usize) -> MarkupScan {
                         end: Some(pos + 1),
                         scan_end: pos + 1,
                         proper: true,
-                    }
+                    };
                 }
                 '<' if depth == 0 => {
                     return MarkupScan {
                         end: markup_fallback_end(text, at),
                         scan_end: pos,
                         proper: false,
-                    }
+                    };
                 }
                 _ => {}
             },
@@ -2396,7 +2396,7 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
                     if suffix_extends_to.is_none() {
                         suffix_extends_to = Some(token.0);
                     }
-                    explicit[0].1 .1 = token.1;
+                    explicit[0].1.1 = token.1;
                     explicit.push((candidate[token.0..token.1].to_string(), token, true));
                     resume = token.1;
                 }
@@ -3349,7 +3349,7 @@ fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
                 return ScanElementEnd::UnterminatedConstruct(
                     unterminated_construct_name(&walk.xml[at..]),
                     at,
-                )
+                );
             }
             None => return ScanElementEnd::Unterminated,
         };
@@ -4174,7 +4174,7 @@ pub(crate) fn xml_has_markup(text: &str, marker: &str) -> bool {
         match walk.next_event() {
             None => return false,
             Some(Ok((_, _, WalkEvent::Event(Event::Comment(_))))) if marker == "<!--" => {
-                return true
+                return true;
             }
             Some(Ok((_, _, WalkEvent::Event(Event::PI(_) | Event::Decl(_))))) if marker == "<?" => {
                 return true;
@@ -5020,17 +5020,17 @@ pub(crate) fn xml_reject_stray_text(
                                 construct,
                             }) => {
                                 return Err(match construct {
-                                    Some((named, construct_at)) if child.is_some() => GeectlError::new(
-                                        ErrorKind::ServerError,
-                                        format!(
-                                            "unexpected OBS response: {named} in <{element}> at offset {}",
-                                            tag_end + construct_at
-                                        ),
-                                    ),
+                                    Some((named, construct_at)) if child.is_some() => {
+                                        GeectlError::new(
+                                            ErrorKind::ServerError,
+                                            format!(
+                                                "unexpected OBS response: {named} in <{element}> at offset {}",
+                                                tag_end + construct_at
+                                            ),
+                                        )
+                                    }
                                     _ => match child {
-                                        Some(child) => {
-                                            unterminated_child(child, tag_end + at)
-                                        }
+                                        Some(child) => unterminated_child(child, tag_end + at),
                                         None => unterminated(tag_end + at),
                                     },
                                 });
@@ -5298,9 +5298,10 @@ mod tests {
         assert!(doc.append_element("<repository>").is_err());
         // A prolog-prefixed fragment is rejected too: it would embed
         // the prolog mid-document.
-        assert!(doc
-            .append_element("<?xml version=\"1.0\"?><repository name=\"x\"/>")
-            .is_err());
+        assert!(
+            doc.append_element("<?xml version=\"1.0\"?><repository name=\"x\"/>")
+                .is_err()
+        );
     }
 
     #[test]
@@ -5346,16 +5347,21 @@ mod tests {
     #[test]
     fn replace_or_insert_element_rejects_a_wrong_element() {
         let mut doc = XmlDoc::parse(META).unwrap();
-        assert!(doc
-            .replace_or_insert_element("build", "<publish><disable/></publish>")
-            .is_err());
+        assert!(
+            doc.replace_or_insert_element("build", "<publish><disable/></publish>")
+                .is_err()
+        );
         assert!(doc.replace_or_insert_element("build", "not xml").is_err());
         assert!(doc.replace_or_insert_element("build", "<build>").is_err());
         // A prolog-prefixed fragment is rejected too: it would embed
         // the prolog mid-document.
-        assert!(doc
-            .replace_or_insert_element("build", "<?xml version=\"1.0\"?><build><disable/></build>")
-            .is_err());
+        assert!(
+            doc.replace_or_insert_element(
+                "build",
+                "<?xml version=\"1.0\"?><build><disable/></build>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5808,9 +5814,10 @@ mod tests {
             xml.replace("<title>Old</title>", "<title>New</title>")
         );
         doc.set_root_attr("name", "renamed");
-        assert!(doc
-            .render()
-            .contains("project='p' name=\"renamed\"  weird = \"a>b\""));
+        assert!(
+            doc.render()
+                .contains("project='p' name=\"renamed\"  weird = \"a>b\"")
+        );
     }
 
     #[test]
@@ -5834,78 +5841,96 @@ mod tests {
     #[test]
     fn xml_reject_stray_text_accepts_whitespace_children_and_comments() {
         assert!(xml_reject_stray_text("", "repository", "OBS project meta response").is_ok());
-        assert!(xml_reject_stray_text(
-            "\n  <arch>x86_64</arch>\n  <path project=\"p\" repository=\"r\"/>\n",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
-        assert!(xml_reject_stray_text(
-            "<!-- note --><arch>x86_64</arch><?pi data?>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "\n  <arch>x86_64</arch>\n  <path project=\"p\" repository=\"r\"/>\n",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- note --><arch>x86_64</arch><?pi data?>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
         // Text left after a whole child is still stray, CDATA or not.
-        assert!(xml_reject_stray_text(
-            "<arch><![CDATA[x]]></arch>]]>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch><![CDATA[x]]></arch>]]>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn xml_reject_stray_text_rejects_text_between_children() {
-        assert!(xml_reject_stray_text(
-            "stray<arch>x86_64</arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch>stray",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch> stray <path project=\"p\" repository=\"r\"/>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "stray<arch>x86_64</arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch>stray",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch> stray <path project=\"p\" repository=\"r\"/>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         assert!(
             xml_reject_stray_text("   stray   ", "repository", "OBS project meta response")
                 .is_err()
         );
         // NBSP is character data, not whitespace: it is stray text.
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch>\u{a0}",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch>\u{a0}",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn xml_reject_stray_text_rejects_any_cdata_section() {
-        assert!(xml_reject_stray_text(
-            "<![CDATA[stray]]>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<![CDATA[stray]]>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         assert!(
             xml_reject_stray_text("<![CDATA[]]>", "repository", "OBS project meta response")
                 .is_err()
         );
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch><![CDATA[x]]>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch><![CDATA[x]]>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5913,38 +5938,48 @@ mod tests {
         // The readers decode entities only, so a section here would read
         // as the literal wrapper. The `<![CDATA[x></arch>]]>` shape still
         // ends the child where the CDATA-aware walk says it ends.
-        assert!(xml_reject_stray_text(
-            "<arch><![CDATA[x86_64]]></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch><![CDATA[x></arch>]]></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<archfilter><![CDATA[x86_64]]></archfilter>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<pubkey><![CDATA[key]]></pubkey>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch><![CDATA[x86_64]]></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch><![CDATA[x></arch>]]></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<archfilter><![CDATA[x86_64]]></archfilter>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<pubkey><![CDATA[key]]></pubkey>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // A section inside a child no reader reads as a value is
         // skipped with the child.
-        assert!(xml_reject_stray_text(
-            "<status><![CDATA[x]]></status>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<status><![CDATA[x]]></status>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -5955,62 +5990,80 @@ mod tests {
         // value — including a close-looking sequence inside the
         // comment or CDATA section, which the descendant readers
         // would also truncate on.
-        assert!(xml_reject_stray_text(
-            "<arch>x<!-- c --></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch>x<!-- </arch> --></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch><![CDATA[</arch>]]></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch><b>x86_64</b></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch>x<?pi data?></arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<archfilter>x<!-- </archfilter> --></archfilter>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<pubkey>key<!-- </pubkey> --></pubkey>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x<!-- c --></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x<!-- </arch> --></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch><![CDATA[</arch>]]></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch><b>x86_64</b></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x<?pi data?></arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<archfilter>x<!-- </archfilter> --></archfilter>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<pubkey>key<!-- </pubkey> --></pubkey>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // Plain text with entities still parses: only literal
         // markup is rejected.
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
-        assert!(xml_reject_stray_text(
-            "<archfilter>x86_64&amp;arm</archfilter>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<archfilter>x86_64&amp;arm</archfilter>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -6019,66 +6072,86 @@ mod tests {
         // hidden in a comment, a processing instruction, or another
         // child would still be read as a value: the gate rejects
         // any occurrence in skipped content, markup or not.
-        assert!(xml_reject_stray_text(
-            "<!-- <arch>x86_64</arch> -->",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<foo><arch>x86_64</arch></foo>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<path project=\"p\" repository=\"r\"><arch>x86_64</arch></path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<?pi <arch>x86_64</arch> ?>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<download url=\"https://example.com\"><arch>x86_64</arch></download>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- <download url=\"https://example.com\"/> -->",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<foo><path project=\"p\" repository=\"r\"/></foo>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- <archfilter>x86_64</archfilter> -->",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<master url=\"https://example.com\"><pubkey>key</pubkey></master>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<foo><master url=\"https://example.com\"/></foo>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <arch>x86_64</arch> -->",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<foo><arch>x86_64</arch></foo>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"p\" repository=\"r\"><arch>x86_64</arch></path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<?pi <arch>x86_64</arch> ?>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<download url=\"https://example.com\"><arch>x86_64</arch></download>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <download url=\"https://example.com\"/> -->",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<foo><path project=\"p\" repository=\"r\"/></foo>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <archfilter>x86_64</archfilter> -->",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<master url=\"https://example.com\"><pubkey>key</pubkey></master>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<foo><master url=\"https://example.com\"/></foo>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // Skipped content without a modeled tag still parses: a
         // plain comment, and an unmodeled child carrying neither a
         // modeled tag nor a section the readers would find.
@@ -6086,18 +6159,22 @@ mod tests {
             xml_reject_stray_text("<!-- note -->", "repository", "OBS project meta response")
                 .is_ok()
         );
-        assert!(xml_reject_stray_text(
-            "<foo><bar>x</bar></foo>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
-        assert!(xml_reject_stray_text(
-            "<status><![CDATA[x]]></status>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<foo><bar>x</bar></foo>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<status><![CDATA[x]]></status>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -6107,55 +6184,71 @@ mod tests {
         // comment, a processing instruction, or another child would
         // still be read as a value: the gate rejects any occurrence
         // in skipped content, markup or not.
-        assert!(xml_reject_stray_text(
-            "<!-- <repository name=\"hidden\"><arch>x86_64</arch></repository> -->",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<foo><repository name=\"hidden\"/></foo>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- <devel project=\"d:p\"/> -->",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- <title>Hidden</title> -->",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- <person userid=\"x\" role=\"maintainer\"/> -->",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<?pi <repository name=\"hidden\"/> ?>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <repository name=\"hidden\"><arch>x86_64</arch></repository> -->",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<foo><repository name=\"hidden\"/></foo>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <devel project=\"d:p\"/> -->",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <title>Hidden</title> -->",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- <person userid=\"x\" role=\"maintainer\"/> -->",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<?pi <repository name=\"hidden\"/> ?>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // Skipped content without a modeled tag still parses.
-        assert!(xml_reject_stray_text(
-            "<!-- note --><repository name=\"r\"/>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_ok());
-        assert!(xml_reject_stray_text(
-            "<foo><bar>x</bar></foo>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<!-- note --><repository name=\"r\"/>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<foo><bar>x</bar></foo>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -6164,61 +6257,77 @@ mod tests {
         // only), so a comment, processing instruction, nested tag,
         // or CDATA section inside a project text child would read
         // as the literal value.
-        assert!(xml_reject_stray_text(
-            "<title>See <b>x</b></title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<title><![CDATA[Foo]]></title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<title><![CDATA[</title>]]></title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<title>x<!-- </title> --></title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<description>x<?pi data?></description>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<title>See <b>x</b></title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<title><![CDATA[Foo]]></title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<title><![CDATA[</title>]]></title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<title>x<!-- </title> --></title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<description>x<?pi data?></description>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // Plain text with entities still parses: only literal
         // markup is rejected.
-        assert!(xml_reject_stray_text(
-            "<title>Foo &amp; Bar</title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_ok());
-        assert!(xml_reject_stray_text(
-            "<description>plain text</description>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<title>Foo &amp; Bar</title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<description>plain text</description>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn xml_reject_stray_text_accepts_comments_and_whitespace_at_project_level() {
         assert!(xml_reject_stray_text("", "project", "OBS project meta response").is_ok());
-        assert!(xml_reject_stray_text(
-            "\n  <title>Factory</title>\n  <!-- note -->\n  <repository name=\"standard\"/>\n",
-            "project",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "\n  <title>Factory</title>\n  <!-- note -->\n  <repository name=\"standard\"/>\n",
+                "project",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -6283,30 +6392,38 @@ mod tests {
         assert!(
             xml_reject_stray_text("<!--->", "repository", "OBS project meta response").is_err()
         );
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch><!-->",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<!-- never closed",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<?pi never closed",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<arch>x86_64</arch",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch><!-->",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<!-- never closed",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<?pi never closed",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<arch>x86_64</arch",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         assert!(
             xml_reject_stray_text("</arch>", "repository", "OBS project meta response").is_err()
         );
@@ -6424,77 +6541,99 @@ mod tests {
         // The readers take an attribute-only child by its attributes
         // alone, so text inside one would vanish: the gate rejects
         // it, at every level the gate covers.
-        assert!(xml_reject_stray_text(
-            "<path project=\"a\" repository=\"b\">junk</path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<releasetarget project=\"a\" repository=\"b\">junk</releasetarget>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<hostsystem project=\"a\" repository=\"b\">junk</hostsystem>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<master url=\"https://example.com\">junk</master>",
-            "download",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<devel project=\"a\">junk</devel>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<person userid=\"alice\" role=\"maintainer\">junk</person>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<group groupid=\"g\" role=\"maintainer\">junk</group>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"a\" repository=\"b\">junk</path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<releasetarget project=\"a\" repository=\"b\">junk</releasetarget>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<hostsystem project=\"a\" repository=\"b\">junk</hostsystem>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<master url=\"https://example.com\">junk</master>",
+                "download",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<devel project=\"a\">junk</devel>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<person userid=\"alice\" role=\"maintainer\">junk</person>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<group groupid=\"g\" role=\"maintainer\">junk</group>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // Whitespace alone inside one is not text.
-        assert!(xml_reject_stray_text(
-            "<path project=\"a\" repository=\"b\">  \n </path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_ok());
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"a\" repository=\"b\">  \n </path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_ok()
+        );
         // A CDATA section or a nested element inside one is rejected
         // the same way.
-        assert!(xml_reject_stray_text(
-            "<path project=\"a\" repository=\"b\"><![CDATA[junk]]></path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
-        assert!(xml_reject_stray_text(
-            "<path project=\"a\" repository=\"b\"><b>junk</b></path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"a\" repository=\"b\"><![CDATA[junk]]></path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"a\" repository=\"b\"><b>junk</b></path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
         // A modeled tag hidden in a comment inside one is still
         // rejected.
-        assert!(xml_reject_stray_text(
-            "<path project=\"a\" repository=\"b\"><!-- <arch>x</arch> --></path>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<path project=\"a\" repository=\"b\"><!-- <arch>x</arch> --></path>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -6502,12 +6641,14 @@ mod tests {
         // A modeled tag hiding in an attribute value would still be
         // found by the descendant readers, so the gate checks every
         // child's tag span past its own name.
-        assert!(xml_reject_stray_text(
-            "<title foo='<repository name=\"x\"/>'>t</title>",
-            "project",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<title foo='<repository name=\"x\"/>'>t</title>",
+                "project",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -6606,12 +6747,14 @@ mod tests {
         ] {
             assert!(XmlDoc::parse(xml).is_err(), "{xml:?}");
         }
-        assert!(xml_reject_stray_text(
-            "<!DOCTYPE foo><arch>x86_64</arch>",
-            "repository",
-            "OBS project meta response"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<!DOCTYPE foo><arch>x86_64</arch>",
+                "repository",
+                "OBS project meta response"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -6783,12 +6926,16 @@ mod tests {
 
     #[test]
     fn has_content_counts_nbsp_as_character_data() {
-        assert!(XmlDoc::parse("<package>\u{a0}</package>")
-            .unwrap()
-            .has_content());
-        assert!(!XmlDoc::parse("<package> \n</package>")
-            .unwrap()
-            .has_content());
+        assert!(
+            XmlDoc::parse("<package>\u{a0}</package>")
+                .unwrap()
+                .has_content()
+        );
+        assert!(
+            !XmlDoc::parse("<package> \n</package>")
+                .unwrap()
+                .has_content()
+        );
     }
 
     #[test]
@@ -8583,12 +8730,14 @@ mod tests {
         // A modeled tag hidden in the nested construct is
         // rejected at the gate like one hidden in a properly
         // closed section.
-        assert!(xml_reject_stray_text(
-            "<![INCLUDE[ <!FOO [x <title>hidden</title> ]]>",
-            "package",
-            "probe"
-        )
-        .is_err());
+        assert!(
+            xml_reject_stray_text(
+                "<![INCLUDE[ <!FOO [x <title>hidden</title> ]]>",
+                "package",
+                "probe"
+            )
+            .is_err()
+        );
         // Trailing text after the nested construct with no
         // standalone `>` of its own, and an assignment in that
         // text, are not swallowed: the span truncates at the

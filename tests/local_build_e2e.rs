@@ -23,10 +23,10 @@
 use geectl::auth::Credentials;
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
-use geectl::http::{is_loopback_url, Timeout, UreqClient};
+use geectl::http::{Timeout, UreqClient, is_loopback_url};
 use geectl::local_build::{
-    selinux_enforcing, BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRecord,
-    ServiceRunRequest,
+    BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
+    selinux_enforcing,
 };
 use geectl::obs::ObsClient;
 use geectl::url::sanitize_url_for_error;

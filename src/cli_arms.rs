@@ -22,7 +22,7 @@
 //! a call resolves through it, so a change to the resolution, or
 //! to the skipped wording, lands once, not once per command.
 
-use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth, EnvObsAuth};
+use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, url_for_alias};
 use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -34,7 +34,7 @@ use crate::obs::ObsClient;
 /// parse live in [`crate::backend`] so the library families can
 /// share them without importing the CLI layer; the CLI call sites
 /// keep spelling the path through here.
-pub use crate::backend::{parse_backend, unknown_value, Arm};
+pub use crate::backend::{Arm, parse_backend, unknown_value};
 
 /// The configured base URL, the config file's `[instances]`
 /// table, and the environment credentials resolution for the

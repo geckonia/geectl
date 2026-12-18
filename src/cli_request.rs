@@ -62,11 +62,11 @@
 //! These omissions are decided, not gaps: do not expand the tables
 //! to echo the full payload.
 
-use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
+use crate::auth::{OBS_USERNAME_VAR, obs_alias_vars, snapshot_env};
 use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
 use crate::debug::{
-    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+    Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
@@ -76,13 +76,12 @@ use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
-    DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
+    DeletePayload, DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
     MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
     ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
     RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
     RequestStateInfo, ReviewState, ReviewTarget, SourceLinkStatus, SrFiling, SrPayload,
-    FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
@@ -92,10 +91,10 @@ use crate::pull_request::{
 use crate::table::render_table;
 use crate::validators::{Finding, ValidatorRegistry};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -2731,7 +2730,9 @@ pub(crate) fn branch_cleanup_line(
             format!("{delete} home package {project}/{package} and test project {project}")
         }
         (CleanupStep::Deleted, CleanupStep::AlreadyGone) => {
-            format!("{delete} home package {project}/{package}; test project {project} was already gone")
+            format!(
+                "{delete} home package {project}/{package}; test project {project} was already gone"
+            )
         }
         (CleanupStep::Deleted, CleanupStep::Skipped { reason }) => {
             format!(
@@ -4603,8 +4604,8 @@ mod tests {
     use crate::auth::Credentials;
     use crate::obs::payload::change_devel_command;
     use crate::obs::request::refile_command;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
-    use crate::obs::{parse_comments, parse_request, ActionStaleness, FreshnessOutcome};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials};
+    use crate::obs::{ActionStaleness, FreshnessOutcome, parse_comments, parse_request};
     use clap::Parser;
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -5096,8 +5097,11 @@ mod tests {
         let text = render_comments_text("42", &comments);
         assert!(text.contains("comment 1 by user1 at 2010-12-29T10:00:00: bold and link"));
         assert!(text.contains("comment 2 by user2 at 2010-12-29T11:00:00: see req#123 and @user"));
-        assert!(text
-            .contains("comment 3 by user3 at 2010-12-29T12:00:00: Please fix <foo> and see note"));
+        assert!(
+            text.contains(
+                "comment 3 by user3 at 2010-12-29T12:00:00: Please fix <foo> and see note"
+            )
+        );
         assert!(!text.contains("**"));
         assert!(!text.contains("https://example.com"));
     }
@@ -5978,7 +5982,19 @@ mod tests {
         let file = sample_file_args();
         let cves = parse_cves(&file);
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[], &[], &[], None),
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &file,
+                &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
@@ -5988,8 +6004,13 @@ mod tests {
                 Some(&["122".to_string()]),
                 &file,
                 &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
                 None
-            , &[], &[], &[], &[], None),
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122"
         );
         // A filing that supersedes several requests names them all,
@@ -6002,16 +6023,45 @@ mod tests {
                 Some(&["122".to_string(), "121".to_string()]),
                 &file,
                 &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
                 None
-            , &[], &[], &[], &[], None),
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122, 121"
         );
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &[], &[], &[], &[], None),
+            file_request_text(
+                None,
+                None,
+                None,
+                &file,
+                &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
-            file_request_text(None, Some("122"), None, &file, &cves, None, &[], &[], &[], &[], None),
+            file_request_text(
+                None,
+                Some("122"),
+                None,
+                &file,
+                &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) and supersede 122"
         );
         // The CVE ids belong to the new request: the parenthetical
@@ -6170,8 +6220,13 @@ mod tests {
                 None,
                 &file,
                 &cves,
-                Some(FreshnessOutcome::SkippedNoToken)
-            , &[], &[], &[], &[], None),
+                Some(FreshnessOutcome::SkippedNoToken),
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea token configured)"
         );
         assert_eq!(
@@ -6181,12 +6236,29 @@ mod tests {
                 None,
                 &file,
                 &cves,
-                Some(FreshnessOutcome::SkippedNoClient)
-            , &[], &[], &[], &[], None),
+                Some(FreshnessOutcome::SkippedNoClient),
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea client configured)"
         );
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[], &[], &[], None),
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &file,
+                &cves,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
@@ -6197,7 +6269,9 @@ mod tests {
         assert_eq!(
             append_no_devel_remediation(
                 base.clone(),
-                Some("remediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live")
+                Some(
+                    "remediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
+                )
             ),
             "filed request 123 for devel:tools/foo to openSUSE:Factory/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
         );
@@ -6916,8 +6990,7 @@ mod tests {
         // A dry-run id of None reads as null, and so do the
         // superseded ids — the open requests are unknown there.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None, &[], &[], &[], &[], None)
-                ["superseded"],
+            file_request_json(None, None, &file, &cves, None, &[], &[], &[], &[], None)["superseded"],
             serde_json::Value::Null
         );
         assert_eq!(value["source_project"], "home:alice:branches:test");
@@ -6941,8 +7014,13 @@ mod tests {
                 Some(&with_remediation),
                 &file,
                 &cves,
-                Some(&value)
-            , &[], &[], &[], &[], None)["no_recorded_devel_remediation"],
+                Some(&value),
+                &[],
+                &[],
+                &[],
+                &[],
+                None
+            )["no_recorded_devel_remediation"],
             "record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
         );
         assert_eq!(
@@ -7463,7 +7541,19 @@ mod tests {
         );
         // Dry-run text stays the would-file line.
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &warnings, &[], &[], &[], None),
+            file_request_text(
+                None,
+                None,
+                None,
+                &file,
+                &cves,
+                None,
+                &warnings,
+                &[],
+                &[],
+                &[],
+                None
+            ),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         // A warnings read the filing could not complete is named
@@ -7506,7 +7596,19 @@ mod tests {
         // Dry-run text stays the would-file line even with a
         // skipped read: the skip rides the plan, not the text.
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &warnings, &skipped, &[], &[], None),
+            file_request_text(
+                None,
+                None,
+                None,
+                &file,
+                &cves,
+                None,
+                &warnings,
+                &skipped,
+                &[],
+                &[],
+                None
+            ),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
@@ -7746,8 +7848,8 @@ mod tests {
                 .match_expr()
                 .expect("the built search builds")
                 .contains(
-                "(history[@when>='2026-10-01T00:00:00'] or state[@when>='2026-10-01T00:00:00'])"
-            ),
+                    "(history[@when>='2026-10-01T00:00:00'] or state[@when>='2026-10-01T00:00:00'])"
+                ),
             "since clause present"
         );
     }
@@ -8105,14 +8207,16 @@ mod tests {
         .expect("lookups run");
         assert_eq!(calls.get(), 0, "no lookup starts past the deadline");
         assert_eq!(run.results.len(), 2);
-        assert!(run
-            .results
-            .iter()
-            .all(|result| result.verdict == ForwardCheckVerdict::Unknown));
-        assert!(run
-            .results
-            .iter()
-            .all(|result| result.detail == "not looked up (deadline)"));
+        assert!(
+            run.results
+                .iter()
+                .all(|result| result.verdict == ForwardCheckVerdict::Unknown)
+        );
+        assert!(
+            run.results
+                .iter()
+                .all(|result| result.detail == "not looked up (deadline)")
+        );
         assert_eq!(run.not_looked_up, vec!["home:foo/bar", "home:foo/baz"]);
         assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
     }
@@ -8332,10 +8436,11 @@ mod tests {
         })
         .expect("lookups run");
         assert_eq!(run.results.len(), 2);
-        assert!(run
-            .results
-            .iter()
-            .all(|result| result.verdict == ForwardCheckVerdict::InFactory));
+        assert!(
+            run.results
+                .iter()
+                .all(|result| result.verdict == ForwardCheckVerdict::InFactory)
+        );
         assert!(run.not_looked_up.is_empty());
         assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
         let text = render_forward_check_text(&run);

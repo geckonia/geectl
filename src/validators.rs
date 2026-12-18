@@ -24,12 +24,12 @@
 
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{
-    expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
-    source_value_matches_expanded, TARBALL_SUFFIXES,
+    TARBALL_SUFFIXES, expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
+    source_value_matches_expanded,
 };
 use crate::changelog::validate::{
-    validate_prepared, ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
-    ValidationReport,
+    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
+    validate_prepared,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
@@ -2507,9 +2507,11 @@ mod tests {
             "README".to_string(),
             "nothing to see here".to_string(),
         )]);
-        assert!(SourceUrlValidator
-            .validate(&view, None, url_ctx(&downloader, &committed))
-            .is_empty());
+        assert!(
+            SourceUrlValidator
+                .validate(&view, None, url_ctx(&downloader, &committed))
+                .is_empty()
+        );
         assert_eq!(
             SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed)),
             vec!["skipped: source-urls: no .spec file".to_string()]
@@ -3666,9 +3668,11 @@ mod tests {
             "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
             "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3677,9 +3681,11 @@ mod tests {
             "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
             "# Copyright (c) 2025 Ioda-Net Sàrl … Bruno Friedmann",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3688,9 +3694,11 @@ mod tests {
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024/25 Jane Doe",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3699,9 +3707,11 @@ mod tests {
             "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
             "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann <bruno@ioda-net.ch>",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3710,9 +3720,11 @@ mod tests {
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024 Jane Doe,",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3721,9 +3733,11 @@ mod tests {
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024 Jane Doe and contributors",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3733,9 +3747,11 @@ mod tests {
             "# Copyright (c) 2024 Ioda-Net Sàrl",
             "# Copyright (c) 2024 IODA NET SARL",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3746,9 +3762,11 @@ mod tests {
             "# Copyright (c) 2024 SUSE LLC",
             "# Copyright (c) 2024 Jane Doe",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3797,9 +3815,11 @@ mod tests {
     fn copyright_holder_bare_c_notice_still_strips() {
         // `(c)` is still boilerplate: dropping it alone stays quiet.
         let (base, new) = pair("# Copyright (c) 2024 Jane Doe", "# Copyright 2024 Jane Doe");
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3808,17 +3828,21 @@ mod tests {
             "# Copyright (c) 2010 Novell, Inc.",
             "# Copyright (c) 2024 Jane Doe",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
     fn copyright_holder_no_base_is_quiet() {
         let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, None, ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, None, ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3828,9 +3852,11 @@ mod tests {
             "# Copyright (c) 2024 Jane Doe".to_string(),
         )]);
         let new = EffectivePackage::new(vec![("foo.changes".to_string(), "nothing".to_string())]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3842,9 +3868,11 @@ mod tests {
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024 John Smith",
         ])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3905,9 +3933,11 @@ mod tests {
             "# Copyright © 2008–2013 Foo Bar",
             "# Copyright © 2014–2019 Foo Bar",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3935,9 +3965,11 @@ mod tests {
     #[test]
     fn copyright_holder_copyrights_plural_is_not_a_notice() {
         let (base, new) = pair("# Copyrights 2020 Foo Bar", "# Copyright (c) 2024 Jane Doe");
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3965,9 +3997,11 @@ mod tests {
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 Jane Doe",
         ])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4024,9 +4058,11 @@ mod tests {
         // counted as the first line of a notice.
         let base = EffectivePackage::new(vec![spec_with(&["# 2022 Jane Doe"])]);
         let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 SUSE LLC"])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4039,9 +4075,11 @@ mod tests {
             "# 2022 Jane Doe",
         ])]);
         let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4069,9 +4107,11 @@ mod tests {
             "# 2022 SUSE LLC",
         ])]);
         let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4119,9 +4159,11 @@ mod tests {
             "# Copyright (c) 2013 SUSE LINUX Products GmbH, Nuernberg, Germany.",
             "# Copyright (c) 2024 Jane Doe",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4130,9 +4172,11 @@ mod tests {
             "# Copyright (c) 2019-2024 SUSE LINUX GmbH, Nuernberg, Germany.",
             "# Copyright (c) 2024 Jane Doe",
         );
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4157,9 +4201,11 @@ mod tests {
         base_spec.push_str("%description\n# Copyright (c) 2024 John Smith\n");
         let base = EffectivePackage::new(vec![("foo.spec".to_string(), base_spec)]);
         let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
-        assert!(CopyrightHolderValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            CopyrightHolderValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
     }
 
     fn versioned_spec(name: &str, version: &str) -> (String, String) {
@@ -4227,9 +4273,11 @@ mod tests {
     fn version_downgrade_allows_a_downgrade_on_tumbleweed() {
         let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
         let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
-        assert!(VersionDowngradeValidator
-            .validate(&new, Some(&base), tumbleweed_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), tumbleweed_ctx())
+                .is_empty()
+        );
         // The rule never runs on Tumbleweed, so the skip names
         // that — never a no-base skip for a comparison that would
         // not run with a base either.
@@ -4313,9 +4361,11 @@ mod tests {
     #[test]
     fn version_downgrade_skips_without_a_base_or_a_target() {
         let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
-        assert!(VersionDowngradeValidator
-            .validate(&new, None, release_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, None, release_ctx())
+                .is_empty()
+        );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, None, release_ctx()),
             vec!["skipped: version-downgrade: no base to compare against".to_string()]
@@ -4323,18 +4373,22 @@ mod tests {
         // On Tumbleweed the rule never runs — not even the
         // comparison a base would enable — so the skip says that,
         // never a no-base line for a run that would not happen.
-        assert!(VersionDowngradeValidator
-            .validate(&new, None, tumbleweed_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, None, tumbleweed_ctx())
+                .is_empty()
+        );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, None, tumbleweed_ctx()),
             vec!["skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there"
                 .to_string()]
         );
         let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
-        assert!(VersionDowngradeValidator
-            .validate(&new, Some(&base), ValidationCtx::default())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), ValidationCtx::default())
+                .is_empty()
+        );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, Some(&base), ValidationCtx::default()),
             vec!["skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
@@ -4402,9 +4456,11 @@ mod tests {
             "{}",
             findings[0].message
         );
-        assert!(VersionDowngradeValidator
-            .skipped(&new, Some(&base), release_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .skipped(&new, Some(&base), release_ctx())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4416,9 +4472,11 @@ mod tests {
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "version-downgrade");
-        assert!(VersionDowngradeValidator
-            .skipped(&new, Some(&base), release_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .skipped(&new, Some(&base), release_ctx())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4428,9 +4486,11 @@ mod tests {
         // silently.
         let new = EffectivePackage::new(vec![named_spec("bar.spec", "bar", "1.0")]);
         let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
-        assert!(VersionDowngradeValidator
-            .validate(&new, Some(&base), release_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), release_ctx())
+                .is_empty()
+        );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, Some(&base), release_ctx()),
             vec!["skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran"
@@ -4442,9 +4502,11 @@ mod tests {
     fn version_downgrade_reports_a_base_without_specs_loudly() {
         let new = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "1.0")]);
         let base = EffectivePackage::new(vec![("foo.changes".to_string(), String::new())]);
-        assert!(VersionDowngradeValidator
-            .validate(&new, Some(&base), release_ctx())
-            .is_empty());
+        assert!(
+            VersionDowngradeValidator
+                .validate(&new, Some(&base), release_ctx())
+                .is_empty()
+        );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, Some(&base), release_ctx()),
             vec!["skipped: version-downgrade: the base set carries no .spec file, so no version comparison ran"

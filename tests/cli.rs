@@ -63,10 +63,12 @@ fn ptf_set_release_previews_applies_and_skips_an_identical_release() {
     assert_eq!(preview["changed"], true);
     assert_eq!(preview["old_release"], "1%{?dist}");
     assert_eq!(preview["new_release"], "<CI_CNT>.3.PTF.42.0");
-    assert!(preview["plan"][0]
-        .as_str()
-        .unwrap()
-        .starts_with("[dry-run] would:"));
+    assert!(
+        preview["plan"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("[dry-run] would:")
+    );
     let text = String::from_utf8(run(false, "text")).unwrap();
     assert_eq!(text.lines().next(), Some("dir: ."));
     assert!(text.contains(&format!(
@@ -560,10 +562,7 @@ fn request_forward_check_due_verdict_exits_49() {
             (
                 "GET",
                 "/source/devel:languages:python/_meta",
-                &[(
-                    200,
-                    "<project name=\"devel:languages:python\"></project>",
-                )],
+                &[(200, "<project name=\"devel:languages:python\"></project>")],
             ),
             (
                 "GET",
@@ -1260,10 +1259,12 @@ fn config_show_reports_auth_error_with_code_and_remediation() {
         value["obs_auth"]
     );
     assert!(value["obs_auth"]["remediation"].is_string());
-    assert!(!value["obs_auth"]["remediation"]
-        .as_str()
-        .unwrap()
-        .is_empty());
+    assert!(
+        !value["obs_auth"]["remediation"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2094,8 +2095,7 @@ fn remote_owners_for_package_rejects_an_invalid_name() {
 }
 
 const OWNER_SEARCH_BODY: &str = "<collection matches=\"2\"><owner rootproject=\"openSUSE:Factory\" project=\"devel:languages:python\" package=\"foo\"><person name=\"Admin\" role=\"maintainer\"/><person name=\"scarabeus_iv\" role=\"bugowner\"/><group name=\"factory-maintainers\" role=\"maintainer\"/></owner><owner rootproject=\"openSUSE:Factory\" project=\"openSUSE:Factory\"><person name=\"Admin\" role=\"maintainer\"/></owner></collection>";
-const ADMIN_PERSON_BODY: &str =
-    "<person><login>Admin</login><email>admin@example.com</email><realname>Admin User</realname><state>confirmed</state></person>";
+const ADMIN_PERSON_BODY: &str = "<person><login>Admin</login><email>admin@example.com</email><realname>Admin User</realname><state>confirmed</state></person>";
 const SCARABEUS_PERSON_BODY: &str = "<person><login>scarabeus_iv</login><email>scarabeus@example.com</email><state>confirmed</state></person>";
 
 #[test]
@@ -3302,7 +3302,12 @@ fn remote_public_reads_fail_with_config_error() {
             true,
         ),
         (
-            &["remote", "project-diff", "openSUSE:Factory", "openSUSE:Factory"],
+            &[
+                "remote",
+                "project-diff",
+                "openSUSE:Factory",
+                "openSUSE:Factory",
+            ],
             "<directory/>",
             true,
         ),
@@ -3384,10 +3389,12 @@ fn remote_list_files_include_deleted_without_credentials_fails_closed() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("no OBS credentials configured"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("no OBS credentials configured")
+    );
 }
 
 #[test]
@@ -4744,8 +4751,7 @@ fn remote_set_project_meta_live_retained_invalid_devel_puts_nothing() {
     // A live --devel-project naming the legacy value the server
     // already holds is a no-op: the write validates devel only on
     // change, so the flag check must not fail it as typed.
-    let legacy =
-        "<project name=\"home:alice\"><title>Old title</title><devel project=\"legacy/project\"/></project>";
+    let legacy = "<project name=\"home:alice\"><title>Old title</title><devel project=\"legacy/project\"/></project>";
     let (addr, rx) = serve_routes_queued(
         "application/xml",
         &[
@@ -8047,7 +8053,9 @@ fn branch_live_servers_with_dead_repo() -> (
     let dead_repo = "<repository name=\"dead\"><arch>x86_64</arch><path project=\"openSUSE:Factory:NonFree\" repository=\"standard\"/></repository>";
     let target_meta_with_dead =
         format!("<project name=\"home:fbui:test:descent3\">{dead_repo}</project>");
-    let source_meta = format!("<project name=\"games\"><repository name=\"openSUSE_Factory\" rebuild=\"local\" block=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><repository name=\"openSUSE_Tumbleweed\" block=\"never\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/></repository>{dead_repo}</project>");
+    let source_meta = format!(
+        "<project name=\"games\"><repository name=\"openSUSE_Factory\" rebuild=\"local\" block=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><repository name=\"openSUSE_Tumbleweed\" block=\"never\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/></repository>{dead_repo}</project>"
+    );
     let fork_status = "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">home:fbui:test:descent3</data><data name=\"targetpackage\">descent3</data><data name=\"sourceproject\">games</data><data name=\"sourcepackage\">descent3</data></status>";
     let (obs_addr, obs_rx) = serve_routes_queued(
         "application/xml",
@@ -8063,7 +8071,11 @@ fn branch_live_servers_with_dead_repo() -> (
                 &[(200, target_meta)],
             ),
             ("POST", "/source/games/descent3", &[(200, fork_status)]),
-            ("GET", "/public/source/games/_meta", &[(200, source_meta.as_str())]),
+            (
+                "GET",
+                "/public/source/games/_meta",
+                &[(200, source_meta.as_str())],
+            ),
             // The repository copy reads the source project on the
             // authenticated route: `list_repositories` is
             // `GET /source/<project>/_meta`, and the mock 404s
@@ -9143,7 +9155,9 @@ fn service_trigger_dry_run_with_credentials_reports_plan() {
     assert_eq!(value["code"], serde_json::Value::Null);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"])
+        serde_json::json!([
+            "[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"
+        ])
     );
     // The named form plans the service it is for.
     let out = geectl_isolated(&dir)
@@ -9174,7 +9188,9 @@ fn service_trigger_dry_run_with_credentials_reports_plan() {
     assert_eq!(value["code"], serde_json::Value::Null);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K (service format_spec_file); skipped (never run on the server): download_url (manual)"])
+        serde_json::json!([
+            "[dry-run] would: trigger services for P/K (service format_spec_file); skipped (never run on the server): download_url (manual)"
+        ])
     );
 }
 
@@ -9215,7 +9231,9 @@ fn service_trigger_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"])
+        serde_json::json!([
+            "[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"
+        ])
     );
 }
 
@@ -11125,10 +11143,12 @@ fn pull_request_merge_obs_live_without_credentials_fails_with_missing_credential
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME")
+    );
 }
 
 #[test]
@@ -13642,10 +13662,7 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
             "/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
         ),
-        (
-            "/search/request",
-            "<collection matches=\"0\"></collection>",
-        ),
+        ("/search/request", "<collection matches=\"0\"></collection>"),
     ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -13860,10 +13877,7 @@ fn pull_request_submit_obs_text_dry_run_prints_plan() {
             "/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
         ),
-        (
-            "/search/request",
-            "<collection matches=\"0\"></collection>",
-        ),
+        ("/search/request", "<collection matches=\"0\"></collection>"),
     ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -14796,10 +14810,12 @@ fn build_results_without_credentials_fails_with_missing_credentials_error() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME")
+    );
 }
 
 #[test]
@@ -14816,10 +14832,12 @@ fn pull_request_show_obs_without_credentials_fails_with_missing_credentials_erro
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME")
+    );
 }
 
 #[test]
@@ -14836,10 +14854,12 @@ fn pull_request_show_gitea_without_credentials_fails_with_missing_credentials_er
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_GITEA_TOKEN"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_GITEA_TOKEN")
+    );
 }
 
 #[test]
@@ -15288,10 +15308,12 @@ fn gitea_maintainers_without_credentials_fails_with_missing_credentials_error() 
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_GITEA_TOKEN"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_GITEA_TOKEN")
+    );
 }
 
 #[test]
@@ -15349,10 +15371,12 @@ fn build_results_all_instances_without_credentials_fails_with_missing_credential
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME")
+    );
 }
 
 #[test]
@@ -15361,8 +15385,12 @@ fn build_results_all_instances_merges_two_stub_instances() {
     // stub instances: the default instance answers one matrix, the
     // `[instances]` entry another, and one view carries both — text
     // and JSON alike.
-    let factory = serve_many("<resultlist state=\"aaa\"><result project=\"testproject\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\" /></result></resultlist>");
-    let local = serve_many("<resultlist state=\"bbb\"><result project=\"testproject\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\" /></result></resultlist>");
+    let factory = serve_many(
+        "<resultlist state=\"aaa\"><result project=\"testproject\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\" /></result></resultlist>",
+    );
+    let local = serve_many(
+        "<resultlist state=\"bbb\"><result project=\"testproject\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\" /></result></resultlist>",
+    );
     let dir = TempDir::new();
     let config_dir = dir.0.join("geectl");
     fs::create_dir_all(&config_dir).unwrap();
@@ -18381,10 +18409,12 @@ fn changelog_generate_write_refuses_incomplete_draft() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "validation_failed");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("refusing to write an incomplete entry"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("refusing to write an incomplete entry")
+    );
     // The file is untouched.
     assert_eq!(fs::read_to_string(pkg.join("foo.changes")).unwrap(), before);
 }
@@ -18955,10 +18985,12 @@ fn changelog_generate_message_empty_is_refused() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "invalid_input");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("--message must carry text"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("--message must carry text")
+    );
 }
 
 #[test]
@@ -19119,10 +19151,12 @@ fn prjconf_fails_closed_without_credentials(args: &[&str]) {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "missing_credentials");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("no OBS credentials configured"));
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("no OBS credentials configured")
+    );
 }
 
 #[test]
@@ -21478,7 +21512,12 @@ fn update_continue_dry_run_plans_the_staged_files() {
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("would continue the stopped rebase and adopt the parked update target in home:alice/foo"), "{text}");
+    assert!(
+        text.contains(
+            "would continue the stopped rebase and adopt the parked update target in home:alice/foo"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -21749,8 +21788,10 @@ fn update_continue_preview_preserves_the_parked_target_across_output_modes() {
                     .contains("would adopt the parked update target")
             }));
         } else {
-            assert!(String::from_utf8_lossy(&plain.stdout)
-                .contains("dry-run: would adopt the parked update target in home:alice/foo"));
+            assert!(
+                String::from_utf8_lossy(&plain.stdout)
+                    .contains("dry-run: would adopt the parked update target in home:alice/foo")
+            );
         }
     }
 }
@@ -22160,56 +22201,60 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..8 {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((r, live, s)) = cells.get(i) else {
-                    break;
-                };
-                let (r, live, s) = (*r, *live, *s);
-                let row = &rows[r];
-                let (state, vars) = &states[s];
-                let expected = if !row.resolves_obs {
-                    // The OBS state cannot change the outcome: the
-                    // run fails closed without a token (51) in both
-                    // modes, so the absent column pins both.
-                    if live {
-                        row.live_absent
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((r, live, s)) = cells.get(i) else {
+                        break;
+                    };
+                    let (r, live, s) = (*r, *live, *s);
+                    let row = &rows[r];
+                    let (state, vars) = &states[s];
+                    let expected = if !row.resolves_obs {
+                        // The OBS state cannot change the outcome: the
+                        // run fails closed without a token (51) in both
+                        // modes, so the absent column pins both.
+                        if live {
+                            row.live_absent
+                        } else {
+                            row.dry_absent
+                        }
                     } else {
-                        row.dry_absent
+                        // "conflicting" resolves like "valid": the token
+                        // takes precedence over the Basic pair, so the
+                        // password is ignored and the run proceeds on
+                        // the token.
+                        match (*state, live) {
+                            // The working-copy leaf opens the checkout
+                            // before resolving credentials, so a missing
+                            // working copy fails the leaf's own way even
+                            // with a half-configured set.
+                            ("half", _) if row.group == "working-copy" => {
+                                Expected::WorkingCopyNotFound
+                            }
+                            ("half", _) => Expected::ResolutionConfigError,
+                            ("absent", false) => row.dry_absent,
+                            ("valid" | "conflicting", false) => row.dry_valid,
+                            ("absent", true) => row.live_absent,
+                            ("valid" | "conflicting", true) => row.live_valid,
+                            _ => unreachable!(),
+                        }
+                    };
+                    let dir = TempDir::new();
+                    let mut cmd = geectl_isolated(&dir);
+                    cmd.env("GEECTL_OBS_URL", "http://127.0.0.1:9")
+                        .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
+                        .env_remove("GEECTL_OBS_APIKEY")
+                        .current_dir(&dir.0);
+                    for (name, value) in *vars {
+                        cmd.env(name, value);
                     }
-                } else {
-                    // "conflicting" resolves like "valid": the token
-                    // takes precedence over the Basic pair, so the
-                    // password is ignored and the run proceeds on
-                    // the token.
-                    match (*state, live) {
-                        // The working-copy leaf opens the checkout
-                        // before resolving credentials, so a missing
-                        // working copy fails the leaf's own way even
-                        // with a half-configured set.
-                        ("half", _) if row.group == "working-copy" => Expected::WorkingCopyNotFound,
-                        ("half", _) => Expected::ResolutionConfigError,
-                        ("absent", false) => row.dry_absent,
-                        ("valid" | "conflicting", false) => row.dry_valid,
-                        ("absent", true) => row.live_absent,
-                        ("valid" | "conflicting", true) => row.live_valid,
-                        _ => unreachable!(),
+                    if live {
+                        cmd.arg("--live");
                     }
-                };
-                let dir = TempDir::new();
-                let mut cmd = geectl_isolated(&dir);
-                cmd.env("GEECTL_OBS_URL", "http://127.0.0.1:9")
-                    .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
-                    .env_remove("GEECTL_OBS_APIKEY")
-                    .current_dir(&dir.0);
-                for (name, value) in *vars {
-                    cmd.env(name, value);
+                    let out = cmd.args(row.args).output().unwrap();
+                    check(&out, expected, row.group, live, state);
                 }
-                if live {
-                    cmd.arg("--live");
-                }
-                let out = cmd.args(row.args).output().unwrap();
-                check(&out, expected, row.group, live, state);
             });
         }
     });

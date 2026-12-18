@@ -165,7 +165,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::http::HttpClient;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     const PROJECT_SEARCH_FIXTURE: &str = "<collection matches=\"1\">\
         <project name=\"devel:languages:python\">\
@@ -264,10 +264,11 @@ mod tests {
             .unwrap();
         assert_eq!(result.projects.len(), 1);
         assert!(result.users.is_empty());
-        assert!(http
-            .get_calls()
-            .iter()
-            .all(|call| call.0.contains("api.opensuse.org")));
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|call| call.0.contains("api.opensuse.org"))
+        );
     }
 
     #[test]
@@ -284,10 +285,11 @@ mod tests {
             .unwrap();
         assert!(result.projects.is_empty());
         assert_eq!(result.users.len(), 1);
-        assert!(http
-            .get_calls()
-            .iter()
-            .all(|call| call.0.contains("src.opensuse.org")));
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|call| call.0.contains("src.opensuse.org"))
+        );
     }
 
     #[test]

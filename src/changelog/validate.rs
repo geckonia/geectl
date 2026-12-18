@@ -23,12 +23,12 @@
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
 use super::files::needs_no_source_line;
-use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
+use super::version::{VersionKey, is_version_token, normalize_version_token, same_version};
 use crate::changelog::changes::{
-    added_parsed_spans, normalize_changes_content, parse_borrowed, same_entry,
-    trim_trailing_ascii_whitespace, Entry, ParsedChanges, ARCHIVE_SUFFIXES, SEPARATOR_LEN,
+    ARCHIVE_SUFFIXES, Entry, ParsedChanges, SEPARATOR_LEN, added_parsed_spans,
+    normalize_changes_content, parse_borrowed, same_entry, trim_trailing_ascii_whitespace,
 };
-use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
+use crate::changelog::spec::{SpecInfo, parse_spec, source_value_matches};
 use crate::changelog::upstream::{Release, UpstreamReleases};
 use crate::error::{ErrorKind, GeectlError};
 use crate::text::{
@@ -3770,11 +3770,7 @@ fn author_email(author: &str) -> Option<&str> {
     let rest = &author[start + 1..];
     let end = rest.find('>')?;
     let email = &rest[..end];
-    if email.is_empty() {
-        None
-    } else {
-        Some(email)
-    }
+    if email.is_empty() { None } else { Some(email) }
 }
 
 fn author_matches_identity(author: &str, expected: &str) -> bool {
@@ -5077,11 +5073,7 @@ fn heading_version(line: &str) -> Option<String> {
         || (spaced
             && trimmed.starts_with('\u{2014}')
             && trimmed['\u{2014}'.len_utf8()..].starts_with([' ', '\t']));
-    if ok {
-        Some(version)
-    } else {
-        None
-    }
+    if ok { Some(version) } else { None }
 }
 
 /// The script's `LEAD`: a line that starts a version section — the
@@ -5429,9 +5421,11 @@ mod tests {
             .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
         assert_eq!(entry_sequence.len(), 2, "findings: {:?}", report.findings);
-        assert!(entry_sequence
-            .iter()
-            .all(|f| f.message.starts_with("header does not parse as ")));
+        assert!(
+            entry_sequence
+                .iter()
+                .all(|f| f.message.starts_with("header does not parse as "))
+        );
         assert!(entry_sequence.iter().any(|f| f.line == 12));
         assert!(entry_sequence.iter().any(|f| f.line == 17));
     }
@@ -5461,20 +5455,24 @@ mod tests {
     fn spec_has_changes_file_flags_a_spec_without_a_changes_file() {
         let local = snapshot(&[("foo.spec", SPEC)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::SpecHasChangesFile));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangesFile)
+        );
     }
 
     #[test]
     fn spec_has_changelog_and_version_tag_flag_a_bare_spec() {
         let local = snapshot(&[("foo.spec", "Name: foo\n"), ("foo.changes", "")]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::SpecHasChangelog));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangelog)
+        );
         assert!(report.findings.iter().any(|f| f.rule == Rule::VersionTag));
     }
 
@@ -5488,10 +5486,12 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntrySequence));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence)
+        );
     }
 
     #[test]
@@ -5507,10 +5507,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header"))
+        );
     }
 
     #[test]
@@ -5538,9 +5540,11 @@ mod tests {
         assert_eq!(entry_sequence.len(), 1, "findings: {:?}", report.findings);
         assert_eq!(entry_sequence[0].file, "foo.changes");
         assert_eq!(entry_sequence[0].line, 8);
-        assert!(entry_sequence[0]
-            .message
-            .contains("Sat Apr 14 2007 Tobias Blomberg"));
+        assert!(
+            entry_sequence[0]
+                .message
+                .contains("Sat Apr 14 2007 Tobias Blomberg")
+        );
         // The refusal names the remedy: repair the header, do not
         // delete the entry.
         assert!(
@@ -5672,10 +5676,12 @@ mod tests {
             ("stray.txt", "nothing references me"),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::FilesReferencedInSpec && f.file == "stray.txt"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::FilesReferencedInSpec && f.file == "stray.txt")
+        );
     }
 
     #[test]
@@ -5732,19 +5738,27 @@ mod tests {
             .iter()
             .filter(|f| f.rule == Rule::ChangesFileFormat)
             .collect();
-        assert!(changes_file_format
-            .iter()
-            .any(|f| f.message.contains("66 dashes")));
-        assert!(changes_file_format
-            .iter()
-            .any(|f| f.message.contains("blank line after")));
+        assert!(
+            changes_file_format
+                .iter()
+                .any(|f| f.message.contains("66 dashes"))
+        );
+        assert!(
+            changes_file_format
+                .iter()
+                .any(|f| f.message.contains("blank line after"))
+        );
         assert!(changes_file_format.iter().any(|f| f.message.contains("67")));
-        assert!(changes_file_format
-            .iter()
-            .any(|f| f.message.contains("third-level")));
-        assert!(changes_file_format
-            .iter()
-            .any(|f| f.message.contains("neither bullet")));
+        assert!(
+            changes_file_format
+                .iter()
+                .any(|f| f.message.contains("third-level"))
+        );
+        assert!(
+            changes_file_format
+                .iter()
+                .any(|f| f.message.contains("neither bullet"))
+        );
     }
 
     #[test]
@@ -5760,10 +5774,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("submit request")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("submit request"))
+        );
     }
 
     #[test]
@@ -5814,11 +5830,13 @@ mod tests {
                 .any(|f| f.rule == Rule::EntryNeedsDetail
                     && f.message.starts_with("bare update line"))
         );
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail
-                && f.message.contains("bare 'Update to <version>'")));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.contains("bare 'Update to <version>'"))
+        );
     }
 
     #[test]
@@ -5836,10 +5854,12 @@ mod tests {
             ..Default::default()
         };
         let report = validate(&local, None, &options);
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update"))
+        );
     }
 
     #[test]
@@ -5855,16 +5875,20 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail
-                && f.message.contains("bare 'Update")
-                && !f.message.contains("upstream news exists")));
-        assert!(!report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::EntryNeedsDetail));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.contains("bare 'Update")
+                    && !f.message.contains("upstream news exists"))
+        );
+        assert!(
+            !report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::EntryNeedsDetail)
+        );
     }
 
     #[test]
@@ -5901,10 +5925,12 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
-            assert!(!report
-                .skipped
-                .iter()
-                .any(|s| s.rule == Rule::EntryNeedsDetail));
+            assert!(
+                !report
+                    .skipped
+                    .iter()
+                    .any(|s| s.rule == Rule::EntryNeedsDetail)
+            );
         }
     }
 
@@ -5926,10 +5952,12 @@ mod tests {
             ..Default::default()
         };
         let report = validate(&local, None, &options);
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail)
+        );
     }
 
     #[test]
@@ -5945,15 +5973,19 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1"))
+        );
         // GPLv3 normalises to GPL-3.0, which the spec carries.
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("GPL-3.0,")));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("GPL-3.0,"))
+        );
     }
 
     #[test]
@@ -5975,12 +6007,16 @@ mod tests {
             .filter(|f| f.rule == Rule::BugReferences)
             .collect();
         assert!(bug_references.iter().any(|f| f.message.contains("bnc#")));
-        assert!(bug_references
-            .iter()
-            .any(|f| f.message.contains("incomplete CVE")));
-        assert!(bug_references
-            .iter()
-            .any(|f| f.message.contains("without a full CVE id")));
+        assert!(
+            bug_references
+                .iter()
+                .any(|f| f.message.contains("incomplete CVE"))
+        );
+        assert!(
+            bug_references
+                .iter()
+                .any(|f| f.message.contains("without a full CVE id"))
+        );
     }
 
     #[test]
@@ -6378,11 +6414,13 @@ mod tests {
         );
         let report_one =
             validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
-        assert!(report_one
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::BugReferences
-                && f.message.contains("do not mention expected CVE-2026-12345")));
+        assert!(
+            report_one
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345"))
+        );
     }
 
     #[test]
@@ -6415,11 +6453,13 @@ mod tests {
             &expected,
             true,
         );
-        assert!(submitted
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::BugReferences
-                && f.message.contains("do not mention expected CVE-2026-12345")));
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345"))
+        );
         // Control: the same pair without --submission searches the
         // newest two local entries, where the CVE sits — no finding.
         let local_only = validate_with_expected_refs(&local, Some(&target), &options, &expected);
@@ -6940,8 +6980,8 @@ mod tests {
     }
 
     #[test]
-    fn expected_cve_in_the_second_added_entry_satisfies_a_submission_that_removes_the_last_target_entry(
-    ) {
+    fn expected_cve_in_the_second_added_entry_satisfies_a_submission_that_removes_the_last_target_entry()
+     {
         // The last-target-entry case of the two-additions /
         // one-removal regression: the target holds a single entry
         // and the submission replaces it with two new entries, so
@@ -7153,8 +7193,8 @@ mod tests {
     }
 
     #[test]
-    fn expected_cve_missing_from_both_added_entries_is_flagged_when_the_last_target_entry_is_removed(
-    ) {
+    fn expected_cve_missing_from_both_added_entries_is_flagged_when_the_last_target_entry_is_removed()
+     {
         // Control: the target's single entry is removed and both
         // new entries omit the CVE — the wider candidate set must
         // not pass the check by itself; the missing id is still
@@ -7237,8 +7277,8 @@ mod tests {
     }
 
     #[test]
-    fn expected_cve_in_a_reheaded_only_entry_does_not_satisfy_a_submission_with_no_surviving_header(
-    ) {
+    fn expected_cve_in_a_reheaded_only_entry_does_not_satisfy_a_submission_with_no_surviving_header()
+     {
         // Fallback analogue of the header-correction test: the
         // target's single entry is re-headed and nothing is added.
         // No header survives, so the corrected entry is the only
@@ -7338,8 +7378,8 @@ mod tests {
     }
 
     #[test]
-    fn expected_cve_in_a_reheaded_and_typo_fixed_old_entry_above_a_surviving_header_does_not_satisfy(
-    ) {
+    fn expected_cve_in_a_reheaded_and_typo_fixed_old_entry_above_a_surviving_header_does_not_satisfy()
+     {
         // Prefix sibling of the combined edit: the same
         // re-headed, typo-fixed old entry sits above a surviving
         // header, so the candidates are the prefix, not the whole
@@ -8066,9 +8106,11 @@ mod tests {
         assert_eq!(missing.len(), 2, "findings: {:?}", submitted.findings);
         assert!(missing.iter().any(|f| f.message.contains("CVE-2026-12345")));
         assert!(missing.iter().any(|f| f.message.contains("boo#123")));
-        assert!(missing
-            .iter()
-            .all(|f| f.file == "foo.changes" && f.line == 0));
+        assert!(
+            missing
+                .iter()
+                .all(|f| f.file == "foo.changes" && f.line == 0)
+        );
     }
 
     #[test]
@@ -8114,9 +8156,11 @@ mod tests {
         assert_eq!(missing.len(), 2, "findings: {:?}", submitted.findings);
         assert!(missing.iter().any(|f| f.message.contains("CVE-2026-12345")));
         assert!(missing.iter().any(|f| f.message.contains("boo#123")));
-        assert!(missing
-            .iter()
-            .all(|f| f.file == "foo.changes" && f.line == 0));
+        assert!(
+            missing
+                .iter()
+                .all(|f| f.file == "foo.changes" && f.line == 0)
+        );
     }
 
     #[test]
@@ -8456,10 +8500,12 @@ mod tests {
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         // submission-carries-entry: no .changes differs. patches-mentioned-in-changelog: old.patch dropped and
         // new.patch added, neither named.
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::SubmissionCarriesEntry));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SubmissionCarriesEntry)
+        );
         let patches_mentioned: Vec<&Finding> = report
             .findings
             .iter()
@@ -8468,10 +8514,12 @@ mod tests {
         assert_eq!(patches_mentioned.len(), 2);
         // entry-sequence target-relative: the newest local entry is not newer
         // than the target's (same timestamp).
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntrySequence));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence)
+        );
     }
 
     #[test]
@@ -8503,14 +8551,18 @@ mod tests {
             ("new.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::SubmissionCarriesEntry));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::PatchesMentionedInChangelog)
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SubmissionCarriesEntry)
+        );
     }
 
     #[test]
@@ -8560,25 +8612,25 @@ mod tests {
             "skipped: {:?}",
             report.skipped
         );
-        assert!(report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::SpecChangeCoverage
+        assert!(report.skipped.iter().any(|s| {
+            s.rule == Rule::SpecChangeCoverage
                 && s.reason
-                    .contains("no .changes file with a spec in both snapshots")));
-        assert!(report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::EntryClaimsMatchDiff
+                    .contains("no .changes file with a spec in both snapshots")
+        }));
+        assert!(report.skipped.iter().any(|s| {
+            s.rule == Rule::EntryClaimsMatchDiff
                 && s.reason
-                    .contains("no .changes file with a spec in both snapshots")));
+                    .contains("no .changes file with a spec in both snapshots")
+        }));
         assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
             && s.reason.contains("target exists but has no .changes files")));
-        assert!(report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::ChangesFileFormat
-                && s.reason.contains("target exists but has no .changes files")));
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::ChangesFileFormat
+                    && s.reason.contains("target exists but has no .changes files"))
+        );
     }
 
     #[test]
@@ -8600,15 +8652,16 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
-            && s.reason
-                .contains("target has no .changes file named foo.changes")));
-        assert!(report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::ChangesFileFormat
+        assert!(report.skipped.iter().any(|s| {
+            s.rule == Rule::EntrySequence
                 && s.reason
-                    .contains("target has no .changes file named foo.changes")));
+                    .contains("target has no .changes file named foo.changes")
+        }));
+        assert!(report.skipped.iter().any(|s| {
+            s.rule == Rule::ChangesFileFormat
+                && s.reason
+                    .contains("target has no .changes file named foo.changes")
+        }));
     }
 
     #[test]
@@ -8652,11 +8705,10 @@ mod tests {
         let report = validate(&local, Some(&empty_target), &ValidateOptions::default());
         assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
             && s.reason.contains("target exists but has no .changes files")));
-        assert!(!report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::EntrySequence
-                && s.reason.contains("no parseable newest timestamp")));
+        assert!(
+            !report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
+                && s.reason.contains("no parseable newest timestamp"))
+        );
     }
 
     #[test]
@@ -8725,10 +8777,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::PatchesMentionedInChangelog)
+        );
     }
 
     #[test]
@@ -9571,14 +9625,18 @@ mod tests {
             ("foo-2.0.tar.gz", "binary"),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .skipped
-            .iter()
-            .any(|s| s.rule == Rule::PatchesMentionedInChangelog));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::PatchesMentionedInChangelog)
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::PatchesMentionedInChangelog)
+        );
     }
 
     #[test]
@@ -9695,10 +9753,12 @@ mod tests {
             ..Default::default()
         };
         let report = validate(&local, None, &options);
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update"))
+        );
     }
 
     #[test]
@@ -9716,11 +9776,13 @@ mod tests {
             ..Default::default()
         };
         let report = validate(&local, None, &options);
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail
-                && f.message.contains("unfilled generation slots")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.contains("unfilled generation slots"))
+        );
         // A bullet quoting upstream TODO text is not a slot: the
         // slot shapes are `reason: TODO` and `TODO: ...`.
         let local = snapshot(&[
@@ -9734,10 +9796,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &options);
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntryNeedsDetail));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail)
+        );
     }
 
     #[test]
@@ -10200,10 +10264,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec)
+        );
         // The same shape with a real change claim fires.
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -10216,11 +10282,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec
-                && f.message.contains("claims a license change")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec
+                    && f.message.contains("claims a license change"))
+        );
     }
 
     #[test]
@@ -10243,11 +10311,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec
-                && f.message.contains("claims a license change")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec
+                    && f.message.contains("claims a license change"))
+        );
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -10259,10 +10329,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1"))
+        );
     }
 
     #[test]
@@ -11417,8 +11489,8 @@ mod tests {
     }
 
     #[test]
-    fn entry_claims_match_diff_checks_a_version_claim_in_the_second_added_entry_when_one_is_removed(
-    ) {
+    fn entry_claims_match_diff_checks_a_version_claim_in_the_second_added_entry_when_one_is_removed()
+     {
         // Same removal shape for entry claims: a bogus version
         // claim in the second addition went unchecked under
         // take(growth) — fail-open, the same direction as the CVE
@@ -11715,10 +11787,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::BugReferences && f.message.contains("claims security fixes")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("claims security fixes"))
+        );
     }
 
     #[test]
@@ -11758,10 +11833,12 @@ mod tests {
             ("data.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::PatchesMentionedInChangelog)
+        );
         // Without the Source: declaration the same file is a patches-mentioned-in-changelog
         // finding.
         let local_spec = SPEC.replace(
@@ -11811,11 +11888,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::ChangesFileFormat
-                && f.message.contains("new entries vs the target")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("new entries vs the target"))
+        );
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
         ));
@@ -11851,10 +11930,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header")));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header"))
+        );
     }
 
     #[test]
@@ -11874,10 +11955,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::ChangesFileBelongsToPackage));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileBelongsToPackage)
+        );
     }
 
     #[test]
@@ -11903,10 +11986,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::ChangesFileBelongsToPackage));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileBelongsToPackage)
+        );
     }
 
     #[test]
@@ -11991,9 +12076,11 @@ mod tests {
             .collect();
         assert_eq!(mentioned.len(), 2, "findings: {:?}", report.findings);
         assert!(mentioned.iter().any(|f| f.message.contains("data.patch")));
-        assert!(mentioned
-            .iter()
-            .any(|f| f.message.contains("foo-extra.patch")));
+        assert!(
+            mentioned
+                .iter()
+                .any(|f| f.message.contains("foo-extra.patch"))
+        );
     }
 
     /// Prepend one new entry to an existing `.changes` text, leaving
@@ -12043,9 +12130,11 @@ mod tests {
             .filter(|f| f.rule == Rule::PatchesMentionedInChangelog)
             .collect();
         assert_eq!(mentioned.len(), 3, "findings: {:?}", report.findings);
-        assert!(mentioned
-            .iter()
-            .all(|f| f.message.contains("is being added")));
+        assert!(
+            mentioned
+                .iter()
+                .all(|f| f.message.contains("is being added"))
+        );
     }
 
     #[test]
@@ -12077,12 +12166,16 @@ mod tests {
             .filter(|f| f.rule == Rule::PatchesMentionedInChangelog)
             .collect();
         assert_eq!(mentioned.len(), 2, "findings: {:?}", report.findings);
-        assert!(mentioned
-            .iter()
-            .any(|f| f.message.contains("x.diff") && f.message.contains("is being deleted")));
-        assert!(mentioned
-            .iter()
-            .any(|f| f.message.contains("y.dif") && f.message.contains("is being added")));
+        assert!(
+            mentioned
+                .iter()
+                .any(|f| f.message.contains("x.diff") && f.message.contains("is being deleted"))
+        );
+        assert!(
+            mentioned
+                .iter()
+                .any(|f| f.message.contains("y.dif") && f.message.contains("is being added"))
+        );
     }
 
     #[test]
@@ -12113,9 +12206,11 @@ mod tests {
             .filter(|f| f.rule == Rule::PatchesMentionedInChangelog)
             .collect();
         assert_eq!(mentioned.len(), 1, "findings: {:?}", report.findings);
-        assert!(mentioned[0]
-            .message
-            .contains("zoo-64bit-header-check.patch"));
+        assert!(
+            mentioned[0]
+                .message
+                .contains("zoo-64bit-header-check.patch")
+        );
     }
 
     #[test]
@@ -12489,9 +12584,11 @@ mod tests {
         let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("older than"));
-        assert!(findings[0]
-            .message
-            .contains("checkout the target has moved past"));
+        assert!(
+            findings[0]
+                .message
+                .contains("checkout the target has moved past")
+        );
     }
 
     #[test]
@@ -13134,18 +13231,26 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(missing.len(), 4, "findings: {findings:?}");
-        assert!(missing
-            .iter()
-            .any(|f| f.file == "foo.changes" && f.message.contains("1.5")));
-        assert!(missing
-            .iter()
-            .any(|f| f.file == "bar.changes" && f.message.contains("1.5")));
-        assert!(missing
-            .iter()
-            .any(|f| f.file == "bar.changes" && f.message.contains("2.0")));
-        assert!(missing
-            .iter()
-            .any(|f| f.file == "bar.changes" && f.message.contains("2.5")));
+        assert!(
+            missing
+                .iter()
+                .any(|f| f.file == "foo.changes" && f.message.contains("1.5"))
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|f| f.file == "bar.changes" && f.message.contains("1.5"))
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|f| f.file == "bar.changes" && f.message.contains("2.0"))
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|f| f.file == "bar.changes" && f.message.contains("2.5"))
+        );
     }
 
     #[test]
@@ -13720,8 +13825,8 @@ mod tests {
     }
 
     #[test]
-    fn submission_keeps_changes_file_belongs_to_package_when_the_spec_orphans_an_untouched_changes_file(
-    ) {
+    fn submission_keeps_changes_file_belongs_to_package_when_the_spec_orphans_an_untouched_changes_file()
+     {
         // changes-file-belongs-to-package is a spec-file finding by rule even though its file is
         // a `.changes` name: the spec drops nothing here, but the
         // orphaned `foo-doc.changes` is reported when the submission

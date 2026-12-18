@@ -1,8 +1,3 @@
-use super::parse_status_ok;
-use super::remote::is_md5;
-use super::single_element_text;
-use super::valid_obs_filename;
-use super::validate_repository_entry;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ObsClient;
@@ -11,6 +6,11 @@ use super::Repository;
 use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
+use super::parse_status_ok;
+use super::remote::is_md5;
+use super::single_element_text;
+use super::valid_obs_filename;
+use super::validate_repository_entry;
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::strip_terminal_controls_marked;
 use crate::error::ErrorKind;
@@ -20,6 +20,7 @@ use crate::obs_name::valid_obs_name;
 use crate::text::decode_mixed_utf8;
 use crate::url::build_url;
 use crate::url::validate_bare_base;
+use crate::xml::XmlDoc;
 use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
@@ -31,7 +32,6 @@ use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
-use crate::xml::XmlDoc;
 use regex::Regex;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -498,7 +498,14 @@ pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordina
                 arch: (*arch).to_string(),
             }
         }
-        ["package", "live_build_log", project, package, repository, arch] => {
+        [
+            "package",
+            "live_build_log",
+            project,
+            package,
+            repository,
+            arch,
+        ] => {
             if host != "build.opensuse.org" || api_host != "api.opensuse.org" {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -6873,7 +6880,7 @@ mod tests {
     use crate::auth::EnvObsAuth;
     use crate::error::ErrorKind;
     use crate::obs::parse_project_meta;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     #[test]
     fn parse_directory_entry_names_accepts_an_xml_prolog() {
@@ -7159,10 +7166,12 @@ mod tests {
         .is_err());
         // A result without a required attribute is malformed, not
         // skipped: a partial matrix would read as a settled one.
-        assert!(parse_build_results(
-            "<resultlist><result project=\"p\" repository=\"r\" arch=\"x86_64\"/></resultlist>"
-        )
-        .is_err());
+        assert!(
+            parse_build_results(
+                "<resultlist><result project=\"p\" repository=\"r\" arch=\"x86_64\"/></resultlist>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -7515,9 +7524,11 @@ mod tests {
     fn results_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .results("bad/project", &ResultsQuery::default())
-            .is_err());
+        assert!(
+            client
+                .results("bad/project", &ResultsQuery::default())
+                .is_err()
+        );
         let query = ResultsQuery {
             package: Some("bad/package".to_string()),
             ..ResultsQuery::default()
@@ -8295,9 +8306,11 @@ mod tests {
         );
         let outcome = finish_simple(classification, vec![], vec![]).unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Green);
-        assert!(outcome
-            .line
-            .contains("PRE-EXISTING: unresolvable: openSUSE_Factory/x86_64"));
+        assert!(
+            outcome
+                .line
+                .contains("PRE-EXISTING: unresolvable: openSUSE_Factory/x86_64")
+        );
     }
 
     #[test]
@@ -8819,9 +8832,11 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert_eq!(outcome.green, vec!["openSUSE_Factory/x86_64".to_string()]);
         assert!(outcome.line.starts_with("GREEN — testproject/testpkg"));
-        assert!(outcome
-            .line
-            .contains("still building: building: openSUSE_Leap_16.0/x86_64"));
+        assert!(
+            outcome
+                .line
+                .contains("still building: building: openSUSE_Leap_16.0/x86_64")
+        );
     }
 
     #[test]
@@ -9197,9 +9212,11 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.green.is_empty());
         assert!(outcome.pending.is_empty());
-        assert!(outcome
-            .line
-            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
+        assert!(
+            outcome
+                .line
+                .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: ")
+        );
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -9376,9 +9393,11 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.green.is_empty());
         assert!(outcome.pending.is_empty());
-        assert!(outcome
-            .line
-            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
+        assert!(
+            outcome
+                .line
+                .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: ")
+        );
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -9698,9 +9717,11 @@ mod tests {
         assert!(outcome.green.is_empty());
         assert!(outcome.pending.is_empty());
         assert_eq!(outcome.pre_existing.len(), 1);
-        assert!(outcome
-            .line
-            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
+        assert!(
+            outcome
+                .line
+                .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: ")
+        );
     }
 
     #[test]
@@ -9739,9 +9760,11 @@ mod tests {
         assert!(outcome.green.is_empty());
         assert!(outcome.pending.is_empty());
         assert_eq!(outcome.pre_existing.len(), 1);
-        assert!(outcome
-            .line
-            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
+        assert!(
+            outcome
+                .line
+                .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: ")
+        );
     }
 
     #[test]
@@ -9774,9 +9797,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::QueuedStuck);
-        assert!(outcome
-            .line
-            .contains("for 31 min with no commit or finished job there"));
+        assert!(
+            outcome
+                .line
+                .contains("for 31 min with no commit or finished job there")
+        );
     }
 
     #[test]
@@ -10373,9 +10398,11 @@ mod tests {
                 "openSUSE_Factory/aarch64".to_string(),
             ]
         );
-        assert!(outcome
-            .line
-            .starts_with("GREEN — testproject/testpkg sources 0123456789ab"));
+        assert!(
+            outcome
+                .line
+                .starts_with("GREEN — testproject/testpkg sources 0123456789ab")
+        );
         assert_eq!(http.get_calls().len(), 5);
     }
 
@@ -11054,9 +11081,10 @@ mod tests {
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert!(err
-            .context
-            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+        assert!(
+            err.context
+                .contains("no repo/arch of testproject/testpkg in scope builds it")
+        );
     }
 
     #[test]
@@ -11105,9 +11133,11 @@ mod tests {
             .build_verdict("testproject", "testpkg", &scope, 0, false)
             .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Failed);
-        assert!(outcome
-            .line
-            .contains("nothing to build, all excluded or disabled"));
+        assert!(
+            outcome
+                .line
+                .contains("nothing to build, all excluded or disabled")
+        );
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -11122,9 +11152,10 @@ mod tests {
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert!(err
-            .context
-            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+        assert!(
+            err.context
+                .contains("no repo/arch of testproject/testpkg in scope builds it")
+        );
     }
 
     #[test]
@@ -11138,9 +11169,10 @@ mod tests {
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert!(err
-            .context
-            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+        assert!(
+            err.context
+                .contains("no repo/arch of testproject/testpkg in scope builds it")
+        );
     }
 
     #[test]
@@ -11423,10 +11455,10 @@ mod tests {
     #[test]
     fn parse_job_status_rejects_a_blank_typed_child() {
         // A blank typed child is malformed, not absent: the field is typed, so a present-but-blank value is a broken server response.
-        assert!(parse_job_status(
-            "<jobstatus code=\"building\"><starttime> </starttime></jobstatus>"
-        )
-        .is_err());
+        assert!(
+            parse_job_status("<jobstatus code=\"building\"><starttime> </starttime></jobstatus>")
+                .is_err()
+        );
         assert!(
             parse_job_status("<jobstatus code=\"building\"><jobid> </jobid></jobstatus>").is_err()
         );
@@ -11520,10 +11552,12 @@ mod tests {
         assert!(parse_job_status("").is_err());
         assert!(parse_job_status("<collection></collection>").is_err());
         assert!(parse_job_status("<jobstatus code=\"building\"").is_err());
-        assert!(parse_job_status(
-            "<jobstatus code=\"building\"><starttime>soon</starttime></jobstatus>"
-        )
-        .is_err());
+        assert!(
+            parse_job_status(
+                "<jobstatus code=\"building\"><starttime>soon</starttime></jobstatus>"
+            )
+            .is_err()
+        );
         assert!(parse_job_status("<jobstatus code=\"building\"><starttime>1</starttime>").is_err());
         assert!(parse_job_status("junk<jobstatus/>").is_err());
         assert!(parse_job_status("<jobstatus/>junk").is_err());
@@ -12133,11 +12167,13 @@ mod tests {
         }
         // A mixed-case scheme still parses: the host comparison is
         // what gates the API form.
-        assert!(parse_build_log_url(
-            "HTTPS://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
-            "https://api.opensuse.org"
-        )
-        .is_ok());
+        assert!(
+            parse_build_log_url(
+                "HTTPS://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+                "https://api.opensuse.org"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -12543,9 +12579,11 @@ mod tests {
     fn build_status_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .build_status("testproject", "bad/package", "standard", "x86_64")
-            .is_err());
+        assert!(
+            client
+                .build_status("testproject", "bad/package", "standard", "x86_64")
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -12841,9 +12879,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.urls.len(), 1);
-        assert!(parsed
-            .urls
-            .contains_key(&("openSUSE:Factory".to_string(), "good".to_string())));
+        assert!(
+            parsed
+                .urls
+                .contains_key(&("openSUSE:Factory".to_string(), "good".to_string()))
+        );
         assert_eq!(parsed.skipped_paths, 3);
     }
 
@@ -13461,9 +13501,11 @@ mod tests {
     fn job_history_rejects_an_empty_code_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .job_history("testproject", "standard", "x86_64", None, None, Some(""))
-            .is_err());
+        assert!(
+            client
+                .job_history("testproject", "standard", "x86_64", None, None, Some(""))
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -13471,16 +13513,18 @@ mod tests {
     fn job_history_rejects_lastfailures_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .job_history(
-                "testproject",
-                "standard",
-                "x86_64",
-                None,
-                None,
-                Some("lastfailures")
-            )
-            .is_err());
+        assert!(
+            client
+                .job_history(
+                    "testproject",
+                    "standard",
+                    "x86_64",
+                    None,
+                    None,
+                    Some("lastfailures")
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -13516,10 +13560,10 @@ mod tests {
         assert!(parse_binary_list("").is_err());
         assert!(parse_binary_list("<directory></directory>").is_err());
         assert!(parse_binary_list("<binarylist><binary size=\"1\"/></binarylist>").is_err());
-        assert!(parse_binary_list(
-            "<binarylist><binary filename=\"x\" size=\"big\"/></binarylist>"
-        )
-        .is_err());
+        assert!(
+            parse_binary_list("<binarylist><binary filename=\"x\" size=\"big\"/></binarylist>")
+                .is_err()
+        );
     }
 
     #[test]
@@ -13606,10 +13650,10 @@ mod tests {
     #[test]
     fn parse_fileinfo_rejects_a_blank_typed_child() {
         // A blank `<size>` is malformed, not absent: the field is typed, so a present-but-blank value is a broken server response.
-        assert!(parse_fileinfo(
-            "<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><size> </size></fileinfo>"
-        )
-        .is_err());
+        assert!(
+            parse_fileinfo("<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><size> </size></fileinfo>")
+                .is_err()
+        );
     }
 
     #[test]
@@ -13808,9 +13852,11 @@ mod tests {
     fn download_binary_rejects_an_unsafe_filename_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .download_binary("testproject", "foo", "standard", "x86_64", "../evil")
-            .is_err());
+        assert!(
+            client
+                .download_binary("testproject", "foo", "standard", "x86_64", "../evil")
+                .is_err()
+        );
         assert!(http.get_bytes_calls().is_empty());
     }
 
@@ -13905,18 +13951,22 @@ mod tests {
         assert!(
             parse_binary_version_list("<binaryversionlist><binary/></binaryversionlist>").is_err()
         );
-        assert!(parse_binary_version_list(
-            "<binaryversionlist><binary name=\"\"/></binaryversionlist>"
-        )
-        .is_err());
-        assert!(parse_binary_version_list(
-            "<binaryversionlist><binary name=\"foo.rpm\" sizek=\"big\"/></binaryversionlist>"
-        )
-        .is_err());
-        assert!(parse_binary_version_list(
-            "<binaryversionlist><binary name=\"foo.rpm\"/></binaryversionlist> trailing"
-        )
-        .is_err());
+        assert!(
+            parse_binary_version_list("<binaryversionlist><binary name=\"\"/></binaryversionlist>")
+                .is_err()
+        );
+        assert!(
+            parse_binary_version_list(
+                "<binaryversionlist><binary name=\"foo.rpm\" sizek=\"big\"/></binaryversionlist>"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_binary_version_list(
+                "<binaryversionlist><binary name=\"foo.rpm\"/></binaryversionlist> trailing"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -13932,10 +13982,12 @@ mod tests {
         );
         // A prolog that never terminates is malformed, not a missing
         // <binaryversionlist>.
-        assert!(parse_binary_version_list(
-            "<?xml version=\"1.0\" <binaryversionlist></binaryversionlist>"
-        )
-        .is_err());
+        assert!(
+            parse_binary_version_list(
+                "<?xml version=\"1.0\" <binaryversionlist></binaryversionlist>"
+            )
+            .is_err()
+        );
         assert!(parse_binary_version_list("<?xml version=\"1.0\"").is_err());
     }
 
@@ -14115,20 +14167,24 @@ mod tests {
     fn parse_builddepinfo_rejects_malformed_documents() {
         assert!(parse_builddepinfo("").is_err());
         assert!(parse_builddepinfo("<collection></collection>").is_err());
-        assert!(parse_builddepinfo(
-            "<builddepinfo><package><pkgdep>x</pkgdep></package></builddepinfo>"
-        )
-        .is_err());
+        assert!(
+            parse_builddepinfo(
+                "<builddepinfo><package><pkgdep>x</pkgdep></package></builddepinfo>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn parse_builddepinfo_rejects_an_inner_unclosed_package() {
         // The package close is missing but the outer close is present:
         // a missing close is an error, not an empty list.
-        assert!(parse_builddepinfo(
-            "<builddepinfo><package name=\"a\"><pkgdep>x</pkgdep></builddepinfo>"
-        )
-        .is_err());
+        assert!(
+            parse_builddepinfo(
+                "<builddepinfo><package name=\"a\"><pkgdep>x</pkgdep></builddepinfo>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -14291,8 +14347,10 @@ mod tests {
         assert!(
             rendered.contains("<hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/>")
         );
-        assert!(rendered
-            .contains("<hostsystem project=\"openSUSE:Factory:ARM\" repository=\"standard\"/>"));
+        assert!(
+            rendered
+                .contains("<hostsystem project=\"openSUSE:Factory:ARM\" repository=\"standard\"/>")
+        );
         assert_eq!(
             parse_repositories(&format!(
                 "<project name=\"testproject\">{rendered}</project>"
@@ -14716,24 +14774,32 @@ mod tests {
     fn parse_repositories_distinguishes_an_empty_url_from_a_missing_one() {
         let missing_download = "<project name=\"p\"><repository name=\"standard\"><arch>x86_64</arch><download arch=\"x86_64\" repotype=\"rpmmd\"/></repository></project>";
         let empty_download = "<project name=\"p\"><repository name=\"standard\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"\" repotype=\"rpmmd\"/></repository></project>";
-        assert!(parse_repositories(missing_download)
-            .unwrap_err()
-            .context
-            .contains("<download> without url"));
-        assert!(parse_repositories(empty_download)
-            .unwrap_err()
-            .context
-            .contains("<download> with empty url"));
+        assert!(
+            parse_repositories(missing_download)
+                .unwrap_err()
+                .context
+                .contains("<download> without url")
+        );
+        assert!(
+            parse_repositories(empty_download)
+                .unwrap_err()
+                .context
+                .contains("<download> with empty url")
+        );
         let missing_master = "<project name=\"p\"><repository name=\"standard\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\"><master sslfingerprint=\"AB:CD\"/></download></repository></project>";
         let empty_master = "<project name=\"p\"><repository name=\"standard\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\"><master url=\"\" sslfingerprint=\"AB:CD\"/></download></repository></project>";
-        assert!(parse_repositories(missing_master)
-            .unwrap_err()
-            .context
-            .contains("<master> without url"));
-        assert!(parse_repositories(empty_master)
-            .unwrap_err()
-            .context
-            .contains("<master> with empty url"));
+        assert!(
+            parse_repositories(missing_master)
+                .unwrap_err()
+                .context
+                .contains("<master> without url")
+        );
+        assert!(
+            parse_repositories(empty_master)
+                .unwrap_err()
+                .context
+                .contains("<master> with empty url")
+        );
     }
     #[test]
     fn parse_repositories_rejects_duplicate_single_value_download_children() {
@@ -14817,10 +14883,10 @@ mod tests {
     fn parse_repositories_rejects_malformed_documents() {
         assert!(parse_repositories("").is_err());
         assert!(parse_repositories("<collection></collection>").is_err());
-        assert!(parse_repositories(
-            "<project><repository><arch>x86_64</arch></repository></project>"
-        )
-        .is_err());
+        assert!(
+            parse_repositories("<project><repository><arch>x86_64</arch></repository></project>")
+                .is_err()
+        );
         assert!(
             parse_repositories(
                 "<project><repository name=\"r\"><path repository=\"standard\"/></repository></project>"
@@ -15045,9 +15111,11 @@ mod tests {
     fn check_constraints_rejects_empty_constraints_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .check_constraints("testproject", "foo", "standard", "x86_64", Some(""))
-            .is_err());
+        assert!(
+            client
+                .check_constraints("testproject", "foo", "standard", "x86_64", Some(""))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -15154,9 +15222,11 @@ mod tests {
         assert_eq!(repos[0].name, "standard");
         assert_eq!(repos[1], new_repo());
         assert!(puts[0].1.contains("<title>Test factory</title>"));
-        assert!(puts[0]
-            .1
-            .contains("<description>A test project</description>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<description>A test project</description>")
+        );
         // Two reads: the edit read plus the guard re-read before the
         // PUT — the re-read is what catches a concurrent meta change.
         assert_eq!(
@@ -15377,9 +15447,11 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .remove_repository("test:factory", "standard", &DryRun::new(false))
-            .unwrap());
+        assert!(
+            client
+                .remove_repository("test:factory", "standard", &DryRun::new(false))
+                .unwrap()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         // No repositories left, and the publish section went with the
@@ -15406,9 +15478,11 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .remove_repository("test:factory", "standard", &DryRun::new(false))
-            .unwrap());
+        assert!(
+            client
+                .remove_repository("test:factory", "standard", &DryRun::new(false))
+                .unwrap()
+        );
         assert_eq!(http.get_calls().len(), 3);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -15686,9 +15760,11 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .remove_repository("test:factory", "ports", &DryRun::new(false))
-            .unwrap());
+        assert!(
+            client
+                .remove_repository("test:factory", "ports", &DryRun::new(false))
+                .unwrap()
+        );
         let body = &http.put_calls()[0].1;
         let repos = parse_repositories(body).unwrap();
         assert_eq!(repos.len(), 1);
@@ -15704,9 +15780,11 @@ mod tests {
             PROJECT_META,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(!client
-            .remove_repository("test:factory", "does-not-exist", &DryRun::new(false))
-            .unwrap());
+        assert!(
+            !client
+                .remove_repository("test:factory", "does-not-exist", &DryRun::new(false))
+                .unwrap()
+        );
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
@@ -15716,9 +15794,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(!client
-            .remove_repository("test:factory", "standard", &dry_run)
-            .unwrap());
+        assert!(
+            !client
+                .remove_repository("test:factory", "standard", &dry_run)
+                .unwrap()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -16065,9 +16145,11 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .remove_repository("test:factory", "ghost", &DryRun::new(false))
-            .unwrap());
+        assert!(
+            client
+                .remove_repository("test:factory", "ghost", &DryRun::new(false))
+                .unwrap()
+        );
         let body = &http.put_calls()[0].1;
         assert!(!body.contains("<publish"));
         assert!(body.contains("<repository name=\"standard\">"));
@@ -16094,15 +16176,17 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .rebuild_package(
-                "test:factory",
-                "standard",
-                "x86_64",
-                "test-pkgA",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .rebuild_package(
+                    "test:factory",
+                    "standard",
+                    "x86_64",
+                    "test-pkgA",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -16116,15 +16200,17 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .restart_build(
-                "test:factory",
-                "standard",
-                "x86_64",
-                "test-pkgA",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .restart_build(
+                    "test:factory",
+                    "standard",
+                    "x86_64",
+                    "test-pkgA",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16135,15 +16221,17 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .abort_build(
-                "test:factory",
-                "standard",
-                "x86_64",
-                "test-pkgA",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .abort_build(
+                    "test:factory",
+                    "standard",
+                    "x86_64",
+                    "test-pkgA",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16158,9 +16246,11 @@ mod tests {
             all: true,
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -16186,9 +16276,11 @@ mod tests {
             codes: vec![WipeCode::Failed, WipeCode::Broken],
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 2);
     }
 
@@ -16204,9 +16296,11 @@ mod tests {
             codes: vec![WipeCode::Failed, WipeCode::Failed],
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16224,9 +16318,11 @@ mod tests {
             arch: Some("x86_64".to_string()),
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16244,9 +16340,11 @@ mod tests {
             repository: Some("standard".to_string()),
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16264,9 +16362,11 @@ mod tests {
             all: true,
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -16328,9 +16428,11 @@ mod tests {
             codes: vec![WipeCode::Disabled, WipeCode::Failed],
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -16360,13 +16462,15 @@ mod tests {
     fn wipe_binaries_needs_a_scope_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .wipe_binaries(
-                "test:factory",
-                &WipeBinariesOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .wipe_binaries(
+                    "test:factory",
+                    &WipeBinariesOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -16381,9 +16485,11 @@ mod tests {
             package: Some("pkg".to_string()),
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -16396,9 +16502,11 @@ mod tests {
             codes: vec![WipeCode::Failed],
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -16406,24 +16514,28 @@ mod tests {
     fn wipe_binaries_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .wipe_binaries(
-                "test:factory/pkg",
-                &WipeBinariesOptions {
-                    all: true,
-                    ..WipeBinariesOptions::default()
-                },
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .wipe_binaries(
+                    "test:factory/pkg",
+                    &WipeBinariesOptions {
+                        all: true,
+                        ..WipeBinariesOptions::default()
+                    },
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         let options = WipeBinariesOptions {
             package: Some("test-pkgA/pkg".to_string()),
             all: true,
             ..WipeBinariesOptions::default()
         };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .wipe_binaries("test:factory", &options, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -16468,9 +16580,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .rebuild_package("test:factory", "standard", "x86_64", "test-pkgA", &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .rebuild_package("test:factory", "standard", "x86_64", "test-pkgA", &dry_run)
+                .is_ok()
+        );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry_run.plan(),

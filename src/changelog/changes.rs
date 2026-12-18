@@ -10,7 +10,7 @@
 //! rules around it — token count, the `day_zero_padded` flag, the UTC
 //! zone demand, the year range — are RPM policy, not calendar math.
 
-use crate::text::{decode_mixed, guessed_can_error, split_text_preamble, TextPreamble};
+use crate::text::{TextPreamble, decode_mixed, guessed_can_error, split_text_preamble};
 
 /// The separator length `changelog` writes (67 dashes).
 pub const SEPARATOR_LEN: usize = 67;

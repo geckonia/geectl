@@ -78,10 +78,10 @@
 //! A trailing `\` joins a line with the next before parsing, the
 //! way obs-build joins `%define` values and multi-line conditions.
 
-use super::parse_status_ok;
 use super::DryRun;
 use super::ObsClient;
 use super::Owner;
+use super::parse_status_ok;
 use crate::debug::is_terminal_safe;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -3997,7 +3997,7 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     fn macros(pairs: &[(&str, &str)]) -> MacroTable {
         let mut table = MacroTable::default();
@@ -5267,14 +5267,18 @@ mod tests {
             &outcome,
             PrjconfFindingKind::UnresolvableTarget
         ));
-        assert!(outcome
-            .findings
-            .iter()
-            .any(|f| f.message.contains("`missing`")));
-        assert!(!outcome
-            .findings
-            .iter()
-            .any(|f| f.message.contains("missing:repo")));
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|f| f.message.contains("`missing`"))
+        );
+        assert!(
+            !outcome
+                .findings
+                .iter()
+                .any(|f| f.message.contains("missing:repo"))
+        );
     }
 
     #[test]
@@ -5518,9 +5522,11 @@ mod tests {
             .unwrap();
         assert!(result.applied);
         assert!(!result.added_whole_stanza());
-        assert!(result
-            .added
-            .ends_with("Substitute: rpmlint rpmcrab-rpmlint-compat"));
+        assert!(
+            result
+                .added
+                .ends_with("Substitute: rpmlint rpmcrab-rpmlint-compat")
+        );
         assert_eq!(http.put_calls()[0].1, result.config);
     }
 
@@ -5642,9 +5648,11 @@ mod tests {
             .unwrap();
         assert!(result.applied);
         assert!(!result.added.contains("from the base distros."));
-        assert!(result
-            .added
-            .contains("The rpmcrab-rpmlint-compat subpackage Provides"));
+        assert!(
+            result
+                .added
+                .contains("The rpmcrab-rpmlint-compat subpackage Provides")
+        );
         assert_eq!(http.put_calls()[0].1, result.config);
     }
 

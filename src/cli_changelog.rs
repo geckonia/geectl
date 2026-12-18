@@ -22,24 +22,24 @@
 
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
-use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
+use crate::changelog::news::{NewsSection, extract_news_section, find_tarball};
 use crate::changelog::target::{
-    resolve_changelog_target, resolve_changelog_target_local, resolve_target, Target,
+    Target, resolve_changelog_target, resolve_changelog_target_local, resolve_target,
 };
-use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
+use crate::changelog::upstream::{UpstreamReleases, UpstreamSource, detect_source, list_releases};
 use crate::changelog::validate::{
-    parse_expected_bug_ref, validate_prepared, ExpectedRefs, PackageSnapshot, PreparedValidation,
-    Rule, ValidateOptions,
+    ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
+    parse_expected_bug_ref, validate_prepared,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{CveId, ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
 use crate::text::has_suffix_ci;
 use clap::Subcommand;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1866,7 +1866,7 @@ fn run_generate(
 mod tests {
     use super::*;
     use crate::changelog::upstream::UpstreamKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -3214,11 +3214,13 @@ mod tests {
         .unwrap();
         let (snapshot, service) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
         assert_eq!(snapshot.files.get("new.patch").unwrap(), "");
         assert_eq!(
             service.as_deref(),
@@ -3279,11 +3281,13 @@ mod tests {
             "base",
         ]);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
-        assert!(snapshot
-            .files
-            .get("FOO.SPEC")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("FOO.SPEC")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
         assert_eq!(snapshot.files.get("FOO.CHANGES").unwrap(), &committed);
     }
 
@@ -3339,11 +3343,13 @@ mod tests {
         commit_all(root);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
     }
 
     #[test]
@@ -3366,11 +3372,13 @@ mod tests {
         commit_all(root);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
     }
 
     #[test]
@@ -3401,11 +3409,13 @@ mod tests {
         commit_all(root);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
         assert_eq!(snapshot.files.get("bar.changes").unwrap(), &shared);
         assert!(!snapshot.files.contains_key("broken.changes"));
     }
@@ -3429,11 +3439,13 @@ mod tests {
         commit_all(root);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
     }
 
     #[test]
@@ -3492,11 +3504,13 @@ mod tests {
         std::os::unix::fs::symlink("real.spec ", pkg.join("foo.spec")).unwrap();
         commit_all(root);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
-        assert!(snapshot
-            .files
-            .get("foo.spec")
-            .unwrap()
-            .contains("Version:        2.0"));
+        assert!(
+            snapshot
+                .files
+                .get("foo.spec")
+                .unwrap()
+                .contains("Version:        2.0")
+        );
     }
 
     #[test]
@@ -3570,8 +3584,7 @@ mod tests {
         const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
         const TARGET_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
-        const LINK_SPEC: &str =
-            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        const LINK_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",
@@ -3655,8 +3668,7 @@ mod tests {
         const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
         const TARGET_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
-        const LINK_SPEC: &str =
-            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        const LINK_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",
@@ -3886,8 +3898,7 @@ mod tests {
         const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
         const TARGET_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
-        const BRANCH_SPEC: &str =
-            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n";
+        const BRANCH_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",
@@ -4001,8 +4012,7 @@ mod tests {
         const LINK_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
         const TARGET_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
-        const LINK_SPEC: &str =
-            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        const LINK_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",
@@ -4152,8 +4162,7 @@ mod tests {
         const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"ghost.spec\" md5=\"55555555555555555555555555555555\" size=\"100\" mtime=\"1700000001\"/></directory>";
         const TARGET_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
-        const LINK_SPEC: &str =
-            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        const LINK_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",

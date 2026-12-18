@@ -34,7 +34,7 @@
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, RepoEditOptions};
 use crate::obs::{
-    validate_meta_url, DevelGuardBypass, DryRun, ObsClient, PackageMeta, ProjectMeta,
+    DevelGuardBypass, DryRun, ObsClient, PackageMeta, ProjectMeta, validate_meta_url,
 };
 
 /// The backend a meta write targets.
@@ -509,7 +509,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::gitea::GiteaClient;
-    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials, run_test_in_subprocess};
 
     const PROJECT_META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";
 
@@ -570,9 +570,10 @@ mod tests {
         };
         let err = fields.validate().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("--description and --clear description conflict"));
+        assert!(
+            err.to_string()
+                .contains("--description and --clear description conflict")
+        );
         let fields = MetaFields {
             url: Some("https://example.com".to_string()),
             clear_url: true,
@@ -1027,8 +1028,8 @@ mod tests {
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
     #[test]
-    fn set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
-    ) {
+    fn set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper()
+     {
         if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }

@@ -27,7 +27,7 @@ use std::path::Path;
 
 use clap::{Parser, Subcommand};
 
-use crate::auth::{same_api_url, split_api_url, EnvObsAuth};
+use crate::auth::{EnvObsAuth, same_api_url, split_api_url};
 use crate::checkout_record;
 use crate::config;
 use crate::debug::Debug;
@@ -1503,7 +1503,9 @@ fn rbl_coords(
     ctx: &OscContext<'_>,
 ) -> Result<(String, String, String, String), GeectlError> {
     match positional {
-        [url] if looks_like_url(url) => Ok((url.clone(), String::new(), String::new(), String::new())),
+        [url] if looks_like_url(url) => {
+            Ok((url.clone(), String::new(), String::new(), String::new()))
+        }
         [project, package, repository, arch] => Ok((
             project.clone(),
             package.clone(),
@@ -1511,12 +1513,7 @@ fn rbl_coords(
             arch.clone(),
         )),
         [repository, arch] => match wc_identity(ctx)? {
-            Some(wc) => Ok((
-                wc.project,
-                wc.package,
-                repository.clone(),
-                arch.clone(),
-            )),
+            Some(wc) => Ok((wc.project, wc.package, repository.clone(), arch.clone())),
             None => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "osc rbl with REPOSITORY ARCH needs a working copy (run inside a geectl checkout or pass PROJECT PACKAGE REPOSITORY ARCH)",
@@ -1739,7 +1736,9 @@ fn wc_or_explicit(
         },
         _ => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("osc {verb} takes PROJECT PACKAGE together, or neither (the working copy supplies both)"),
+            format!(
+                "osc {verb} takes PROJECT PACKAGE together, or neither (the working copy supplies both)"
+            ),
         )),
     }
 }

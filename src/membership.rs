@@ -64,7 +64,7 @@ use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::backend::Arm;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
-use crate::obs::{validate_equality_search_term, ObsClient, PackageMatch, ProjectMatch};
+use crate::obs::{ObsClient, PackageMatch, ProjectMatch, validate_equality_search_term};
 use crate::person::PersonBackend;
 use crate::pull_request::SkippedItem;
 use std::collections::HashMap;
@@ -640,7 +640,9 @@ impl Membership {
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
         ErrorKind::MissingCredentials,
-        format!("cannot list memberships for a person on OBS without OBS credentials {OBS_CREDENTIALS_HINT}"),
+        format!(
+            "cannot list memberships for a person on OBS without OBS credentials {OBS_CREDENTIALS_HINT}"
+        ),
     )
 }
 
@@ -657,7 +659,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::http::HttpClient;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     const PROJECT_SEARCH_FIXTURE: &str = "<collection matches=\"2\">\
         <project name=\"hardware\">\
@@ -961,10 +963,11 @@ mod tests {
         assert_eq!(list.rows[0].kind, MembershipKind::Package);
         assert_eq!(list.rows[0].name, "howdy");
         // The kind filter skips the project search entirely.
-        assert!(http
-            .get_calls()
-            .iter()
-            .all(|call| !call.0.contains("/search/project")));
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|call| !call.0.contains("/search/project"))
+        );
     }
 
     #[test]
@@ -1551,10 +1554,11 @@ mod tests {
         query.kind = Some(MembershipKind::Repository);
         let list = client.list(&query).unwrap();
         assert_eq!(list.rows.len(), 3);
-        assert!(list
-            .rows
-            .iter()
-            .all(|row| row.kind == MembershipKind::Repository));
+        assert!(
+            list.rows
+                .iter()
+                .all(|row| row.kind == MembershipKind::Repository)
+        );
     }
 
     #[test]
@@ -1582,10 +1586,11 @@ mod tests {
         query.backend = Some(PersonBackend::Obs);
         let list = client.list(&query).unwrap();
         assert_eq!(list.rows.len(), 3);
-        assert!(list
-            .rows
-            .iter()
-            .all(|row| row.kind != MembershipKind::Repository));
+        assert!(
+            list.rows
+                .iter()
+                .all(|row| row.kind != MembershipKind::Repository)
+        );
         assert!(gitea_http.get_calls().is_empty());
     }
 
@@ -1600,10 +1605,11 @@ mod tests {
         query.backend = Some(PersonBackend::Gitea);
         let list = client.list(&query).unwrap();
         assert_eq!(list.rows.len(), 3);
-        assert!(list
-            .rows
-            .iter()
-            .all(|row| row.kind == MembershipKind::Repository));
+        assert!(
+            list.rows
+                .iter()
+                .all(|row| row.kind == MembershipKind::Repository)
+        );
         assert!(obs_http.get_calls().is_empty());
     }
 

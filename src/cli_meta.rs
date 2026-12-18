@@ -47,7 +47,7 @@ use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
 use crate::obs::{DevelGuardBypass, DryRun};
 use crate::plan::{dry_run_skip_result_line, mutation_result, plan_bypass_suffix};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// The `meta` subcommands. One operation for both backends: the
@@ -570,9 +570,10 @@ mod tests {
         };
         let err = set_meta_route(&args).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("meta set needs --project or --repo"));
+        assert!(
+            err.to_string()
+                .contains("meta set needs --project or --repo")
+        );
     }
 
     #[test]
@@ -687,8 +688,10 @@ mod tests {
         let (payload, live_text) =
             meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["dry_run"], false);
-        assert!(live_text
-            .contains("set meta of project home:scarabeus_iv (description: New description)"));
+        assert!(
+            live_text
+                .contains("set meta of project home:scarabeus_iv (description: New description)")
+        );
     }
 
     #[test]
@@ -732,7 +735,7 @@ mod tests {
             DevelGuardBypass::Enforce,
             true,
             Some(vec![
-                "[dry-run] would: edit repository pool/systemd".to_string()
+                "[dry-run] would: edit repository pool/systemd".to_string(),
             ]),
         );
         assert_eq!(payload["backend"], "gitea");
@@ -834,7 +837,10 @@ mod tests {
         assert_eq!(payload["bypass_devel_guard"], false);
         assert!(!text.contains("(bypass-devel-guard)"));
         assert!(text.contains("project: home:scarabeus_iv package: foo"));
-        assert!(text
-            .contains("set meta of package home:scarabeus_iv/foo (url: https://example.com/foo)"));
+        assert!(
+            text.contains(
+                "set meta of package home:scarabeus_iv/foo (url: https://example.com/foo)"
+            )
+        );
     }
 }

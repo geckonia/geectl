@@ -4,14 +4,14 @@ use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::error::RetryAfterSignal;
-use crate::http::{follow_mirror_redirects, HttpClient, MirrorHop, MAX_BODY_BYTES};
+use crate::http::{HttpClient, MAX_BODY_BYTES, MirrorHop, follow_mirror_redirects};
 use crate::url::build_url;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 
 /// A scratch directory under the system temp dir, removed on
 /// drop. The counter keeps parallel tests in one process apart.

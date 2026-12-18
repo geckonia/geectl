@@ -310,7 +310,7 @@ pub(crate) fn git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
 mod tests {
     #[test]
     fn polling_backs_off_without_oversleeping_the_budget() {
-        use super::{poll_delay, Duration};
+        use super::{Duration, poll_delay};
         let ms = Duration::from_millis;
         assert_eq!(poll_delay(ms(9), ms(50)), ms(1));
         assert_eq!(poll_delay(ms(10), ms(50)), ms(5));

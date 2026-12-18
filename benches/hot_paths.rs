@@ -10,10 +10,10 @@
 //! timing an error path. Run with `cargo bench`; compile-check
 //! with `cargo bench --no-run`.
 
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use geectl::changelog::changes::parse_changes;
 use geectl::error::{ErrorKind, RetryAfterSignal};
-use geectl::http::{cadence_retry_delay, is_retryable_method, RETRY_POLICY};
+use geectl::http::{RETRY_POLICY, cadence_retry_delay, is_retryable_method};
 use geectl::obs::{parse_project_meta, parse_request_collection};
 use geectl::spec::parse_spec;
 use geectl::url::{encode_path_segment, sanitize_url_for_error};

@@ -11,8 +11,8 @@ use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::metrics::{self, CountersSnapshot};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]

@@ -5115,12 +5115,10 @@ mod tests {
             client.search_url("foo").unwrap(),
             "http://127.0.0.1:3000/search/request?match=action%2Ftarget%2F%40package%3D%27foo%27%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29"
         );
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://example.com",
-            live_credentials()
-        )
-        .is_err());
+        assert!(
+            ObsClient::with_base_and_credentials(&http, "http://example.com", live_credentials())
+                .is_err()
+        );
     }
 
     #[test]
@@ -5788,14 +5786,16 @@ fn live_ptf_create_uploads_the_pinned_patch_once() {
     let tree = dir.path().join("ptf-example-1.0");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(tree.join("message.txt"), "original\n").unwrap();
-    assert!(Command::new("tar")
-        .current_dir(dir.path())
-        .arg("-czf")
-        .arg(&archive)
-        .arg("ptf-example-1.0")
-        .status()
-        .expect("archive the synthetic source")
-        .success());
+    assert!(
+        Command::new("tar")
+            .current_dir(dir.path())
+            .arg("-czf")
+            .arg(&archive)
+            .arg("ptf-example-1.0")
+            .status()
+            .expect("archive the synthetic source")
+            .success()
+    );
     let spec = "Name: ptf-example\nVersion: 1.0\nRelease: 0\nSummary: Test package\nLicense: MIT\nSource0: %{name}-%{version}.tar.gz\n%description\nA synthetic package.\n%prep\n%autosetup -p1\n%install\ninstall -Dm0644 message.txt %{buildroot}%{_datadir}/%{name}/message.txt\n%files\n%{_datadir}/%{name}/message.txt\n%changelog\n";
     let changes = "-------------------------------------------------------------------\nMon Dec  1 08:00:00 UTC 2025 - Example Packager <packager@example.test>\n\n- Add the synthetic package.\n";
     let source_tar = std::fs::read(&archive).unwrap();
@@ -8083,8 +8083,7 @@ fn live_list_services_on_project_reads_project_file() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let project_service =
-        "<services>\n  <service name=\"download_url\" mode=\"manual\">\n    <param name=\"host\">example.com</param>\n  </service>\n</services>\n";
+    let project_service = "<services>\n  <service name=\"download_url\" mode=\"manual\">\n    <param name=\"host\">example.com</param>\n  </service>\n</services>\n";
     authed
         .upload_file(
             &source_project,
@@ -8637,11 +8636,13 @@ fn live_list_scmsync_projects_lists_the_synced_project() {
         },
         "exactly the one synced project must be listed"
     );
-    assert!(client
-        .list_scmsync_projects("https://live.example-nobody/", None, None)
-        .expect("list scmsync projects for an unused prefix")
-        .projects
-        .is_empty());
+    assert!(
+        client
+            .list_scmsync_projects("https://live.example-nobody/", None, None)
+            .expect("list scmsync projects for an unused prefix")
+            .projects
+            .is_empty()
+    );
 }
 
 /// The project meta write reads back what was written.
@@ -9585,12 +9586,14 @@ fn live_file_add_role_files_and_reads_back() {
         .expect("read the filed request back from the server");
     assert_eq!(request.creator, "Admin");
     match &request.actions[..] {
-        [RequestAction::AddRole {
-            target_project,
-            target_package,
-            person,
-            group,
-        }] => {
+        [
+            RequestAction::AddRole {
+                target_project,
+                target_package,
+                person,
+                group,
+            },
+        ] => {
             assert_eq!(target_project, &project);
             assert_eq!(target_package.as_deref(), Some(package.as_str()));
             assert_eq!(

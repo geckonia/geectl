@@ -31,15 +31,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::auth::{
-    open_file_nonblocking, same_api_url, snapshot_env, url_for_alias, Credentials, EnvObsAuth,
-    GITEA_SSH_KEY_VAR, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, OBS_PASSWORD_FILE_VAR,
-    OBS_PASSWORD_VAR, OBS_USERNAME_VAR,
+    Credentials, EnvObsAuth, GITEA_SSH_KEY_VAR, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
+    OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_USERNAME_VAR, open_file_nonblocking, same_api_url,
+    snapshot_env, url_for_alias,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::is_loopback_url;
 use crate::url::{
-    authority_has_userinfo, sanitize_authority_for_error, sanitize_url_for_error,
-    url_has_credential_pair, url_has_nested_credential_url, url_text_has_userinfo, UrlBuilder,
+    UrlBuilder, authority_has_userinfo, sanitize_authority_for_error, sanitize_url_for_error,
+    url_has_credential_pair, url_has_nested_credential_url, url_text_has_userinfo,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1829,12 +1829,14 @@ mod tests {
     fn two_existing_files_are_an_error() {
         let err = resolve_config_path(Some(TEST_XDG), Some(TEST_HOME), true, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err
-            .context
-            .contains(&xdg_config_path().display().to_string()));
-        assert!(err
-            .context
-            .contains(&home_config_path().display().to_string()));
+        assert!(
+            err.context
+                .contains(&xdg_config_path().display().to_string())
+        );
+        assert!(
+            err.context
+                .contains(&home_config_path().display().to_string())
+        );
     }
 
     #[test]
@@ -1920,9 +1922,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         // The message names the collision, not a specific alias:
         // which alias is reported second depends on table order.
-        assert!(err
-            .context
-            .contains("collides with another alias after uppercasing"));
+        assert!(
+            err.context
+                .contains("collides with another alias after uppercasing")
+        );
     }
 
     #[test]

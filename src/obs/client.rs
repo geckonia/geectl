@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use super::OBS_API_BASE;
 use super::devel_packages::DevelPackagesIndex;
 use super::validate_base;
-use super::OBS_API_BASE;
 use crate::auth::Credentials;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
@@ -143,17 +143,15 @@ impl<'a> ObsClient<'a> {
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
         match &credentials {
-            Credentials::Basic { .. } | Credentials::Bearer { .. } => {
-                Ok(ObsClient {
-                    http,
-                    base: OBS_API_BASE.to_string(),
-                    credentials,
-                    debug: Debug::disabled(),
-                    retry_clock: system_retry_clock(),
-                    devel_packages_memo: OnceLock::new(),
-                    devel_packages_credentials: default_devel_packages_credentials(),
-                })
-            }
+            Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(ObsClient {
+                http,
+                base: OBS_API_BASE.to_string(),
+                credentials,
+                debug: Debug::disabled(),
+                retry_clock: system_retry_clock(),
+                devel_packages_memo: OnceLock::new(),
+                devel_packages_credentials: default_devel_packages_credentials(),
+            }),
             Credentials::None => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
@@ -187,17 +185,15 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Self, GeectlError> {
         let base = Self::normalize_base(base)?;
         match &credentials {
-            Credentials::Basic { .. } | Credentials::Bearer { .. } => {
-                Ok(ObsClient {
-                    http,
-                    base,
-                    credentials,
-                    debug: Debug::disabled(),
-                    retry_clock: system_retry_clock(),
-                    devel_packages_memo: OnceLock::new(),
-                    devel_packages_credentials: default_devel_packages_credentials(),
-                })
-            }
+            Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(ObsClient {
+                http,
+                base,
+                credentials,
+                debug: Debug::disabled(),
+                retry_clock: system_retry_clock(),
+                devel_packages_memo: OnceLock::new(),
+                devel_packages_credentials: default_devel_packages_credentials(),
+            }),
             Credentials::None => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
@@ -268,7 +264,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::auth::Credentials;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     #[test]
     fn normalize_base_strips_trailing_slashes() {
@@ -291,13 +287,15 @@ mod tests {
         // authenticate this arm), not ConfigError. Basic and Bearer
         // are accepted; no credentials are refused the same way.
         let http = FakeHttp::new();
-        assert!(ObsClient::with_credentials(
-            &http,
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .is_ok());
+        assert!(
+            ObsClient::with_credentials(
+                &http,
+                Credentials::Bearer {
+                    token: "token".to_string(),
+                },
+            )
+            .is_ok()
+        );
         let err = ObsClient::with_credentials(
             &http,
             Credentials::SshKey {
@@ -335,49 +333,55 @@ mod tests {
     #[test]
     fn custom_base_must_be_https_or_loopback_http() {
         let http = FakeHttp::new();
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "https://api.opensuse.org",
-            basic_credentials()
-        )
-        .is_ok());
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://127.0.0.1:3000",
-            basic_credentials()
-        )
-        .is_ok());
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://localhost:3000",
-            basic_credentials()
-        )
-        .is_ok());
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://example.com",
-            basic_credentials()
-        )
-        .is_err());
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://127.0.0.1.evil.com",
-            basic_credentials()
-        )
-        .is_err());
+        assert!(
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                basic_credentials()
+            )
+            .is_ok()
+        );
+        assert!(
+            ObsClient::with_base_and_credentials(
+                &http,
+                "http://127.0.0.1:3000",
+                basic_credentials()
+            )
+            .is_ok()
+        );
+        assert!(
+            ObsClient::with_base_and_credentials(
+                &http,
+                "http://localhost:3000",
+                basic_credentials()
+            )
+            .is_ok()
+        );
+        assert!(
+            ObsClient::with_base_and_credentials(&http, "http://example.com", basic_credentials())
+                .is_err()
+        );
+        assert!(
+            ObsClient::with_base_and_credentials(
+                &http,
+                "http://127.0.0.1.evil.com",
+                basic_credentials()
+            )
+            .is_err()
+        );
         // A bracketed-host spoof is not loopback.
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "http://[::1]evil.com",
-            basic_credentials()
-        )
-        .is_err());
-        assert!(ObsClient::with_base_and_credentials(
-            &http,
-            "api.opensuse.org",
-            basic_credentials()
-        )
-        .is_err());
+        assert!(
+            ObsClient::with_base_and_credentials(
+                &http,
+                "http://[::1]evil.com",
+                basic_credentials()
+            )
+            .is_err()
+        );
+        assert!(
+            ObsClient::with_base_and_credentials(&http, "api.opensuse.org", basic_credentials())
+                .is_err()
+        );
     }
 
     #[test]

@@ -639,14 +639,18 @@ mod tests {
     #[test]
     fn empty_coding_is_identity() {
         assert!(OriginalCoding::default().is_identity());
-        assert!(OriginalCoding {
-            values: vec!["identity".to_string()]
-        }
-        .is_identity());
-        assert!(!OriginalCoding {
-            values: vec!["identity".to_string(), "gzip".to_string()]
-        }
-        .is_identity());
+        assert!(
+            OriginalCoding {
+                values: vec!["identity".to_string()]
+            }
+            .is_identity()
+        );
+        assert!(
+            !OriginalCoding {
+                values: vec!["identity".to_string(), "gzip".to_string()]
+            }
+            .is_identity()
+        );
     }
 
     /// A controllable inner transport for the pump tests: its input

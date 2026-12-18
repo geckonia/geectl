@@ -15,7 +15,7 @@
 //! - No raw-string query path: query pairs go through the encoder.
 
 use crate::error::{ErrorKind, GeectlError};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// Bytes percent-encoding encodes in a path segment: everything
 /// non-alphanumeric except `-_.~:` — the OBS `project:package` separator
@@ -2583,19 +2583,25 @@ mod tests {
         // redacts whole: the outer sanitizer cannot see the
         // credential inside the encoded value otherwise.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         // A doubly encoded value redacts the same way (OCR NO-GO
         // Low 1 on 59b42c9): one decode leaves a still-encoded
         // credentialed URL, so a single-layer check misses it.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%2528scmsync%252C%2527https%253A%252F%252Fuser%253As3cret-pw%2540github.com%252FopenSUSE%252F%2527%2529&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%2528scmsync%252C%2527https%253A%252F%252Fuser%253As3cret-pw%2540github.com%252FopenSUSE%252F%2527%2529&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         // The same shape without userinfo passes through unchanged.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"
         );
         // A backslash ends the authority for a scheme-relative URL
@@ -2634,7 +2640,9 @@ mod tests {
         // sees it. The error form strips the whole userinfo; the
         // display form keeps the username and strips the password.
         assert_eq!(
-            sanitize_url_for_error("https:/user:secret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"),
+            sanitize_url_for_error(
+                "https:/user:secret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
+            ),
             "https:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
         );
         assert_eq!(
@@ -3138,36 +3146,50 @@ mod tests {
         // schemeless prefix, so the decoded match value can carry a
         // credential with no `://` in it at all.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3AMARKER%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         // A `!` in the password must not hide the credential: the
         // scan does not stop at a character the password happens
         // to hold. The malformed single-slash form redacts too.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         // A bare username is not a credential: it passes through.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%40host%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%40host%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%40host%2Frepo%27%29&limit=1"
         );
         // No userinfo at all: unchanged.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fhost%2Frepo%27%29&limit=1"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fhost%2Frepo%27%29&limit=1"
+            ),
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fhost%2Frepo%27%29&limit=1"
         );
     }
@@ -4037,7 +4059,9 @@ mod tests {
         // value. Non-credential parameters pass through unchanged,
         // and redaction is by parameter name, never by value.
         assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=ghp_scm_pat"),
+            sanitize_url_for_error(
+                "https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=ghp_scm_pat"
+            ),
             "https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=[redacted]"
         );
         assert_eq!(

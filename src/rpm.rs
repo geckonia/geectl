@@ -45,7 +45,7 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use rpm::IndexTag;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -190,7 +190,9 @@ impl SonameFinding {
                 format!("CONFLICT-HAZARD {package}: {path} -> {target} (not the SONAME {recorded})")
             }
             SonameFinding::DevelInRuntime { package, path } => {
-                format!("DEVEL-IN-RUNTIME {package} ships a bare {path} (unversioned) -- belongs in -devel")
+                format!(
+                    "DEVEL-IN-RUNTIME {package} ships a bare {path} (unversioned) -- belongs in -devel"
+                )
             }
             SonameFinding::CrossConflict { path, owners } => {
                 format!("CONFLICT {path} owned by {}", owners.join(" and "))
@@ -2071,9 +2073,11 @@ mod tests {
         patch_u32(&mut bytes, MAIN_INTRO + 8, 20_000);
         let error = read_bytes(&bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error
-            .to_string()
-            .contains("implausible RPM main header size"));
+        assert!(
+            error
+                .to_string()
+                .contains("implausible RPM main header size")
+        );
     }
 
     #[test]
@@ -2124,9 +2128,11 @@ mod tests {
         bytes.truncate(MAIN_STORE + hsize - 1);
         let error = read_bytes(&bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error
-            .to_string()
-            .contains("truncated RPM main header store"));
+        assert!(
+            error
+                .to_string()
+                .contains("truncated RPM main header store")
+        );
     }
 
     #[test]
@@ -2350,9 +2356,11 @@ mod tests {
         bytes[MAIN_INTRO + 4] = 1;
         let error = read_bytes(&bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error
-            .to_string()
-            .contains("bad RPM main header reserved bytes"));
+        assert!(
+            error
+                .to_string()
+                .contains("bad RPM main header reserved bytes")
+        );
     }
 
     #[test]
@@ -2461,9 +2469,11 @@ mod tests {
         );
         let (findings, _) = audit_set(std::slice::from_ref(&package));
         assert_eq!(findings.len(), 2);
-        assert!(findings
-            .iter()
-            .all(|finding| finding.kind() == SonameFindingKind::DevelInRuntime));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.kind() == SonameFindingKind::DevelInRuntime)
+        );
     }
 
     #[test]

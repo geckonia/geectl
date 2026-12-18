@@ -382,12 +382,8 @@ impl ErrorKind {
             ErrorKind::ConfigError => {
                 "check the configuration (flag, environment variable, or config file) and retry"
             }
-            ErrorKind::MissingCredentials => {
-                "configure credentials and retry"
-            }
-            ErrorKind::RateLimited => {
-                "wait and retry"
-            }
+            ErrorKind::MissingCredentials => "configure credentials and retry",
+            ErrorKind::RateLimited => "wait and retry",
             ErrorKind::CredentialsNotForwarded => {
                 "configure credentials for this instance — an [instances] entry, or the instance's own variables — never the default instance's"
             }
@@ -398,9 +394,7 @@ impl ErrorKind {
             ErrorKind::BuildTimeout => {
                 "raise the timeout for big packages; the partial log is preserved at the recorded path"
             }
-            ErrorKind::BuildInProgress => {
-                "wait for the running build to finish, then retry"
-            }
+            ErrorKind::BuildInProgress => "wait for the running build to finish, then retry",
             ErrorKind::UntrustedProject => {
                 "only the caller's own home: project and non-home: projects are trusted; a foreign home: project's packages run code in the build root; pass --trust-all-projects to allow them"
             }
@@ -413,9 +407,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs => {
                 "the periodic schedule ships only on Linux, macOS and Windows"
             }
-            ErrorKind::ImageUnavailable => {
-                "check the network and the image name, then retry"
-            }
+            ErrorKind::ImageUnavailable => "check the network and the image name, then retry",
             ErrorKind::CgroupUnavailable => {
                 "enable the memory controller for the user slice (systemctl set-property user.slice MemoryAccounting=yes), then retry; the memory limit is skipped when the controller is not delegated"
             }
@@ -463,13 +455,9 @@ impl ErrorKind {
             ErrorKind::NothingToCommit => {
                 "stage a change with add first, or check status for what is staged"
             }
-            ErrorKind::CommitInputsChanged => {
-                "run the commit again; no revision landed"
-            }
+            ErrorKind::CommitInputsChanged => "run the commit again; no revision landed",
             ErrorKind::NoGit => "install git and retry",
-            ErrorKind::TooManyRepositories => {
-                "split the repositories across smaller projects"
-            }
+            ErrorKind::TooManyRepositories => "split the repositories across smaller projects",
             ErrorKind::MaintainedProductWrite => {
                 "branch the package with maintenance maintenance-branch and file it with request file-maintenance-incident instead of writing into the maintained product"
             }
@@ -955,9 +943,11 @@ mod tests {
         assert!(!err.creation_proven());
         let rewrapped = err.with_context("create package");
         assert!(rewrapped.may_have_applied());
-        assert!(rewrapped.to_json()["error"]
-            .get("may_have_applied")
-            .is_none());
+        assert!(
+            rewrapped.to_json()["error"]
+                .get("may_have_applied")
+                .is_none()
+        );
         let proven =
             GeectlError::new(ErrorKind::ServerError, "read back failed").with_creation_proven();
         assert!(proven.creation_proven());
@@ -994,9 +984,11 @@ mod tests {
         let rewrapped = err.with_context("delete guard");
         assert_eq!(rewrapped.refusal_blockers().len(), 1);
         assert_eq!(rewrapped.refusal_blockers()[0], "in Factory");
-        assert!(rewrapped.to_json()["error"]
-            .get("refusal_blockers")
-            .is_none());
+        assert!(
+            rewrapped.to_json()["error"]
+                .get("refusal_blockers")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1010,9 +1002,11 @@ mod tests {
         assert!(err.stale_submitted_record());
         let rewrapped = err.with_context("record submitted request");
         assert!(rewrapped.stale_submitted_record());
-        assert!(rewrapped.to_json()["error"]
-            .get("stale_submitted_record")
-            .is_none());
+        assert!(
+            rewrapped.to_json()["error"]
+                .get("stale_submitted_record")
+                .is_none()
+        );
         let plain = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed");
         assert!(!plain.stale_submitted_record());
     }
@@ -1059,10 +1053,12 @@ mod tests {
             json["error"]["remediation"],
             "record the devel project first: geectl request file-change-devel"
         );
-        assert!(!json["error"]["remediation"]
-            .as_str()
-            .unwrap()
-            .contains("fix the input"));
+        assert!(
+            !json["error"]["remediation"]
+                .as_str()
+                .unwrap()
+                .contains("fix the input")
+        );
         assert_eq!(json["error"]["context"], "refusing to forward a/b");
         assert!(!err.to_string().contains("record the devel project"));
         // Without an instance remediation the kind default stands,

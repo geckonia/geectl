@@ -1,7 +1,7 @@
+use super::ObsClient;
 use super::elements;
 use super::meta_envelope;
 use super::tag_attr;
-use super::ObsClient;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -256,7 +256,9 @@ impl<'a> ObsClient<'a> {
         if projects.len() != 1 {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS staging response for {workflow_project}/{name}: not one staging project"),
+                format!(
+                    "unexpected OBS staging response for {workflow_project}/{name}: not one staging project"
+                ),
             ));
         }
         Ok(projects.remove(0))
@@ -280,7 +282,7 @@ fn staging_query(options: StagingReadOptions) -> Vec<(&'static str, &'static str
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     const LIST_BODY: &str = "<staging_projects><staging_project name=\"openSUSE:Factory:Staging:A\" state=\"acceptable\"><staged_requests count=\"1\"><request id=\"1398977\" type=\"submit\" creator=\"scarabeus_iv\" state=\"new\" package=\"patterns-network\"/></staged_requests><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project><staging_project name=\"openSUSE:Factory:Staging:B\" state=\"testing\"><staged_requests count=\"1\"><request id=\"1398978\" type=\"submit\" creator=\"scarabeus_iv\" state=\"review\" package=\"patterns-cinnamon\" superseded_by=\"1398000\"/></staged_requests><untracked_requests count=\"1\"><request id=\"1399000\" type=\"submit\" creator=\"alice\" state=\"new\" package=\"shadow\"/></untracked_requests><obsolete_requests count=\"0\"/></staging_project></staging_projects>";
 
@@ -379,7 +381,9 @@ mod tests {
                 "state" => "<request id=\"7\" type=\"submit\" creator=\"alice\"/>",
                 _ => unreachable!("unknown attribute {missing}"),
             };
-            let body = format!("<staging_projects><staging_project name=\"openSUSE:Factory:Staging:A\"><staged_requests count=\"1\">{request}</staged_requests><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project></staging_projects>");
+            let body = format!(
+                "<staging_projects><staging_project name=\"openSUSE:Factory:Staging:A\"><staged_requests count=\"1\">{request}</staged_requests><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project></staging_projects>"
+            );
             assert!(
                 parse_staging_projects(&body).is_none(),
                 "request missing {missing} must fail the parse"

@@ -1,3 +1,17 @@
+use super::ActionShape;
+use super::ActionTarget;
+use super::DeletePackageOptions;
+use super::DeleteProjectOptions;
+use super::DevelGuardBypass;
+use super::DevelSource;
+use super::DryRun;
+use super::FACTORY_PROJECT;
+use super::MaintenanceIncidentPayload;
+use super::ObsClient;
+use super::RevisionSpec;
+use super::SourceUpdate;
+use super::SrFiling;
+use super::SrPayload;
 use super::common::map_maintenance_permission_denied;
 use super::parse_created_request;
 use super::parse_request_ids;
@@ -8,25 +22,11 @@ use super::parse_status_ok;
 use super::parse_submit_request_ids;
 use super::parse_submit_request_ids_for_forward_hop;
 use super::payload::{
-    change_devel_remediation, git_devel_remediation, shell_quote, validate_description_lengths,
-    validate_forwarded_description_lengths, ForwardLine, NoRecordedDevel,
+    ForwardLine, NoRecordedDevel, change_devel_remediation, git_devel_remediation, shell_quote,
+    validate_description_lengths, validate_forwarded_description_lengths,
 };
 use super::remote::is_md5;
 use super::remote::parse_linkinfo;
-use super::ActionShape;
-use super::ActionTarget;
-use super::DeletePackageOptions;
-use super::DeleteProjectOptions;
-use super::DevelGuardBypass;
-use super::DevelSource;
-use super::DryRun;
-use super::MaintenanceIncidentPayload;
-use super::ObsClient;
-use super::RevisionSpec;
-use super::SourceUpdate;
-use super::SrFiling;
-use super::SrPayload;
-use super::FACTORY_PROJECT;
 use super::{
     expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
 };
@@ -39,14 +39,14 @@ use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
 use crate::validators::{Finding, ValidatorRegistry};
+use crate::xml::XmlChild;
+use crate::xml::XmlChildren;
 use crate::xml::find_attr_raw;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_element_end;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
-use crate::xml::XmlChild;
-use crate::xml::XmlChildren;
 use std::fmt;
 
 /// Validate an OBS request id: a non-empty run of ASCII digits that
@@ -4953,7 +4953,8 @@ impl<'a> ObsClient<'a> {
                         target_package,
                     )
                     .with_source_git_backed(
-                        self.package_git_backed_or_unknown(target_project, target_package).unwrap_or(None),
+                        self.package_git_backed_or_unknown(target_project, target_package)
+                            .unwrap_or(None),
                     ),
                 ),
             }),
@@ -6008,11 +6009,11 @@ impl<'a> ObsClient<'a> {
                 Ok(page) => page,
                 Err(err) if err.kind() == ErrorKind::ResultLimitExceeded => {
                     return Err(GeectlError::new(
-                            ErrorKind::SearchTooBroad,
-                            format!(
-                                "the request search for {match_expr} exceeds the server result limit even one page of {limit} rows at a time; narrow the search (a state, a creator, or a limit) and retry",
-                            ),
-                        ));
+                        ErrorKind::SearchTooBroad,
+                        format!(
+                            "the request search for {match_expr} exceeds the server result limit even one page of {limit} rows at a time; narrow the search (a state, a creator, or a limit) and retry",
+                        ),
+                    ));
                 }
                 Err(err) => return Err(err),
             };
@@ -6083,9 +6084,9 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, payload, search_without_states, warnings_search_url,
-        with_filing_spec_versions, ControllableRetryClock, FakeHttp, FILING_CHANGES_BASE,
-        FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
+        ControllableRetryClock, FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
+        FakeHttp, basic_credentials, payload, search_without_states, warnings_search_url,
+        with_filing_spec_versions,
     };
 
     #[test]
@@ -6235,22 +6236,19 @@ mod tests {
         "https://api.opensuse.org/source/devel:languages:python/foo?rev=latest";
     const FORWARD_FACTORY_SEARCH_URL: &str = "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3AFactory%27";
     const FORWARD_CREATE_URL: &str = "https://api.opensuse.org/request?cmd=create&addrevision=1";
-    const FORWARD_DIR_FACTORY: &str =
-        "<directory><linkinfo project=\"openSUSE:Factory\" package=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>";
+    const FORWARD_DIR_FACTORY: &str = "<directory><linkinfo project=\"openSUSE:Factory\" package=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>";
     const FORWARD_DIR_HOME_URL: &str =
         "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo?rev=latest";
     const FORWARD_FACTORY_META_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
-    const FORWARD_FACTORY_META: &str =
-        "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
+    const FORWARD_FACTORY_META: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
     /// The authenticated read behind `devel_project`: the Factory
     /// package's recorded devel, as the no-link hop reads it.
     const FORWARD_FACTORY_PUBLIC_META_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
     const FORWARD_FACTORY_PUBLIC_META_NO_DEVEL: &str =
         "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
-    const FORWARD_FACTORY_PUBLIC_META_OTHER_DEVEL: &str =
-        "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"other\"/></package>";
+    const FORWARD_FACTORY_PUBLIC_META_OTHER_DEVEL: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"other\"/></package>";
     const FORWARD_FACTORY_PUBLIC_META_BAR_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta";
     const FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL: &str =
@@ -6261,8 +6259,7 @@ mod tests {
         "<package name=\"baz\" project=\"openSUSE:Factory\"></package>";
     const FORWARD_LEAP_META_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Leap:15.6:Update/foo/_meta";
-    const FORWARD_LEAP_META: &str =
-        "<package name=\"foo\" project=\"openSUSE:Leap:15.6:Update\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
+    const FORWARD_LEAP_META: &str = "<package name=\"foo\" project=\"openSUSE:Leap:15.6:Update\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
 
     /// The open-own-requests search URL for the forward hop from
     /// `source_project`/`source_package` to `target_project`/
@@ -6394,12 +6391,16 @@ mod tests {
         // server stores no value and keeps the source on accept —
         // and no options element means the filing needs no
         // source-package maintainership (#738).
-        assert!(posted[0]
-            .1
-            .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
-        assert!(posted[0]
-            .1
-            .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<source project=\"devel:languages:python\" package=\"foo\" />")
+        );
+        assert!(
+            posted[0]
+                .1
+                .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />")
+        );
         assert!(posted[0].1.contains(
             "<description>Forwarded request #1398492 from scarabeus_iv\n\nUpdate foo to 2.0</description>"
         ));
@@ -7016,17 +7017,21 @@ mod tests {
         );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
-        assert!(posted[0]
-            .1
-            .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
-        assert!(posted[0]
-            .1
-            .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<source project=\"devel:languages:python\" package=\"foo\" />")
+        );
+        assert!(
+            posted[0]
+                .1
+                .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />")
+        );
     }
 
     #[test]
-    fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_factory_devel_matches_without_a_maintenance_search(
-    ) {
+    fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_factory_devel_matches_without_a_maintenance_search()
+     {
         // Factory is unmaintained, so the hop reads None and no
         // maintenance search is issued for it (#445). The
         // foreign-forward guard search runs on the dry-run path too
@@ -7115,8 +7120,8 @@ mod tests {
     }
 
     #[test]
-    fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_git_index_names_the_devel(
-    ) {
+    fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_git_index_names_the_devel()
+     {
         // No link, and the Factory meta records no devel — but the
         // git index maps the package to the source: the forward
         // proceeds, with the same dry-run plan as a meta-recorded
@@ -7274,8 +7279,8 @@ mod tests {
     }
 
     #[test]
-    fn forward_request_skips_a_package_without_a_link_when_the_factory_devel_names_another_package_in_the_git_index(
-    ) {
+    fn forward_request_skips_a_package_without_a_link_when_the_factory_devel_names_another_package_in_the_git_index()
+     {
         // The public meta records no devel, but the git index
         // records another devel for the Factory package: the
         // hop is skipped, and the reason names the index that
@@ -7470,15 +7475,19 @@ mod tests {
         );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
-        assert!(posted[0]
-            .1
-            .contains("<action type=\"maintenance_incident\">"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<action type=\"maintenance_incident\">")
+        );
         assert!(posted[0].1.contains(
             "<target project=\"openSUSE:Maintenance:1234\" releaseproject=\"openSUSE:Leap:15.6:Update\" />"
         ));
-        assert!(posted[0]
-            .1
-            .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<source project=\"devel:languages:python\" package=\"foo\" />")
+        );
     }
 
     #[test]
@@ -7916,12 +7925,16 @@ mod tests {
         // server stores no value and keeps the source on accept —
         // and no options element means the filing needs no
         // source-package maintainership (#738).
-        assert!(posted[0]
-            .1
-            .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
-        assert!(posted[0]
-            .1
-            .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<source project=\"devel:languages:python\" package=\"foo\" />")
+        );
+        assert!(
+            posted[0]
+                .1
+                .contains("<target project=\"openSUSE:Factory\" package=\"foo\" />")
+        );
         assert!(posted[0].1.contains(
             "<description>Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\nUpdate systemd to 257</description>"
         ));
@@ -8293,9 +8306,11 @@ mod tests {
         );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
-        assert!(posted[0]
-            .1
-            .contains("<action type=\"maintenance_incident\">"));
+        assert!(
+            posted[0]
+                .1
+                .contains("<action type=\"maintenance_incident\">")
+        );
     }
 
     #[test]
@@ -8615,8 +8630,8 @@ mod tests {
     }
 
     #[test]
-    fn forward_package_refuses_a_link_parent_with_no_devel_recorded_and_names_no_proposed_devel_for_a_home_source(
-    ) {
+    fn forward_package_refuses_a_link_parent_with_no_devel_recorded_and_names_no_proposed_devel_for_a_home_source()
+     {
         // A home/branch source is not a devel project: the
         // link-path refusal names the change-devel command with
         // the placeholder instead of a proposed devel.
@@ -9143,9 +9158,11 @@ mod tests {
             "https://api.opensuse.org/search/request?match=%28action%2Fsource%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20action%2Fsource%2F%40package%3D%27foo%27%20or%20action%2Ftarget%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20action%2Ftarget%2F%40package%3D%27foo%27%29%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%20or%20state%2F%40name%3D%27declined%27%29"
         );
         // Invalid names are rejected before any request.
-        assert!(client
-            .package_requests_search_url("home:foo", "foo/bar")
-            .is_err());
+        assert!(
+            client
+                .package_requests_search_url("home:foo", "foo/bar")
+                .is_err()
+        );
         assert!(client.package_requests_search_url("", "foo").is_err());
     }
 
@@ -9180,10 +9197,12 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new().with_get(&url, "<collection matches=\"0\"></collection>");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .open_requests_for_package("home:scarabeus_iv", "foo")
-            .unwrap()
-            .is_empty());
+        assert!(
+            client
+                .open_requests_for_package("home:scarabeus_iv", "foo")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9498,7 +9517,9 @@ description</description>
         assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Stale);
         assert_eq!(
             staleness.actions[0].refile.as_deref(),
-            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+            Some(
+                "geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live"
+            )
         );
         assert_eq!(http.get_calls().len(), 3);
     }
@@ -10072,7 +10093,9 @@ description</description>
         assert_eq!(staleness.actions[0].refile, None);
         assert_eq!(
             staleness.actions[0].reason.as_deref(),
-            Some("source is not a home: branch; a refile would also forward other people's commits there")
+            Some(
+                "source is not a home: branch; a refile would also forward other people's commits there"
+            )
         );
     }
 
@@ -10109,7 +10132,9 @@ description</description>
         assert_eq!(staleness.actions[0].refile, None);
         assert_eq!(
             staleness.actions[0].reason.as_deref(),
-            Some("the refile has no path: filing to openSUSE:Factory needs the source to be the recorded devel project and package")
+            Some(
+                "the refile has no path: filing to openSUSE:Factory needs the source to be the recorded devel project and package"
+            )
         );
     }
 
@@ -10523,7 +10548,9 @@ description</description>
         assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
         assert_eq!(
             staleness.actions[0].refile.as_deref(),
-            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+            Some(
+                "geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live"
+            )
         );
     }
 
@@ -10559,7 +10586,9 @@ description</description>
         assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
         assert_eq!(
             staleness.actions[0].refile.as_deref(),
-            Some("geectl request refile --source-project 'home:alice:branches:foo' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --live")
+            Some(
+                "geectl request refile --source-project 'home:alice:branches:foo' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --live"
+            )
         );
     }
 
@@ -10595,7 +10624,9 @@ description</description>
         assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
         assert_eq!(
             staleness.actions[0].refile.as_deref(),
-            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+            Some(
+                "geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live"
+            )
         );
     }
 
@@ -10797,9 +10828,11 @@ description</description>
             group: Some(("group".to_string(), "reviewer".to_string())),
         };
         let request = request_with_action(action);
-        assert!(request
-            .to_xml()
-            .contains("<group name=\"group\" role=\"reviewer\" />"));
+        assert!(
+            request
+                .to_xml()
+                .contains("<group name=\"group\" role=\"reviewer\" />")
+        );
         assert_eq!(parse_request(&request.to_xml()), Some(request));
     }
 
@@ -10843,9 +10876,11 @@ description</description>
             group_name: None,
         };
         let request = request_with_action(action);
-        assert!(request
-            .to_xml()
-            .contains("<target project=\"foobar\" package=\"baz\" />"));
+        assert!(
+            request
+                .to_xml()
+                .contains("<target project=\"foobar\" package=\"baz\" />")
+        );
         assert_eq!(parse_request(&request.to_xml()), Some(request));
     }
 
@@ -10869,9 +10904,11 @@ description</description>
             target_repository: None,
         };
         let request = request_with_action(action);
-        assert!(request
-            .to_xml()
-            .contains("<target project=\"foo\" package=\"deleteme\" />"));
+        assert!(
+            request
+                .to_xml()
+                .contains("<target project=\"foo\" package=\"deleteme\" />")
+        );
         assert_eq!(parse_request(&request.to_xml()), Some(request));
     }
 
@@ -11206,7 +11243,10 @@ description</description>
             " srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" xsrcmd5=\"ccccccccccccccccccccccccccccccc\"",
         ] {
             let xml = request_document_with_action(&format!("{base}{acceptinfo} />\n</action>"));
-            assert!(parse_request(&xml).is_none(), "{acceptinfo} must be refused");
+            assert!(
+                parse_request(&xml).is_none(),
+                "{acceptinfo} must be refused"
+            );
         }
     }
 
@@ -12857,9 +12897,10 @@ description</description>
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        assert!(obs
-            .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap());
+        assert!(
+            obs.try_change_state("42", RequestState::Accepted, "ok", false, &dry)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -12918,9 +12959,10 @@ description</description>
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        assert!(!obs
-            .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap());
+        assert!(
+            !obs.try_change_state("42", RequestState::Accepted, "ok", false, &dry)
+                .unwrap()
+        );
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 1);
     }
@@ -13011,9 +13053,10 @@ description</description>
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(obs
-            .try_change_state("123", RequestState::Accepted, "ok", false, &dry)
-            .unwrap());
+        assert!(
+            obs.try_change_state("123", RequestState::Accepted, "ok", false, &dry)
+                .unwrap()
+        );
         assert!(http.post_calls().is_empty());
         assert_eq!(http.get_calls().len(), 1);
         assert_eq!(
@@ -13036,9 +13079,10 @@ description</description>
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(!obs
-            .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap());
+        assert!(
+            !obs.try_change_state("42", RequestState::Accepted, "ok", false, &dry)
+                .unwrap()
+        );
         assert!(http.post_calls().is_empty());
         assert_eq!(http.get_calls().len(), 1);
         assert_eq!(
@@ -14499,8 +14543,7 @@ description</description>
         "https://api.opensuse.org/source/home:scarabeus_iv:branches:games";
     const CLEANUP_LIST_URL: &str =
         "https://api.opensuse.org/source/home:scarabeus_iv:branches:games";
-    const CLEANUP_DEVEL_SEARCH_URL: &str =
-        "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27";
+    const CLEANUP_DEVEL_SEARCH_URL: &str = "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27";
     const CLEANUP_MARKER: &str = "geectl-branch: fork=fbui/descent3#master source=games/descent3 target=home:scarabeus_iv:branches:games/descent3";
 
     /// An accepted (or, with `state`, open) submit request from

@@ -56,19 +56,19 @@ use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
-use crate::local_build::{local_build_for_check, UrlDownloader};
+use crate::local_build::{UrlDownloader, local_build_for_check};
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
 use crate::rpm::{
-    count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
+    InstallConflict, RpmFile, count_shared_paths, find_install_conflicts, read_rpm, render_conflict,
 };
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    check_url_sources, DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport,
-    UrlSourceStatus,
+    DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
+    check_url_sources,
 };
 use clap::Subcommand;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -902,10 +902,10 @@ fn package_file_list(
 mod tests {
     use super::*;
     use crate::local_build::ServiceUrlOutcome;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::ObsClient;
-    use crate::rpm::build_rpm_with_flags;
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     use crate::rpm::RpmFile;
+    use crate::rpm::build_rpm_with_flags;
     use crate::validators::{resolves_via_obscpio_for_name, split_url_rename};
     use clap::{FromArgMatches, Subcommand};
 
@@ -976,16 +976,18 @@ mod tests {
 
     #[test]
     fn install_conflicts_needs_all_five_coordinates() {
-        assert!(check_command()
-            .try_get_matches_from([
-                "check",
-                "install-conflicts",
-                "openSUSE:Factory",
-                "foo",
-                "bar",
-                "standard",
-            ])
-            .is_err());
+        assert!(
+            check_command()
+                .try_get_matches_from([
+                    "check",
+                    "install-conflicts",
+                    "openSUSE:Factory",
+                    "foo",
+                    "bar",
+                    "standard",
+                ])
+                .is_err()
+        );
     }
 
     #[test]
@@ -999,7 +1001,10 @@ mod tests {
     #[test]
     fn clean_text_carries_the_verdict_and_shared_count() {
         assert_eq!(
-            clean_text("project: p package: a other-package: b repository: r arch: x", 3),
+            clean_text(
+                "project: p package: a other-package: b repository: r arch: x",
+                3
+            ),
             "project: p package: a other-package: b repository: r arch: x\nOK: clean — 3 shared path(s), no conflicts"
         );
     }
@@ -1512,9 +1517,11 @@ mod tests {
 
     #[test]
     fn source_files_needs_both_coordinates() {
-        assert!(check_command()
-            .try_get_matches_from(["check", "source-files", "openSUSE:Factory"])
-            .is_err());
+        assert!(
+            check_command()
+                .try_get_matches_from(["check", "source-files", "openSUSE:Factory"])
+                .is_err()
+        );
     }
 
     #[test]
@@ -1533,9 +1540,11 @@ mod tests {
             }
             _ => panic!("parsed as another leaf"),
         }
-        assert!(check_command()
-            .try_get_matches_from(["check", "source-urls"])
-            .is_err());
+        assert!(
+            check_command()
+                .try_get_matches_from(["check", "source-urls"])
+                .is_err()
+        );
     }
 
     /// A `UrlDownloader` returning canned outcomes and recording
@@ -1565,26 +1574,21 @@ mod tests {
         }
     }
 
-    const URL_SPEC: &str =
-        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
-    const URL_PATCH_SPEC: &str =
-        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: https://example.com/fix-crash.patch\n";
-    const URL_RENAME_SPEC: &str =
-        "Name: foo\nVersion: 2.0\nSource0: https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz\n";
+    const URL_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+    const URL_PATCH_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: https://example.com/fix-crash.patch\n";
+    const URL_RENAME_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz\n";
     const URL_MACRO_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{name}-%{version}.tar.gz\n";
     const URL_UNRESOLVED_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{upstream}.tar.gz\n";
     const URL_ESCAPED_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-%%{version}.tar.gz\n";
-    const FTP_URL_SPEC: &str =
-        "Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz\n";
+    const FTP_URL_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz\n";
     const HTTP_URL_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: HTTP://example.com/foo-2.0.tar.gz\n";
     const URL_FRAGMENT_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz#sha256=deadbeef\n";
-    const URL_SHARED_SPEC: &str =
-        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nSource1: https://example.com/foo-2.0.tar.gz\n";
+    const URL_SHARED_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nSource1: https://example.com/foo-2.0.tar.gz\n";
     const URL_MISSING_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/missing-1.0.tar.gz\n";
     const NON_URL_SPEC: &str =

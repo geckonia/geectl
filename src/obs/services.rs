@@ -10,13 +10,13 @@
 //! The commit path is intended to reuse `service_state` as its
 //! settlement read.
 
-use super::parse_status_code;
-use super::parse_status_ok;
-use super::tag_attr;
 use super::DirectoryListing;
 use super::DryRun;
 use super::ObsClient;
 use super::ServiceState;
+use super::parse_status_code;
+use super::parse_status_ok;
+use super::tag_attr;
 use crate::debug::{format_body_preview, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -794,8 +794,8 @@ impl ObsClient<'_> {
 mod tests {
     use super::*;
     use crate::debug::Debug;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::ServiceCode;
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     use std::sync::{Arc, Mutex};
 
     const DIRECTORY_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo";
@@ -1212,11 +1212,13 @@ mod tests {
         assert_eq!(services[0].params.len(), 1);
         assert_eq!(services[0].params[0].name, "hot");
         assert_eq!(services[0].params[0].value, "ab");
-        assert!(services[0]
-            .params
-            .iter()
-            .flat_map(|p| p.name.chars().chain(p.value.chars()))
-            .all(|c| !c.is_control()));
+        assert!(
+            services[0]
+                .params
+                .iter()
+                .flat_map(|p| p.name.chars().chain(p.value.chars()))
+                .all(|c| !c.is_control())
+        );
     }
 
     #[test]
@@ -2421,9 +2423,11 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 "list_services openSUSE:Factory/foo: 6 service(s)".to_string(),
             ]
         );
-        assert!(!lines
-            .iter()
-            .any(|line| line.contains("secret failure text")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("secret failure text"))
+        );
         assert!(!lines.iter().any(|line| line.contains("download_url")));
     }
 
