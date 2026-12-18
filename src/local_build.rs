@@ -13310,18 +13310,7 @@ fn collect_root_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials};
-
-    /// Pin the variables `effective_config` reads as unset, so
-    /// the ambient environment cannot change the resolution.
-    fn pin_effective_env_unset() -> Vec<RestoreVar> {
-        vec![
-            RestoreVar::remove(crate::config::OBS_URL_VAR),
-            RestoreVar::remove(crate::config::GITEA_URL_VAR),
-            RestoreVar::remove(crate::config::FORMAT_VAR),
-            RestoreVar::remove("GEECTL_DOTENV"),
-        ]
-    }
+    use crate::obs::test_support::{FakeHttp, basic_credentials, pin_effective_env_unset};
 
     /// A fresh temp directory per test: no two tests share one,
     /// and a leftover directory from an interrupted run can never

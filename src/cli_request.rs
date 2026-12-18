@@ -7883,6 +7883,7 @@ mod tests {
         // fails closed before the limit is ever validated. (The
         // with-credentials half is covered by the CLI test
         // `request_search_with_zero_limit_fails_closed_without_credentials`.)
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
         let err = run(cli.command, &Debug::disabled(), true, None)

@@ -4556,6 +4556,7 @@ mod tests {
         // the gate fails closed (51). The InvalidInput half is
         // pinned at the CLI by
         // `changelog_validate_two_target_sources_fails_with_credentials`.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let dir = tempfile::tempdir().unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = run_validate(

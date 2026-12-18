@@ -2536,6 +2536,7 @@ mod tests {
         // with nothing configured, the client construction fails
         // with MissingCredentials before any backend is contacted,
         // in dry-run as in live runs.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let _config_dir = TestTempDir::new("no-creds");
         let _config = guard_example_config(&_config_dir);
         let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
@@ -2570,6 +2571,7 @@ mod tests {
     fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull() {
         // The client resolves OBS credentials even in dry-run, and
         // refuses without them.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let _config_dir = TestTempDir::new("dry-run-creds");
         let _config = guard_example_config(&_config_dir);
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
@@ -2762,6 +2764,7 @@ mod tests {
         // with no checkout in the cwd the run fails
         // WorkingCopyNotFound. The InvalidInput half is pinned at
         // the CLI by `commit_empty_message_fails_with_credentials`.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let err = commit(
             "",
             false,
@@ -2966,6 +2969,7 @@ mod tests {
         // environment, which would pass the gate.
         let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
         let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let err = checkout_pr("obs:123", &Debug::disabled(), false, None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
@@ -2980,6 +2984,7 @@ mod tests {
         // environment, which would pass the gate.
         let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
         let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let err = checkout_pr("nonsense", &Debug::disabled(), false, None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
