@@ -11013,21 +11013,36 @@ impl<'a> LocalBuild<'a> {
             let exit_code = output.status.code().unwrap_or(-1);
             if !output.status.success() {
                 let _ = fs::remove_dir_all(outdir);
+                // Services report on either stream (cargo_vendor
+                // logs to stdout), and no run record is returned
+                // on failure, so the error carries both tails.
+                let mut detail = last_lines(&stderr, 20).join("\n");
+                let stdout_tail = last_lines(&stdout, 20).join("\n");
+                if !stdout_tail.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push('\n');
+                    }
+                    detail.push_str(&stdout_tail);
+                }
                 return Err(GeectlError::new(
                     ErrorKind::ServiceFailed,
                     format!(
-                        "service {} failed with exit {exit_code}: {}",
-                        service.name,
-                        last_lines(&stderr, 20).join("\n")
+                        "service {} failed with exit {exit_code}: {detail}",
+                        service.name
                     ),
                 ));
             }
-            place_outputs(
+            if let Err(err) = place_outputs(
                 outdir,
                 source_dir,
                 &service.name,
                 service_plain_output(&service.effective_mode, req.mode.callmode()),
-            )?;
+            ) {
+                // A placement failure must not strand the outdir
+                // (and its unplaced outputs) in the checkout.
+                let _ = fs::remove_dir_all(outdir);
+                return Err(err);
+            }
             let _ = fs::remove_dir(outdir);
             ran.push(ServiceRunOutcome {
                 name: service.name.clone(),
@@ -12435,18 +12450,33 @@ fn remove_stash(stash: &Option<PathBuf>, debug: &Debug) {
 /// Move a service's outputs from its outdir into the source
 /// directory: plain filenames, or prefixed `_service:<name>:`.
 /// The outdir itself is removed by the caller.
+///
+/// An output landing on an existing regular file replaces its
+/// contents in place instead of renaming over it: the service
+/// container bind-mounts the source directory, and on a Mac
+/// podman machine (virtiofs) a host-side rename over a file the
+/// container has already seen leaves the name stat-able but not
+/// openable inside the container (ENOENT), so the next service
+/// in the chain fails on the file this one just generated.
+/// Writing through the existing inode keeps the file readable
+/// in the container. A new destination renames as before.
 fn place_outputs(
     outdir: &Path,
     source_dir: &Path,
     service: &str,
     plain: bool,
 ) -> Result<(), GeectlError> {
-    for entry in fs::read_dir(outdir).map_err(|e| {
-        GeectlError::new(
-            ErrorKind::InternalError,
-            format!("cannot list service outdir {}: {e}", outdir.display()),
-        )
-    })? {
+    // Collected first: placement may stage a temp file in the
+    // outdir, and the iteration must not visit it.
+    let entries: Vec<_> = fs::read_dir(outdir)
+        .map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot list service outdir {}: {e}", outdir.display()),
+            )
+        })?
+        .collect();
+    for entry in entries {
         let entry = entry.map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -12459,14 +12489,227 @@ fn place_outputs(
         } else {
             source_dir.join(format!("_service:{service}:{}", name.to_string_lossy()))
         };
-        fs::rename(entry.path(), &dest).map_err(|e| {
+        place_output(&entry.path(), &dest)?;
+    }
+    Ok(())
+}
+
+/// Place one service output at its destination: in place over an
+/// existing regular file (see [`place_outputs`]), a rename
+/// otherwise. The in-place write carries the output's
+/// permissions over, so the placed file reads exactly as the
+/// service wrote it. The trade-off is atomicity: a failure
+/// mid-copy leaves a truncated destination where a rename would
+/// have kept the old file whole — accepted, because the rename
+/// is what the container cannot read.
+/// Byte-for-byte file comparison, streamed.
+#[cfg(windows)]
+fn files_identical(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut a = File::open(a)?;
+    let mut b = File::open(b)?;
+    let mut buf_a = [0u8; 8192];
+    let mut buf_b = [0u8; 8192];
+    loop {
+        let read_a = a.read(&mut buf_a)?;
+        let read_b = b.read(&mut buf_b)?;
+        if read_a != read_b || buf_a[..read_a] != buf_b[..read_b] {
+            return Ok(false);
+        }
+        if read_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
+    let dest_is_file = fs::symlink_metadata(dest)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false);
+    let output_is_file = fs::symlink_metadata(output)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false);
+    if !(dest_is_file && output_is_file) {
+        return fs::rename(output, dest).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("cannot place service output {}: {e}", dest.display()),
             )
-        })?;
+        });
     }
-    Ok(())
+    let place_err = |e: std::io::Error| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot place service output {}: {e}", dest.display()),
+        )
+    };
+    // A hardlink to the destination is already placed: copying
+    // it onto itself would truncate the shared inode to zero.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let output_meta = fs::metadata(output).map_err(place_err)?;
+        let dest_meta = fs::metadata(dest).map_err(place_err)?;
+        if output_meta.dev() == dest_meta.dev() && output_meta.ino() == dest_meta.ino() {
+            return fs::remove_file(output).map_err(place_err);
+        }
+        // A destination hardlinked to a third file: writing in
+        // place would modify every name sharing the inode,
+        // where a rename only replaced the destination entry.
+        // Refuse without touching either name.
+        if dest_meta.nlink() > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "cannot place service output {}: destination is hardlinked to another file; break the link and rerun",
+                    dest.display()
+                ),
+            ));
+        }
+    }
+    // std exposes no stable file index on Windows, so a
+    // hardlinked output cannot be told from a distinct file
+    // there. Equal size and mtime is what a hardlink always
+    // shows; when both match, stage a copy in the outdir first,
+    // so truncating the destination cannot empty the output
+    // before it is read. A distinct file that happens to match
+    // takes the same safe route.
+    #[cfg(not(unix))]
+    let staged = {
+        let output_meta = fs::metadata(output).map_err(place_err)?;
+        let dest_meta = fs::metadata(dest).map_err(place_err)?;
+        let same_size_and_mtime = output_meta.len() == dest_meta.len()
+            && output_meta.modified().is_ok()
+            && output_meta.modified().ok() == dest_meta.modified().ok();
+        // A destination hardlinked to a third file must not be
+        // written in place (every shared name would change).
+        // With no stable file index, size/mtime cannot prove
+        // the output is that link — a distinct reproducible
+        // output can match both. Identical bytes and readonly
+        // state mean the destination already carries the
+        // output (the hardlinked-output case), so placement is
+        // a no-op; anything else refuses untouched.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if dest_meta.number_of_links() > 1 {
+                let identical = same_size_and_mtime
+                    && output_meta.permissions().readonly() == dest_meta.permissions().readonly()
+                    && files_identical(output, dest).map_err(place_err)?;
+                if identical {
+                    return fs::remove_file(output).map_err(place_err);
+                }
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot place service output {}: destination is hardlinked to another file; break the link and rerun",
+                        dest.display()
+                    ),
+                ));
+            }
+        }
+        if same_size_and_mtime {
+            // The outdir contents are service-controlled: stage
+            // under a short name proven unused with create_new,
+            // never a derived name that could clobber a sibling
+            // output or overflow NAME_MAX.
+            let parent = output.parent().unwrap_or_else(|| Path::new("."));
+            let mut staged = None;
+            for n in 0..100 {
+                let candidate =
+                    parent.join(format!(".geectl-place-tmp-{}-{n}", std::process::id()));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(mut file) => {
+                        let copied = File::open(output)
+                            .and_then(|mut from| std::io::copy(&mut from, &mut file));
+                        if let Err(e) = copied {
+                            drop(file);
+                            let _ = fs::remove_file(&candidate);
+                            return Err(place_err(e));
+                        }
+                        staged = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(place_err(e)),
+                }
+            }
+            match staged {
+                Some(staged) => Some(staged),
+                None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot place service output {}: no unused staging name in {}",
+                            dest.display(),
+                            parent.display()
+                        ),
+                    ))
+                }
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(unix)]
+    let staged: Option<PathBuf> = None;
+    // Every exit past staging removes the staged copy.
+    struct StagedGuard(Option<PathBuf>);
+    impl Drop for StagedGuard {
+        fn drop(&mut self) {
+            if let Some(staged) = &self.0 {
+                let _ = fs::remove_file(staged);
+            }
+        }
+    }
+    let staged = StagedGuard(staged);
+    let source = staged.0.as_deref().unwrap_or(output);
+    let permissions = fs::metadata(output).map_err(place_err)?.permissions();
+    // A read-only destination (a previous run placed a 0444
+    // output, permissions carried over) refuses the truncate
+    // open where a rename would have replaced it: make it
+    // writable first. The output's permissions land after.
+    let dest_permissions = fs::metadata(dest).map_err(place_err)?.permissions();
+    // Open the source before touching the destination mode: an
+    // unreadable output must fail without side effects.
+    let mut from = File::open(source).map_err(place_err)?;
+    if dest_permissions.readonly() {
+        #[cfg(unix)]
+        let writable = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::Permissions::from_mode(dest_permissions.mode() | 0o200)
+        };
+        #[cfg(not(unix))]
+        let writable = {
+            let mut writable = dest_permissions.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            writable
+        };
+        fs::set_permissions(dest, writable).map_err(place_err)?;
+    }
+    let placed = (|| -> Result<(), GeectlError> {
+        let mut to = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dest)
+            .map_err(place_err)?;
+        std::io::copy(&mut from, &mut to).map_err(place_err)?;
+        to.sync_all().map_err(place_err)?;
+        drop(to);
+        fs::set_permissions(dest, permissions).map_err(place_err)
+    })();
+    if placed.is_err() && dest_permissions.readonly() {
+        // The destination was made writable above; a failure
+        // must not leave it more permissive than it was found.
+        let _ = fs::set_permissions(dest, dest_permissions);
+    }
+    placed?;
+    fs::remove_file(output).map_err(place_err)
 }
 
 /// The size of a directory tree in bytes, best-effort: unreadable
@@ -14495,6 +14738,134 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn place_outputs_hardlinked_output_keeps_bytes_on_every_platform() {
+        // Outside the unix-only stub tests: the Windows staged
+        // route is the code under test there, and fs::hard_link
+        // works on Windows. A hardlinked output is already
+        // placed; placement must not empty the destination.
+        let dir = TempDir::new();
+        let src = dir.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("alpha.tar.zst"), "bytes").unwrap();
+        let outdir = src.join("out");
+        fs::create_dir_all(&outdir).unwrap();
+        fs::hard_link(src.join("alpha.tar.zst"), outdir.join("alpha.tar.zst")).unwrap();
+        // A sibling output whose name the staging must not clobber.
+        fs::write(outdir.join("alpha.geectl-place-tmp"), "sibling").unwrap();
+        place_outputs(&outdir, &src, "alpha", true).unwrap();
+        assert_eq!(
+            fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+            "bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("alpha.geectl-place-tmp")).unwrap(),
+            "sibling"
+        );
+        assert!(fs::read_dir(&outdir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn place_outputs_refuses_destination_hardlinked_to_a_third_file() {
+        // The destination is hardlinked to a sibling and the
+        // output is a distinct file: writing in place would
+        // modify the sibling too, where a rename only replaced
+        // the destination entry. Refuse without touching either
+        // name.
+        let dir = TempDir::new();
+        let src = dir.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("alpha.tar.zst"), "old").unwrap();
+        fs::hard_link(src.join("alpha.tar.zst"), src.join("sibling")).unwrap();
+        let outdir = src.join("out");
+        fs::create_dir_all(&outdir).unwrap();
+        fs::write(outdir.join("alpha.tar.zst"), "new-contents").unwrap();
+        let err = place_outputs(&outdir, &src, "alpha", true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        assert_eq!(
+            fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+            "old"
+        );
+        assert_eq!(fs::read_to_string(src.join("sibling")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(outdir.join("alpha.tar.zst")).unwrap(),
+            "new-contents"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_outputs_refuses_same_size_mtime_output_over_hardlinked_destination() {
+        // Size and mtime cannot prove the output is the
+        // destination's link: a distinct reproducible output
+        // matching both must still refuse, sibling untouched.
+        let dir = TempDir::new();
+        let src = dir.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("alpha.tar.zst"), "old").unwrap();
+        fs::hard_link(src.join("alpha.tar.zst"), src.join("sibling")).unwrap();
+        let outdir = src.join("out");
+        fs::create_dir_all(&outdir).unwrap();
+        fs::write(outdir.join("alpha.tar.zst"), "new").unwrap();
+        let mtime = fs::metadata(src.join("alpha.tar.zst"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(outdir.join("alpha.tar.zst"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        place_outputs(&outdir, &src, "alpha", true).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+            "old"
+        );
+        assert_eq!(fs::read_to_string(src.join("sibling")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_outputs_failure_restores_readonly_destination_mode() {
+        // A 0444 destination is made writable for the in-place
+        // write; when placement then fails (unreadable output),
+        // the original mode must be restored, not left 0644.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let src = dir.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("alpha.tar.zst"), "old").unwrap();
+        fs::set_permissions(src.join("alpha.tar.zst"), fs::Permissions::from_mode(0o444)).unwrap();
+        let outdir = src.join("out");
+        fs::create_dir_all(&outdir).unwrap();
+        fs::write(outdir.join("alpha.tar.zst"), "new").unwrap();
+        fs::set_permissions(
+            outdir.join("alpha.tar.zst"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        place_outputs(&outdir, &src, "alpha", true).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            fs::metadata(src.join("alpha.tar.zst"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        // Leave the tree removable.
+        fs::set_permissions(
+            outdir.join("alpha.tar.zst"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
     }
 
     /// The stub tests below run shell scripts, so they are unix-only.
@@ -27320,6 +27691,91 @@ exit 0
         }
 
         #[test]
+        fn place_outputs_replaces_an_existing_file_in_place() {
+            // The service container bind-mounts the source
+            // directory; on a Mac podman machine (virtiofs) a
+            // host-side rename over a file the container has
+            // already seen leaves the container able to stat the
+            // name but not open it (ENOENT), so the next service
+            // in the chain fails on its srcdir. Replacing the
+            // contents in place keeps the destination inode, and
+            // the container reads the new bytes.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("alpha.tar.zst"), "stale contents, longer").unwrap();
+            let outdir = src.join("out");
+            fs::create_dir_all(&outdir).unwrap();
+            fs::write(outdir.join("alpha.tar.zst"), "fresh").unwrap();
+            #[cfg(unix)]
+            let inode_before = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(src.join("alpha.tar.zst")).unwrap().ino()
+            };
+            place_outputs(&outdir, &src, "alpha", true).unwrap();
+            assert_eq!(
+                fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+                "fresh"
+            );
+            assert!(!outdir.join("alpha.tar.zst").exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    fs::metadata(src.join("alpha.tar.zst")).unwrap().ino(),
+                    inode_before,
+                    "placement over an existing file must keep its inode"
+                );
+            }
+        }
+
+        #[test]
+        fn place_outputs_replaces_a_readonly_file_and_stays_rerunnable() {
+            // A service emitting a read-only output places it
+            // with its permissions; the next run must still
+            // replace it in place instead of failing on the
+            // truncate open.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            let outdir = src.join("out");
+            fs::create_dir_all(&outdir).unwrap();
+            for contents in ["first", "second"] {
+                fs::write(outdir.join("alpha.tar.zst"), contents).unwrap();
+                let mut permissions = fs::metadata(outdir.join("alpha.tar.zst"))
+                    .unwrap()
+                    .permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(outdir.join("alpha.tar.zst"), permissions).unwrap();
+                place_outputs(&outdir, &src, "alpha", true).unwrap();
+                assert_eq!(
+                    fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+                    contents
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn place_outputs_hardlinked_output_keeps_the_destination_bytes() {
+            // An output hardlinked to the destination is already
+            // placed; copying it onto itself would empty it.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("alpha.tar.zst"), "bytes").unwrap();
+            let outdir = src.join("out");
+            fs::create_dir_all(&outdir).unwrap();
+            fs::hard_link(src.join("alpha.tar.zst"), outdir.join("alpha.tar.zst")).unwrap();
+            place_outputs(&outdir, &src, "alpha", true).unwrap();
+            assert_eq!(
+                fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
+                "bytes"
+            );
+            assert!(!outdir.join("alpha.tar.zst").exists());
+        }
+
+        #[test]
         fn service_run_end_to_end_stubbed() {
             let dir = TempDir::new();
             let src = dir.path().join("source");
@@ -27368,6 +27824,38 @@ exit 0
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends obs-service-alpha obs-service-beta"));
             assert!(calls.contains("--rm --name geectl-service-"));
+        }
+
+        #[test]
+        fn service_run_placement_failure_leaves_no_outdir() {
+            // The plain-output destination is a non-empty
+            // directory, so placement fails; the outdir and its
+            // unplaced output must not strand in the checkout.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"beta\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::create_dir_all(src.join("beta.out")).unwrap();
+            fs::write(src.join("beta.out").join("keep"), "x").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert!(
+                err.context.contains("cannot place service output"),
+                "context: {}",
+                err.context
+            );
+            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| !e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".geectl-service-")));
         }
 
         #[test]

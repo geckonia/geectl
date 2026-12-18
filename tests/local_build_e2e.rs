@@ -577,6 +577,57 @@ fn service_chain_of_checked_in_service_file_runs() {
         skewed.path().join("geectl-0.3.2.tar.zst").is_file(),
         "recompress produced no tar.zst before the refusal"
     );
+    // The chain re-run over existing outputs: the commit gate
+    // re-runs the manual services after an explicit manualrun
+    // already generated the tarball and vendor archive, so
+    // recompress places its output over the existing
+    // `.tar.zst` and cargo_vendor must still read it in the
+    // same container. A host-side rename over the existing
+    // file leaves it unopenable inside a Mac podman machine's
+    // virtiofs mount (stat succeeds, open is ENOENT) and
+    // cargo_vendor fails with "Unsupported format found";
+    // placement over an existing file writes in place.
+    let rerun = TempDir::new();
+    fs::write(
+        rerun.path().join("_service"),
+        format!(
+            "<services>\n    <service name=\"recompress\" mode=\"manual\">\n        <param name=\"file\">*.tar</param>\n        <param name=\"compression\">zst</param>\n    </service>\n    <service name=\"cargo_vendor\" mode=\"manual\">\n        <param name=\"srcdir\">geectl-{version}.tar.zst</param>\n        <param name=\"compression\">zst</param>\n        <param name=\"update\">false</param>\n        <param name=\"filter\">true</param>\n        <param name=\"versioned-dirs\">false</param>\n    </service>\n    <service name=\"cargo_audit\" mode=\"manual\">\n        <param name=\"srcdir\">geectl-{version}.tar.zst</param>\n    </service>\n</services>\n"
+        ),
+    )
+    .expect("write the reduced _service");
+    for pass in 1..=2 {
+        // tar_scm regenerates the .tar on every pass and
+        // recompress removes it; recreate it the same way.
+        let tar = std::process::Command::new("tar")
+            .args(["-cf", tarball.as_str(), "-C"])
+            .arg(staging.path())
+            .arg(".")
+            .current_dir(rerun.path())
+            .output()
+            .expect("run tar");
+        assert!(
+            tar.status.success(),
+            "tar failed: {}",
+            String::from_utf8_lossy(&tar.stderr)
+        );
+        let request = ServiceRunRequest::new(rerun.path().to_path_buf(), ServiceRunMode::ManualRun);
+        let record = build
+            .service_run(&request)
+            .unwrap_or_else(|err| panic!("chain pass {pass} failed: {err}"));
+        assert_eq!(record.ran.len(), 3, "chain pass {pass} ran every service");
+        assert!(
+            rerun
+                .path()
+                .join(format!("geectl-{version}.tar.zst"))
+                .is_file(),
+            "chain pass {pass} produced no tar.zst"
+        );
+        assert!(
+            rerun.path().join("vendor.tar.zst").is_file(),
+            "chain pass {pass} produced no vendor.tar.zst"
+        );
+    }
+
     // A symlinked srcdir is Unix-only: creating the link needs
     // std::os::unix, which does not exist on Windows.
     #[cfg(unix)]
