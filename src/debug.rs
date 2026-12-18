@@ -481,23 +481,22 @@ pub fn redact_body(body: &str) -> String {
             i += len;
             continue;
         }
-        if bytes[i].is_ascii_alphabetic() {
-            if let Some((after_name, name)) = read_name(body, i) {
-                if crate::url::is_credential_name(name) {
-                    if let Some((value_start, value_end)) =
-                        assignment_value(body, after_name, is_authorization_name(name))
-                    {
-                        out.push_str(&body[i..value_start]);
-                        out.push_str(REDACTED);
-                        i = value_end;
-                        continue;
-                    }
-                }
-                // No later start inside an unredacted name can redact: copy it whole.
-                out.push_str(name);
-                i = after_name;
+        if bytes[i].is_ascii_alphabetic()
+            && let Some((after_name, name)) = read_name(body, i)
+        {
+            if crate::url::is_credential_name(name)
+                && let Some((value_start, value_end)) =
+                    assignment_value(body, after_name, is_authorization_name(name))
+            {
+                out.push_str(&body[i..value_start]);
+                out.push_str(REDACTED);
+                i = value_end;
                 continue;
             }
+            // No later start inside an unredacted name can redact: copy it whole.
+            out.push_str(name);
+            i = after_name;
+            continue;
         }
         let len = body[i..].chars().next().unwrap().len_utf8();
         out.push_str(&body[i..i + len]);

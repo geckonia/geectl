@@ -1003,15 +1003,15 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     let doc = open_xml_document(body, "directory", "commitfilelist")?;
     let open_tag = doc.open_tag;
     let error = tag_attr(open_tag, "error");
-    if let Some(error) = &error {
-        if error != "missing" {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected OBS commitfilelist response: unexpected 'error' attribute: {error:?}"
-                ),
-            ));
-        }
+    if let Some(error) = &error
+        && error != "missing"
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected OBS commitfilelist response: unexpected 'error' attribute: {error:?}"
+            ),
+        ));
     }
     let rev = match tag_attr(open_tag, "rev") {
         Some(value) => Some(value.parse::<u64>().map_err(|_| malformed())?),
@@ -3773,10 +3773,10 @@ impl<'a> ObsClient<'a> {
         let body = self.http.get_with(&url, &self.credentials)?;
         let rev = parse_directory_rev(&body)?;
         let mut expanded = Vec::new();
-        if let Some(link) = parse_linkinfo(&body)? {
-            if let Some(xsrcmd5) = link.xsrcmd5 {
-                expanded.push(xsrcmd5);
-            }
+        if let Some(link) = parse_linkinfo(&body)?
+            && let Some(xsrcmd5) = link.xsrcmd5
+        {
+            expanded.push(xsrcmd5);
         }
         if let Some(service) = parse_directory(&body)?.serviceinfo {
             if let Some(xsrcmd5) = service.xsrcmd5 {
@@ -5146,10 +5146,10 @@ impl<'a> ObsClient<'a> {
             if mapped != project {
                 continue;
             }
-            if let Some(term) = &term {
-                if !name.contains(*term) {
-                    continue;
-                }
+            if let Some(term) = &term
+                && !name.contains(*term)
+            {
+                continue;
             }
             if matches
                 .iter()
@@ -7431,13 +7431,13 @@ impl<'a> ObsClient<'a> {
             ("project", options.project.as_deref()),
             ("package", options.package.as_deref()),
         ] {
-            if let Some(value) = value {
-                if !valid_obs_name(value) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid OBS {label} name: {value:?}"),
-                    ));
-                }
+            if let Some(value) = value
+                && !valid_obs_name(value)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
             }
         }
         if options.project.is_some() != options.package.is_some() {
@@ -7447,13 +7447,13 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let description = options.description.as_deref().filter(|d| !d.is_empty());
-        if let Some(description) = description {
-            if description.chars().count() > 64 {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("token description is at most 64 characters: {description:?}"),
-                ));
-            }
+        if let Some(description) = description
+            && description.chars().count() > 64
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("token description is at most 64 characters: {description:?}"),
+            ));
         }
         let scm_token = options
             .scm_token

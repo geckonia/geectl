@@ -385,10 +385,10 @@ fn local_run_hint(mode: &str) -> Option<&'static str> {
 fn skipped_hints(skipped: &[SkippedService]) -> String {
     let mut hints: Vec<&'static str> = Vec::new();
     for service in skipped {
-        if let Some(hint) = local_run_hint(&service.mode) {
-            if !hints.contains(&hint) {
-                hints.push(hint);
-            }
+        if let Some(hint) = local_run_hint(&service.mode)
+            && !hints.contains(&hint)
+        {
+            hints.push(hint);
         }
     }
     hints.join("; ")
@@ -630,13 +630,13 @@ impl ObsClient<'_> {
                 "cannot trigger services for _project: the server's runservice behaviour on a project's own services is untested",
             ));
         }
-        if let Some(service) = service {
-            if service.chars().count() < 3 || service.contains('/') {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid service name: {service:?}"),
-                ));
-            }
+        if let Some(service) = service
+            && (service.chars().count() < 3 || service.contains('/'))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid service name: {service:?}"),
+            ));
         }
         // Live only: credentials first, so a hidden package's public 404 cannot mask the missing credentials.
         if !dry_run.enabled() && !self.has_auth() {

@@ -532,10 +532,10 @@ fn capturing_listener() -> (u16, mpsc::Receiver<Option<String>>) {
                             // Header names arrive lowercase (ureq
                             // normalises them), so match the name
                             // case-insensitively.
-                            if let Some((name, value)) = trimmed.split_once(':') {
-                                if name.eq_ignore_ascii_case("authorization") {
-                                    authorization = Some(value.trim().to_string());
-                                }
+                            if let Some((name, value)) = trimmed.split_once(':')
+                                && name.eq_ignore_ascii_case("authorization")
+                            {
+                                authorization = Some(value.trim().to_string());
                             }
                         }
                     }

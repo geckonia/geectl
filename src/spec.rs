@@ -128,10 +128,10 @@ pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
         if is_changelog_line(line.trim_start()) {
             break;
         }
-        if let Some(rest) = version_line_value(line) {
-            if let Some(version) = rest.split_whitespace().next() {
-                return Some(version.to_string());
-            }
+        if let Some(rest) = version_line_value(line)
+            && let Some(version) = rest.split_whitespace().next()
+        {
+            return Some(version.to_string());
         }
     }
     None
@@ -158,44 +158,40 @@ pub fn parse_spec(text: &str) -> SpecInfo {
     // filer can tell it from a real miss and allow it.
     let mut if_depth = 0usize;
     for line in text.lines() {
-        if info.name.is_none() {
-            if let Some(value) = tag_value(line, "Name") {
-                if !value.is_empty() {
-                    info.name = Some(value.to_string());
-                }
-            }
+        if info.name.is_none()
+            && let Some(value) = tag_value(line, "Name")
+            && !value.is_empty()
+        {
+            info.name = Some(value.to_string());
         }
-        if info.version.is_none() {
-            if let Some(rest) = version_line_value(line) {
-                if !rest.is_empty() {
-                    info.version_raw = Some(rest.to_string());
-                    info.version = rest.split_whitespace().next().map(str::to_string);
-                }
-            }
+        if info.version.is_none()
+            && let Some(rest) = version_line_value(line)
+            && !rest.is_empty()
+        {
+            info.version_raw = Some(rest.to_string());
+            info.version = rest.split_whitespace().next().map(str::to_string);
         }
-        if info.license.is_none() {
-            if let Some(value) = tag_value(line, "License") {
-                if !value.is_empty() {
-                    info.license = Some(value.to_string());
-                }
-            }
+        if info.license.is_none()
+            && let Some(value) = tag_value(line, "License")
+            && !value.is_empty()
+        {
+            info.license = Some(value.to_string());
         }
-        if info.url.is_none() {
-            if let Some(value) = spec_tag(line, "URL") {
-                if !value.is_empty() {
-                    info.url = value.split_whitespace().next().map(str::to_string);
-                }
-            }
+        if info.url.is_none()
+            && let Some(value) = spec_tag(line, "URL")
+            && !value.is_empty()
+        {
+            info.url = value.split_whitespace().next().map(str::to_string);
         }
         if info.source0.is_none() {
             if let Some(value) = tag_value(line, "Source0") {
                 if !value.is_empty() {
                     info.source0 = value.split_whitespace().next().map(str::to_string);
                 }
-            } else if let Some(value) = tag_value(line, "Source") {
-                if !value.is_empty() {
-                    info.source0 = value.split_whitespace().next().map(str::to_string);
-                }
+            } else if let Some(value) = tag_value(line, "Source")
+                && !value.is_empty()
+            {
+                info.source0 = value.split_whitespace().next().map(str::to_string);
             }
         }
         let trimmed = line.trim_start();
@@ -217,10 +213,10 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
             let main = info.name.clone().unwrap_or_default();
             let sub = subpackage_name(&main, &args);
-            if let Some(sub) = sub {
-                if !info.subpackages.contains(&sub) {
-                    info.subpackages.push(sub);
-                }
+            if let Some(sub) = sub
+                && !info.subpackages.contains(&sub)
+            {
+                info.subpackages.push(sub);
             }
         }
         if is_if_line(trimmed) {
@@ -299,10 +295,11 @@ impl SpecInfo {
         self.provides.extend(other.provides);
         self.build_requires.extend(other.build_requires);
         let mut extra: Vec<String> = Vec::new();
-        if let Some(name) = other.name {
-            if self.name.as_deref() != Some(name.as_str()) && !self.other_names.contains(&name) {
-                extra.push(name);
-            }
+        if let Some(name) = other.name
+            && self.name.as_deref() != Some(name.as_str())
+            && !self.other_names.contains(&name)
+        {
+            extra.push(name);
         }
         for name in other.other_names {
             if self.name.as_deref() != Some(name.as_str())
@@ -578,10 +575,10 @@ fn url_basename(value: &str) -> &str {
     // or query is metadata, so it is stripped before the last
     // segment is taken — a `#sha256=ab/cd` fragment must not leak
     // its trailing segment as the basename.
-    if let Some(fragment) = value.split('#').nth(1) {
-        if let Some(renamed) = fragment.strip_prefix('/') {
-            return renamed.rsplit('/').next().unwrap_or(renamed);
-        }
+    if let Some(fragment) = value.split('#').nth(1)
+        && let Some(renamed) = fragment.strip_prefix('/')
+    {
+        return renamed.rsplit('/').next().unwrap_or(renamed);
     }
     let base = value.split('#').next().unwrap_or(value);
     let base = base.split('?').next().unwrap_or(base);

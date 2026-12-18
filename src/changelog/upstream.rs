@@ -472,21 +472,21 @@ fn service_scm_url(text: &str) -> (Option<String>, Option<String>) {
                     let quote = value.chars().next()?;
                     if quote == '"' || quote == '\'' {
                         let rest = &value[1..];
-                        if let Some(end) = rest.find(quote) {
-                            if rest[..end].eq_ignore_ascii_case(wanted) {
-                                let content_start = tag_end + 1;
-                                let close = lower[content_start..]
-                                    .find("</param>")
-                                    .map(|at| content_start + at)
-                                    .unwrap_or(text.len());
-                                let content = text[content_start..close]
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !content.is_empty() {
-                                    return Some(content);
-                                }
+                        if let Some(end) = rest.find(quote)
+                            && rest[..end].eq_ignore_ascii_case(wanted)
+                        {
+                            let content_start = tag_end + 1;
+                            let close = lower[content_start..]
+                                .find("</param>")
+                                .map(|at| content_start + at)
+                                .unwrap_or(text.len());
+                            let content = text[content_start..close]
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            if !content.is_empty() {
+                                return Some(content);
                             }
                         }
                     }

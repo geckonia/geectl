@@ -1156,10 +1156,11 @@ fn is_year_token(token: &str) -> bool {
         return true;
     }
     for sep in ['/', '-', '–', '—'] {
-        if let Some((first, second)) = token.split_once(sep) {
-            if is_year(first) && (is_year(second) || is_short_year(second)) {
-                return true;
-            }
+        if let Some((first, second)) = token.split_once(sep)
+            && is_year(first)
+            && (is_year(second) || is_short_year(second))
+        {
+            return true;
         }
     }
     false
@@ -1855,13 +1856,13 @@ impl SourceValidator for SourceUrlValidator {
             // pass: an unreadable referenced file must refuse
             // even where the run sites never probe podman, and
             // skipped() alone would swallow it.
-            if let Some(committed) = ctx.committed {
-                if let Err(err) = scan_url_sources(&source_entries(new_files), committed) {
-                    return vec![Finding::error(
-                        "source-url-mechanism",
-                        format!("source-url check failed: {err}"),
-                    )];
-                }
+            if let Some(committed) = ctx.committed
+                && let Err(err) = scan_url_sources(&source_entries(new_files), committed)
+            {
+                return vec![Finding::error(
+                    "source-url-mechanism",
+                    format!("source-url check failed: {err}"),
+                )];
             }
             return Vec::new();
         };

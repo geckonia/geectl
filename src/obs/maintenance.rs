@@ -774,13 +774,13 @@ impl<'a> ObsClient<'a> {
         noaccess: bool,
         dry_run: &DryRun,
     ) -> Result<Option<MaintenanceIncidentResult>, GeectlError> {
-        if let Some(project) = project {
-            if !valid_obs_name(project) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS project name: {project:?}"),
-                ));
-            }
+        if let Some(project) = project
+            && !valid_obs_name(project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
         }
         if project.is_some() && attribute.is_some() {
             return Err(GeectlError::new(

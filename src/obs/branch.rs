@@ -473,21 +473,21 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if let Some(target) = &options.target_project {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS project name: {target:?}"),
-                ));
-            }
+        if let Some(target) = &options.target_project
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {target:?}"),
+            ));
         }
-        if let Some(target) = &options.target_package {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {target:?}"),
-                ));
-            }
+        if let Some(target) = &options.target_package
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {target:?}"),
+            ));
         }
         for value in [
             &options.add_repositories_block,
@@ -752,21 +752,21 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if let Some(target) = target_project {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS target project name: {target:?}"),
-                ));
-            }
+        if let Some(target) = target_project
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS target project name: {target:?}"),
+            ));
         }
-        if let Some(target) = target_package {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS target package name: {target:?}"),
-                ));
-            }
+        if let Some(target) = target_package
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS target package name: {target:?}"),
+            ));
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -1176,11 +1176,10 @@ impl<'a> ObsClient<'a> {
                 .iter()
                 .find(|file| file.name == entry.name)
                 .and_then(|file| file.md5.as_ref())
+                && Some(target_md5) == entry.md5.as_ref()
             {
-                if Some(target_md5) == entry.md5.as_ref() {
-                    skipped += 1;
-                    continue;
-                }
+                skipped += 1;
+                continue;
             }
             let bytes = self.download_source_file(
                 source_project,
@@ -1432,21 +1431,21 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if let Some(devel) = devel_project {
-            if !valid_obs_name(devel) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS project name: {devel:?}"),
-                ));
-            }
+        if let Some(devel) = devel_project
+            && !valid_obs_name(devel)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {devel:?}"),
+            ));
         }
-        if let Some(devel) = devel_package {
-            if !valid_obs_name(devel) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {devel:?}"),
-                ));
-            }
+        if let Some(devel) = devel_package
+            && !valid_obs_name(devel)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {devel:?}"),
+            ));
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.

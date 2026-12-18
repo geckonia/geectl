@@ -593,10 +593,10 @@ fn path_is_under_scope_path(url_p: &str, scope_p: &str) -> bool {
     } else {
         format!("{url_p}/")
     };
-    if let Some(rest) = request.strip_prefix(scope_p) {
-        if scope_p.ends_with('/') || rest.is_empty() || rest.starts_with('/') {
-            return true;
-        }
+    if let Some(rest) = request.strip_prefix(scope_p)
+        && (scope_p.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
+    {
+        return true;
     }
     // Bare request: the scope is the request plus exactly one `/`.
     scope_p.len() == request.len() + 1
@@ -777,10 +777,10 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     // split below would never see it — the check here states the
     // platform rule explicitly instead of relying on the library's
     // classification (plusky CR7).
-    if let Some((left, _)) = url.split_once(':') {
-        if is_windows_drive_prefix(left) {
-            return None;
-        }
+    if let Some((left, _)) = url.split_once(':')
+        && is_windows_drive_prefix(left)
+    {
+        return None;
     }
     // A `<helper>::` remote is not an scp-like remote: git invokes
     // the helper for it, so `ext::command` must never split as host
@@ -860,14 +860,13 @@ fn host_and_port(key: &str) -> (String, Option<String>) {
     // is the port only when what precedes it parses as an IP address
     // — `std::net::IpAddr` judges that, so `::1` reads as the host
     // and `::1:3000` as host plus port, never the other way round.
-    if let Some((host, port)) = after_scheme.rsplit_once(':') {
-        if !port.is_empty()
-            && port.chars().all(|c| c.is_ascii_digit())
-            && host.chars().any(|c| c.is_ascii_alphanumeric())
-            && host.parse::<std::net::IpAddr>().is_ok()
-        {
-            return (host.to_ascii_lowercase(), Some(normalize_port(port)));
-        }
+    if let Some((host, port)) = after_scheme.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && host.chars().any(|c| c.is_ascii_alphanumeric())
+        && host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return (host.to_ascii_lowercase(), Some(normalize_port(port)));
     }
     if after_scheme.parse::<std::net::IpAddr>().is_ok() {
         return (after_scheme.to_ascii_lowercase(), None);
@@ -1181,10 +1180,10 @@ fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
     if request_path.last() != Some(&b'/') {
         request_path.push(b'/');
     }
-    if let Some(rest) = request_path.strip_prefix(token_path.as_slice()) {
-        if token_path.last() == Some(&b'/') || rest.is_empty() || rest.starts_with(b"/") {
-            return true;
-        }
+    if let Some(rest) = request_path.strip_prefix(token_path.as_slice())
+        && (token_path.last() == Some(&b'/') || rest.is_empty() || rest.starts_with(b"/"))
+    {
+        return true;
     }
     // Bare request: the scope is the request plus exactly one `/`.
     let mut scoped = request_path.clone();
@@ -1781,10 +1780,10 @@ fn effective_transport_urls(
     push_urls: &[String],
 ) -> Result<Vec<String>, GeectlError> {
     let mut urls: Vec<String> = push_urls.to_vec();
-    if let Some(fetch) = live_origin_url(wc, OriginUrlKind::Fetch)? {
-        if !urls.contains(&fetch) {
-            urls.push(fetch);
-        }
+    if let Some(fetch) = live_origin_url(wc, OriginUrlKind::Fetch)?
+        && !urls.contains(&fetch)
+    {
+        urls.push(fetch);
     }
     Ok(urls)
 }
@@ -2867,10 +2866,10 @@ fn git_scope_value(dir: &Path, scope: &str, key: &str) -> Result<Option<String>,
 /// scope carries the key, or when the key's value is empty.
 fn git_user_value(dir: &Path, key: &str, placeholder: &str) -> Result<Option<String>, GeectlError> {
     for scope in ["--local", "--global", "--system"] {
-        if let Some(value) = git_scope_value(dir, scope, key)? {
-            if value != placeholder {
-                return Ok(Some(value));
-            }
+        if let Some(value) = git_scope_value(dir, scope, key)?
+            && value != placeholder
+        {
+            return Ok(Some(value));
         }
     }
     Ok(None)
@@ -4444,29 +4443,29 @@ fn checkout_file_plan(
         // listing, so a file the base inherits from its own link
         // is in this set too: the server expands the base at
         // baserev, with the same merge the target levels come from.
-        if link.branch {
-            if let Some(baserev) = &link.baserev {
-                let base_listing = client.directory_listing_expanded_rev(
-                    &link.project,
-                    &link.package,
-                    Some(baserev),
-                )?;
-                let own_names: std::collections::HashSet<&str> = levels
-                    .last()
-                    .unwrap()
-                    .2
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.as_str())
-                    .collect();
-                let removed: Vec<String> = base_listing
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.clone())
-                    .filter(|name| name != "_link" && !own_names.contains(name.as_str()))
-                    .collect();
-                levels.last_mut().unwrap().4 = removed;
-            }
+        if link.branch
+            && let Some(baserev) = &link.baserev
+        {
+            let base_listing = client.directory_listing_expanded_rev(
+                &link.project,
+                &link.package,
+                Some(baserev),
+            )?;
+            let own_names: std::collections::HashSet<&str> = levels
+                .last()
+                .unwrap()
+                .2
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            let removed: Vec<String> = base_listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .filter(|name| name != "_link" && !own_names.contains(name.as_str()))
+                .collect();
+            levels.last_mut().unwrap().4 = removed;
         }
         let (target_listing, pin) = match link.target_rev() {
             (Some(pin), _) => {
@@ -4725,11 +4724,11 @@ fn clone_git(
     let target_str = target.to_string_lossy().into_owned();
     let mut args: Vec<&str> = Vec::new();
     let branch_arg;
-    if let Some(branch) = branch {
-        if !branch.is_empty() {
-            branch_arg = format!("--branch={branch}");
-            args.push(&branch_arg);
-        }
+    if let Some(branch) = branch
+        && !branch.is_empty()
+    {
+        branch_arg = format!("--branch={branch}");
+        args.push(&branch_arg);
     }
     // The `--` keeps the URL a repository, never an option: the
     // scheme check above already refuses a `-`-prefixed URL, and
@@ -5006,25 +5005,25 @@ fn checkout_git(
     // A `--rev` naming the commit the URL's pin abbreviates is
     // the same checkout: the pin matches when the full `--rev`
     // SHA starts with the URL's fragment.
-    if let (Some(pin), Some(url_sha)) = (pin, pinned_sha) {
-        if !pin.starts_with(url_sha) {
-            // A `--rev` naming the URL's pin must parse: an
-            // abbreviated pin cannot be passed back as `--rev`,
-            // and neither can a 64-hex SHA-256 pin — the `--rev`
-            // parse accepts a 40-hex SHA only — so the remedy is
-            // to drop `--rev` instead.
-            let remedy = if looks_like_full_sha1(url_sha) {
-                format!("pass --rev {url_sha} or no --rev")
-            } else {
-                "pass no --rev to take the URL's pin".to_string()
-            };
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; {remedy}"
-                ),
-            ));
-        }
+    if let (Some(pin), Some(url_sha)) = (pin, pinned_sha)
+        && !pin.starts_with(url_sha)
+    {
+        // A `--rev` naming the URL's pin must parse: an
+        // abbreviated pin cannot be passed back as `--rev`,
+        // and neither can a 64-hex SHA-256 pin — the `--rev`
+        // parse accepts a 40-hex SHA only — so the remedy is
+        // to drop `--rev` instead.
+        let remedy = if looks_like_full_sha1(url_sha) {
+            format!("pass --rev {url_sha} or no --rev")
+        } else {
+            "pass no --rev to take the URL's pin".to_string()
+        };
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; {remedy}"
+            ),
+        ));
     }
     let tracked_branch = scmsync_tracked_branch(url);
     let mut head = clone_git(
@@ -5702,16 +5701,16 @@ fn check_osc_staged(store: &OscStore) -> Result<(), GeectlError> {
         }
     }
     for name in &store.to_be_deleted {
-        if let Ok(meta) = std::fs::symlink_metadata(store.dir.join(name)) {
-            if meta.is_dir() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "{}: .osc/_to_be_deleted lists {name:?}, which is a directory",
-                        store.dir.display()
-                    ),
-                ));
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(store.dir.join(name))
+            && meta.is_dir()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: .osc/_to_be_deleted lists {name:?}, which is a directory",
+                    store.dir.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -6168,41 +6167,41 @@ fn add_adopt_file_to_tmp_index(
     name: &str,
 ) -> Result<(), GeectlError> {
     let worktree = root.join(name);
-    if let Ok(meta) = std::fs::symlink_metadata(&worktree) {
-        if meta.file_type().is_symlink() {
-            // The base blob is the target string: the pristine
-            // copy holds it as a regular file, and a worktree
-            // file standing in for a missing pristine copy IS
-            // the link, so its target is the base. Hashing the
-            // worktree link's target instead would bake a
-            // retargeted link into the base tree as clean,
-            // instead of reporting it modified.
-            let blob = match std::fs::symlink_metadata(dest) {
-                Ok(dest_meta) if dest_meta.file_type().is_symlink() => {
-                    let target = std::fs::read_link(dest).map_err(|e| {
-                        GeectlError::new(
-                            ErrorKind::InternalError,
-                            format!("failed to read the link target of {}: {e}", dest.display()),
-                        )
-                    })?;
-                    hash_blob_bytes(root, target.as_os_str().as_encoded_bytes(), index_env)?
-                }
-                _ => {
-                    let dest_str = dest.to_string_lossy().into_owned();
-                    git(root, "hash-object", &["-w", &dest_str], index_env)?
-                        .trim()
-                        .to_string()
-                }
-            };
-            let cacheinfo = format!("120000,{blob},{name}");
-            git(
-                root,
-                "update-index",
-                &["--add", "--cacheinfo", &cacheinfo],
-                index_env,
-            )?;
-            return Ok(());
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&worktree)
+        && meta.file_type().is_symlink()
+    {
+        // The base blob is the target string: the pristine
+        // copy holds it as a regular file, and a worktree
+        // file standing in for a missing pristine copy IS
+        // the link, so its target is the base. Hashing the
+        // worktree link's target instead would bake a
+        // retargeted link into the base tree as clean,
+        // instead of reporting it modified.
+        let blob = match std::fs::symlink_metadata(dest) {
+            Ok(dest_meta) if dest_meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(dest).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("failed to read the link target of {}: {e}", dest.display()),
+                    )
+                })?;
+                hash_blob_bytes(root, target.as_os_str().as_encoded_bytes(), index_env)?
+            }
+            _ => {
+                let dest_str = dest.to_string_lossy().into_owned();
+                git(root, "hash-object", &["-w", &dest_str], index_env)?
+                    .trim()
+                    .to_string()
+            }
+        };
+        let cacheinfo = format!("120000,{blob},{name}");
+        git(
+            root,
+            "update-index",
+            &["--add", "--cacheinfo", &cacheinfo],
+            index_env,
+        )?;
+        return Ok(());
     }
     let mode = if worktree_is_executable(&worktree) {
         "100755"
@@ -8322,13 +8321,13 @@ fn check_pre_push_hook(root: &Path) -> Result<(), GeectlError> {
     // A hooks directory that is a file, not a directory, blocks
     // every commit with a misleading read error if it reaches
     // the hook check: name the path itself instead.
-    if let Ok(metadata) = std::fs::metadata(&hooks_dir) {
-        if !metadata.is_dir() {
-            return Err(pre_push_failed(format!(
-                "refusing to push: the hooks directory {} is a file, not a directory; remove it or point core.hooksPath at a directory and retry",
-                hooks_dir.display()
-            )));
-        }
+    if let Ok(metadata) = std::fs::metadata(&hooks_dir)
+        && !metadata.is_dir()
+    {
+        return Err(pre_push_failed(format!(
+            "refusing to push: the hooks directory {} is a file, not a directory; remove it or point core.hooksPath at a directory and retry",
+            hooks_dir.display()
+        )));
     }
     let hook = hooks_dir.join("pre-push");
     if hook_is_live(&hook)? {
@@ -8525,13 +8524,13 @@ pub(crate) fn acquire_commit_lock(root: &Path, operation: &str) -> Result<Commit
             ))
         })?
         .join(COMMIT_LOCK_FILE);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if !meta.file_type().is_file() {
-            return Err(commit_lock_failed(format!(
-                "refusing to {operation}: the commit lock {} is not a regular file; remove it and retry",
-                path.display()
-            )));
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_file()
+    {
+        return Err(commit_lock_failed(format!(
+            "refusing to {operation}: the commit lock {} is not a regular file; remove it and retry",
+            path.display()
+        )));
     }
     let file = std::fs::File::options()
         .read(true)
@@ -9093,10 +9092,11 @@ fn flush_gitmodules_section(
     path: &mut Option<String>,
     url: &mut Option<String>,
 ) {
-    if let (Some(path), Some(url)) = (path.take(), url.take()) {
-        if !path.is_empty() && !url.is_empty() {
-            urls.insert(path, url);
-        }
+    if let (Some(path), Some(url)) = (path.take(), url.take())
+        && !path.is_empty()
+        && !url.is_empty()
+    {
+        urls.insert(path, url);
     }
 }
 
@@ -11249,10 +11249,10 @@ fn autostash_entries(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     for line in list.lines() {
         // `stash@{0}: On main: geectl autostash`: the message is
         // the last `: `-separated field.
-        if line.rsplit(": ").next() == Some("geectl autostash") {
-            if let Some(entry) = line.split(':').next() {
-                entries.push(entry.to_string());
-            }
+        if line.rsplit(": ").next() == Some("geectl autostash")
+            && let Some(entry) = line.split(':').next()
+        {
+            entries.push(entry.to_string());
         }
     }
     Ok(entries)
@@ -11340,10 +11340,8 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
             // worktree changes: restore them (best effort) so the
             // failure does not strand them silently, and name the
             // stash in the error when the restore does not take.
-            if stashed {
-                if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
-                    let _ = pop_stash_entry(wc, &entry, true);
-                }
+            if stashed && let Some(entry) = autostash_entries(wc)?.into_iter().next() {
+                let _ = pop_stash_entry(wc, &entry, true);
             }
             let mut err = git_error("rebase", stderr.as_bytes());
             if autostash_entries(wc)?.len() > stashes_before {
@@ -11360,13 +11358,11 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
     }
     // The rebase finished: restore the stashed worktree changes
     // with `--index`, so staged changes stay staged.
-    if stashed {
-        if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
-            // A failed pop leaves the entry in the stash and the
-            // conflicting files unmerged: both are reported below,
-            // not swallowed.
-            let _ = pop_stash_entry(wc, &entry, true);
-        }
+    if stashed && let Some(entry) = autostash_entries(wc)?.into_iter().next() {
+        // A failed pop leaves the entry in the stash and the
+        // conflicting files unmerged: both are reported below,
+        // not swallowed.
+        let _ = pop_stash_entry(wc, &entry, true);
     }
     let conflicts = unmerged_files(wc)?;
     let stash_remaining = autostash_entries(wc)?.len() > stashes_before;
@@ -13718,18 +13714,16 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
                 repoint_pinned_scmsync_url(wc, &target)?;
             }
         }
-        if stashed {
-            if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
-                let (pop_ok, pop_stderr) = pop_stash_entry(wc, &entry, false)?;
-                if !pop_ok {
-                    return Err(GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!(
-                            "the rebase finished, but the stashed worktree changes could not be restored (they stay in the stash as {entry}): {}",
-                            bounded(&pop_stderr).trim()
-                        ),
-                    ));
-                }
+        if stashed && let Some(entry) = autostash_entries(wc)?.into_iter().next() {
+            let (pop_ok, pop_stderr) = pop_stash_entry(wc, &entry, false)?;
+            if !pop_ok {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "the rebase finished, but the stashed worktree changes could not be restored (they stay in the stash as {entry}): {}",
+                        bounded(&pop_stderr).trim()
+                    ),
+                ));
             }
         }
     }

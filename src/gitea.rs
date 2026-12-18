@@ -2672,31 +2672,31 @@ impl<'a> GiteaClient<'a> {
         // With an org the owner is known upfront, so it is
         // verified too: a server that created the repo under
         // another account did not do what was asked for.
-        if let Some(org) = &options.org {
-            if !created.owner.login.eq_ignore_ascii_case(org) {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea repository response for the created repository {name}: the server answered with owner {}, not {org}",
-                        created.owner.login
-                    ),
-                ));
-            }
+        if let Some(org) = &options.org
+            && !created.owner.login.eq_ignore_ascii_case(org)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the created repository {name}: the server answered with owner {}, not {org}",
+                    created.owner.login
+                ),
+            ));
         }
         // The create is verified against what was asked for: a
         // server that silently created a public repo, or one with
         // another default branch, must not report success — the
         // options are the caller's instruction, not a hint.
-        if let Some(branch) = &options.default_branch {
-            if created.default_branch != *branch {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea repository response for the created repository {name}: the server answered with default branch {}, not {branch}",
-                        created.default_branch
-                    ),
-                ));
-            }
+        if let Some(branch) = &options.default_branch
+            && created.default_branch != *branch
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the created repository {name}: the server answered with default branch {}, not {branch}",
+                    created.default_branch
+                ),
+            ));
         }
         if created.private != options.private {
             return Err(GeectlError::new(
@@ -2894,27 +2894,27 @@ impl<'a> GiteaClient<'a> {
         // server that silently kept the old description or
         // website must not report success — the options are the
         // caller's instruction, not a hint.
-        if let Some(description) = &options.description {
-            if edited.description.as_deref() != Some(description.as_str()) {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea repository response for the edited repository {owner}/{repo}: the server answered with description {:?}, not {description:?}",
-                        edited.description
-                    ),
-                ));
-            }
+        if let Some(description) = &options.description
+            && edited.description.as_deref() != Some(description.as_str())
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the edited repository {owner}/{repo}: the server answered with description {:?}, not {description:?}",
+                    edited.description
+                ),
+            ));
         }
-        if let Some(website) = &options.website {
-            if edited.website.as_deref() != Some(website.as_str()) {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea repository response for the edited repository {owner}/{repo}: the server answered with website {:?}, not {website:?}",
-                        edited.website
-                    ),
-                ));
-            }
+        if let Some(website) = &options.website
+            && edited.website.as_deref() != Some(website.as_str())
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the edited repository {owner}/{repo}: the server answered with website {:?}, not {website:?}",
+                    edited.website
+                ),
+            ));
         }
         // A clear is verified like a set: the echoed value must be
         // empty (or absent) — a server that silently kept the old
@@ -3189,15 +3189,15 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<GiteaTeam>, GeectlError> {
         validate_gitea_name(org, "organization")?;
         validate_gitea_team_name(name)?;
-        if let Some(description) = &options.description {
-            if description.chars().count() > GITEA_TEAM_DESCRIPTION_MAX_LEN {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "invalid Gitea team description: over {GITEA_TEAM_DESCRIPTION_MAX_LEN} characters"
-                    ),
-                ));
-            }
+        if let Some(description) = &options.description
+            && description.chars().count() > GITEA_TEAM_DESCRIPTION_MAX_LEN
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid Gitea team description: over {GITEA_TEAM_DESCRIPTION_MAX_LEN} characters"
+                ),
+            ));
         }
         if let Some(units) = &options.units {
             for unit in units {
@@ -3302,16 +3302,16 @@ impl<'a> GiteaClient<'a> {
         }
         // The list endpoint leaves the organization null, so the
         // check runs only when the server names it.
-        if let Some(org_name) = &created.organization {
-            if !org_name.name.eq_ignore_ascii_case(org) {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea team response for the created team {name}: the server answered for organization {}",
-                        org_name.name
-                    ),
-                ));
-            }
+        if let Some(org_name) = &created.organization
+            && !org_name.name.eq_ignore_ascii_case(org)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea team response for the created team {name}: the server answered for organization {}",
+                    org_name.name
+                ),
+            ));
         }
         // An admin team is granted all units whatever subset was
         // asked for, so the verification expects the full set
@@ -4256,16 +4256,16 @@ impl<'a> GiteaClient<'a> {
         // listing-end check below still returns it flagged
         // truncated — and a page with no total is unchecked,
         // as before.
-        if let Some(total) = advertised_total {
-            if entries.len() as u64 > total {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea tree response for {owner}/{repo}@{sha}: page 1 supplies {} entries but advertises {total}",
-                        entries.len()
-                    ),
-                ));
-            }
+        if let Some(total) = advertised_total
+            && entries.len() as u64 > total
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea tree response for {owner}/{repo}@{sha}: page 1 supplies {} entries but advertises {total}",
+                    entries.len()
+                ),
+            ));
         }
         // Paths read so far: a tree lists each path once, so a
         // repeated path — within a page or across pages — is an
@@ -4413,25 +4413,25 @@ impl<'a> GiteaClient<'a> {
                     });
                 }
             }
-            if let Some(total) = advertised_total {
-                if entries.len() as u64 + next.entries.len() as u64 > total {
-                    if complete {
-                        return Err(GeectlError::new(
-                            ErrorKind::ServerError,
-                            format!(
-                                "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} takes the listing past the advertised total of {total} entries"
-                            ),
-                        ));
-                    }
-                    return Ok(GiteaTreeWithReason {
-                        tree: GiteaTree {
-                            sha: tree_sha,
-                            entries,
-                            truncated: true,
-                        },
-                        truncated_reason: Some(TruncationReason::PastTotal { page }),
-                    });
+            if let Some(total) = advertised_total
+                && entries.len() as u64 + next.entries.len() as u64 > total
+            {
+                if complete {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} takes the listing past the advertised total of {total} entries"
+                        ),
+                    ));
                 }
+                return Ok(GiteaTreeWithReason {
+                    tree: GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    },
+                    truncated_reason: Some(TruncationReason::PastTotal { page }),
+                });
             }
             seen_paths.extend(page_paths);
             truncated = next.truncated;
@@ -4450,26 +4450,26 @@ impl<'a> GiteaClient<'a> {
         // advertises no total leaves the `truncated` flag as the
         // only signal, as before — and an empty first page with a
         // total of zero stays a valid empty tree.
-        if let Some(total) = advertised_total {
-            if entries.len() as u64 != total {
-                if complete {
-                    return Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "Gitea tree listing for {owner}/{repo}@{sha} does not match the advertised total: the server advertises {total} entries but {} were read; refusing a partial listing",
-                            entries.len()
-                        ),
-                    ));
-                }
-                return Ok(GiteaTreeWithReason {
-                    tree: GiteaTree {
-                        sha: tree_sha,
-                        entries,
-                        truncated: true,
-                    },
-                    truncated_reason: Some(TruncationReason::ShortListing { page }),
-                });
+        if let Some(total) = advertised_total
+            && entries.len() as u64 != total
+        {
+            if complete {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "Gitea tree listing for {owner}/{repo}@{sha} does not match the advertised total: the server advertises {total} entries but {} were read; refusing a partial listing",
+                        entries.len()
+                    ),
+                ));
             }
+            return Ok(GiteaTreeWithReason {
+                tree: GiteaTree {
+                    sha: tree_sha,
+                    entries,
+                    truncated: true,
+                },
+                truncated_reason: Some(TruncationReason::ShortListing { page }),
+            });
         }
         Ok(GiteaTreeWithReason {
             tree: GiteaTree {
@@ -6113,21 +6113,21 @@ impl<'a> GiteaClient<'a> {
         if let Some(branch) = &options.fork_branch {
             validate_git_branch_name(branch)?;
         }
-        if let Some(target) = &options.target_project {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS target project name: {target:?}"),
-                ));
-            }
+        if let Some(target) = &options.target_project
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS target project name: {target:?}"),
+            ));
         }
-        if let Some(target) = &options.target_package {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS target package name: {target:?}"),
-                ));
-            }
+        if let Some(target) = &options.target_package
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS target package name: {target:?}"),
+            ));
         }
         // A maintained product is never forked into directly: the
         // composite refuses up front, before the dry-run plan and
@@ -6379,16 +6379,14 @@ impl<'a> GiteaClient<'a> {
             Err(fork_err) => {
                 // The fork failed after this branch created the
                 // target project: delete the orphan it leaves behind.
-                if created_target_project {
-                    if let Some(target) = &target_project {
-                        return Err(Self::delete_created_target_project(
-                            obs,
-                            target,
-                            "test project",
-                            dry_run,
-                            fork_err,
-                        ));
-                    }
+                if created_target_project && let Some(target) = &target_project {
+                    return Err(Self::delete_created_target_project(
+                        obs,
+                        target,
+                        "test project",
+                        dry_run,
+                        fork_err,
+                    ));
                 }
                 return Err(fork_err);
             }
@@ -6524,13 +6522,13 @@ impl<'a> GiteaClient<'a> {
             .as_deref()
             .map(validate_scmsync_base)
             .transpose()?;
-        if let Some(target) = &options.target_project {
-            if !valid_obs_name(target) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS target project name: {target:?}"),
-                ));
-            }
+        if let Some(target) = &options.target_project
+            && !valid_obs_name(target)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS target project name: {target:?}"),
+            ));
         }
         // A maintained product is never branched into directly:
         // the composite refuses up front, before the dry-run plan
@@ -6868,16 +6866,15 @@ impl<'a> GiteaClient<'a> {
             Ok(_) => Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 obs.create_project(target, title, description, dry_run)?;
-                if dry_run.live() {
-                    if let Err(wait_err) = self.wait_for_branch_target_project(obs, target, budget)
-                    {
-                        // The wait timed out after this call
-                        // created the project: delete the
-                        // orphan it leaves behind.
-                        return Err(Self::delete_created_target_project(
-                            obs, target, kind, dry_run, wait_err,
-                        ));
-                    }
+                if dry_run.live()
+                    && let Err(wait_err) = self.wait_for_branch_target_project(obs, target, budget)
+                {
+                    // The wait timed out after this call
+                    // created the project: delete the
+                    // orphan it leaves behind.
+                    return Err(Self::delete_created_target_project(
+                        obs, target, kind, dry_run, wait_err,
+                    ));
                 }
                 self.debug.emit(&format!("created {kind} {target}"));
                 Ok(true)
@@ -7857,16 +7854,16 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
     // reporting a nonzero size: without the check the read
     // becomes an empty file. When the server supplies a size,
     // the decoded bytes must match it.
-    if let Some(size) = parsed.size {
-        if decoded.len() as u64 != size {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected Gitea blob response for {owner}/{repo}@{sha}: content decodes to {} bytes, the server reports {size} bytes",
-                    decoded.len()
-                ),
-            ));
-        }
+    if let Some(size) = parsed.size
+        && decoded.len() as u64 != size
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea blob response for {owner}/{repo}@{sha}: content decodes to {} bytes, the server reports {size} bytes",
+                decoded.len()
+            ),
+        ));
     }
     Ok(decoded)
 }

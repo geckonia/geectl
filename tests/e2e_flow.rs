@@ -1773,10 +1773,10 @@ fn create_commit_raw(
     if let Some(sha) = &existing_sha {
         body["sha"] = serde_json::Value::String(sha.clone());
     }
-    if existing_sha.is_none() {
-        if let Some(new_branch) = new_branch {
-            body["new_branch"] = serde_json::Value::String(new_branch.to_string());
-        }
+    if existing_sha.is_none()
+        && let Some(new_branch) = new_branch
+    {
+        body["new_branch"] = serde_json::Value::String(new_branch.to_string());
     }
     let url = format!(
         "{}/api/v1/repos/{}/{}/contents/{path}",
@@ -3798,10 +3798,10 @@ fn open_maintenance_incident_ids(base: &str, target_project: &str, package: &str
     while let Some(pos) = rest.find("<request ") {
         let after = &rest[pos + "<request ".len()..];
         // `<request id="123" ...>` — read the id attribute directly.
-        if let Some(v) = after.strip_prefix("id=\"") {
-            if let Some((id, _)) = v.split_once('"') {
-                ids.push(id.to_string());
-            }
+        if let Some(v) = after.strip_prefix("id=\"")
+            && let Some((id, _)) = v.split_once('"')
+        {
+            ids.push(id.to_string());
         }
         rest = after;
     }
@@ -5023,16 +5023,14 @@ fn push_newer_head(
             .env_remove("https_proxy")
             .output()
             .map_err(|err| format!("git ls-remote failed to run: {err}"))?;
-        if output.status.success() {
-            if let Some(sha) = String::from_utf8_lossy(&output.stdout)
+        if output.status.success()
+            && let Some(sha) = String::from_utf8_lossy(&output.stdout)
                 .split_whitespace()
                 .next()
-            {
-                if sha.len() == 40 {
-                    head = sha.to_string();
-                    break;
-                }
-            }
+            && sha.len() == 40
+        {
+            head = sha.to_string();
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

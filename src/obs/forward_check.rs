@@ -821,10 +821,10 @@ impl<'a> Checker<'a> {
             return Ok(result);
         }
         let factory = self.expanded_tree(FACTORY_PROJECT, self.package, None)?;
-        if let Some(factory) = &factory {
-            if expanded_files_match(&factory.files, &devel.files) {
-                return Ok(self.result(ForwardCheckVerdict::InFactory, String::new(), None));
-            }
+        if let Some(factory) = &factory
+            && expanded_files_match(&factory.files, &devel.files)
+        {
+            return Ok(self.result(ForwardCheckVerdict::InFactory, String::new(), None));
         }
         if factory.is_some() {
             if let Some(result) = self.cut_off_if_interrupted() {
@@ -1253,15 +1253,15 @@ impl<'a> Checker<'a> {
                 // still naming the package fails closed as hidden,
                 // a meta 404 (or no credentials) reads as absent,
                 // so the revision did not carry.
-                if self.missing_historical_listing_fails_closed {
-                    if let Some(rev) = rev {
-                        return Err(GeectlError::new(
-                            ErrorKind::ServerError,
-                            format!(
-                                "cannot read the files of {project}/{package} at revision {rev}: the listing is not found"
-                            ),
-                        ));
-                    }
+                if self.missing_historical_listing_fails_closed
+                    && let Some(rev) = rev
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "cannot read the files of {project}/{package} at revision {rev}: the listing is not found"
+                        ),
+                    ));
                 }
                 if self.obs.has_auth() {
                     match self.obs.package_meta(project, package) {
@@ -1612,13 +1612,13 @@ impl<'a> Checker<'a> {
         // raw-file leaf applies — so `#feature%2Fx` reads the
         // branch `feature/x`.
         let git_ref: Option<String> = fragment.map(percent_decode);
-        if let Some(git_ref) = git_ref.as_deref() {
-            if validate_git_branch_name(git_ref).is_err() {
-                return Ok(unreadable(format!(
-                    "{} is kept in {display}, whose ref this cannot read",
-                    self.project
-                )));
-            }
+        if let Some(git_ref) = git_ref.as_deref()
+            && validate_git_branch_name(git_ref).is_err()
+        {
+            return Ok(unreadable(format!(
+                "{} is kept in {display}, whose ref this cannot read",
+                self.project
+            )));
         }
         let Some(reader) = self.reader else {
             return Ok(unreadable(format!(

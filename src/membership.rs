@@ -251,19 +251,17 @@ impl<'a> MembershipClient<'a> {
             && (query.kind.is_none()
                 || query.kind == Some(MembershipKind::Project)
                 || query.kind == Some(MembershipKind::Package))
+            && let Some(obs) = self.obs
         {
-            if let Some(obs) = self.obs {
-                ran = true;
-                self.list_obs(obs, query, &mut rows, &mut skipped_items)?;
-            }
+            ran = true;
+            self.list_obs(obs, query, &mut rows, &mut skipped_items)?;
         }
         if (query.backend.is_none() || query.backend == Some(PersonBackend::Gitea))
             && (query.kind.is_none() || query.kind == Some(MembershipKind::Repository))
+            && let Some(gitea) = self.gitea
         {
-            if let Some(gitea) = self.gitea {
-                ran = true;
-                self.list_gitea(gitea, query, &mut rows, &mut skipped_items)?;
-            }
+            ran = true;
+            self.list_gitea(gitea, query, &mut rows, &mut skipped_items)?;
         }
         if !ran {
             // No arm ran: the list had nothing to read from. The

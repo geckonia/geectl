@@ -814,11 +814,11 @@ fn count_diff(from: &[String], to: &[String]) -> Vec<String> {
     }
     let mut out = Vec::new();
     for line in from {
-        if let Some(left) = remaining.get_mut(line.as_str()) {
-            if *left > 0 {
-                *left -= 1;
-                out.push(line.clone());
-            }
+        if let Some(left) = remaining.get_mut(line.as_str())
+            && *left > 0
+        {
+            *left -= 1;
+            out.push(line.clone());
         }
     }
     out
@@ -1263,8 +1263,8 @@ fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut Val
                 ),
             }),
             Some(header) => {
-                if let Some((prev, prev_line)) = last_timestamp {
-                    if header.timestamp >= prev {
+                if let Some((prev, prev_line)) = last_timestamp
+                    && header.timestamp >= prev {
                         report.findings.push(Finding {
                             rule: Rule::EntrySequence,
                             file: changes_name.to_string(),
@@ -1275,7 +1275,6 @@ fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut Val
                             ),
                         });
                     }
-                }
                 last_timestamp = Some((header.timestamp, entry.header_line));
             }
         }
@@ -1353,10 +1352,10 @@ pub(crate) fn entry_sequence_finding_refuses(finding: &Finding, spans: &[(usize,
     // entry's line, outside all added spans. The finding carries
     // the upper entry's line; the finding refuses when that line
     // is added.
-    if let Some(upper) = finding.upper_line {
-        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
-            return true;
-        }
+    if let Some(upper) = finding.upper_line
+        && spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi)
+    {
+        return true;
     }
     false
 }
@@ -1549,16 +1548,16 @@ fn check_entry_format(
                 upper_line: None,
                 message: "entry has no body — describe the change".to_string(),
             });
-        } else if let Some((_, first)) = entry.body.first() {
-            if !first.trim().is_empty() {
-                report.findings.push(Finding {
-                    rule: Rule::ChangesFileFormat,
-                    file: changes_name.to_string(),
-                    line: entry.header_line + 1,
-                    upper_line: None,
-                    message: "missing blank line after the entry header".to_string(),
-                });
-            }
+        } else if let Some((_, first)) = entry.body.first()
+            && !first.trim().is_empty()
+        {
+            report.findings.push(Finding {
+                rule: Rule::ChangesFileFormat,
+                file: changes_name.to_string(),
+                line: entry.header_line + 1,
+                upper_line: None,
+                message: "missing blank line after the entry header".to_string(),
+            });
         }
         // Entry length: the skill's summarise-every-bump rule caps
         // an entry at ~20 lines. Non-blank body lines are the
@@ -1579,18 +1578,18 @@ fn check_entry_format(
         // the newest entry is in scope even when the next entry is
         // not linted).
         let next_sep = file.entries.get(k + 1).map(|e| e.separator_line);
-        if let Some(next_sep) = next_sep {
-            if next_sep >= 2 {
-                let before = &file.lines[next_sep - 2];
-                if !before.trim().is_empty() {
-                    report.findings.push(Finding {
-                        rule: Rule::ChangesFileFormat,
-                        file: changes_name.to_string(),
-                        line: next_sep - 1,
-                        upper_line: None,
-                        message: "missing blank line before the separator".to_string(),
-                    });
-                }
+        if let Some(next_sep) = next_sep
+            && next_sep >= 2
+        {
+            let before = &file.lines[next_sep - 2];
+            if !before.trim().is_empty() {
+                report.findings.push(Finding {
+                    rule: Rule::ChangesFileFormat,
+                    file: changes_name.to_string(),
+                    line: next_sep - 1,
+                    upper_line: None,
+                    message: "missing blank line before the separator".to_string(),
+                });
             }
         }
         // Author form: the date part is entry-sequence's; the `Name <email>`
@@ -2444,9 +2443,10 @@ fn check_target_rules(
             continue;
         };
         if let Some(target_file) = target_parsed.changes_for(name) {
-            if let Some(target_newest) = newest_timestamp(target_file) {
-                if local_newest <= target_newest {
-                    report.findings.push(Finding {
+            if let Some(target_newest) = newest_timestamp(target_file)
+                && local_newest <= target_newest
+            {
+                report.findings.push(Finding {
                         rule: Rule::EntrySequence,
                         file: name.clone(),
                         line: file.entries.first().map(|e| e.header_line).unwrap_or(1),
@@ -2454,7 +2454,6 @@ fn check_target_rules(
                         message: "newest local entry is not newer than the target's newest entry — re-file against the current target"
                             .to_string(),
                     });
-                }
             }
         } else if !target_parsed.changes.is_empty() {
             // No target pair for this file: the check cannot run
@@ -2778,10 +2777,10 @@ fn check_spec_change_coverage(
 /// first token, or the package inside `pkgconfig(...)`.
 fn requirement_name(value: &str) -> String {
     let first = value.split_whitespace().next().unwrap_or("");
-    if let Some(inner) = first.strip_prefix("pkgconfig(") {
-        if let Some(inner) = inner.strip_suffix(')') {
-            return inner.to_string();
-        }
+    if let Some(inner) = first.strip_prefix("pkgconfig(")
+        && let Some(inner) = inner.strip_suffix(')')
+    {
+        return inner.to_string();
     }
     first.to_string()
 }
@@ -3378,10 +3377,10 @@ fn update_line(text: &str) -> Option<&str> {
         "bumped to",
         "bump to",
     ] {
-        if let Some(after) = lower.strip_prefix(prefix) {
-            if after.is_empty() || after.starts_with(' ') {
-                return Some(rest[prefix.len()..].trim_start());
-            }
+        if let Some(after) = lower.strip_prefix(prefix)
+            && (after.is_empty() || after.starts_with(' '))
+        {
+            return Some(rest[prefix.len()..].trim_start());
         }
     }
     // A bare `update` only names an update when the next token
@@ -3390,13 +3389,13 @@ fn update_line(text: &str) -> Option<&str> {
     // first, as `claimed_update_version` normalizes it: `- Update
     // 2.0,` names `2.0`, and the trailing punctuation must not
     // unmake the update line.
-    if let Some(after) = lower.strip_prefix("update") {
-        if after.is_empty() || after.starts_with(' ') {
-            let rest = rest["update".len()..].trim_start();
-            let first = rest.split_whitespace().next().unwrap_or("");
-            if is_version_token(&normalize_version_token(first)) {
-                return Some(rest);
-            }
+    if let Some(after) = lower.strip_prefix("update")
+        && (after.is_empty() || after.starts_with(' '))
+    {
+        let rest = rest["update".len()..].trim_start();
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if is_version_token(&normalize_version_token(first)) {
+            return Some(rest);
         }
     }
     None
@@ -3575,23 +3574,24 @@ fn check_license(
     // `License:` is unchanged vs the target — and the reverse, a
     // spec `License:` changed vs the target with an entry that
     // never mentions a license change.
-    if flagged.is_empty() {
-        if let Some(target_spec) = target_spec {
-            if spec.license == target_spec.license {
-                for (line_no, text) in entry.body_nonblank() {
-                    let lower = text.to_lowercase();
-                    // "change" as a word: "changes" claims a change,
-                    // "exchange" and "unchanged" do not. A line that
-                    // states there is no change is not a claim.
-                    let claims_change = lower.contains("->")
-                        || contains_word(&lower, "change")
-                        || contains_word(&lower, "changes");
-                    let negated = contains_word(&lower, "unchanged") || lower.contains("no change");
-                    if (lower.contains("license") || lower.contains("licence"))
-                        && claims_change
-                        && !negated
-                    {
-                        report.findings.push(Finding {
+    if flagged.is_empty()
+        && let Some(target_spec) = target_spec
+    {
+        if spec.license == target_spec.license {
+            for (line_no, text) in entry.body_nonblank() {
+                let lower = text.to_lowercase();
+                // "change" as a word: "changes" claims a change,
+                // "exchange" and "unchanged" do not. A line that
+                // states there is no change is not a claim.
+                let claims_change = lower.contains("->")
+                    || contains_word(&lower, "change")
+                    || contains_word(&lower, "changes");
+                let negated = contains_word(&lower, "unchanged") || lower.contains("no change");
+                if (lower.contains("license") || lower.contains("licence"))
+                    && claims_change
+                    && !negated
+                {
+                    report.findings.push(Finding {
                             rule: Rule::LicenseMatchesSpec,
                             file: changes_name.to_string(),
                             line: line_no,
@@ -3599,16 +3599,16 @@ fn check_license(
                             message: "entry claims a license change but the spec License: tag is unchanged vs the target"
                                 .to_string(),
                         });
-                        break;
-                    }
+                    break;
                 }
-            } else if !entry_mentions_license(entry) {
-                let old = target_spec
-                    .license
-                    .as_deref()
-                    .unwrap_or("(no License: tag)");
-                let new = spec.license.as_deref().unwrap_or("(no License: tag)");
-                report.findings.push(Finding {
+            }
+        } else if !entry_mentions_license(entry) {
+            let old = target_spec
+                .license
+                .as_deref()
+                .unwrap_or("(no License: tag)");
+            let new = spec.license.as_deref().unwrap_or("(no License: tag)");
+            report.findings.push(Finding {
                     rule: Rule::LicenseMatchesSpec,
                     file: changes_name.to_string(),
                     line: entry.header_line,
@@ -3617,7 +3617,6 @@ fn check_license(
                         "spec License: tag changed vs the target ({old} -> {new}) but the entry does not mention a license change"
                     ),
                 });
-            }
         }
     }
 }
@@ -4825,32 +4824,32 @@ fn check_release_range(
     // one, so it must not supply coverage — but the findings
     // still need a location, and that is the top header.
     let mut location: Option<usize> = None;
-    if fresh.is_empty() {
-        if let Some(top) = file.entries.first() {
-            // Restore the top entry only for a same-header
-            // amendment of the target's top entry: the top entry
-            // carries the target top entry's header, so it is the
-            // amended top entry and its coverage counts. Any other
-            // top entry — its header matches no target header, it
-            // matches only an older target entry's header, or it
-            // has no parsed header at all — is a re-headed old
-            // entry: the prefix held it, and reconciliation
-            // dropped it. A mangled header line is itself such a
-            // re-head, yielding no parsed header, so a headerless
-            // top cannot be a same-header amendment. Keep coverage
-            // empty and still run MISSING, using only its header
-            // for the finding location.
-            if top.header.is_some()
-                && target_file
-                    .entries
-                    .first()
-                    .is_some_and(|e| e.header == top.header)
-            {
-                fresh.push(top);
-                amended_top = true;
-            } else {
-                location = Some(top.header_line);
-            }
+    if fresh.is_empty()
+        && let Some(top) = file.entries.first()
+    {
+        // Restore the top entry only for a same-header
+        // amendment of the target's top entry: the top entry
+        // carries the target top entry's header, so it is the
+        // amended top entry and its coverage counts. Any other
+        // top entry — its header matches no target header, it
+        // matches only an older target entry's header, or it
+        // has no parsed header at all — is a re-headed old
+        // entry: the prefix held it, and reconciliation
+        // dropped it. A mangled header line is itself such a
+        // re-head, yielding no parsed header, so a headerless
+        // top cannot be a same-header amendment. Keep coverage
+        // empty and still run MISSING, using only its header
+        // for the finding location.
+        if top.header.is_some()
+            && target_file
+                .entries
+                .first()
+                .is_some_and(|e| e.header == top.header)
+        {
+            fresh.push(top);
+            amended_top = true;
+        } else {
+            location = Some(top.header_line);
         }
     }
     let line = match fresh.first() {
@@ -5229,11 +5228,11 @@ fn named_versions(text: &str) -> BTreeSet<VersionKey> {
         };
         if is_bullet || lead_version(line).is_some() || items.is_empty() {
             items.push(line.to_string());
-        } else if !line.trim().is_empty() {
-            if let Some(last) = items.last_mut() {
-                last.push('\n');
-                last.push_str(line);
-            }
+        } else if !line.trim().is_empty()
+            && let Some(last) = items.last_mut()
+        {
+            last.push('\n');
+            last.push_str(line);
         }
     }
     let mut out = BTreeSet::new();
@@ -5294,10 +5293,10 @@ fn crossed_releases(
         if release.flagged && !flagged_track {
             continue;
         }
-        if let (Some(date), Some(top_date)) = (&release.date, &top.date) {
-            if date > top_date {
-                continue;
-            }
+        if let (Some(date), Some(top_date)) = (&release.date, &top.date)
+            && date > top_date
+        {
+            continue;
         }
         out.push((*release).clone());
     }

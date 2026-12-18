@@ -166,12 +166,12 @@ fn validate_live_base(raw: &str) -> Result<String, String> {
     } else {
         after_scheme.split_once(':').map(|(_, port)| port)
     };
-    if let Some(port) = port {
-        if port.parse::<u16>().is_err() {
-            return Err(format!(
-                "port must be a decimal number (0-65535); got {shown}"
-            ));
-        }
+    if let Some(port) = port
+        && port.parse::<u16>().is_err()
+    {
+        return Err(format!(
+            "port must be a decimal number (0-65535); got {shown}"
+        ));
     }
     Ok(url)
 }

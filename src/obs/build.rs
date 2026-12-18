@@ -188,10 +188,10 @@ fn results_settled(
             return false;
         }
     }
-    if let Some(baseline) = baseline_state {
-        if results.state.as_deref() == Some(baseline) {
-            return false;
-        }
+    if let Some(baseline) = baseline_state
+        && results.state.as_deref() == Some(baseline)
+    {
+        return false;
     }
     results.results.iter().all(|result| {
         !result.dirty
@@ -2479,29 +2479,29 @@ pub(crate) fn validate_repository_settings(repository: &Repository) -> Result<()
             format!("invalid repository {:?}: {what}", repository.name),
         )
     };
-    if let Some(rebuild) = &repository.rebuild {
-        if !matches!(rebuild.as_str(), "" | "transitive" | "direct" | "local") {
-            return Err(invalid(&format!(
-                "rebuild {rebuild:?} is not one of blank, transitive, direct, local"
-            )));
-        }
+    if let Some(rebuild) = &repository.rebuild
+        && !matches!(rebuild.as_str(), "" | "transitive" | "direct" | "local")
+    {
+        return Err(invalid(&format!(
+            "rebuild {rebuild:?} is not one of blank, transitive, direct, local"
+        )));
     }
-    if let Some(linkedbuild) = &repository.linkedbuild {
-        if !matches!(
+    if let Some(linkedbuild) = &repository.linkedbuild
+        && !matches!(
             linkedbuild.as_str(),
             "" | "off" | "localdep" | "all" | "alldirect" | "alldirect_or_localdep"
-        ) {
-            return Err(invalid(&format!(
-                "linkedbuild {linkedbuild:?} is not one of blank, off, localdep, all, alldirect, alldirect_or_localdep"
-            )));
-        }
+        )
+    {
+        return Err(invalid(&format!(
+            "linkedbuild {linkedbuild:?} is not one of blank, off, localdep, all, alldirect, alldirect_or_localdep"
+        )));
     }
-    if let Some(block) = &repository.block {
-        if !matches!(block.as_str(), "" | "all" | "local" | "never") {
-            return Err(invalid(&format!(
-                "block {block:?} is not one of blank, all, local, never"
-            )));
-        }
+    if let Some(block) = &repository.block
+        && !matches!(block.as_str(), "" | "all" | "local" | "never")
+    {
+        return Err(invalid(&format!(
+            "block {block:?} is not one of blank, all, local, never"
+        )));
     }
     let mut download_arches = Vec::new();
     for download in &repository.downloads {
@@ -3103,13 +3103,13 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        if let Some(package) = &query.package {
-            if !valid_obs_name(package) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {package:?}"),
-                ));
-            }
+        if let Some(package) = &query.package
+            && !valid_obs_name(package)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
         }
         for (label, values) in [
             ("repository", &query.repositories),
@@ -3124,13 +3124,13 @@ impl<'a> ObsClient<'a> {
                 }
             }
         }
-        if let Some(oldstate) = &query.oldstate {
-            if oldstate.is_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "invalid OBS results state hash: empty oldstate".to_string(),
-                ));
-            }
+        if let Some(oldstate) = &query.oldstate
+            && oldstate.is_empty()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "invalid OBS results state hash: empty oldstate".to_string(),
+            ));
         }
         self.require_build_credentials()?;
         let url = self.results_url(project, query);
@@ -4304,13 +4304,13 @@ impl<'a> ObsClient<'a> {
             ("architecture", options.arch.as_deref()),
             ("repository", options.repository.as_deref()),
         ] {
-            if let Some(value) = value {
-                if !valid_obs_name(value) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid OBS {label} name: {value:?}"),
-                    ));
-                }
+            if let Some(value) = value
+                && !valid_obs_name(value)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
             }
         }
         validate_wipe_binaries_options(options)?;
@@ -4818,13 +4818,13 @@ impl<'a> ObsClient<'a> {
         constraints: Option<&str>,
     ) -> Result<Vec<String>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        if let Some(constraints) = constraints {
-            if constraints.is_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "invalid OBS constraints: empty".to_string(),
-                ));
-            }
+        if let Some(constraints) = constraints
+            && constraints.is_empty()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "invalid OBS constraints: empty".to_string(),
+            ));
         }
         self.require_build_credentials()?;
         let url = build_url(
@@ -5287,15 +5287,15 @@ impl VerdictScope {
 
     /// Whether this repository/architecture cell is judged.
     pub fn judged(&self, project: &str, repository: &str, arch: &str) -> bool {
-        if let Some(repo) = &self.repo {
-            if repo != repository {
-                return false;
-            }
+        if let Some(repo) = &self.repo
+            && repo != repository
+        {
+            return false;
         }
-        if let Some(arch_only) = &self.arch {
-            if arch_only != arch {
-                return false;
-            }
+        if let Some(arch_only) = &self.arch
+            && arch_only != arch
+        {
+            return false;
         }
         if self.all || self.repo.is_some() || self.arch.is_some() {
             return true;
@@ -6400,20 +6400,19 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                 // the sources it built are unknown, so the cell
                 // waits like an `ok` cell with no job — it is not
                 // a settled pre-existing entry (#1064).
-                if currency.is_none() {
-                    if let Some(origin_cell) = input.origin_codes.get(&key) {
-                        if origin_cell.code == "failed" {
-                            pending.push(VerdictPending {
-                                state: "no build job recorded".to_string(),
-                                label: cell.label(),
-                                detail: "its sources are unknown".to_string(),
-                                repository: cell.repository,
-                                arch: cell.arch,
-                                flavor: cell.flavor,
-                            });
-                            continue;
-                        }
-                    }
+                if currency.is_none()
+                    && let Some(origin_cell) = input.origin_codes.get(&key)
+                    && origin_cell.code == "failed"
+                {
+                    pending.push(VerdictPending {
+                        state: "no build job recorded".to_string(),
+                        label: cell.label(),
+                        detail: "its sources are unknown".to_string(),
+                        repository: cell.repository,
+                        arch: cell.arch,
+                        flavor: cell.flavor,
+                    });
+                    continue;
                 }
                 // The judged detail, like the origin's: the
                 // pre-existing and red entries carry it, so a
@@ -6471,17 +6470,17 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                     cell.arch.clone(),
                     cell.flavor.clone(),
                 );
-                if let Some(origin_cell) = input.origin_codes.get(&key) {
-                    if input.origin_never_built.contains(&key) {
-                        pre_existing.push(PreExistingCell {
-                            code: cell.code.clone(),
-                            label,
-                            detail,
-                            origin_code: Some(origin_cell.code.clone()),
-                            origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
-                        });
-                        continue;
-                    }
+                if let Some(origin_cell) = input.origin_codes.get(&key)
+                    && input.origin_never_built.contains(&key)
+                {
+                    pre_existing.push(PreExistingCell {
+                        code: cell.code.clone(),
+                        label,
+                        detail,
+                        origin_code: Some(origin_cell.code.clone()),
+                        origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
+                    });
+                    continue;
                 }
                 red.push((cell.code, label, detail));
             }
@@ -6782,12 +6781,11 @@ fn feed_reader(
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     // Blank line: end of one event.
-                    if let Some(event) = parse_feed_event(&data) {
-                        if event_matches(&event, &project, &package, &scope)
-                            && sender.send(VerdictWake::Event).is_err()
-                        {
-                            return;
-                        }
+                    if let Some(event) = parse_feed_event(&data)
+                        && event_matches(&event, &project, &package, &scope)
+                        && sender.send(VerdictWake::Event).is_err()
+                    {
+                        return;
                     }
                     data.clear();
                 } else if let Some(payload) = trimmed.strip_prefix("data:") {
@@ -6861,15 +6859,15 @@ fn event_matches(event: &FeedEvent, project: &str, package: &str, scope: &Verdic
             return false;
         }
     }
-    if let Some(repo) = &scope.repo {
-        if event.repository.as_deref() != Some(repo.as_str()) {
-            return false;
-        }
+    if let Some(repo) = &scope.repo
+        && event.repository.as_deref() != Some(repo.as_str())
+    {
+        return false;
     }
-    if let Some(arch) = &scope.arch {
-        if event.arch.as_deref() != Some(arch.as_str()) {
-            return false;
-        }
+    if let Some(arch) = &scope.arch
+        && event.arch.as_deref() != Some(arch.as_str())
+    {
+        return false;
     }
     true
 }

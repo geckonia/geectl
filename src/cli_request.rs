@@ -1589,13 +1589,13 @@ fn build_search(
     since: Option<String>,
     limit: Option<usize>,
 ) -> Result<RequestSearch, GeectlError> {
-    if let Some(limit) = limit {
-        if limit == 0 {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "a request search limit must be at least 1",
-            ));
-        }
+    if let Some(limit) = limit
+        && limit == 0
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "a request search limit must be at least 1",
+        ));
     }
     let mut states = Vec::new();
     for value in &state {
@@ -1824,14 +1824,12 @@ fn file_request(
             );
             // In dry-run the dedicated field stays null — nothing was
             // filed — and the remedy rides the plan instead.
-            if !live {
-                if let Some(line) = &remediation {
-                    if let Value::Object(map) = &mut filed {
-                        if let Some(Value::Array(plan)) = map.get_mut("plan") {
-                            plan.push(Value::String(format!("[dry-run] {line}")));
-                        }
-                    }
-                }
+            if !live
+                && let Some(line) = &remediation
+                && let Value::Object(map) = &mut filed
+                && let Some(Value::Array(plan)) = map.get_mut("plan")
+            {
+                plan.push(Value::String(format!("[dry-run] {line}")));
             }
             Ok((filed, text))
         },
@@ -2581,12 +2579,12 @@ fn accept(
             Some(entry) => format!(" with changes entry: {entry}"),
             None => String::new(),
         };
-        if let Value::Object(map) = &mut payload {
-            if let Some(Value::Array(plan)) = map.get_mut("plan") {
-                plan.push(Value::String(format!(
-                    "[dry-run] would: forward request {id} after accept{forward_note}"
-                )));
-            }
+        if let Value::Object(map) = &mut payload
+            && let Some(Value::Array(plan)) = map.get_mut("plan")
+        {
+            plan.push(Value::String(format!(
+                "[dry-run] would: forward request {id} after accept{forward_note}"
+            )));
         }
         text.push_str(&format!("; would forward after accept{forward_note}"));
         return Ok((payload, text));
@@ -2932,8 +2930,8 @@ pub(crate) fn forward_text(result: &ForwardResult, dry_run: &DryRun) -> String {
         // Live only: in dry-run the findings ride the plan, so
         // the text stays the would-forward lines — the same
         // shape as `file_request_text`.
-        if !dry_run.enabled() {
-            if let ForwardActionResult::Forwarded {
+        if !dry_run.enabled()
+            && let ForwardActionResult::Forwarded {
                 validator_findings,
                 validator_skipped,
                 ..
@@ -2943,13 +2941,12 @@ pub(crate) fn forward_text(result: &ForwardResult, dry_run: &DryRun) -> String {
                 validator_skipped,
                 ..
             } = action
-            {
-                for finding in validator_findings {
-                    text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
-                }
-                for skipped in validator_skipped {
-                    text.push_str(&format!("\n{}", flatten_one_line(skipped)));
-                }
+        {
+            for finding in validator_findings {
+                text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
+            }
+            for skipped in validator_skipped {
+                text.push_str(&format!("\n{}", flatten_one_line(skipped)));
             }
         }
     }
@@ -4187,10 +4184,10 @@ fn forward_check_cut_off(
     started: Instant,
     interrupted: &AtomicBool,
 ) -> Option<ForwardCheckCutOff> {
-    if let Some(deadline) = deadline {
-        if started.elapsed() >= deadline {
-            return Some(ForwardCheckCutOff::Deadline);
-        }
+    if let Some(deadline) = deadline
+        && started.elapsed() >= deadline
+    {
+        return Some(ForwardCheckCutOff::Deadline);
     }
     if interrupted.load(Ordering::Relaxed) {
         return Some(ForwardCheckCutOff::Signalled);

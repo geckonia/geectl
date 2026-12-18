@@ -167,13 +167,13 @@ pub fn run_service(
                 }),
                 "dry_run": dry_run.enabled(),
             });
-            if dry_run.enabled() {
-                if let Value::Object(map) = &mut payload {
-                    map.insert(
-                        "plan".to_string(),
-                        Value::Array(dry_run.plan().into_iter().map(Value::String).collect()),
-                    );
-                }
+            if dry_run.enabled()
+                && let Value::Object(map) = &mut payload
+            {
+                map.insert(
+                    "plan".to_string(),
+                    Value::Array(dry_run.plan().into_iter().map(Value::String).collect()),
+                );
             }
             Ok((
                 payload,
@@ -356,26 +356,26 @@ fn render_trigger(
                 .to_string(),
         );
     }
-    if let Some(trigger) = triggered {
-        if !trigger.skipped.is_empty() {
-            let skipped = trigger
-                .skipped
-                .iter()
-                .map(|skipped| format!("{} ({})", skipped.name, skipped.mode))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut warning = format!("warning: skipped (never run on the server): {skipped}");
-            if trigger
-                .skipped
-                .iter()
-                .any(|skipped| skipped.mode == "manual")
-            {
-                warning.push_str(
+    if let Some(trigger) = triggered
+        && !trigger.skipped.is_empty()
+    {
+        let skipped = trigger
+            .skipped
+            .iter()
+            .map(|skipped| format!("{} ({})", skipped.name, skipped.mode))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut warning = format!("warning: skipped (never run on the server): {skipped}");
+        if trigger
+            .skipped
+            .iter()
+            .any(|skipped| skipped.mode == "manual")
+        {
+            warning.push_str(
                     "; manual services need a local `local-build service-run --mode manualrun` and a commit",
                 );
-            }
-            lines.push(warning);
         }
+        lines.push(warning);
     }
     if let Some(trigger) = triggered {
         lines.push(format!("code: {}", trigger.code));

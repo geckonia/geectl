@@ -135,10 +135,10 @@ pub(crate) fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
     if let Some(encoding) = detect_utf16_without_bom(bytes) {
         return TextPreamble::Utf16(encoding, bytes);
     }
-    if let Some(encoding) = guessed {
-        if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
-            return TextPreamble::Utf16(encoding, bytes);
-        }
+    if let Some(encoding) = guessed
+        && (encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE)
+    {
+        return TextPreamble::Utf16(encoding, bytes);
     }
     TextPreamble::Plain(bytes, guessed)
 }

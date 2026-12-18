@@ -1365,10 +1365,10 @@ fn strip_scp_like_password(url: &str) -> String {
     {
         let head = &url[..head_end];
         let (decoded, _) = fully_decode_with_spans(head);
-        if let Some(at) = decoded.iter().rposition(|&byte| byte == b'@') {
-            if head_is_opaque_scheme_address(head, &decoded, at, head_end < url.len()) {
-                return url.to_string();
-            }
+        if let Some(at) = decoded.iter().rposition(|&byte| byte == b'@')
+            && head_is_opaque_scheme_address(head, &decoded, at, head_end < url.len())
+        {
+            return url.to_string();
         }
     }
     match strip_password_from_authority(&url[..head_end]) {
@@ -1467,10 +1467,10 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
             None => false,
         })
     };
-    if let Some(at) = query_at {
-        if has_pair(&url[at + 1..frag_at]) {
-            return true;
-        }
+    if let Some(at) = query_at
+        && has_pair(&url[at + 1..frag_at])
+    {
+        return true;
     }
     frag_at < url.len() && has_pair(&url[frag_at + 1..])
 }
@@ -2024,16 +2024,16 @@ fn fully_decode_with_spans(value: &str) -> (Vec<u8>, Vec<(usize, usize)>) {
         let mut decoded_any = false;
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let (Some(hi), Some(lo)) =
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) =
                     (hex_digit_value(bytes[i + 1]), hex_digit_value(bytes[i + 2]))
-                {
-                    next.push(hi * 16 + lo);
-                    next_spans.push((spans[i].0, spans[i + 2].1));
-                    decoded_any = true;
-                    i += 3;
-                    continue;
-                }
+            {
+                next.push(hi * 16 + lo);
+                next_spans.push((spans[i].0, spans[i + 2].1));
+                decoded_any = true;
+                i += 3;
+                continue;
             }
             next.push(bytes[i]);
             next_spans.push(spans[i]);

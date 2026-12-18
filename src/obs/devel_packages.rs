@@ -103,14 +103,12 @@ fn resolve_devel_packages_credentials_with(
             // that host is src.opensuse.org. Another default
             // means the alias token belongs there and is never
             // forwarded here.
-            if crate::auth::same_api_url(default_url, DEVEL_PACKAGES_GITEA_URL)? {
-                if let Some(alias) = alias_for_url(super::OBS_API_BASE, instances)? {
-                    if let Some(credentials) =
-                        resolve_gitea_for_instance_optional(alias, instances, vars, read_file)?
-                    {
-                        return Ok(credentials);
-                    }
-                }
+            if crate::auth::same_api_url(default_url, DEVEL_PACKAGES_GITEA_URL)?
+                && let Some(alias) = alias_for_url(super::OBS_API_BASE, instances)?
+                && let Some(credentials) =
+                    resolve_gitea_for_instance_optional(alias, instances, vars, read_file)?
+            {
+                return Ok(credentials);
             }
             Err(err)
         }

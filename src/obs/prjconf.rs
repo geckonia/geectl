@@ -578,10 +578,10 @@ fn expand_braced(inner: &str, macros: &MacroTable, depth: usize) -> Result<Strin
         if macros.unknown.contains(name) {
             return Err(Unevaluatable);
         }
-        if let Some(value) = macros.defs.get(name) {
-            if !value.is_empty() {
-                return expand_macros(value, macros, depth + 1);
-            }
+        if let Some(value) = macros.defs.get(name)
+            && !value.is_empty()
+        {
+            return expand_macros(value, macros, depth + 1);
         }
         return expand_macros(default, macros, depth + 1);
     }
@@ -1406,17 +1406,15 @@ fn evaluate_buildconfig(
         if trimmed.is_empty() {
             continue;
         }
-        if !in_macros_section {
-            if let Some(marker) = trimmed.strip_prefix("### from ") {
-                let project = marker.split_whitespace().next().unwrap_or("");
-                if !project.is_empty() {
-                    section_project = project.to_string();
-                    section_base = lineno;
-                    section_ordinal += 1;
-                }
-                seen_content = false;
-                continue;
+        if !in_macros_section && let Some(marker) = trimmed.strip_prefix("### from ") {
+            let project = marker.split_whitespace().next().unwrap_or("");
+            if !project.is_empty() {
+                section_project = project.to_string();
+                section_base = lineno;
+                section_ordinal += 1;
             }
+            seen_content = false;
+            continue;
         }
         if trimmed.starts_with('#') {
             continue;
@@ -2374,32 +2372,32 @@ fn process_substitute(
         return;
     }
     let values = tokens[1..].to_vec();
-    if let Some(earlier) = state.substitute.get(&key) {
-        if state.substitute_known {
-            findings.push(PrjconfFinding {
-                kind: PrjconfFindingKind::OverriddenSubstitute,
-                removed_by_default_clean: false,
-                token: None,
-                severity: PrjconfSeverity::Warning,
-                repository: Some(repository.to_string()),
-                project: earlier.project.clone(),
-                line: earlier.own_line,
-                message: format!(
-                    "`Substitute: {key}` at {} is overridden by {}",
-                    line_or_project(earlier.own_line, &earlier.project),
-                    line_or_project(own_line, section_project)
-                ),
-            });
-            if let Some(own) = earlier.own_line {
-                plan.dead_lines.insert(own);
-                // The override is proven independent of the
-                // repository path only when the overriding line
-                // always runs (no enclosing `%if`) and both keys
-                // are macro-free literals: an inherited macro
-                // could otherwise rename either key downstream.
-                if !in_conditional && earlier.key_literal && !raw_tokens[0].contains('%') {
-                    plan.independent_dead_lines.insert(own);
-                }
+    if let Some(earlier) = state.substitute.get(&key)
+        && state.substitute_known
+    {
+        findings.push(PrjconfFinding {
+            kind: PrjconfFindingKind::OverriddenSubstitute,
+            removed_by_default_clean: false,
+            token: None,
+            severity: PrjconfSeverity::Warning,
+            repository: Some(repository.to_string()),
+            project: earlier.project.clone(),
+            line: earlier.own_line,
+            message: format!(
+                "`Substitute: {key}` at {} is overridden by {}",
+                line_or_project(earlier.own_line, &earlier.project),
+                line_or_project(own_line, section_project)
+            ),
+        });
+        if let Some(own) = earlier.own_line {
+            plan.dead_lines.insert(own);
+            // The override is proven independent of the
+            // repository path only when the overriding line
+            // always runs (no enclosing `%if`) and both keys
+            // are macro-free literals: an inherited macro
+            // could otherwise rename either key downstream.
+            if !in_conditional && earlier.key_literal && !raw_tokens[0].contains('%') {
+                plan.independent_dead_lines.insert(own);
             }
         }
     }
@@ -2573,10 +2571,10 @@ fn map_buildconfig_to_own(
     if let Some(map) = try_map_section(&section, &expected) {
         return Some(map);
     }
-    if let Some(stripped) = strip_flushed_block(&section) {
-        if let Some(map) = try_map_section(&stripped, &expected) {
-            return Some(map);
-        }
+    if let Some(stripped) = strip_flushed_block(&section)
+        && let Some(map) = try_map_section(&stripped, &expected)
+    {
+        return Some(map);
     }
     None
 }
@@ -3286,11 +3284,11 @@ impl ObsClient<'_> {
             // way, so no lookup runs for it.
             let mut resolves_by_package = false;
             for path_project in path_projects {
-                if let Some(Some(packages)) = package_cache.get(path_project) {
-                    if packages.contains(name) {
-                        resolves_by_package = true;
-                        break;
-                    }
+                if let Some(Some(packages)) = package_cache.get(path_project)
+                    && packages.contains(name)
+                {
+                    resolves_by_package = true;
+                    break;
                 }
             }
             if resolves_by_package || any_unknown_project {
@@ -3409,9 +3407,10 @@ impl ObsClient<'_> {
         }
         if let Some(prefer) = outcome.state.lists.get("prefer") {
             for token in prefer {
-                if let Some(avoided) = token.token.strip_prefix('-') {
-                    if carried.contains(avoided) {
-                        outcome.findings.push(PrjconfFinding {
+                if let Some(avoided) = token.token.strip_prefix('-')
+                    && carried.contains(avoided)
+                {
+                    outcome.findings.push(PrjconfFinding {
                             kind: PrjconfFindingKind::ShadowedAvoid,
                             removed_by_default_clean: false,
                             token: None,
@@ -3423,7 +3422,6 @@ impl ObsClient<'_> {
                                 "`Prefer: -{avoided}` loses to an inherited `Support` / `Preinstall` / `Required` carrying `{avoided}`"
                             ),
                         });
-                    }
                 }
             }
         }
@@ -3563,12 +3561,12 @@ fn removed_by_default_clean(finding: &PrjconfFinding, default_plan: &EvalPlan) -
     if default_plan.dead_lines.contains(&line) {
         return true;
     }
-    if finding.kind == PrjconfFindingKind::DuplicateToken {
-        if let Some(token) = finding.token.as_deref() {
-            return default_plan
-                .duplicate_tokens
-                .contains_key(&(line, token.to_string()));
-        }
+    if finding.kind == PrjconfFindingKind::DuplicateToken
+        && let Some(token) = finding.token.as_deref()
+    {
+        return default_plan
+            .duplicate_tokens
+            .contains_key(&(line, token.to_string()));
     }
     false
 }
@@ -3836,14 +3834,13 @@ fn apply_plan(own_config: &str, plan: &EvalPlan) -> (String, Vec<usize>) {
                     removed.insert(*marker);
                 }
             }
-            if let (Some(start), Some(end)) = (content_start, content_end) {
-                if let (Some(first_line), Some(last_line)) =
+            if let (Some(start), Some(end)) = (content_start, content_end)
+                && let (Some(first_line), Some(last_line)) =
                     (lines.get(start - 1), lines.get(end - 1))
-                {
-                    delete.push((first_line.start, last_line.end));
-                    for n in *start..=*end {
-                        removed.insert(n);
-                    }
+            {
+                delete.push((first_line.start, last_line.end));
+                for n in *start..=*end {
+                    removed.insert(n);
                 }
             }
         }
@@ -3948,11 +3945,11 @@ fn apply_plan(own_config: &str, plan: &EvalPlan) -> (String, Vec<usize>) {
         if s >= e {
             continue;
         }
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
         }
         merged.push((s, e));
     }
@@ -3966,13 +3963,12 @@ fn apply_plan(own_config: &str, plan: &EvalPlan) -> (String, Vec<usize>) {
     // A config without a trailing newline stays without one: when
     // the last line went, the previous line's terminator is a
     // separator, not a trailing newline.
-    if !own_config.ends_with('\n') {
-        if let Some(stripped) = cleaned
+    if !own_config.ends_with('\n')
+        && let Some(stripped) = cleaned
             .strip_suffix("\r\n")
             .or_else(|| cleaned.strip_suffix('\n'))
-        {
-            cleaned = stripped.to_string();
-        }
+    {
+        cleaned = stripped.to_string();
     }
     // The lines removed: every physical line whose whole span is gone.
     let mut removed_lines: Vec<usize> = Vec::new();

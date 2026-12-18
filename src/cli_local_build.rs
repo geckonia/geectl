@@ -1323,15 +1323,15 @@ fn render_chroot(record: &ChrootRecord) -> String {
     for command in &record.commands {
         lines.push(format!("run: {command}"));
     }
-    if !record.dry_run {
-        if let Some(result) = &record.result {
-            lines.push(format!("exit: {}", result.exit_code));
-            if !result.stdout.is_empty() {
-                lines.push(result.stdout.clone());
-            }
-            if !result.stderr.is_empty() {
-                lines.push(result.stderr.clone());
-            }
+    if !record.dry_run
+        && let Some(result) = &record.result
+    {
+        lines.push(format!("exit: {}", result.exit_code));
+        if !result.stdout.is_empty() {
+            lines.push(result.stdout.clone());
+        }
+        if !result.stderr.is_empty() {
+            lines.push(result.stderr.clone());
         }
     }
     lines.join("\n")
