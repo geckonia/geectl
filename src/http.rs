@@ -21,7 +21,16 @@
 //! mutation can create a duplicate.
 //! Within a retryable method, only transient failures are retried
 //! (transport errors, and the retryable HTTP response statuses
-//! 408, 429, 5xx). A timeout before a response arrives — the client
+//! 408 and 5xx). A 429 is the server telling us to slow down:
+//! it retries only when the server names the wait in a
+//! `Retry-After` delta-seconds header within
+//! [`MAX_RETRY_AFTER`], and the wait honoured is at least that
+//! long; a 429 without a usable `Retry-After` returns at once
+//! as `RateLimited`, because blind backoff retries against a
+//! throttling server only deepen the throttle. A `Retry-After`
+//! on a 5xx (503 in practice) is likewise a floor on the wait,
+//! and one past [`MAX_RETRY_AFTER`] returns the error instead
+//! of retrying sooner than the server asked. A timeout before a response arrives — the client
 //! giving up before the server answered — retries for a download
 //! (`get_to_file`) and for PUT: a timed-out PUT repeats safely
 //! because PUT is idempotent. A timeout while reading the response
@@ -62,7 +71,7 @@
 
 use crate::auth::{validate_basic, validate_bearer_token, AuthProvider, Credentials};
 use crate::debug::{strip_terminal_controls, Debug};
-use crate::error::{ErrorKind, GeectlError};
+use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
@@ -172,6 +181,83 @@ pub const RETRY_POLICY: RetryPolicy = RetryPolicy {
     max_retries: 3,
     backoff_base: Duration::from_secs(1),
 };
+
+/// The longest `Retry-After` wait a retry honours: a server
+/// asking for longer than this gets its error returned to the
+/// caller (which can schedule around the throttle) instead of
+/// a retry sooner than asked or a multi-minute stall inside
+/// one call.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The `Retry-After` a response names, delta-seconds form
+/// only: the HTTP-date form is not hand-parsed, it reads as
+/// [`RetryAfterSignal::Unusable`]. An overflowing digit
+/// string saturates to a wait past any cap, never wraps
+/// small.
+fn parse_retry_after(headers: &ureq::http::HeaderMap) -> RetryAfterSignal {
+    let mut named: Option<Duration> = None;
+    for value in headers.get_all("retry-after") {
+        let Ok(value) = value.to_str() else {
+            return RetryAfterSignal::Unusable;
+        };
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return RetryAfterSignal::Unusable;
+        }
+        // Saturate at a week: past every cap, so the retry
+        // refuses, without surfacing a Duration a caller's
+        // arithmetic can overflow on.
+        let secs = value.parse::<u64>().unwrap_or(u64::MAX).min(7 * 86_400);
+        named = Some(named.map_or(Duration::from_secs(secs), |prev: Duration| {
+            prev.max(Duration::from_secs(secs))
+        }));
+    }
+    match named {
+        Some(wait) => RetryAfterSignal::Wait(wait),
+        None => RetryAfterSignal::Absent,
+    }
+}
+
+/// The wait before retrying a transient status, or `None`
+/// when the status must not retry: a 429 retries only with
+/// a named wait within [`MAX_RETRY_AFTER`]; a named wait
+/// past the cap, or a present-but-unusable header, refuses
+/// the retry for any status rather than re-asking sooner
+/// than the server asked. The wait is the longer of the
+/// policy backoff and the server's named wait.
+fn retry_delay(status: u16, retry_after: RetryAfterSignal, attempt: u32) -> Option<Duration> {
+    match retry_after {
+        RetryAfterSignal::Wait(wait) if wait > MAX_RETRY_AFTER => None,
+        RetryAfterSignal::Wait(wait) => Some(RETRY_POLICY.backoff_for(attempt).max(wait)),
+        RetryAfterSignal::Unusable => None,
+        RetryAfterSignal::Absent if status == 429 => None,
+        RetryAfterSignal::Absent => Some(RETRY_POLICY.backoff_for(attempt)),
+    }
+}
+
+/// The wait before an outer cadence loop (changestate, the
+/// registration waits, the convert poll) re-issues after
+/// `err`, or `None` when it must not re-issue at all: the
+/// same admission the transport applies, read off the
+/// signal the error carries. An unusable header, a named
+/// wait past [`MAX_RETRY_AFTER`], and a headerless 429 all
+/// refuse — the caller returns the error for scheduling
+/// around the throttle instead of re-asking sooner than
+/// the server asked. A named wait within the cap floors
+/// the loop's own cadence (`floor`).
+pub fn cadence_retry_delay(
+    signal: RetryAfterSignal,
+    kind: ErrorKind,
+    floor: Duration,
+) -> Option<Duration> {
+    match signal {
+        RetryAfterSignal::Wait(wait) if wait > MAX_RETRY_AFTER => None,
+        RetryAfterSignal::Wait(wait) => Some(floor.max(wait)),
+        RetryAfterSignal::Unusable => None,
+        RetryAfterSignal::Absent if kind == ErrorKind::RateLimited => None,
+        RetryAfterSignal::Absent => Some(floor),
+    }
+}
 
 impl RetryPolicy {
     /// The backoff before retrying attempt `attempt` (0-based):
@@ -972,6 +1058,10 @@ impl UreqClient {
         // earlier ambiguous PUT failure.
         let mut earlier_ambiguous = false;
         for attempt in 0..=RETRY_POLICY.max_retries {
+            // The wait before the next attempt, when a transient
+            // status named one (`Retry-After` floor); `None`
+            // falls back to the policy backoff at the sleep.
+            let mut pending_delay: Option<Duration> = None;
             let started = std::time::Instant::now();
             let result = make_request()?;
             match result {
@@ -1071,6 +1161,7 @@ impl UreqClient {
                                 return Ok(value);
                             }
                         }
+                        let retry_after = parse_retry_after(resp.headers());
                         let body =
                             read_error_body_capped(resp.into_body().into_reader(), error_body_cap);
                         let safe_url = sanitize_url_for_error(url);
@@ -1087,7 +1178,7 @@ impl UreqClient {
                                     );
                                 }
                                 return Err(flag_mutation_uncertainty(
-                                    err,
+                                    err.with_retry_after_signal(retry_after),
                                     earlier_ambiguous,
                                     method,
                                 ));
@@ -1097,10 +1188,38 @@ impl UreqClient {
                                 {
                                     earlier_ambiguous = true;
                                 }
+                                // A 429 without a usable
+                                // `Retry-After` (or any status
+                                // whose named wait exceeds the
+                                // cap) does not retry: return
+                                // the error now instead of
+                                // hammering a throttling server
+                                // on blind backoff.
+                                let Some(delay) = retry_delay(status, retry_after, attempt) else {
+                                    if emit_debug_attempts {
+                                        self.debug_attempt(
+                                            method,
+                                            url,
+                                            &retry_outcome(
+                                                status,
+                                                status_summary(&body).as_deref(),
+                                            ),
+                                            started.elapsed(),
+                                            attempt + 1,
+                                            None,
+                                        );
+                                    }
+                                    return Err(flag_mutation_uncertainty(
+                                        err.with_retry_after_signal(retry_after),
+                                        earlier_ambiguous,
+                                        method,
+                                    ));
+                                };
+                                pending_delay = Some(delay);
                                 let outcome =
                                     retry_outcome(status, status_summary(&body).as_deref());
                                 if emit_debug_attempts {
-                                    let backoff = RETRY_POLICY.backoff_for(attempt);
+                                    let backoff = delay;
                                     self.debug_attempt(
                                         method,
                                         url,
@@ -1111,7 +1230,7 @@ impl UreqClient {
                                     );
                                 }
                                 last_desc = outcome;
-                                last_error = Some(err);
+                                last_error = Some(err.with_retry_after_signal(retry_after));
                             }
                         }
                     }
@@ -1254,7 +1373,9 @@ impl UreqClient {
                 "{method} must stay retryable; a new method needs its own gate"
             );
             if attempt < RETRY_POLICY.max_retries {
-                std::thread::sleep(RETRY_POLICY.backoff_for(attempt));
+                std::thread::sleep(
+                    pending_delay.unwrap_or_else(|| RETRY_POLICY.backoff_for(attempt)),
+                );
             }
         }
         if emit_debug_attempts && last_error.is_some() {
@@ -1313,12 +1434,17 @@ impl UreqClient {
                     // A non-2xx status arrives as a response (see
                     // http_status_as_error(false) in with_auth): map
                     // it with its body.
+                    let retry_after = parse_retry_after(resp.headers());
                     let body = read_error_body(resp.into_body().into_reader());
                     let safe_url = sanitize_url_for_error(url);
                     // No retry: a Retry action is returned as the
-                    // error, immediately.
+                    // error, immediately, carrying any named
+                    // `Retry-After` wait for a caller with its
+                    // own retry cadence.
                     return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
+                        StatusAction::Return(err) | StatusAction::Retry(err) => {
+                            Err(err.with_retry_after_signal(retry_after))
+                        }
                     };
                 }
                 let body = self.read_response_body(resp.into_body().into_reader(), method, url)?;
@@ -1518,10 +1644,13 @@ impl UreqClient {
                     return Ok(MirrorHop::Redirect(location.to_string()));
                 }
                 if !resp.status().is_success() {
+                    let retry_after = parse_retry_after(resp.headers());
                     let body = read_error_body(resp.into_body().into_reader());
                     let safe_url = sanitize_url_for_error(url);
                     return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
+                        StatusAction::Return(err) | StatusAction::Retry(err) => {
+                            Err(err.with_retry_after_signal(retry_after))
+                        }
                     };
                 }
                 if let Some(content_length) = resp
@@ -2798,9 +2927,11 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::NotFound,
             format!("{safe_url} returned 410{suffix}"),
         )),
-        // 429 is the server telling us to slow down: retry it as
-        // a rate limit, not as a server fault, so a caller can
-        // match the throttling specifically.
+        // 429 is the server telling us to slow down: map it as
+        // a rate limit, not a server fault, so a caller can
+        // match the throttling specifically. The retry executor
+        // retries it only with a usable `Retry-After` (see
+        // `retry_delay`); the single-attempt paths return it.
         429 => StatusAction::Retry(GeectlError::new(
             ErrorKind::RateLimited,
             format!("{safe_url} returned 429{suffix}"),
@@ -3137,7 +3268,8 @@ fn open_event_stream(
                 status.as_u16()
             ),
         )
-        .with_status(status.as_u16()));
+        .with_status(status.as_u16())
+        .with_retry_after_signal(parse_retry_after(response.headers())));
     }
     let content_type = response
         .headers()
@@ -6017,7 +6149,8 @@ mod tests {
         assert!(
             matches!(status_action(409, "u", None), StatusAction::Return(e) if e.kind() == ErrorKind::AlreadyExists)
         );
-        // 429 retries as a rate limit, 5xx as a server fault.
+        // 429 maps as a rate limit (the executor gates its
+        // retry on `Retry-After`), 5xx as a server fault.
         assert!(
             matches!(status_action(429, "u", None), StatusAction::Retry(e) if e.kind() == ErrorKind::RateLimited)
         );
@@ -8666,7 +8799,9 @@ mod tests {
             "the earlier 500 must survive on the final 429: {err}"
         );
         handle.join().expect("server thread");
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // The 429 carries no `Retry-After`, so it returns at
+        // once: the 500 attempt plus one throttled attempt.
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -8731,7 +8866,123 @@ mod tests {
             !err.may_have_applied(),
             "a pure 429 refusal carries no signal: {err}"
         );
-        assert_eq!(server.hits(), 4);
+        // No `Retry-After`: a throttling server is not retried
+        // on blind backoff, so exactly one attempt.
+        assert_eq!(server.hits(), 1);
+    }
+
+    #[test]
+    fn retry_delay_gates_429_on_retry_after() {
+        // No usable wait named: a 429 never retries.
+        assert_eq!(retry_delay(429, RetryAfterSignal::Absent, 0), None);
+        assert_eq!(retry_delay(503, RetryAfterSignal::Unusable, 0), None);
+        // A named wait within the cap is a floor over backoff.
+        assert_eq!(
+            retry_delay(429, RetryAfterSignal::Wait(Duration::from_secs(30)), 0),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            retry_delay(429, RetryAfterSignal::Wait(Duration::ZERO), 0),
+            Some(Duration::from_secs(1))
+        );
+        // Past the cap the error returns instead of a retry
+        // sooner than the server asked — for 429 and 503 alike.
+        assert_eq!(
+            retry_delay(
+                429,
+                RetryAfterSignal::Wait(MAX_RETRY_AFTER + Duration::from_secs(1)),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            retry_delay(
+                503,
+                RetryAfterSignal::Wait(MAX_RETRY_AFTER + Duration::from_secs(1)),
+                0
+            ),
+            None
+        );
+        // A 5xx without the header keeps the policy backoff; with
+        // one, the named wait floors it.
+        assert_eq!(
+            retry_delay(503, RetryAfterSignal::Absent, 1),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry_delay(503, RetryAfterSignal::Wait(Duration::from_secs(10)), 1),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_delta_seconds_only() {
+        let mut headers = ureq::http::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), RetryAfterSignal::Absent);
+        headers.insert("retry-after", "30".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            RetryAfterSignal::Wait(Duration::from_secs(30))
+        );
+        // The HTTP-date form and malformed values are unusable
+        // (fail closed), never hand-parsed into a guess.
+        headers.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), RetryAfterSignal::Unusable);
+        headers.insert("retry-after", "-5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), RetryAfterSignal::Unusable);
+        // Overflow saturates past the cap, never wraps small.
+        headers.insert("retry-after", "99999999999999999999999".parse().unwrap());
+        assert_eq!(retry_delay(503, parse_retry_after(&headers), 0), None);
+    }
+
+    #[test]
+    fn cadence_retry_delay_enforces_the_no_retry_decision() {
+        let floor = Duration::from_millis(500);
+        // Headerless 429 and unusable header refuse on any
+        // kind; a past-cap wait refuses; a named wait floors
+        // the cadence; absent on a transient kind keeps it.
+        assert_eq!(
+            cadence_retry_delay(RetryAfterSignal::Absent, ErrorKind::RateLimited, floor),
+            None
+        );
+        assert_eq!(
+            cadence_retry_delay(RetryAfterSignal::Unusable, ErrorKind::ServerError, floor),
+            None
+        );
+        assert_eq!(
+            cadence_retry_delay(
+                RetryAfterSignal::Wait(Duration::from_secs(120)),
+                ErrorKind::ServerError,
+                floor
+            ),
+            None
+        );
+        assert_eq!(
+            cadence_retry_delay(
+                RetryAfterSignal::Wait(Duration::from_secs(2)),
+                ErrorKind::RateLimited,
+                floor
+            ),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            cadence_retry_delay(RetryAfterSignal::Absent, ErrorKind::NotFound, floor),
+            Some(floor)
+        );
+        // Combining legs keeps the longer wait; unusable
+        // dominates a named wait.
+        assert_eq!(
+            RetryAfterSignal::Wait(Duration::from_secs(120))
+                .combine(RetryAfterSignal::Wait(Duration::from_secs(1))),
+            RetryAfterSignal::Wait(Duration::from_secs(120))
+        );
+        assert_eq!(
+            RetryAfterSignal::Wait(Duration::from_secs(120)).combine(RetryAfterSignal::Unusable),
+            RetryAfterSignal::Unusable
+        );
     }
 
     #[test]
@@ -9247,8 +9498,9 @@ mod tests {
         // <summary> logs the summary in every retry line and the
         // exhaustion line, not just the returned error: the summary
         // is the server's diagnosis, and a bare code does not say
-        // why the server refused. 408 retries as Timeout, 429 and
-        // 5xx as ServerError.
+        // why the server refused. 408 retries as Timeout and
+        // 5xx as ServerError; 429 without Retry-After returns
+        // after one attempt as RateLimited.
         for (status, summary, body, kind) in [
             (
                 408,
@@ -9284,6 +9536,23 @@ mod tests {
                 err.to_string().contains(summary),
                 "status {status}: the returned error must carry the summary; got {err}"
             );
+            if status == 429 {
+                // No Retry-After: one attempt, no retry lines,
+                // and the summary still rides the attempt line
+                // and the returned error.
+                assert_eq!(server.hits(), 1, "status {status}");
+                assert_eq!(
+                    debug_lines_without_durations(&take_debug_lines(&lines)),
+                    vec![
+                        "decision: read via /public/source (no credentials)".to_string(),
+                        format!(
+                            "http: GET /public/source/openSUSE:Factory/foo -> {status}: {summary} (attempt 1/4)"
+                        ),
+                    ],
+                    "status {status}"
+                );
+                continue;
+            }
             assert_eq!(server.hits(), 4, "status {status}");
             assert_eq!(
                 debug_lines_without_durations(&take_debug_lines(&lines)),

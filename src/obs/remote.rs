@@ -3194,6 +3194,17 @@ impl<'a> ObsClient<'a> {
             match self.http.put(url, body, &self.credentials) {
                 Ok(body) => return Ok(body),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // The shared cadence admission: an
+                    // unusable `Retry-After` or a past-cap
+                    // wait returns the error instead of
+                    // re-issuing sooner than asked.
+                    let Some(delay) = crate::http::cadence_retry_delay(
+                        err.retry_after_signal(),
+                        err.kind(),
+                        delay,
+                    ) else {
+                        return Err(err);
+                    };
                     // Retry admission is the shared
                     // [`crate::obs::client::admit_retry_delay`]
                     // decision: only sleep when the full delay still
@@ -12784,6 +12795,28 @@ mod tests {
             ["retry: create_package registration probe 1/501ms: still not found".to_string()]
         );
     }
+    #[test]
+    fn create_package_registration_retry_unusable_retry_after_returns_without_reissue() {
+        // A 404 whose Retry-After is present but unusable:
+        // the registration wait must not re-PUT on the
+        // 500 ms cadence sooner than the server asked.
+        let http = FakeHttp::new().with_put_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            ErrorKind::NotFound,
+            crate::error::RetryAfterSignal::Unusable,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .put_with_registration_retry(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\" />",
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(http.put_calls().len(), 1);
+    }
+
     #[test]
     fn create_package_does_not_retry_other_errors() {
         // Only a not-found retries: a server error fails fast on

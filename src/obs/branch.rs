@@ -709,6 +709,7 @@ impl<'a> ObsClient<'a> {
                                 ),
                             )
                             .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal())
                         })?;
                     result.rpmcrab = Some(inject);
                 }

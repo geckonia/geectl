@@ -1988,7 +1988,8 @@ fn pool_create_generate_error(
                 "Gitea repository {org}/{package} already exists: {err}; delete the repository and re-run"
             ),
         )
-        .with_status_opt(err.status());
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal());
     }
     // A read-back failure already proves the repo was created and
     // already carries the remedy — return it as-is, never wrap it
@@ -2009,7 +2010,8 @@ fn pool_create_generate_error(
                 existing.full_name
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
         // A probe that finds no repo proves nothing was created,
         // so the original error stands; any other probe failure
         // leaves the outcome unknown, and the repo may exist.
@@ -2020,7 +2022,8 @@ fn pool_create_generate_error(
                 "creation failed for Gitea repository {org}/{package} and the repository could not be probed: {err}; the repository may have been created — delete it if it exists and re-run"
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
     }
 }
 
@@ -2110,7 +2113,8 @@ fn pool_create_wire_error(
                 created.full_name
             ),
         )
-        .with_status_opt(err.status());
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal());
     }
     match obs.package_meta(project, package) {
         Ok(_) => GeectlError::new(
@@ -2120,7 +2124,8 @@ fn pool_create_wire_error(
                 created.full_name
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
         Err(probe_err) if probe_err.kind() == ErrorKind::NotFound => GeectlError::new(
             err.kind(),
             format!(
@@ -2128,7 +2133,8 @@ fn pool_create_wire_error(
                 created.full_name
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
         Err(_) if package_maybe_created => GeectlError::new(
             err.kind(),
             format!(
@@ -2136,7 +2142,8 @@ fn pool_create_wire_error(
                 created.full_name
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
         Err(_) => GeectlError::new(
             err.kind(),
             format!(
@@ -2144,7 +2151,8 @@ fn pool_create_wire_error(
                 created.full_name
             ),
         )
-        .with_status_opt(err.status()),
+        .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
     }
 }
 
@@ -2319,7 +2327,8 @@ fn pool_create_wire_and_verify(
                 err.kind(),
                 format!("package {project}/{package} was created but its verification read failed: {err}"),
             )
-            .with_status_opt(err.status()),
+            .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()),
         )
     })?;
     // The meta read succeeded, so the package provably exists:

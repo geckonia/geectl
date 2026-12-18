@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 
 /// The kinds of error geectl can produce. One variant per failure mode;
 /// new failure modes get a new variant here, never a free-text string.
@@ -658,6 +659,57 @@ pub struct GeectlError {
     /// carry the code in its message. Never rendered: the JSON
     /// shape stays `code`/`message`/`remediation`/`context`.
     pub status: Option<u16>,
+    /// What the response that produced this error said about
+    /// retrying: no `Retry-After`, a named wait, or a header
+    /// present but unusable. The distinction rides the error
+    /// so a caller with its own retry cadence (changestate,
+    /// the convert poll) enforces the same no-retry decision
+    /// the transport made instead of re-issuing sooner than
+    /// the server asked. Never rendered, like `status`.
+    pub retry_after: RetryAfterSignal,
+}
+
+/// What a response's `Retry-After` header says: absent, a
+/// named wait, or present but unusable (HTTP-date form,
+/// malformed). Unusable is not absent: the server asked for
+/// a wait we cannot read, so retrying on blind backoff
+/// could re-ask sooner than asked — it fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetryAfterSignal {
+    #[default]
+    Absent,
+    Wait(Duration),
+    Unusable,
+}
+
+impl RetryAfterSignal {
+    /// The named wait, when the header named a usable one.
+    pub fn wait(self) -> Option<Duration> {
+        match self {
+            RetryAfterSignal::Wait(wait) => Some(wait),
+            _ => None,
+        }
+    }
+
+    /// Combine two legs' signals (a POST and its read-back):
+    /// the longer named wait wins, and an unusable header on
+    /// either leg dominates — its unread wait could exceed
+    /// the other leg's named one, so no wait is claimed.
+    pub fn combine(self, other: RetryAfterSignal) -> RetryAfterSignal {
+        match (self, other) {
+            (RetryAfterSignal::Unusable, _) | (_, RetryAfterSignal::Unusable) => {
+                RetryAfterSignal::Unusable
+            }
+            (RetryAfterSignal::Wait(a), RetryAfterSignal::Wait(b)) => {
+                RetryAfterSignal::Wait(a.max(b))
+            }
+            (RetryAfterSignal::Wait(wait), RetryAfterSignal::Absent)
+            | (RetryAfterSignal::Absent, RetryAfterSignal::Wait(wait)) => {
+                RetryAfterSignal::Wait(wait)
+            }
+            (RetryAfterSignal::Absent, RetryAfterSignal::Absent) => RetryAfterSignal::Absent,
+        }
+    }
 }
 
 /// Whether a failed mutating request left anything behind.
@@ -691,6 +743,7 @@ impl GeectlError {
             refusal_blockers: Vec::new(),
             stale_submitted_record: false,
             status: None,
+            retry_after: RetryAfterSignal::Absent,
         }
     }
 
@@ -715,6 +768,24 @@ impl GeectlError {
     /// The HTTP status that produced this error, when recorded.
     pub fn status(&self) -> Option<u16> {
         self.status
+    }
+
+    /// Attach the full `Retry-After` signal, preserving the
+    /// absent-versus-unusable distinction a wrapping call
+    /// site must not collapse.
+    pub fn with_retry_after_signal(mut self, signal: RetryAfterSignal) -> Self {
+        self.retry_after = signal;
+        self
+    }
+
+    /// The `Retry-After` wait the server named, when usable.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after.wait()
+    }
+
+    /// The full `Retry-After` signal the response carried.
+    pub fn retry_after_signal(&self) -> RetryAfterSignal {
+        self.retry_after
     }
 
     /// Attach this instance's remediation: the one action that
