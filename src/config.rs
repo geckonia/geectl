@@ -535,17 +535,19 @@ pub fn resolve_config_path(
     default_file_exists: bool,
 ) -> Result<PathBuf, GeectlError> {
     let (xdg_path, default_path) = candidate_paths(xdg_config_home, home);
-    if let (Some(x), Some(d)) = (&xdg_path, &default_path) {
-        if x != d && xdg_file_exists && default_file_exists {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "two geectl config files found ({} and {}); remove one",
-                    x.display(),
-                    d.display()
-                ),
-            ));
-        }
+    if let (Some(x), Some(d)) = (&xdg_path, &default_path)
+        && x != d
+        && xdg_file_exists
+        && default_file_exists
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "two geectl config files found ({} and {}); remove one",
+                x.display(),
+                d.display()
+            ),
+        ));
     }
     if let Some(x) = xdg_path {
         return Ok(x);
@@ -590,10 +592,10 @@ pub(crate) fn load_config_lenient() -> Result<Config, GeectlError> {
     candidates.dedup();
     let mut parsed = Vec::new();
     for path in &candidates {
-        if path.exists() {
-            if let Ok(config) = load_config_at(path) {
-                parsed.push(config);
-            }
+        if path.exists()
+            && let Ok(config) = load_config_at(path)
+        {
+            parsed.push(config);
         }
     }
     match parsed.len() {
@@ -1351,10 +1353,10 @@ fn write_secure_temp(path: &Path, contents: &[u8]) -> Result<PathBuf, GeectlErro
 /// the file itself is already fsynced, and a directory fsync
 /// failure must not fail the write.
 fn fsync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
 }
 

@@ -1480,11 +1480,11 @@ fn maybe_auto_install_with_scheduler(
     // so a later build retries once the scheduler answers; a unit
     // the scheduler reports disabled is not installed either, so it
     // falls through to the install attempt below.
-    if let Ok(status) = status_with_scheduler(os, home, xdg_config_home, scheduler) {
-        if already_installed(&status) {
-            record_auto_install_decided(home, xdg_config_home);
-            return None;
-        }
+    if let Ok(status) = status_with_scheduler(os, home, xdg_config_home, scheduler)
+        && already_installed(&status)
+    {
+        record_auto_install_decided(home, xdg_config_home);
+        return None;
     }
     let outcome = match install_with_scheduler(os, exe, home, xdg_config_home, false, scheduler) {
         Ok(outcome) => outcome,

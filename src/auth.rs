@@ -2155,10 +2155,10 @@ fn parse_dotenv(content: &str, path: &Path) -> Result<HashMap<String, String>, G
         // A key glued to `export` (`exportGEECTL_A`) is a typo for
         // an exported geectl variable, so it fails rather than being
         // silently ignored like any other non-geectl key.
-        if let Some(rest) = key.strip_prefix("export") {
-            if rest.starts_with("GEEC") {
-                return Err(dotenv_error(path, lineno, "invalid variable name"));
-            }
+        if let Some(rest) = key.strip_prefix("export")
+            && rest.starts_with("GEEC")
+        {
+            return Err(dotenv_error(path, lineno, "invalid variable name"));
         }
         if !key.starts_with("GEECTL_") {
             // A near-miss prefix is a typo for a geectl variable, so
@@ -2262,18 +2262,18 @@ fn load_dotenv_at(path: &Path) -> Result<Option<HashMap<String, String>>, Geectl
     if !dotenv_carries_geectl_keys(&content) {
         return Ok(None);
     }
-    if let Some(mode) = mode {
-        if mode & 0o077 != 0 {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "{} is readable by group or other (mode {:o}); run `chmod 600 {}`",
-                    path.display(),
-                    mode & 0o777,
-                    path.display()
-                ),
-            ));
-        }
+    if let Some(mode) = mode
+        && mode & 0o077 != 0
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{} is readable by group or other (mode {:o}); run `chmod 600 {}`",
+                path.display(),
+                mode & 0o777,
+                path.display()
+            ),
+        ));
     }
     parse_dotenv(&content, path).map(Some)
 }

@@ -2045,19 +2045,18 @@ impl<'a> PullRequestClient<'a> {
         // present (without one the owner is unknowable, so the search
         // proceeds to the missing-arm error). Fail fast instead,
         // naming the OBS-only spelling, before either arm runs.
-        if query.backend.is_none() {
-            if let Some(reviewer) = &query.reviewer {
-                if let Some(gitea) = self.gitea {
-                    let owner = gitea.current_user_login()?;
-                    if !owner.eq_ignore_ascii_case(reviewer) {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "reviewer {reviewer:?} is not the token owner ({owner}): the Gitea arm filters review requests for the authenticated user only; pass --backend obs to search OBS only"
-                            ),
-                        ));
-                    }
-                }
+        if query.backend.is_none()
+            && let Some(reviewer) = &query.reviewer
+            && let Some(gitea) = self.gitea
+        {
+            let owner = gitea.current_user_login()?;
+            if !owner.eq_ignore_ascii_case(reviewer) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "reviewer {reviewer:?} is not the token owner ({owner}): the Gitea arm filters review requests for the authenticated user only; pass --backend obs to search OBS only"
+                    ),
+                ));
             }
         }
         let mut summaries = Vec::new();
@@ -2068,100 +2067,100 @@ impl<'a> PullRequestClient<'a> {
             .copied()
             .filter(|backend| !runnable.contains(backend))
             .collect();
-        if query.backend.is_none() || query.backend == Some(PullRequestBackend::Obs) {
-            if let Some(obs) = self.obs {
-                searched.push(PullRequestBackend::Obs);
-                let mut search = RequestSearch::new();
-                if let Some(states) = obs_states_for(&query.states) {
-                    search = search.states(states);
-                }
-                if let Some(creator) = &query.creator {
-                    search = search.creators(vec![creator.clone()]);
-                }
-                if let Some(reviewer) = &query.reviewer {
-                    search = search.reviewers(vec![reviewer.clone()]);
-                }
-                if !reviewer_groups.is_empty() {
-                    search = search.reviewer_groups(reviewer_groups.to_vec());
-                }
-                for request in &obs.search_requests(&search)? {
-                    summaries.push(PullRequestSummary::from_obs(request)?);
-                }
+        if (query.backend.is_none() || query.backend == Some(PullRequestBackend::Obs))
+            && let Some(obs) = self.obs
+        {
+            searched.push(PullRequestBackend::Obs);
+            let mut search = RequestSearch::new();
+            if let Some(states) = obs_states_for(&query.states) {
+                search = search.states(states);
+            }
+            if let Some(creator) = &query.creator {
+                search = search.creators(vec![creator.clone()]);
+            }
+            if let Some(reviewer) = &query.reviewer {
+                search = search.reviewers(vec![reviewer.clone()]);
+            }
+            if !reviewer_groups.is_empty() {
+                search = search.reviewer_groups(reviewer_groups.to_vec());
+            }
+            for request in &obs.search_requests(&search)? {
+                summaries.push(PullRequestSummary::from_obs(request)?);
             }
         }
-        if query.backend.is_none() || query.backend == Some(PullRequestBackend::Gitea) {
-            if let Some(gitea) = self.gitea {
-                searched.push(PullRequestBackend::Gitea);
-                let wire = gitea_state_for(&query.states);
-                // The repo-scoped list has no reviewer filter, so a
-                // reviewer-scoped search runs the global search even
-                // with a repo given; the retain below scopes it.
-                let mut items = match (&query.repo, &query.reviewer) {
-                    (Some((owner, repo)), None) => gitea
-                        .pr_list(owner, repo, wire)?
-                        .iter()
-                        .map(|pr| PullRequestSummary::from_gitea(owner, repo, pr))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    _ => {
-                        let mut items = Vec::new();
-                        let mut read_backs = 0usize;
-                        for issue in &gitea.pr_search_scoped(
-                            wire,
-                            query.creator.as_deref(),
-                            query.reviewer.as_deref(),
-                        )? {
-                            let summary = PullRequestSummary::from_gitea_issue(issue)?;
-                            if !matches_query(&summary, query) {
+        if (query.backend.is_none() || query.backend == Some(PullRequestBackend::Gitea))
+            && let Some(gitea) = self.gitea
+        {
+            searched.push(PullRequestBackend::Gitea);
+            let wire = gitea_state_for(&query.states);
+            // The repo-scoped list has no reviewer filter, so a
+            // reviewer-scoped search runs the global search even
+            // with a repo given; the retain below scopes it.
+            let mut items = match (&query.repo, &query.reviewer) {
+                (Some((owner, repo)), None) => gitea
+                    .pr_list(owner, repo, wire)?
+                    .iter()
+                    .map(|pr| PullRequestSummary::from_gitea(owner, repo, pr))
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => {
+                    let mut items = Vec::new();
+                    let mut read_backs = 0usize;
+                    for issue in &gitea.pr_search_scoped(
+                        wire,
+                        query.creator.as_deref(),
+                        query.reviewer.as_deref(),
+                    )? {
+                        let summary = PullRequestSummary::from_gitea_issue(issue)?;
+                        if !matches_query(&summary, query) {
+                            continue;
+                        }
+                        // The search answer carries no head/base
+                        // endpoints, so the pull request is read
+                        // back to populate its source and target,
+                        // like the repo-scoped list answers them.
+                        // The filter above runs first, so a dropped
+                        // item costs no read.
+                        let PullRequestRef::Gitea {
+                            owner,
+                            repo,
+                            number,
+                        } = summary.reference
+                        else {
+                            unreachable!("a Gitea issue-search item always builds a Gitea ref");
+                        };
+                        if read_backs >= Self::GITEA_SEARCH_READ_BACK_CAP {
+                            return Err(GeectlError::new(
+                                ErrorKind::SearchTooBroad,
+                                format!(
+                                    "the global Gitea search read back more than {} pull requests; narrow the search (a creator, a reviewer, a repo, or a state) and retry",
+                                    Self::GITEA_SEARCH_READ_BACK_CAP
+                                ),
+                            ));
+                        }
+                        read_backs += 1;
+                        let pr = match gitea.pr_get(&owner, &repo, number) {
+                            Ok(pr) => pr,
+                            Err(err) if err.kind() == ErrorKind::NotFound => {
+                                skipped_items.push(SkippedSearchItem {
+                                    reference: PullRequestRef::Gitea {
+                                        owner,
+                                        repo,
+                                        number,
+                                    },
+                                    kind: err.kind(),
+                                    error: err.to_string(),
+                                });
                                 continue;
                             }
-                            // The search answer carries no head/base
-                            // endpoints, so the pull request is read
-                            // back to populate its source and target,
-                            // like the repo-scoped list answers them.
-                            // The filter above runs first, so a dropped
-                            // item costs no read.
-                            let PullRequestRef::Gitea {
-                                owner,
-                                repo,
-                                number,
-                            } = summary.reference
-                            else {
-                                unreachable!("a Gitea issue-search item always builds a Gitea ref");
-                            };
-                            if read_backs >= Self::GITEA_SEARCH_READ_BACK_CAP {
-                                return Err(GeectlError::new(
-                                    ErrorKind::SearchTooBroad,
-                                    format!(
-                                        "the global Gitea search read back more than {} pull requests; narrow the search (a creator, a reviewer, a repo, or a state) and retry",
-                                        Self::GITEA_SEARCH_READ_BACK_CAP
-                                    ),
-                                ));
-                            }
-                            read_backs += 1;
-                            let pr = match gitea.pr_get(&owner, &repo, number) {
-                                Ok(pr) => pr,
-                                Err(err) if err.kind() == ErrorKind::NotFound => {
-                                    skipped_items.push(SkippedSearchItem {
-                                        reference: PullRequestRef::Gitea {
-                                            owner,
-                                            repo,
-                                            number,
-                                        },
-                                        kind: err.kind(),
-                                        error: err.to_string(),
-                                    });
-                                    continue;
-                                }
-                                Err(err) => return Err(err),
-                            };
-                            items.push(PullRequestSummary::from_gitea(&owner, &repo, &pr)?);
-                        }
-                        items
+                            Err(err) => return Err(err),
+                        };
+                        items.push(PullRequestSummary::from_gitea(&owner, &repo, &pr)?);
                     }
-                };
-                items.retain(|summary| matches_query(summary, query));
-                summaries.extend(items);
-            }
+                    items
+                }
+            };
+            items.retain(|summary| matches_query(summary, query));
+            summaries.extend(items);
         }
         if searched.is_empty() {
             // No arm ran: the search had nothing to read from.
@@ -2413,13 +2412,13 @@ impl<'a> PullRequestClient<'a> {
                         "edit needs --title or --body: nothing to change",
                     ));
                 }
-                if let Some(title) = title {
-                    if title.is_empty() {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            "edit needs a non-empty --title",
-                        ));
-                    }
+                if let Some(title) = title
+                    && title.is_empty()
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "edit needs a non-empty --title",
+                    ));
                 }
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 let pr = gitea.pr_edit(owner, repo, *number, title, body, dry_run)?;
@@ -2555,10 +2554,10 @@ impl<'a> PullRequestClient<'a> {
                 continue;
             }
             saw_bot_comment = true;
-            if let Some(coords) = parse_staging_badge_link(&comment.body)? {
-                if latest.as_ref().is_none_or(|(id, _)| comment.id > *id) {
-                    latest = Some((comment.id, coords));
-                }
+            if let Some(coords) = parse_staging_badge_link(&comment.body)?
+                && latest.as_ref().is_none_or(|(id, _)| comment.id > *id)
+            {
+                latest = Some((comment.id, coords));
             }
         }
         match latest {
@@ -5079,10 +5078,10 @@ fn matches_query(summary: &PullRequestSummary, query: &PullRequestSearch) -> boo
     if !query.states.is_empty() && !query.states.contains(&summary.status) {
         return false;
     }
-    if let Some(creator) = &query.creator {
-        if summary.author != *creator {
-            return false;
-        }
+    if let Some(creator) = &query.creator
+        && summary.author != *creator
+    {
+        return false;
     }
     if let Some((owner, repo)) = &query.repo {
         let in_repo = match &summary.reference {
@@ -5565,10 +5564,10 @@ pub(crate) fn git_submit_parts(
     // nothing phase two would accept — only earlier. The base is
     // Some here by construction (the missing --base refusal above
     // fires first); the if-let keeps it that way without an unwrap.
-    if wc.is_none() {
-        if let Some(base) = &base {
-            let _ = PrCreateOptions::new(&head, base, title)?;
-        }
+    if wc.is_none()
+        && let Some(base) = &base
+    {
+        let _ = PrCreateOptions::new(&head, base, title)?;
     }
     Ok(GitSubmitParts {
         repo,

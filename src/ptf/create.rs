@@ -519,22 +519,20 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
                 ));
             }
             autosetup = true;
-        } else if in_preamble {
-            if let Some((key, value)) = line.split_once(':') {
-                let key = key.trim().to_ascii_lowercase();
-                if let Some(number) = key.strip_prefix("patch") {
-                    if value.trim() == name {
-                        return Err(invalid("the spec already names the PTF patch file"));
-                    }
-                    let number = if number.is_empty() {
-                        0
-                    } else {
-                        number
-                            .parse::<u32>()
-                            .map_err(|_| invalid("cannot assign a PTF patch number"))?
-                    };
-                    max_patch = max_patch.max(number);
+        } else if in_preamble && let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().to_ascii_lowercase();
+            if let Some(number) = key.strip_prefix("patch") {
+                if value.trim() == name {
+                    return Err(invalid("the spec already names the PTF patch file"));
                 }
+                let number = if number.is_empty() {
+                    0
+                } else {
+                    number
+                        .parse::<u32>()
+                        .map_err(|_| invalid("cannot assign a PTF patch number"))?
+                };
+                max_patch = max_patch.max(number);
             }
         }
     }

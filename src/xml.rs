@@ -424,10 +424,10 @@ impl MarkupProfile {
         let mut events = Vec::new();
         for (rel, c) in text[start..end].char_indices() {
             let pos = start + rel;
-            if matches!(c, '\'' | '"') {
-                if let Some(positions) = quote_positions.as_deref_mut() {
-                    positions.push(pos as u32);
-                }
+            if matches!(c, '\'' | '"')
+                && let Some(positions) = quote_positions.as_deref_mut()
+            {
+                positions.push(pos as u32);
             }
             if let Some(q) = quote {
                 if c == q {
@@ -625,10 +625,10 @@ struct MarkupState {
 /// extension in [`markup_end`] judges only a core failure, so
 /// every proper and fallback classification is unchanged.
 fn markup_core_end(state: &mut MarkupState, text: &str, at: usize) -> Option<usize> {
-    if let Some(cached) = state.profile.as_mut() {
-        if let Some(answer) = cached.query(text, at) {
-            return answer;
-        }
+    if let Some(cached) = state.profile.as_mut()
+        && let Some(answer) = cached.query(text, at)
+    {
+        return answer;
     }
     let scan = markup_scan_direct(text, at);
     if scan.proper {
@@ -1137,12 +1137,12 @@ impl<'a> EventWalk<'a> {
     fn next_event(&mut self) -> Option<Result<(usize, usize, WalkEvent<'a>), usize>> {
         let start = self.base + self.reader.buffer_position() as usize;
         let rest = &self.xml[start..];
-        if rest.starts_with('<') {
-            if let Some((len, event)) = self.synthetic_event(start) {
-                let end = start + len;
-                self.resume_at(end);
-                return Some(Ok((start, end, event)));
-            }
+        if rest.starts_with('<')
+            && let Some((len, event)) = self.synthetic_event(start)
+        {
+            let end = start + len;
+            self.resume_at(end);
+            return Some(Ok((start, end, event)));
         }
         match self.reader.read_event() {
             Ok(Event::Eof) => None,
@@ -2470,93 +2470,93 @@ fn scan_attribute_list(
     // appending beside a duplicate. `depth` bounds the
     // segmentation; each segment starts strictly later in the
     // tag.
-    if depth < 256 {
-        if let Some(segment) = segment_run(candidate, offset, synthetic_close) {
-            let list_start = occurrences.len();
-            // Trim the separator before the segment from the
-            // prefix candidate: a non-XML-whitespace separator
-            // left trailing (`name='good'\u{a0}' junk '`) is read
-            // by the iterator as part of a phantom occurrence.
-            let prefix = format!(
-                "{}>",
-                candidate[..segment.start].trim_end_matches(|c: char| c.is_whitespace())
-            );
-            scan_candidate_attributes(
-                &prefix,
-                CandidateScan {
-                    offset,
-                    tag_len: map(segment.start),
-                    depth: depth + 1,
-                    repaired: false,
-                    synthetic_close: true,
-                },
-                occurrences,
-            );
-            if segment.preceding_extends && occurrences.len() > list_start {
-                // Over the run and the separator after it, so a
-                // non-XML-whitespace separator (`' junk '\u{a0}
-                // other='v'`) does not survive joining what
-                // remains; the removal leaves a separator space
-                // when one is needed.
-                let mut extended = segment.end;
-                while extended < candidate.len() {
-                    let c = candidate[extended..].chars().next().unwrap();
-                    if !c.is_whitespace() {
-                        break;
-                    }
-                    extended += c.len_utf8();
+    if depth < 256
+        && let Some(segment) = segment_run(candidate, offset, synthetic_close)
+    {
+        let list_start = occurrences.len();
+        // Trim the separator before the segment from the
+        // prefix candidate: a non-XML-whitespace separator
+        // left trailing (`name='good'\u{a0}' junk '`) is read
+        // by the iterator as part of a phantom occurrence.
+        let prefix = format!(
+            "{}>",
+            candidate[..segment.start].trim_end_matches(|c: char| c.is_whitespace())
+        );
+        scan_candidate_attributes(
+            &prefix,
+            CandidateScan {
+                offset,
+                tag_len: map(segment.start),
+                depth: depth + 1,
+                repaired: false,
+                synthetic_close: true,
+            },
+            occurrences,
+        );
+        if segment.preceding_extends && occurrences.len() > list_start {
+            // Over the run and the separator after it, so a
+            // non-XML-whitespace separator (`' junk '\u{a0}
+            // other='v'`) does not survive joining what
+            // remains; the removal leaves a separator space
+            // when one is needed.
+            let mut extended = segment.end;
+            while extended < candidate.len() {
+                let c = candidate[extended..].chars().next().unwrap();
+                if !c.is_whitespace() {
+                    break;
                 }
-                let preceding = occurrences.len() - 1;
-                occurrences[preceding].span.1 = occurrences[preceding].span.1.max(map(extended));
+                extended += c.len_utf8();
             }
-            for (name, span, has_eq) in segment.explicit {
-                occurrences.push(AttrOccurrence {
-                    name,
-                    value: None,
-                    span: (
-                        map(occurrence_start(candidate, span.0, offset)),
-                        map(span.1),
-                    ),
-                    has_eq,
-                });
-            }
-            let rest = &candidate[segment.end..];
-            let suffix = format!("<x {rest}");
-            let mut recovered = Vec::new();
-            scan_candidate_attributes(
-                &suffix,
-                CandidateScan {
-                    offset: 3,
-                    tag_len: rest.len().saturating_sub(1),
-                    depth: depth + 1,
-                    repaired,
-                    synthetic_close,
-                },
-                &mut recovered,
-            );
-            for (index, mut occurrence) in recovered.into_iter().enumerate() {
-                occurrence.span.0 = if occurrence.span.0 == 0 {
-                    map(occurrence_start(candidate, segment.end, offset))
-                } else {
-                    occurrence.span.0 + map(segment.end)
-                };
-                if index == 0 {
-                    if let Some(at) = segment.suffix_extends_to {
-                        occurrence.span.0 = occurrence
-                            .span
-                            .0
-                            .min(map(occurrence_start(candidate, at, offset)));
-                    }
-                }
-                occurrence.span.1 += map(segment.end);
-                if let Some(value) = &mut occurrence.value {
-                    value.0 += map(segment.end);
-                    value.1 += map(segment.end);
-                }
-                occurrences.push(occurrence);
-            }
-            return;
+            let preceding = occurrences.len() - 1;
+            occurrences[preceding].span.1 = occurrences[preceding].span.1.max(map(extended));
         }
+        for (name, span, has_eq) in segment.explicit {
+            occurrences.push(AttrOccurrence {
+                name,
+                value: None,
+                span: (
+                    map(occurrence_start(candidate, span.0, offset)),
+                    map(span.1),
+                ),
+                has_eq,
+            });
+        }
+        let rest = &candidate[segment.end..];
+        let suffix = format!("<x {rest}");
+        let mut recovered = Vec::new();
+        scan_candidate_attributes(
+            &suffix,
+            CandidateScan {
+                offset: 3,
+                tag_len: rest.len().saturating_sub(1),
+                depth: depth + 1,
+                repaired,
+                synthetic_close,
+            },
+            &mut recovered,
+        );
+        for (index, mut occurrence) in recovered.into_iter().enumerate() {
+            occurrence.span.0 = if occurrence.span.0 == 0 {
+                map(occurrence_start(candidate, segment.end, offset))
+            } else {
+                occurrence.span.0 + map(segment.end)
+            };
+            if index == 0
+                && let Some(at) = segment.suffix_extends_to
+            {
+                occurrence.span.0 = occurrence
+                    .span
+                    .0
+                    .min(map(occurrence_start(candidate, at, offset)));
+            }
+            occurrence.span.1 += map(segment.end);
+            if let Some(value) = &mut occurrence.value {
+                value.0 += map(segment.end);
+                value.1 += map(segment.end);
+            }
+            occurrences.push(occurrence);
+        }
+        return;
     }
     let items: Vec<_> = start.attributes().with_checks(false).collect();
     // A stray token between attributes (`name='good' /
@@ -3568,10 +3568,10 @@ impl XmlDoc {
         if !is_valid_name(&root_name) {
             return Err(malformed("bad root name"));
         }
-        if let WalkEvent::Event(Event::Start(start) | Event::Empty(start)) = &root {
-            if tag_has_bare_lt(start) {
-                return Err(malformed("bad root tag"));
-            }
+        if let WalkEvent::Event(Event::Start(start) | Event::Empty(start)) = &root
+            && tag_has_bare_lt(start)
+        {
+            return Err(malformed("bad root tag"));
         }
         // The root open tag without its closing `>` (and without a
         // trailing `/` for a self-closing root). A self-closing root

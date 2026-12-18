@@ -1231,13 +1231,13 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                     "pass --incident-project or --incident, not both: --incident numbers within the looked-up project, --incident-project names the project outright",
                 ));
             }
-            if let Some(number) = incident {
-                if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("--incident takes the incident number, not {number:?}"),
-                    ));
-                }
+            if let Some(number) = incident
+                && (number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("--incident takes the incident number, not {number:?}"),
+                ));
             }
             let (source_project, source_packages, release) =
                 mr_coords(positional, ctx, release_project.is_some())?;

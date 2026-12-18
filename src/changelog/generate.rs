@@ -272,11 +272,11 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
             // No target: the baseline is the version the local `.changes` already documents, preferring the file matching the spec —
             // in a multibuild tree the alphabetically-first changes file may belong to another subpackage.
             let mut names = local.changes_names();
-            if let Some(preferred) = local.first_spec_changes_name() {
-                if let Some(pos) = names.iter().position(|name| *name == preferred.as_str()) {
-                    let name = names.remove(pos);
-                    names.insert(0, name);
-                }
+            if let Some(preferred) = local.first_spec_changes_name()
+                && let Some(pos) = names.iter().position(|name| *name == preferred.as_str())
+            {
+                let name = names.remove(pos);
+                names.insert(0, name);
             }
             for name in names {
                 let file = parse_changes(&local.files[name]);
@@ -353,10 +353,8 @@ pub fn generate(
     };
 
     // G1: the version line — the header the details nest under.
-    if version_changed {
-        if let Some(version) = &new_version {
-            bullets.push(format!("- Update to version {version}:"));
-        }
+    if version_changed && let Some(version) = &new_version {
+        bullets.push(format!("- Update to version {version}:"));
     }
 
     if let Some(target) = target {
@@ -418,10 +416,10 @@ pub fn generate(
             if is_patch_file(file) {
                 continue; // already covered by G2
             }
-            if let Some((old, new)) = rename_versions {
-                if is_tarball_rename(file, &old_sources, new, old) {
-                    continue; // the version line records the rename
-                }
+            if let Some((old, new)) = rename_versions
+                && is_tarball_rename(file, &old_sources, new, old)
+            {
+                continue; // the version line records the rename
             }
             bullets.push(format!("{detail_first}Add {file}"));
         }
@@ -429,10 +427,10 @@ pub fn generate(
             if is_patch_file(file) {
                 continue;
             }
-            if let Some((old, new)) = rename_versions {
-                if is_tarball_rename(file, &new_sources, old, new) {
-                    continue; // the version line records the rename
-                }
+            if let Some((old, new)) = rename_versions
+                && is_tarball_rename(file, &new_sources, old, new)
+            {
+                continue; // the version line records the rename
             }
             bullets.push(format!("{detail_first}Drop {file}"));
         }

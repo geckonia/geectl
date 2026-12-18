@@ -781,10 +781,10 @@ pub fn run_build(
     // the download would be refused by write_downloaded anyway.
     // The --all branch keeps its own handling: files already in
     // the output directory are skipped, never refused.
-    if let BuildCommand::DownloadBinary { output, all, .. } = &command {
-        if !all {
-            refuse_existing_download_output(output)?;
-        }
+    if let BuildCommand::DownloadBinary { output, all, .. } = &command
+        && !all
+    {
+        refuse_existing_download_output(output)?;
     }
     // The verdict scope validates after the client resolves:
     // a bad --repos/--arches regex or --target fails as InvalidInput

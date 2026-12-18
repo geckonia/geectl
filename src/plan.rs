@@ -31,17 +31,17 @@ pub(crate) fn add_plan(payload: &mut Value, dry_run: &DryRun) {
 
 /// Like [`add_plan`], but from explicit lines recorded on another mode.
 pub(crate) fn add_plan_lines(payload: &mut Value, dry_run: &DryRun, plan: &[String]) {
-    if dry_run.enabled() {
-        if let Value::Object(map) = payload {
-            map.insert(
-                "plan".to_string(),
-                Value::Array(
-                    plan.iter()
-                        .map(|line| Value::String(line.clone()))
-                        .collect(),
-                ),
-            );
-        }
+    if dry_run.enabled()
+        && let Value::Object(map) = payload
+    {
+        map.insert(
+            "plan".to_string(),
+            Value::Array(
+                plan.iter()
+                    .map(|line| Value::String(line.clone()))
+                    .collect(),
+            ),
+        );
     }
 }
 

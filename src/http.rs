@@ -1667,10 +1667,10 @@ impl UreqClient {
                         // read. A caller that claims a status as a
                         // value (see `empty_on_status`) is answered
                         // before the error body is read at all.
-                        if let Some(claim) = empty_on_status.as_deref_mut() {
-                            if let Some(value) = claim(status, resp.headers()) {
-                                return Ok(value);
-                            }
+                        if let Some(claim) = empty_on_status.as_deref_mut()
+                            && let Some(value) = claim(status, resp.headers())
+                        {
+                            return Ok(value);
                         }
                         let retry_after = parse_retry_after(resp.headers());
                         let body =
@@ -2098,16 +2098,15 @@ impl UreqClient {
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
+                    && content_length > max_bytes
                 {
-                    if content_length > max_bytes {
-                        return Err(GeectlError::new(
-                            ErrorKind::ServerError,
-                            format!(
-                                "mirror download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
-                                sanitize_url_for_error(url),
-                            ),
-                        ));
-                    }
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "mirror download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
+                            sanitize_url_for_error(url),
+                        ),
+                    ));
                 }
                 let mut file = std::fs::File::options()
                     .write(true)
@@ -8997,10 +8996,10 @@ mod tests {
                         );
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if let Some(last) = last_request {
-                            if last.elapsed() > std::time::Duration::from_millis(1500) {
-                                break;
-                            }
+                        if let Some(last) = last_request
+                            && last.elapsed() > std::time::Duration::from_millis(1500)
+                        {
+                            break;
                         }
                         if std::time::Instant::now() > deadline {
                             break;
@@ -9287,10 +9286,10 @@ mod tests {
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if let Some(shutdown) = &shutdown {
-                            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                                break;
-                            }
+                        if let Some(shutdown) = &shutdown
+                            && shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
                         }
                         if let Some(last) = last_request {
                             // Past the longest backoff gap (4 s) with

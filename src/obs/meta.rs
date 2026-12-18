@@ -259,31 +259,29 @@ fn add_role_to_lists(
     let role = grant.role.as_str();
     let mut persons = persons.to_vec();
     let mut groups = groups.to_vec();
-    if let Some(name) = grant.person.as_deref() {
-        if !persons
+    if let Some(name) = grant.person.as_deref()
+        && !persons
             .iter()
             .any(|entry| entry.name == name && entry.role == role)
-        {
-            persons.push(NamedRole {
-                name: name.to_string(),
-                role: role.to_string(),
-                email: None,
-                realname: None,
-            });
-        }
+    {
+        persons.push(NamedRole {
+            name: name.to_string(),
+            role: role.to_string(),
+            email: None,
+            realname: None,
+        });
     }
-    if let Some(name) = grant.group.as_deref() {
-        if !groups
+    if let Some(name) = grant.group.as_deref()
+        && !groups
             .iter()
             .any(|entry| entry.name == name && entry.role == role)
-        {
-            groups.push(NamedRole {
-                name: name.to_string(),
-                role: role.to_string(),
-                email: None,
-                realname: None,
-            });
-        }
+    {
+        groups.push(NamedRole {
+            name: name.to_string(),
+            role: role.to_string(),
+            email: None,
+            realname: None,
+        });
     }
     (persons, groups)
 }
@@ -670,21 +668,21 @@ fn validate_build_flags(
     project_repos: Option<&[Repository]>,
 ) -> Result<(), GeectlError> {
     for flag in flags {
-        if let Some(repository) = &flag.repository {
-            if !valid_obs_name(repository) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS repository name: {repository:?}"),
-                ));
-            }
+        if let Some(repository) = &flag.repository
+            && !valid_obs_name(repository)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS repository name: {repository:?}"),
+            ));
         }
-        if let Some(arch) = &flag.arch {
-            if !valid_obs_name(arch) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS architecture name: {arch:?}"),
-                ));
-            }
+        if let Some(arch) = &flag.arch
+            && !valid_obs_name(arch)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS architecture name: {arch:?}"),
+            ));
         }
     }
     let Some(repositories) = project_repos else {
@@ -952,24 +950,24 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if let Some(meta) = meta {
-            if meta.name != package || meta.project != project {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
-                        meta.project, meta.name
-                    ),
-                ));
-            }
+        if let Some(meta) = meta
+            && (meta.name != package || meta.project != project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
+                    meta.project, meta.name
+                ),
+            ));
         }
-        if let Some(spec) = spec {
-            if !valid_obs_filename(spec) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS file name: {spec:?}"),
-                ));
-            }
+        if let Some(spec) = spec
+            && !valid_obs_filename(spec)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS file name: {spec:?}"),
+            ));
         }
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.

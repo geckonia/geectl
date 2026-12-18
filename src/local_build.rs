@@ -725,13 +725,13 @@ fn resolve_service_context(
     source_dir: &Path,
     project: Option<&str>,
 ) -> Result<ServiceContext, GeectlError> {
-    if let Some(project) = project {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+    if let Some(project) = project
+        && !valid_obs_name(project)
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS project name: {project:?}"),
+        ));
     }
     let checkout = match checkout_record::open_read(source_dir) {
         Ok(checkout) => Some(checkout),
@@ -750,16 +750,16 @@ fn resolve_service_context(
             // userinfo); `is_bare_authority` does not apply, the
             // record carries scheme://host, not a bare authority.
             split_api_url(&checkout.apiurl)?;
-            if let Some(project) = project {
-                if project != checkout.project {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "--project {project} does not match the checkout's project {}: run it in the right checkout, or pass the checkout's project",
-                            checkout.project
-                        ),
-                    ));
-                }
+            if let Some(project) = project
+                && project != checkout.project
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "--project {project} does not match the checkout's project {}: run it in the right checkout, or pass the checkout's project",
+                        checkout.project
+                    ),
+                ));
             }
             Ok(ServiceContext {
                 project: Some(project.unwrap_or(&checkout.project).to_string()),
@@ -1514,29 +1514,30 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
     }
     // `--keep-rpms` is written after the build: a path naming a
     // file would fail there, after the whole engine run.
-    if let Some(dir) = &req.keep_rpms {
-        if dir.exists() && !dir.is_dir() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "keep-rpms directory {} exists and is not a directory",
-                    dir.display()
-                ),
-            ));
-        }
+    if let Some(dir) = &req.keep_rpms
+        && dir.exists()
+        && !dir.is_dir()
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "keep-rpms directory {} exists and is not a directory",
+                dir.display()
+            ),
+        ));
     }
     // The prefer dir is read during the build: a missing one fails
     // here, before any service runs or script executes.
-    if let Some(dir) = &req.prefer_packages {
-        if !dir.is_dir() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "prefer-packages directory {} does not exist or is not a directory",
-                    dir.display()
-                ),
-            ));
-        }
+    if let Some(dir) = &req.prefer_packages
+        && !dir.is_dir()
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "prefer-packages directory {} does not exist or is not a directory",
+                dir.display()
+            ),
+        ));
     }
     // A zero timeout is an instant timeout, never a build.
     if req.timeout_secs == 0 {
@@ -1969,11 +1970,11 @@ impl<'a> LocalBuild<'a> {
             .iter()
             .filter_map(|dep| dep.binary.clone())
             .collect();
-        if let Some(image) = &info.preinstall_image {
-            if let Some(filename) = &image.filename {
-                current_dep_files.push(filename.clone());
-                current_dep_files.push(PREINSTALL_INFO_FILENAME.to_string());
-            }
+        if let Some(image) = &info.preinstall_image
+            && let Some(filename) = &image.filename
+        {
+            current_dep_files.push(filename.clone());
+            current_dep_files.push(PREINSTALL_INFO_FILENAME.to_string());
         }
         let mut current_dep_names: Vec<String> =
             info.bdeps.iter().map(|dep| dep.name.clone()).collect();
@@ -2700,21 +2701,21 @@ impl<'a> LocalBuild<'a> {
             Some(marker) => marker,
             None => return Ok(false),
         };
-        if let Some(expected) = expected {
-            if !Self::marker_matches(&marker, expected) {
-                return Err(GeectlError::new(
-                    ErrorKind::NotAGeectlBuildRoot,
-                    format!(
-                        "build root marker at {} does not match {} / {} / {} / {} / {}; refusing to wipe an unverified directory",
-                        root.join(ROOT_MARKER).display(),
-                        expected.project,
-                        expected.package,
-                        expected.repo,
-                        expected.arch,
-                        expected.flavor.as_deref().unwrap_or("<none>")
-                    ),
-                ));
-            }
+        if let Some(expected) = expected
+            && !Self::marker_matches(&marker, expected)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!(
+                    "build root marker at {} does not match {} / {} / {} / {} / {}; refusing to wipe an unverified directory",
+                    root.join(ROOT_MARKER).display(),
+                    expected.project,
+                    expected.package,
+                    expected.repo,
+                    expected.arch,
+                    expected.flavor.as_deref().unwrap_or("<none>")
+                ),
+            ));
         }
         Ok(true)
     }
@@ -2950,16 +2951,16 @@ impl<'a> LocalBuild<'a> {
         // not a regular file. (Checked before opening; a swap
         // between the check and the open is the same residual race
         // the wipe documents for the lock.)
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.file_type().is_file() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "build root lock {} is not a regular file; refusing to lock",
-                        path.display()
-                    ),
-                ));
-            }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "build root lock {} is not a regular file; refusing to lock",
+                    path.display()
+                ),
+            ));
         }
         // No truncate: the holder line is rewritten after the lock
         // is held (seek + write + set_len). Truncating on open
@@ -8480,10 +8481,10 @@ impl<'a> LocalBuild<'a> {
                     stack.push(path);
                     continue;
                 }
-                if path.file_name().is_some_and(|n| n == ROOT_MARKER) {
-                    if let Some(marker) = self.trusted_root_marker(&path) {
-                        markers.push(marker);
-                    }
+                if path.file_name().is_some_and(|n| n == ROOT_MARKER)
+                    && let Some(marker) = self.trusted_root_marker(&path)
+                {
+                    markers.push(marker);
                 }
             }
         }
@@ -9129,10 +9130,10 @@ impl<'a> LocalBuild<'a> {
     fn last_success_digests(&self) -> Vec<String> {
         let mut digests: Vec<String> = Vec::new();
         for marker in self.root_markers() {
-            if let Some(digest) = marker.last_success_digest {
-                if !digests.contains(&digest) {
-                    digests.push(digest);
-                }
+            if let Some(digest) = marker.last_success_digest
+                && !digests.contains(&digest)
+            {
+                digests.push(digest);
             }
         }
         digests
@@ -10243,10 +10244,10 @@ fn refuse_obscpio_and_tarball(source_dir: &Path) -> Result<(), GeectlError> {
             // is not an `.obsinfo` presence, so it neither
             // identifies an archive nor switches the `tar` fallback
             // off the way a real `.obsinfo` does.
-            if let Some(stem) = base.strip_suffix(".obsinfo") {
-                if !stem.is_empty() {
-                    obsinfo_stems.push(stem.to_string());
-                }
+            if let Some(stem) = base.strip_suffix(".obsinfo")
+                && !stem.is_empty()
+            {
+                obsinfo_stems.push(stem.to_string());
             }
         } else if TARBALL_SUFFIXES
             .iter()
@@ -12515,10 +12516,10 @@ fn is_safe_workdir_name(name: &str) -> bool {
 /// a safe name does it resolve to nothing, and the caller keeps
 /// the plain `/work`.
 fn service_workdir_name(source_dir: &Path, context: Option<&ServiceContext>) -> Option<String> {
-    if let Some(package) = context.and_then(|c| c.package.as_deref()) {
-        if is_safe_workdir_name(package) {
-            return Some(package.to_string());
-        }
+    if let Some(package) = context.and_then(|c| c.package.as_deref())
+        && is_safe_workdir_name(package)
+    {
+        return Some(package.to_string());
     }
     if let Ok(entries) = std::fs::read_dir(source_dir) {
         let mut stems = entries.flatten().filter_map(|entry| {
@@ -12530,10 +12531,11 @@ fn service_workdir_name(source_dir: &Path, context: Option<&ServiceContext>) -> 
                 None
             }
         });
-        if let Some(stem) = stems.next() {
-            if stems.next().is_none() && is_safe_workdir_name(&stem) {
-                return Some(stem);
-            }
+        if let Some(stem) = stems.next()
+            && stems.next().is_none()
+            && is_safe_workdir_name(&stem)
+        {
+            return Some(stem);
         }
     }
     source_dir
@@ -12636,13 +12638,13 @@ fn stash_service_files(source_dir: &Path) -> Result<Option<PathBuf>, GeectlError
 /// outcome. A failure to delete is a debug note, never a run
 /// failure: the outputs are already placed.
 fn remove_stash(stash: &Option<PathBuf>, debug: &Debug) {
-    if let Some(stash) = stash {
-        if let Err(e) = fs::remove_dir_all(stash) {
-            debug.emit(&format!(
-                "service-run: cannot remove service stash {}: {e}",
-                stash.display()
-            ));
-        }
+    if let Some(stash) = stash
+        && let Err(e) = fs::remove_dir_all(stash)
+    {
+        debug.emit(&format!(
+            "service-run: cannot remove service stash {}: {e}",
+            stash.display()
+        ));
     }
 }
 
@@ -27765,12 +27767,12 @@ exit 0
             assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
             assert!(started.elapsed() < Duration::from_secs(10));
             // Reap the grandchild so it does not outlive the test.
-            if let Ok(pid) = fs::read_to_string(&pidfile) {
-                if let Ok(pid) = pid.trim().parse::<u32>() {
-                    let _ = crate::env::command("kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .status();
-                }
+            if let Ok(pid) = fs::read_to_string(&pidfile)
+                && let Ok(pid) = pid.trim().parse::<u32>()
+            {
+                let _ = crate::env::command("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
             }
         }
 

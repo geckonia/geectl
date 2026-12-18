@@ -6040,10 +6040,10 @@ fn iso8601_utc_to_unix(text: &str) -> Option<u64> {
         None => (seconds_field, None),
     };
     let second: u64 = second_str.parse().ok()?;
-    if let Some(fraction) = fraction {
-        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
+    if let Some(fraction) = fraction
+        && (fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
     }
     if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
         return None;

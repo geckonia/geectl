@@ -3619,16 +3619,16 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
         // A package document names its project: the typed parse
         // would reject it on the unknown "project" field, which reads
         // as a malformed project file — name the kind mismatch.
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
-            if obj.contains_key("project") {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "cannot parse meta file {}: the file holds package meta, not project meta",
-                        path.display()
-                    ),
-                ));
-            }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text)
+            && obj.contains_key("project")
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot parse meta file {}: the file holds package meta, not project meta",
+                    path.display()
+                ),
+            ));
         }
         project_meta_from_json(&text).map_err(|err| {
             GeectlError::new(
@@ -3674,16 +3674,16 @@ pub(crate) fn read_package_meta_file(path: &PathBuf) -> Result<PackageMeta, Geec
         // A project document carries repositories: the typed parse
         // would fail it on the missing "project" field, which reads
         // as a malformed package file — name the kind mismatch.
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
-            if obj.contains_key("repositories") {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "cannot parse meta file {}: the file holds project meta, not package meta",
-                        path.display()
-                    ),
-                ));
-            }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text)
+            && obj.contains_key("repositories")
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot parse meta file {}: the file holds project meta, not package meta",
+                    path.display()
+                ),
+            ));
         }
         return package_meta_from_json(&text).map_err(|err| {
             GeectlError::new(
@@ -3808,12 +3808,12 @@ fn json_reject_blank_fields(
     what: &str,
 ) -> Result<(), GeectlError> {
     for field in fields {
-        if let Some(Value::String(value)) = obj.get(*field) {
-            if xml_attr_blank(value) {
-                return Err(json_meta_error(format!(
-                    "{what} JSON field {field:?} must not be blank"
-                )));
-            }
+        if let Some(Value::String(value)) = obj.get(*field)
+            && xml_attr_blank(value)
+        {
+            return Err(json_meta_error(format!(
+                "{what} JSON field {field:?} must not be blank"
+            )));
         }
     }
     Ok(())
@@ -4286,20 +4286,20 @@ fn merge_project_meta(
     flags: &ProjectMetaFlags,
 ) -> Result<ProjectMeta, GeectlError> {
     // Only the flag values are validated, and only when they would change the field: a flag naming the held value is a no-op.
-    if let Some(url) = &flags.url {
-        if current.url.as_deref() != Some(url.as_str()) {
-            validate_meta_url(url)?;
-        }
+    if let Some(url) = &flags.url
+        && current.url.as_deref() != Some(url.as_str())
+    {
+        validate_meta_url(url)?;
     }
-    if let Some(scmsync) = &flags.scmsync {
-        if current.scmsync.as_deref() != Some(scmsync.as_str()) {
-            validate_meta_scmsync(scmsync)?;
-        }
+    if let Some(scmsync) = &flags.scmsync
+        && current.scmsync.as_deref() != Some(scmsync.as_str())
+    {
+        validate_meta_scmsync(scmsync)?;
     }
-    if let Some(devel) = &flags.devel_project {
-        if current.devel.as_deref() != Some(devel.as_str()) {
-            validate_meta_devel_project(devel)?;
-        }
+    if let Some(devel) = &flags.devel_project
+        && current.devel.as_deref() != Some(devel.as_str())
+    {
+        validate_meta_devel_project(devel)?;
     }
     let mut merged = current.clone();
     if let Some(title) = &flags.title {
@@ -4338,15 +4338,15 @@ fn merge_package_meta(
     flags: &PackageMetaFlags,
 ) -> Result<PackageMeta, GeectlError> {
     // Only the flag values are validated, like the project merge, and only when they would change the field.
-    if let Some(url) = &flags.url {
-        if current.url.as_deref() != Some(url.as_str()) {
-            validate_meta_url(url)?;
-        }
+    if let Some(url) = &flags.url
+        && current.url.as_deref() != Some(url.as_str())
+    {
+        validate_meta_url(url)?;
     }
-    if let Some(scmsync) = &flags.scmsync {
-        if current.scmsync.as_deref() != Some(scmsync.as_str()) {
-            validate_meta_scmsync(scmsync)?;
-        }
+    if let Some(scmsync) = &flags.scmsync
+        && current.scmsync.as_deref() != Some(scmsync.as_str())
+    {
+        validate_meta_scmsync(scmsync)?;
     }
     let mut merged = current.clone();
     if let Some(title) = &flags.title {
@@ -4388,11 +4388,11 @@ fn merge_package_meta(
         (None, None) => {}
     }
     // The write validates the whole devel pair when it differs, so the merge must too: judging the flagged halves independently lets a kept half the write would refuse slip through.
-    if merged.devel != current.devel {
-        if let Some((project, package)) = &merged.devel {
-            validate_meta_devel_project(project)?;
-            validate_meta_devel_package(package)?;
-        }
+    if merged.devel != current.devel
+        && let Some((project, package)) = &merged.devel
+    {
+        validate_meta_devel_project(project)?;
+        validate_meta_devel_package(package)?;
     }
     Ok(merged)
 }
@@ -4603,10 +4603,10 @@ fn set_project_meta_result(
         // was passed, so the payload carries the kind even when it
         // reads as null (an explicit `standard`), like the live
         // payload — a dry run must not hide a field the user set.
-        if fields.iter().any(|field| field.starts_with("kind: ")) {
-            if let Value::Object(map) = &mut payload {
-                map.entry("kind").or_insert(Value::Null);
-            }
+        if fields.iter().any(|field| field.starts_with("kind: "))
+            && let Value::Object(map) = &mut payload
+        {
+            map.entry("kind").or_insert(Value::Null);
         }
         payload
     } else {
@@ -6574,15 +6574,14 @@ fn confirm_convert_sync(
         .package_meta(project, package)?
         .scmsync
         .filter(|url| !url.trim().is_empty())
+        && url != expected_scmsync
     {
-        if url != expected_scmsync {
-            return Err(git_backed_refusal(
-                project,
-                package,
-                "became git-backed while converting",
-                &url,
-            ));
-        }
+        return Err(git_backed_refusal(
+            project,
+            package,
+            "became git-backed while converting",
+            &url,
+        ));
     }
     // The tracked branch: the `trackingbranch:` line when the
     // scmsync pins a revision (the SLFO shape), else the
@@ -7221,15 +7220,15 @@ fn convert_org_precheck(
     // setup keeps the same check as a backstop against a team
     // changed between the pre-check and the setup.
     let existing = teams.iter().find(|t| t.name.eq_ignore_ascii_case(&team));
-    if let Some(existing) = existing {
-        if let Some(reason) = team_reuse_refusal(existing) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "team {team} already exists in organization {org} and cannot be reused for the conversion: {reason}"
-                ),
-            ));
-        }
+    if let Some(existing) = existing
+        && let Some(reason) = team_reuse_refusal(existing)
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "team {team} already exists in organization {org} and cannot be reused for the conversion: {reason}"
+            ),
+        ));
     }
     let members = convert_org_maintainers(client, gitea, project, package)?;
     // A reused team may already hold members outside the resolved
@@ -7691,24 +7690,24 @@ fn convert_push_wire_recovery(
     // created) instead. The wired URL is parsed out of the
     // error's context; when the context carries none, the
     // generic recovery stands rather than a half-named one.
-    if err.kind() == ErrorKind::InvalidInput {
-        if let Some(url) = became_git_backed_scmsync_url(&err.context) {
-            let recovery = match org_team {
-                Some((team, _, true)) => format!(
-                    "delete the repository and the team {team}; the package is wired to {url}"
-                ),
-                Some((_, _, false)) => {
-                    format!("delete the repository; the package is wired to {url}")
-                }
-                None => format!("delete your orphan repository; the package is wired to {url}"),
-            };
-            return (team_note, recovery);
-        }
+    if err.kind() == ErrorKind::InvalidInput
+        && let Some(url) = became_git_backed_scmsync_url(&err.context)
+    {
+        let recovery = match org_team {
+            Some((team, _, true)) => {
+                format!("delete the repository and the team {team}; the package is wired to {url}")
+            }
+            Some((_, _, false)) => {
+                format!("delete the repository; the package is wired to {url}")
+            }
+            None => format!("delete your orphan repository; the package is wired to {url}"),
+        };
+        return (team_note, recovery);
     }
-    if err.kind() == ErrorKind::Timeout {
-        if let Some(remediation) = err.remediation_opt() {
-            return (team_note, remediation.to_string());
-        }
+    if err.kind() == ErrorKind::Timeout
+        && let Some(remediation) = err.remediation_opt()
+    {
+        return (team_note, remediation.to_string());
     }
     (team_note, recovery)
 }

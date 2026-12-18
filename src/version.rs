@@ -172,17 +172,17 @@ pub(crate) fn is_prerelease(version: &str) -> bool {
                 }
             }
             // `c` at a boundary follows the tail rule.
-            if let Some(after) = lower[i..].strip_prefix('c') {
-                if tail_ok(after) {
-                    return true;
-                }
+            if let Some(after) = lower[i..].strip_prefix('c')
+                && tail_ok(after)
+            {
+                return true;
             }
         } else if after_digit {
             for marker in TAIL_MARKERS {
-                if let Some(after) = lower[i..].strip_prefix(marker) {
-                    if tail_ok(after) {
-                        return true;
-                    }
+                if let Some(after) = lower[i..].strip_prefix(marker)
+                    && tail_ok(after)
+                {
+                    return true;
                 }
             }
         }

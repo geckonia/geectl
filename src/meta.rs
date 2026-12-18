@@ -302,10 +302,10 @@ impl<'a> MetaClient<'a> {
                 let (snapshot, current) = obs.read_project_meta(project)?;
                 // The URL is validated only when it would change the
                 // stored value, like the `remote` leaves.
-                if let Some(url) = &fields.url {
-                    if current.url.as_deref() != Some(url.as_str()) {
-                        validate_meta_url(url)?;
-                    }
+                if let Some(url) = &fields.url
+                    && current.url.as_deref() != Some(url.as_str())
+                {
+                    validate_meta_url(url)?;
                 }
                 let merged = merge_project_meta(&current, fields);
                 obs.set_project_meta_from_snapshot(project, &merged, dry_run, &snapshot)?;
@@ -334,10 +334,10 @@ impl<'a> MetaClient<'a> {
                 let (snapshot, current) = obs.read_package_meta(project, package)?;
                 // The URL is validated only when it would change the
                 // stored value, like the `remote` leaves.
-                if let Some(url) = &fields.url {
-                    if current.url.as_deref() != Some(url.as_str()) {
-                        validate_meta_url(url)?;
-                    }
+                if let Some(url) = &fields.url
+                    && current.url.as_deref() != Some(url.as_str())
+                {
+                    validate_meta_url(url)?;
                 }
                 let merged = merge_package_meta(&current, fields);
                 obs.set_package_meta_from_snapshot(

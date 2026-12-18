@@ -3334,20 +3334,18 @@ impl<'a> ObsClient<'a> {
                 action_parts.push(format!("target/@package='{target_package}'"));
             }
         }
-        if let Some(target_repository) = target.target_repository {
-            if !valid_obs_name(target_repository) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "invalid OBS repository name for target repository: {target_repository:?}"
-                    ),
-                ));
-            }
-            // Validated but never added to the match: the search
-            // whitelist has no `action/target/@repository`, and a
-            // delete dedup matches the project — the parser narrows
-            // by shape instead.
+        if let Some(target_repository) = target.target_repository
+            && !valid_obs_name(target_repository)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS repository name for target repository: {target_repository:?}"),
+            ));
         }
+        // Validated but never added to the match: the search
+        // whitelist has no `action/target/@repository`, and a
+        // delete dedup matches the project — the parser narrows
+        // by shape instead.
         let match_expr = format!(
             "{states} and action/@type='{}' and action[{}]",
             target.action_type,
@@ -5903,13 +5901,13 @@ impl<'a> ObsClient<'a> {
     /// unboundedly.
     pub fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
         let match_expr = search.match_expr()?;
-        if let Some(limit) = search.limit_value() {
-            if limit == 0 {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "a request search limit must be at least 1",
-                ));
-            }
+        if let Some(limit) = search.limit_value()
+            && limit == 0
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a request search limit must be at least 1",
+            ));
         }
         if !self.has_auth() {
             return Err(GeectlError::new(

@@ -32,40 +32,40 @@ pub fn test_module_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].contains("#[cfg(test)]") {
-            if let Some(item) = attribute_item_line(&lines, index) {
-                if let Some((_, brace)) = module_declaration(&lines, item) {
-                    match brace {
-                        Some(brace_line) => {
-                            let mut depth = 0i32;
-                            let mut k = brace_line;
-                            let mut closed = false;
-                            while k < lines.len() {
-                                depth += lines[k].matches('{').count() as i32;
-                                depth -= lines[k].matches('}').count() as i32;
-                                if depth == 0 {
-                                    ranges.push((item, k));
-                                    closed = true;
-                                    break;
-                                }
-                                k += 1;
+        if lines[index].contains("#[cfg(test)]")
+            && let Some(item) = attribute_item_line(&lines, index)
+        {
+            if let Some((_, brace)) = module_declaration(&lines, item) {
+                match brace {
+                    Some(brace_line) => {
+                        let mut depth = 0i32;
+                        let mut k = brace_line;
+                        let mut closed = false;
+                        while k < lines.len() {
+                            depth += lines[k].matches('{').count() as i32;
+                            depth -= lines[k].matches('}').count() as i32;
+                            if depth == 0 {
+                                ranges.push((item, k));
+                                closed = true;
+                                break;
                             }
-                            if !closed {
-                                ranges.push((item, lines.len().saturating_sub(1)));
-                            }
-                            index = k + 1;
-                            continue;
+                            k += 1;
                         }
-                        None => {
-                            ranges.push((item, item));
-                            index = item + 1;
-                            continue;
+                        if !closed {
+                            ranges.push((item, lines.len().saturating_sub(1)));
                         }
+                        index = k + 1;
+                        continue;
+                    }
+                    None => {
+                        ranges.push((item, item));
+                        index = item + 1;
+                        continue;
                     }
                 }
-                index = item + 1;
-                continue;
             }
+            index = item + 1;
+            continue;
         }
         index += 1;
     }
@@ -959,16 +959,16 @@ pub fn declares_test_only_module(text: &str, stem: &str) -> bool {
     let lines: Vec<&str> = stripped.lines().collect();
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].contains("#[cfg(test)]") {
-            if let Some(item) = attribute_item_line(&lines, index) {
-                if let Some((name, _)) = module_declaration(&lines, item) {
-                    if name == stem {
-                        return true;
-                    }
-                }
-                index = item + 1;
-                continue;
+        if lines[index].contains("#[cfg(test)]")
+            && let Some(item) = attribute_item_line(&lines, index)
+        {
+            if let Some((name, _)) = module_declaration(&lines, item)
+                && name == stem
+            {
+                return true;
             }
+            index = item + 1;
+            continue;
         }
         index += 1;
     }

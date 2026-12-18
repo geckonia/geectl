@@ -79,13 +79,13 @@ pub fn resolve_target(
             ));
         }
     }
-    if let Some(dir) = &target_dir {
-        if !dir.is_dir() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("--target-dir is not a directory: {}", dir.display()),
-            ));
-        }
+    if let Some(dir) = &target_dir
+        && !dir.is_dir()
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("--target-dir is not a directory: {}", dir.display()),
+        ));
     }
     match (target_project, target_package, target_git_ref, target_dir) {
         (Some(project), Some(package), None, None) => Ok(Some(Target::Obs((project, package)))),
@@ -138,10 +138,10 @@ pub fn resolve_changelog_target(
         }
         None => None,
     };
-    if let Some((project, package)) = &obs_target {
-        if Some(project) != own.as_ref() {
-            return Ok(Target::Obs((project.clone(), package.clone())));
-        }
+    if let Some((project, package)) = &obs_target
+        && Some(project) != own.as_ref()
+    {
+        return Ok(Target::Obs((project.clone(), package.clone())));
     }
     if own.is_some() {
         let backend = git_config(dir, in_repo, "backend")?;
@@ -534,13 +534,13 @@ fn working_copy_target(
     // backend, from before the key existed) is the committed form,
     // and anything else fails closed instead of silently resolving
     // as the committed form.
-    if let Some(backend) = backend {
-        if backend != "obs" {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("unknown geectl.backend {backend:?}: expected \"git\" or \"obs\""),
-            ));
-        }
+    if let Some(backend) = backend
+        && backend != "obs"
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("unknown geectl.backend {backend:?}: expected \"git\" or \"obs\""),
+        ));
     }
     if !has_commits(dir)? {
         // No commit yet: no committed copy, so the OBS target the

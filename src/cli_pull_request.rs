@@ -1500,15 +1500,15 @@ fn review_act_with(
             // `PullRequestClient::commit_pin_supported`): refuse it
             // on an OBS ref after the client resolves, like the
             // merge leaf refuses its backend-only options.
-            if let Some(commit) = args.commit.as_deref() {
-                if !PullRequestClient::commit_pin_supported(&reference) {
-                    return Err(GeectlError::new(
-                        ErrorKind::UnsupportedFlagForBackend,
-                        format!(
-                            "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
-                        ),
-                    ));
-                }
+            if let Some(commit) = args.commit.as_deref()
+                && !PullRequestClient::commit_pin_supported(&reference)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    format!(
+                        "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
+                    ),
+                ));
             }
             let target = review_target(
                 args.user.as_deref(),
@@ -1539,15 +1539,15 @@ fn review_act_with(
             ))
         }),
         PullRequestRef::Gitea { .. } => crate::cli_arms::with_gitea(debug, instance, |gitea| {
-            if let Some(commit) = args.commit.as_deref() {
-                if !PullRequestClient::commit_pin_supported(&reference) {
-                    return Err(GeectlError::new(
-                        ErrorKind::UnsupportedFlagForBackend,
-                        format!(
-                            "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
-                        ),
-                    ));
-                }
+            if let Some(commit) = args.commit.as_deref()
+                && !PullRequestClient::commit_pin_supported(&reference)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    format!(
+                        "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
+                    ),
+                ));
             }
             let target = review_target(
                 args.user.as_deref(),
@@ -1619,10 +1619,10 @@ fn review_act_text(
         (false, Some(opinion)) => format!("{past} {reference} as {}", opinion.reviewer),
         (false, None) => format!("{past} {reference}"),
     };
-    if let Some(message) = message {
-        if !message.is_empty() {
-            text.push_str(&format!(" — {message}"));
-        }
+    if let Some(message) = message
+        && !message.is_empty()
+    {
+        text.push_str(&format!(" — {message}"));
     }
     if let Some(commit) = commit {
         text.push_str(&format!(" at {commit}"));
@@ -1722,12 +1722,12 @@ fn merge_obs(
                 Some(entry) => format!(" with changes entry: {entry}"),
                 None => String::new(),
             };
-            if let Value::Object(map) = &mut payload {
-                if let Some(Value::Array(plan)) = map.get_mut("plan") {
-                    plan.push(Value::String(format!(
-                        "[dry-run] would: forward request {id} after merge{forward_note}"
-                    )));
-                }
+            if let Value::Object(map) = &mut payload
+                && let Some(Value::Array(plan)) = map.get_mut("plan")
+            {
+                plan.push(Value::String(format!(
+                    "[dry-run] would: forward request {id} after merge{forward_note}"
+                )));
             }
             text.push_str(&format!("; would forward after merge{forward_note}"));
             return Ok((payload, text));
@@ -1847,21 +1847,21 @@ fn merge_gitea(
                 Some(entry) => format!(" with changes entry: {entry}"),
                 None => String::new(),
             };
-            if let Value::Object(map) = &mut payload {
-                if let Some(Value::Array(plan)) = map.get_mut("plan") {
-                    plan.push(Value::String(format!(
-                        "[dry-run] would: forward {reference} after merge{forward_note}"
-                    )));
-                    if matches!(
-                        outcome.forward,
-                        MergeForwardOutcome::Planned {
-                            preflight_skipped: true
-                        }
-                    ) {
-                        plan.push(Value::String(
+            if let Value::Object(map) = &mut payload
+                && let Some(Value::Array(plan)) = map.get_mut("plan")
+            {
+                plan.push(Value::String(format!(
+                    "[dry-run] would: forward {reference} after merge{forward_note}"
+                )));
+                if matches!(
+                    outcome.forward,
+                    MergeForwardOutcome::Planned {
+                        preflight_skipped: true
+                    }
+                ) {
+                    plan.push(Value::String(
                                 "[dry-run] note: forward preflight skipped: no OBS credentials, so the forward was not verified".to_string(),
                             ));
-                    }
                 }
             }
             text.push_str(&format!("; would forward after merge{forward_note}"));
@@ -2077,10 +2077,10 @@ fn level_act_text(
         }
         (false, None, None) => format!("{past} {reference}"),
     };
-    if let Some(message) = message {
-        if !message.is_empty() {
-            text.push_str(&format!(" — {message}"));
-        }
+    if let Some(message) = message
+        && !message.is_empty()
+    {
+        text.push_str(&format!(" — {message}"));
     }
     text
 }
@@ -2782,18 +2782,18 @@ fn cleanup_result(
             )),
         }
     }
-    if dry_run.enabled() {
-        if let Some(reference) = recorded {
-            // The verb matches the arm: OBS requests are
-            // accepted, Gitea pull requests are merged.
-            let verb = match reference {
-                PullRequestRef::Obs(_) => "accepted",
-                PullRequestRef::Gitea { .. } => "merged",
-            };
-            text.push_str(&format!(
-                "\nrequest state not read in dry-run; the roots wipe only if {reference} is {verb}"
-            ));
-        }
+    if dry_run.enabled()
+        && let Some(reference) = recorded
+    {
+        // The verb matches the arm: OBS requests are
+        // accepted, Gitea pull requests are merged.
+        let verb = match reference {
+            PullRequestRef::Obs(_) => "accepted",
+            PullRequestRef::Gitea { .. } => "merged",
+        };
+        text.push_str(&format!(
+            "\nrequest state not read in dry-run; the roots wipe only if {reference} is {verb}"
+        ));
     }
     Ok((payload, text))
 }
@@ -7540,7 +7540,7 @@ mod tests {
     fn serve_show_with_malformed_target(
         listener: std::net::TcpListener,
     ) -> std::thread::JoinHandle<()> {
-        let handle = crate::env::spawn_thread(move || {
+        crate::env::spawn_thread(move || {
             use std::io::{Read, Write};
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut served = 0;
@@ -7598,8 +7598,7 @@ mod tests {
                     Err(_) => return,
                 }
             }
-        });
-        handle
+        })
     }
 
     /// Point the CLI at a loopback OBS base with a clean home and

@@ -307,17 +307,17 @@ pub(crate) fn validate_forwarded_description_lengths(
 /// that opens with a `- ` line has no headline, so the headline
 /// cap does not apply to it. `noun` names what is being refused.
 fn check_description_lengths(lines: &[&str], noun: &str) -> Result<(), GeectlError> {
-    if let Some(headline) = lines.first() {
-        if !headline.starts_with("- ") {
-            let headline_len = headline.graphemes(true).count();
-            if headline_len > MAX_REQUEST_HEADLINE_CHARS {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "{noun} headline has {headline_len} characters, over the 160-character headline limit"
-                    ),
-                ));
-            }
+    if let Some(headline) = lines.first()
+        && !headline.starts_with("- ")
+    {
+        let headline_len = headline.graphemes(true).count();
+        if headline_len > MAX_REQUEST_HEADLINE_CHARS {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{noun} headline has {headline_len} characters, over the 160-character headline limit"
+                ),
+            ));
         }
     }
     let longest_list = lines
@@ -1020,13 +1020,13 @@ impl MaintenanceIncidentPayload {
                 ),
             ));
         }
-        if let Some(release_project) = &self.target_releaseproject {
-            if !valid_obs_name(release_project) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS project name for release project: {release_project:?}"),
-                ));
-            }
+        if let Some(release_project) = &self.target_releaseproject
+            && !valid_obs_name(release_project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name for release project: {release_project:?}"),
+            ));
         }
         if self.description.trim().is_empty() {
             return Err(GeectlError::new(
@@ -1830,13 +1830,13 @@ impl AddRolePayload {
                 ),
             ));
         }
-        if let Some(package) = &self.target_package {
-            if !valid_obs_name(package) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name for target package: {package:?}"),
-                ));
-            }
+        if let Some(package) = &self.target_package
+            && !valid_obs_name(package)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name for target package: {package:?}"),
+            ));
         }
         for (label, grantee) in [("person", &self.person), ("group", &self.group)] {
             if let Some((name, role)) = grantee {
@@ -1854,15 +1854,15 @@ impl AddRolePayload {
                 }
             }
         }
-        if let (Some((_, person_role)), Some((_, group_role))) = (&self.person, &self.group) {
-            if person_role != group_role {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "add-role payload grants different roles to person ({person_role:?}) and group ({group_role:?}); the server keeps one role per action"
-                    ),
-                ));
-            }
+        if let (Some((_, person_role)), Some((_, group_role))) = (&self.person, &self.group)
+            && person_role != group_role
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "add-role payload grants different roles to person ({person_role:?}) and group ({group_role:?}); the server keeps one role per action"
+                ),
+            ));
         }
         if self.person.is_none() && self.group.is_none() {
             return Err(GeectlError::new(
@@ -5780,10 +5780,10 @@ impl<'a> SrFiling<'a> {
             if oid == new_id || queued.contains(&oid) {
                 continue;
             }
-            if let Some(n) = except {
-                if oid.parse::<u64>() == Ok(n) {
-                    continue;
-                }
+            if let Some(n) = except
+                && oid.parse::<u64>() == Ok(n)
+            {
+                continue;
             }
             if creator.as_deref() == Some(username) {
                 // Only an older own request is superseded: a newer

@@ -118,17 +118,17 @@ impl<'a> PersonClient<'a> {
         query.validate()?;
         let mut result = PersonSearchResult::default();
         let mut ran = false;
-        if query.backend.is_none() || query.backend == Some(PersonBackend::Obs) {
-            if let Some(obs) = self.obs {
-                ran = true;
-                result.projects = obs.search_projects_by_person(&query.query)?;
-            }
+        if (query.backend.is_none() || query.backend == Some(PersonBackend::Obs))
+            && let Some(obs) = self.obs
+        {
+            ran = true;
+            result.projects = obs.search_projects_by_person(&query.query)?;
         }
-        if query.backend.is_none() || query.backend == Some(PersonBackend::Gitea) {
-            if let Some(gitea) = self.gitea {
-                ran = true;
-                result.users = gitea.user_search(&query.query)?;
-            }
+        if (query.backend.is_none() || query.backend == Some(PersonBackend::Gitea))
+            && let Some(gitea) = self.gitea
+        {
+            ran = true;
+            result.users = gitea.user_search(&query.query)?;
         }
         if !ran {
             // No arm ran: the search had nothing to read from.
