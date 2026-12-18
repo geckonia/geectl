@@ -34,7 +34,7 @@ jobs:
       # shared read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived toolchain outranks rust-toolchain.toml; the
       # assert below proves the derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@c972cd6363e4f1d03d028a8a15dae94c9adeae37 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4876390f05bdc7298b4da633ad926248ca07eb33 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@c972cd6363e4f1d03d028a8a15dae94c9adeae37 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4876390f05bdc7298b4da633ad926248ca07eb33 # v1.2.0
         id: msrv
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -207,7 +207,7 @@ jobs:
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; the assert below proves the
       # derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@c972cd6363e4f1d03d028a8a15dae94c9adeae37 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4876390f05bdc7298b4da633ad926248ca07eb33 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -244,7 +244,7 @@ jobs:
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; the assert below proves the
       # derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@c972cd6363e4f1d03d028a8a15dae94c9adeae37 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4876390f05bdc7298b4da633ad926248ca07eb33 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
