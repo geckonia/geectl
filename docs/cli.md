@@ -21,7 +21,7 @@ Required coordinates are positionals where the leaf takes them; the build group 
 
 `--format` selects the stdout payload: `json` (default — the format agents parse) or `text` (a human rendering of the same data). The same invocation produces the same bytes in every context. A persistent default comes from `GEECTL_FORMAT`, else the `format` key in the config file; `--format` wins over both. Agent invocations pass `--format json` explicitly.
 
-`--debug` prints human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions); `GEECTL_DEBUG=1` enables it without the flag. `--debug-body` additionally prints request and response bodies (capped, redacted, header-free). A run that reaches command execution ends its debug stream with the counters summary (`metrics http_requests=<n> http_retries=<n> http_errors=<n> cache_hits=<n> cache_misses=<n>`): process-wide totals for the run, values only. Debug leaves stdout alone.
+`--debug` prints human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions); `GEECTL_DEBUG=1` enables it without the flag. `--debug-body` additionally prints request and response bodies (capped, redacted, header-free). A run that opens the debug stream ends it with the counters summary — including a run that fails before command execution, such as a format-resolution or osc translation error (`metrics http_requests=<n> http_retries=<n> http_errors=<n> cache_hits=<n> cache_misses=<n>`): process-wide totals for the run, values only. Debug leaves stdout alone.
 
 Mutations are dry-run by default: without `--live` only the plan is printed (on stderr as it is recorded, and in the payload as `dry_run: true` with a `plan`). Pass the global `--live` to perform the mutation.
 

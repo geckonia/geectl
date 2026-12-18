@@ -1219,6 +1219,7 @@ fn real_main() -> ExitCode {
             Ok(resolved) => resolved,
             Err(err) => {
                 write_error(&err, Format::Json);
+                emit_metrics(&debug);
                 return ExitCode::from(err.exit_code() as u8);
             }
         }
@@ -1227,6 +1228,7 @@ fn real_main() -> ExitCode {
             Ok(resolved) => resolved,
             Err(err) => {
                 write_error(&err, Format::Json);
+                emit_metrics(&debug);
                 return ExitCode::from(err.exit_code() as u8);
             }
         }
@@ -1334,6 +1336,7 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
             format!("osc -c {path} names another oscrc; geectl never reads oscrc at runtime — bridge once with `geectl config import-oscrc`"),
         );
         write_error(&err, Format::Text);
+        emit_metrics(&debug);
         return ExitCode::from(err.exit_code() as u8);
     }
     // The -m/-F pair travels raw: translation resolves it after
@@ -1345,6 +1348,7 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         Ok(path) => path,
         Err(err) => {
             write_error(&err, Format::Text);
+            emit_metrics(&debug);
             return ExitCode::from(err.exit_code() as u8);
         }
     };
@@ -1352,6 +1356,7 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         Ok(file_config) => file_config,
         Err(err) => {
             write_error(&err, Format::Text);
+            emit_metrics(&debug);
             return ExitCode::from(err.exit_code() as u8);
         }
     };
@@ -1389,10 +1394,15 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         maintenance_project: Some(&lookup),
         authenticated_login: Some(&login),
     };
+    // Translation can run HTTP lookups (the maintenance-project
+    // and login closures above) before it fails, so its error
+    // path closes the debug stream with the counters summary
+    // like a failed step does.
     let plan = match osc_shim::translate(&osc, &ctx) {
         Ok(plan) => plan,
         Err(err) => {
             write_error(&err, Format::Text);
+            emit_metrics(&debug);
             return ExitCode::from(err.exit_code() as u8);
         }
     };
