@@ -16,8 +16,14 @@ Usage:
     scripts/check-narration-comments.py --self-test
 
 Without --base, the scan covers origin/main...HEAD plus uncommitted
-changes. With --all, every tracked file in the tree is scanned. Exit status is 1 when a finding is reported, 0 when clean,
-2 on a usage or git error.
+changes; an unresolvable origin/main fails closed, like an
+unresolvable --base. With --all, every tracked file with a known
+comment syntax is scanned. Markdown and plain-text prose, lockfiles,
+snapshot files, and the verbatim Tumbleweed fixture named in
+VERBATIM_PATHS are not scanned. A tracked or untracked path that
+cannot be read as a regular file (a symlink, an unreadable file) is
+reported on stderr and skipped. Exit status is 1 when a finding is
+reported, 0 when clean, 2 on a usage or git error.
 """
 
 import argparse
@@ -358,6 +364,7 @@ HASH_LANG = {
     ".spec": "spec",
     ".service": "systemd",
     ".timer": "systemd",
+    ".conf": "conf",
 }
 HASH_NAME_LANG = {
     "dockerfile": "dockerfile",
@@ -401,6 +408,12 @@ SLASH_LANG = {
     ".php": "php",
 }
 SKIP_SUFFIXES = {".md", ".markdown", ".txt", ".lock", ".snap"}
+XML_SUFFIXES = {".xml", ".plist", ".svg"}
+XML_NAMES = {"_service"}
+# Verbatim upstream text: the comments are upstream's, not this
+# tree's, so the file is not scanned. Named by exact path; a second
+# verbatim file is a second entry, never a pattern.
+VERBATIM_PATHS = {"tests/local_build_e2e/tumbleweed.conf"}
 
 JS_LANGS = {"js", "jsx", "ts", "tsx"}
 JSX_LANGS = {"js", "jsx", "tsx"}
@@ -449,6 +462,8 @@ def comment_kind(path):
     The tag carries the string syntax of the language, so a JS string,
     a Rust lifetime, and a Dart string each lex by their own rules.
     """
+    if path in VERBATIM_PATHS:
+        return None
     name = path.rsplit("/", 1)[-1]
     lower = name.lower()
     dot = name.rfind(".")
@@ -465,6 +480,10 @@ def comment_kind(path):
         return "hash:mk"
     if suffix in SLASH_LANG:
         return "slash:" + SLASH_LANG[suffix]
+    if suffix in XML_SUFFIXES or lower in XML_NAMES:
+        return "xml:xml"
+    if re.fullmatch(r"\.[1-9]", suffix):
+        return "roff:roff"
     return None
 
 
@@ -653,7 +672,7 @@ def _double_frame(lang, family, line, i, prev):
             if not words or not words[-1].startswith(("&", "!")):
                 return None
         return _string_frame('"', multi=True), 1
-    if lang == "systemd":
+    if lang in ("systemd", "conf"):
         prev_char = line[i - 1] if i else ""
         if i and prev_char not in " \t=:":
             return None
@@ -732,7 +751,7 @@ def _single_frame(lang, family, line, i, prev):
             if not words or not words[-1].startswith(("&", "!")):
                 return None
         return _string_frame("'", esc=False, multi=True, double_end=True), 1
-    if lang == "systemd":
+    if lang in ("systemd", "conf"):
         prev_char = line[i - 1] if i else ""
         if i and prev_char not in " \t=:":
             return None
@@ -1173,6 +1192,12 @@ def _lex_line(line, family, lang, state):
             stack.pop()
             state["prev"] = "operand"
         return segments, state
+    if family == "roff":
+        # A roff comment line; a mid-line \" is literal text here.
+        stripped = line.lstrip()
+        if stripped.startswith(('.\\"', "'\\\"")):
+            return [stripped[2:]], state
+        return segments, state
     i = 0
     while i < len(line):
         top = stack[-1] if stack else None
@@ -1442,6 +1467,34 @@ def _lex_line(line, family, lang, state):
             state["prev"] = "operator"
             i = opener.end()
             continue
+        if family == "xml":
+            # Only <!-- --> is a comment. CDATA, processing
+            # instructions, declarations, and quoted attribute
+            # values are literal text.
+            if line.startswith("<!--", i):
+                stack.append({"t": "block_end", "end": "-->"})
+                i += 4
+                continue
+            if line.startswith("<![CDATA[", i):
+                stack.append(_string_frame("]]>", esc=False, multi=True))
+                i += 9
+                continue
+            if line.startswith("<?", i):
+                stack.append(_string_frame("?>", esc=False, multi=True))
+                i += 2
+                continue
+            if line.startswith("<!", i):
+                stack.append(_string_frame(">", esc=False, multi=True))
+                i += 2
+                continue
+            if line[i] in "\"'":
+                stack.append(
+                    _string_frame(line[i], esc=False, multi=True)
+                )
+                i += 1
+                continue
+            i += 1
+            continue
         # Code scanning: the stack is empty, or an interpolation or
         # JSX expression frame is on top.
         ch = line[i]
@@ -1595,7 +1648,7 @@ def _lex_line(line, family, lang, state):
             if ch == "#" and _hash_comment_at(lang, line, i):
                 segments.append(line[i + 1 :])
                 return segments, state
-            if lang == "systemd" and ch == ";" and not line[:i].strip():
+            if lang in ("systemd", "conf") and ch == ";" and not line[:i].strip():
                 segments.append(line[i + 1 :])
                 return segments, state
             if lang in SHELL_HASH_LANGS or lang in ("fish", "cmake"):
@@ -2042,6 +2095,14 @@ def _contents_for(diff):
                 lines = _read_lines(path)
                 if lines is not None:
                     contents[path] = lines
+                elif comment_kind(path) is not None:
+                    # Lexical state comes from the diff alone for
+                    # this path; say so instead of scanning narrower
+                    # than the diff without a word.
+                    print(
+                        f"contents not read (symlink or unreadable): {path}",
+                        file=sys.stderr,
+                    )
     return contents
 
 
@@ -2100,11 +2161,12 @@ def collect_diff(base):
             raise SystemExit(2)
         diff = git_diff([f"{base}...HEAD"])
         return diff, _contents_for(diff)
-    parts = []
-    if resolvable("origin/main"):
-        parts.append(git_diff(["origin/main...HEAD"]))
-    else:
-        print("origin/main does not resolve; committed diff not scanned", file=sys.stderr)
+    if not resolvable("origin/main"):
+        # Fail closed, as --base does: scanning only uncommitted
+        # changes would report clean on commits never checked.
+        print("origin/main does not resolve", file=sys.stderr)
+        raise SystemExit(2)
+    parts = [git_diff(["origin/main...HEAD"])]
     parts.append(git_diff(["HEAD"]))
     untracked, contents = untracked_diff()
     parts.append(untracked)
@@ -2120,6 +2182,11 @@ def untracked_diff():
     for path in _ls_files(["--others", "--exclude-standard"]):
         lines = _read_lines(path)
         if lines is None:
+            if comment_kind(path) is not None:
+                print(
+                    f"not scanned (symlink or unreadable): {path}",
+                    file=sys.stderr,
+                )
             continue
         contents[path] = lines
         parts.append(sample_diff(path, lines))
@@ -2127,7 +2194,8 @@ def untracked_diff():
 
 
 def collect_all():
-    """Synthesize an added-file diff for every tracked file."""
+    """Synthesize an added-file diff for every tracked file with a
+    known comment syntax."""
     parts = []
     contents = {}
     for path in _ls_files([]):
@@ -2135,6 +2203,10 @@ def collect_all():
             continue
         lines = _read_lines(path)
         if lines is None:
+            print(
+                f"not scanned (symlink or unreadable): {path}",
+                file=sys.stderr,
+            )
             continue
         contents[path] = lines
         parts.append(sample_diff(path, lines))
@@ -2303,6 +2375,19 @@ def self_test():
         ("src/lib.rs", ["// See https://example.invalid/docs/x for now."]),
         ("Dockerfile", ["RUN echo [x] # for now"]),
         ("Dockerfile", ["ENTRYPOINT echo [x] # for now"]),
+        ("config/x.conf", ["# for now"]),
+        ("config/x.conf", ["key = 1 # for now"]),
+        ("config/x.conf", ["; for now"]),
+        ("config/x.conf", ["name = don't # for now"]),
+        ("packaging/x.xml", ["<!-- for now -->"]),
+        ("packaging/x.plist", ["<!-- for now -->"]),
+        ("docs/logo.svg", ["<!-- for now -->"]),
+        ("packaging/obs/_service", ["<!-- for now -->"]),
+        ("packaging/x.xml", ["<!-- Cache shape.", "for now", "-->"]),
+        ("packaging/x.xml", ["<!-- For", "", "now -->"]),
+        ("packaging/x.xml", ['<a b="x"/><!-- for now -->']),
+        ("man/geectl.1", ['.\\" for now']),
+        ("man/geectl.1", [".TH geectl 1", '.\\" for now']),
     ]
     flagged_diffs = [
         # An added line that looks like a file header is content.
@@ -2447,6 +2532,16 @@ def self_test():
         ("src/lib.rs", ["// A rename lists both paths: the old path deleted."]),
         ("src/lib.rs", ["// The next build keeps the old behaviour."]),
         ("src/lib.rs", ["// This passes on the old code too."]),
+        ("config/x.conf", ['key = "# for now"']),
+        ("config/x.conf", ["key = '# for now'"]),
+        ("config/x.conf", ["color = #fff"]),
+        ("packaging/x.xml", ['<a b="<!-- for now -->"/>']),
+        ("packaging/x.xml", ["<a><![CDATA[<!-- for now -->]]></a>"]),
+        ("packaging/x.xml", ['<?xml version="1.0"?><!-- Cache shape. -->']),
+        ("packaging/x.xml", ['<!DOCTYPE plist PUBLIC "-//Apple//DTD" "x.dtd">']),
+        ("packaging/x.xml", ["<a>for now</a>"]),
+        ("man/geectl.1", [".SH NAME", "geectl \\- for now"]),
+        ("tests/local_build_e2e/tumbleweed.conf", ["# for now"]),
     ]
     clean_diffs = [
         # Block state does not leak into the next hunk.
@@ -2936,13 +3031,19 @@ def self_test():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", help="diff base ref; scans BASE...HEAD")
-    parser.add_argument("--all", action="store_true", help="scan every tracked file")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="scan every tracked file with a known comment syntax",
+    )
     parser.add_argument("--self-test", action="store_true", help="run sample checks")
     args = parser.parse_args(argv)
-    if args.self_test:
-        return self_test()
     if args.all and args.base:
         parser.error("--all and --base are mutually exclusive")
+    if args.self_test and (args.all or args.base):
+        parser.error("--self-test scans nothing; combine it with no scan mode")
+    if args.self_test:
+        return self_test()
     diff, contents = collect_all() if args.all else collect_diff(args.base)
     findings = scan_diff(diff, contents)
     seen = set()
