@@ -14853,6 +14853,7 @@ mod tests {
         // A malformed `gitea_url` fails the resolver: the config
         // read runs on every call, so the failure surfaces here —
         // and only for a filing that reaches the resolver.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let _url = RestoreVar::set(config::GITEA_URL_VAR, "https://src.opensuse.org?x=1");
         let http = FakeHttp::new();
         let resolver = GiteaClient::scm_head_resolver(&http, None, Debug::disabled());
@@ -14871,6 +14872,7 @@ mod tests {
         // No Gitea token configured: the resolver resolves to no
         // head, so the freshness check is off — no client is built
         // and no read happens.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let _token = RestoreVar::remove(GITEA_TOKEN_VAR);
         let _token_file = RestoreVar::remove(GITEA_TOKEN_FILE_VAR);
         let http = FakeHttp::new();

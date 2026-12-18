@@ -41083,6 +41083,7 @@ mod tests {
         // or removing the preflight would fail the test: the
         // dry-run would plan the PR base, and the live run
         // would clear pending state before failing.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let dir = TempDirGuard::new("git-pr-token-preflight-keeps-pending");
         let origin = git_origin(&dir.path);
         let first_head = origin.head.clone();

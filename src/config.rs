@@ -1733,21 +1733,10 @@ fn entry_key(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::RestoreVar;
+    use crate::obs::test_support::pin_effective_env_unset;
 
     fn config_path() -> PathBuf {
         PathBuf::from("/x/geectl/config.toml")
-    }
-
-    /// Pin the variables `effective_config` reads as unset, so
-    /// the ambient environment cannot change the resolution.
-    fn pin_effective_env_unset() -> Vec<RestoreVar> {
-        vec![
-            RestoreVar::remove(OBS_URL_VAR),
-            RestoreVar::remove(GITEA_URL_VAR),
-            RestoreVar::remove(FORMAT_VAR),
-            RestoreVar::remove("GEECTL_DOTENV"),
-        ]
     }
 
     /// Absolute fake homes for the path-resolution tests: unix

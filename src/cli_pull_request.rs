@@ -4259,6 +4259,7 @@ mod tests {
         // with no credentials the gate fails closed (51). The
         // InvalidInput half is pinned at the CLI by
         // `pull_request_search_empty_reviewer_group_fails_with_credentials`.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let args = SearchArgs {
             backend: Some("obs".to_string()),
             state: Vec::new(),
@@ -7550,6 +7551,7 @@ mod tests {
         _user_var: RestoreVar,
         _pass_var: RestoreVar,
         _clear: Vec<RestoreVar>,
+        _env: Vec<RestoreVar>,
     }
 
     fn guard_loopback_obs(port: u16) -> LoopbackObsGuard {
@@ -7564,6 +7566,7 @@ mod tests {
             "[instances]\nexample = \"https://api.example.org\"\n",
         )
         .unwrap();
+        let env = crate::obs::test_support::pin_effective_env_unset();
         let home_var = RestoreVar::set("HOME", home.to_str().unwrap());
         let xdg_var = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
         let url_var = RestoreVar::set("GEECTL_OBS_URL", &format!("http://127.0.0.1:{port}"));
@@ -7587,6 +7590,7 @@ mod tests {
             _user_var: user_var,
             _pass_var: pass_var,
             _clear: clear,
+            _env: env,
         }
     }
 

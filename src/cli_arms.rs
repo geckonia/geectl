@@ -413,7 +413,7 @@ mod tests {
     /// environment. An ambient API key or password file would
     /// refuse a Basic pair, so those go too.
     fn clear_obs_env() -> Vec<RestoreVar> {
-        vec![
+        let mut vars = vec![
             RestoreVar::remove("GEECTL_OBS_USERNAME"),
             RestoreVar::remove("GEECTL_OBS_PASSWORD"),
             RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE"),
@@ -424,7 +424,9 @@ mod tests {
             RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
-        ]
+        ];
+        vars.extend(crate::obs::test_support::pin_effective_env_unset());
+        vars
     }
 
     /// Clear every Gitea token variable the gate reads: the
@@ -432,13 +434,14 @@ mod tests {
     /// configured anywhere" holds regardless of the ambient
     /// environment.
     fn clear_gitea_env() -> Vec<RestoreVar> {
-        vec![
-            RestoreVar::remove("GEECTL_GITEA_URL"),
+        let mut vars = vec![
             RestoreVar::remove("GEECTL_GITEA_TOKEN"),
             RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE"),
             RestoreVar::remove("GEECTL_GITEA_TOKEN_EXAMPLE"),
             RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE"),
-        ]
+        ];
+        vars.extend(crate::obs::test_support::pin_effective_env_unset());
+        vars
     }
 
     #[test]

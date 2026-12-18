@@ -15370,6 +15370,7 @@ mod tests {
         // over the plain variables, and the client is built for
         // that host. The fake home keeps the developer's real
         // config out of the read.
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         let home = TestTempDir::new("scmsync-noflag");
         home.keep();
         let xdg = home.0.join("xdg");

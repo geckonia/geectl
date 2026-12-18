@@ -13148,6 +13148,7 @@ mod tests {
 
     #[test]
     fn check_source_validators_refuses_without_podman_when_a_download_is_pending() {
+        let _env = crate::obs::test_support::pin_effective_env_unset();
         run_test_in_subprocess(
             "obs::payload::tests::check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper",
             &[("PATH", "/nonexistent"), ("GEectl_PODMAN_SUBPROCESS", "1")],

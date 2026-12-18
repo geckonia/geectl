@@ -124,6 +124,19 @@ impl Drop for RestoreVar {
     }
 }
 
+/// Pin the variables `effective_config` reads as unset, so the
+/// ambient environment cannot change the resolution: the
+/// endpoint and format variables, and the `.env` opt-in that
+/// would fill them from a file.
+pub(crate) fn pin_effective_env_unset() -> Vec<RestoreVar> {
+    vec![
+        RestoreVar::remove(crate::config::OBS_URL_VAR),
+        RestoreVar::remove(crate::config::GITEA_URL_VAR),
+        RestoreVar::remove(crate::config::FORMAT_VAR),
+        RestoreVar::remove("GEECTL_DOTENV"),
+    ]
+}
+
 /// One recorded `get_with_headers` call: the URL, and the
 /// (name, value) header pairs it carried.
 type HeaderCall = (String, Vec<(String, String)>);
