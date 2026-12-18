@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       # The toolchain is derived from Cargo.toml `rust-version` (the single
       # source of truth) by the shared read-rust-version step; see test.yml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@f1bc1ef5c0e536af74336112baba7d852abb0298 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -47,7 +47,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin geectl-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@f1bc1ef5c0e536af74336112baba7d852abb0298 # v1.2.0
+      - uses: geckonia/shared-ci-actions/assets-drift@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         env:
           RUSTFLAGS: -D warnings
         with:
