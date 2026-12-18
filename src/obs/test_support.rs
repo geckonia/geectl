@@ -99,6 +99,7 @@ impl RestoreVar {
         )
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_os(name: &'static str, value: std::ffi::OsString) -> Self {
         RestoreVar(
             name,
