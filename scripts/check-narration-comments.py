@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Flag storytelling comments in a diff.
 
+The pattern set is bounded and heuristic: it flags the listed
+phrasing shapes, not every English paraphrase of them. A clean
+scan means no listed shape matched; review still owns the rest.
+
 Only added lines are scanned, and only the comment portion of each line:
 code, string literals, and Markdown prose are not checked. A comment states
 current fact or why, in short form; process history and pending-state
@@ -24,76 +28,245 @@ import subprocess
 import sys
 
 # Each entry is (label, pattern). Patterns match comment text only.
+# The set is bounded: listed shapes flag, paraphrases outside the
+# list are review's job, and domain shapes in the self-test clean
+# set stay clean.
+_PENDING_VERB = (
+    r"(?:published|publishes|released|releases|merged|merges|"
+    r"lands|landed|ships|shipped|is\s+fixed)"
+)
+_PENDING_SUBJECT = (
+    r"(?:upstream|the\s+(?:fix|release|crate|api|pr|next\s+\w+)|"
+    r"release|\d+\.\d+)"
+)
+_DOMAIN_NOUN = (
+    r"(?:entry|file|lock|cache|record|row|item|name|value|key|"
+    r"token|directory|dir)"
+)
+_CODE_NOUN = (
+    r"(?:pin|shim|branch|check|fallback|work[\s-]?around|hack|"
+    r"code|path|allowlist|exception|override|gate|rule)"
+)
+_CODE_SUBJECT = (
+    r"(?:this(?!\s+" + _DOMAIN_NOUN + r"\b)|both(?:\s+paths?)?|"
+    r"the\s+" + _CODE_NOUN + r")"
+)
+_CODE_NOUN_SUBJECT = (
+    r"(?:both(?:\s+paths?)?|(?:the|this)\s+" + _CODE_NOUN + r")"
+)
+_LIST_MARK = r"(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?"
 PATTERNS = [
-    ("red-on-purpose", r"\bred[\s-]+on[\s-]+purpose\b"),
-    ("red-on-purpose", r"\b(?:intentionally|deliberately)[\s-]+(?:red|failing)\b"),
+    ("red-on-purpose", r"\b(?:red|failing|broken)[\s-]+on[\s-]+purpose\b"),
+    (
+        "red-on-purpose",
+        r"\b(?:intentionally|deliberately)[\s-]+(?:red|failing|broken)\b",
+    ),
     ("red-on-purpose", r"\bexpected[\s-]+to[\s-]+(?:fail|be[\s-]+red)\b"),
     (
+        "red-on-purpose",
+        r"\bexpected[\s-]+failure\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:until|once)\b",
+    ),
+    # A pending clause flags with a narration starter, a code
+    # subject, or a release subject. A runtime subject with a
+    # merged/released/published state stays clean.
+    (
         "pending-state",
-        r"\b(?:keep|stays?|remain|red|failing|drop|remove|pin|zero|reject\w*|"
-        r"not yet|temporary|interim|work[\s-]?around|stop[\s-]?gap)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:red|failing|not yet)\b(?:(?!\.\s|;)[^\n]){0,40}?"
         r"\b(?:until|(?<!at )once)\b(?:(?!\.\s|;)[^\n]){0,60}?"
-        r"\b(?:published|released|merged|lands|landed)\b",
+        + _PENDING_VERB
+        + r"\b",
     ),
     (
         "pending-state",
-        r"\b(?:until|once|when|after)\s+(?:that|auth|upstream)\b(?:(?!\.\s|;)[^\n]){0,40}?"
-        r"\b(?:lands|landed)\b",
+        r"\b(?:keep|stays?|remains?|drop|remove|pin|zero|reject\w*)\b"
+        r"(?:(?!\.\s|;)[^\n]){0,40}?\b"
+        + _CODE_SUBJECT
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:until|(?<!at )once)\b(?:(?!\.\s|;)[^\n]){0,60}?"
+        + _PENDING_VERB
+        + r"\b",
+    ),
+    (
+        "pending-state",
+        r"\b(?:keep|stays?|remains?|drop|remove|pin|zero|reject\w*|"
+        r"temporary|interim|work[\s-]?around|stop[\s-]?gap)\b"
+        r"(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:until|(?<!at )once)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        + _PENDING_SUBJECT
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        + _PENDING_VERB
+        + r"\b",
+    ),
+    (
+        "pending-state",
+        r"\b(?:until|once|when|after)\s+(?:that|auth|upstream)\s+"
+        r"(?:lands|landed|merges|ships|publishes|releases|is\s+fixed)\b",
     ),
     (
         "pending-state",
         r"\b(?:until|once|when|after)\b(?:(?!\.\s|;)[^\n]){0,60}?"
-        r"\b(?:published|released|merged|lands|landed)\b(?:(?!\.\s|;)[^\n]){0,40}?"
-        r"\b(?:(?:remove|drop|revert|delete)\s+(?:this|it)|keep\s+the\s+pin)\b",
+        + _PENDING_VERB
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:(?:remove|drop|revert|delete)\s+"
+        + _CODE_NOUN_SUBJECT
+        + r"|keep\s+the\s+pin)\b",
     ),
     (
         "pending-state",
-        r"\b(?:remove|drop|revert|delete) this\b(?:(?!\.\s|;)[^\n]){0,40}?\b(?:once|when|after)\b",
+        r"\b(?:until|once|when|after)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        + _PENDING_SUBJECT
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        + _PENDING_VERB
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:remove|drop|revert|delete)\s+(?:this|it)\b",
     ),
     (
         "pending-state",
-        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?"
-        r"(?:remove|drop|revert|delete)(?:\s+this)?\s+(?:once|after)\b",
+        r"\b(?:once|when|after)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        + _PENDING_SUBJECT
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:is\s+(?:out|available|fixed)|"
+        + _PENDING_VERB
+        + r")\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"\b(?:remove|drop|revert|delete)\s+"
+        + _CODE_SUBJECT
+        + r"\b",
+    ),
+    # Removal of a code subject flags; removal of a runtime
+    # record (entry, file, lock) at a state change stays clean.
+    (
+        "pending-state",
+        r"\b(?:remove|drop|revert|delete)\s+"
+        + _CODE_NOUN_SUBJECT
+        + r"\b(?:(?!\.\s|;)[^\n]){0,40}?\b(?:once|when|after)\b",
     ),
     (
         "pending-state",
-        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?"
-        r"(?:remove|drop|revert|delete)(?:\s+this)?\s+when\s+"
-        r"(?:fixed|merged|published|released|upstream)\b",
+        r"\b(?:remove|drop|revert|delete)\s+(?:this|it)\s+"
+        r"(?:once|when|after)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"(?:"
+        + _PENDING_SUBJECT
+        + r"|"
+        + _PENDING_VERB
+        + r"|fixed|is\s+(?:out|available))\b",
+    ),
+    (
+        "pending-state",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"(?:remove|drop|revert|delete)(?:\s+(?:"
+        + _CODE_SUBJECT
+        + r"|it)"
+        + r")?\s+(?:once|after)\s+"
+        + _PENDING_SUBJECT
+        + r"\b",
+    ),
+    (
+        "pending-state",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"(?:remove|drop|revert|delete)(?:\s+(?:"
+        + _CODE_SUBJECT
+        + r"|it)"
+        + r")?\s+(?:once|after)\s+"
+        r"(?:fixed|merged|published|released|it\s+(?:lands|merges|ships))\b",
+    ),
+    (
+        "pending-state",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"(?:remove|drop|revert|delete)(?:\s+(?:"
+        + _CODE_SUBJECT
+        + r"|it)"
+        + r")?\s+when\s+"
+        r"(?:fixed|merged|published|released|upstream|"
+        r"(?:\w+\s+){0,3}?is\s+available)\b",
+    ),
+    (
+        "pending-state",
+        r"\b(?:remove|drop|revert|delete)\s+in\s+the\s+next\s+"
+        r"(?:release|version)\b",
+    ),
+    (
+        "pending-state",
+        r"\b(?:will\s+be|to\s+be|should\s+be|can\s+be)\s+"
+        r"(?:removed|dropped|deleted|reverted)\s+(?:once|when|after)\s+"
+        + _PENDING_SUBJECT
+        + r"\b",
+    ),
+    (
+        "pending-state",
+        r"\bonly\s+needed\s+until\s+"
+        + _PENDING_SUBJECT
+        + r"\b",
+    ),
+    (
+        "pending-state",
+        r"\bpending\s+(?:the\s+)?(?:upstream|fix|release|merge)\b"
+        r"|\bwaiting\s+(?:on|for)\s+upstream\b",
     ),
     ("pending-state", r"\bfor[\s-]+now\b"),
     ("pending-state", r"\bfor\s+the\s+time\s+being\b"),
     ("pending-state", r"\bin\s+the\s+meantime\b"),
-    # HTTP 1xx heads and interim responses are protocol terms.
-    ("interim", r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)(?!\s+responses?\b)"),
-    ("interim", r"\bwork[\s-]?around\b"),
-    ("interim", r"\bstop[\s-]?gap\b"),
-    ("interim", r"\bband[\s-]?aid\b"),
+    # Protocol and naming uses stay clean: 1xx heads, responses,
+    # certificates, and hyphenated names such as a dir suffix.
+    (
+        "interim",
+        r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)"
+        r"(?!\s+responses?\b)(?!\s+certificates?\b)"
+        r"(?![-\s]free\b)(?![-](?:dir|directory|file|path|name)\b)",
+    ),
+    (
+        "interim",
+        r"\bwork[\s-]?around\b(?![-\s]free\b)(?!\s+flag\b)",
+    ),
+    ("interim", r"\bstop[\s-]?gap\b(?![-\s]free\b)"),
+    ("interim", r"\bband[\s-]?aid\b(?![-\s]free\b)"),
     ("interim", r"\b(?:just|simply|keep|keeps|keeping)\s+paper(?:s|ing)?\s+over\b"),
     (
         "interim",
         # Program Temporary Fix is a product term, not narration.
-        r"(?<!program )\btemporary\s+(?:fix|hack|patch|solution|work[\s-]?around|measure|shim|code|pin|exception|override|entry|allowlist|branch|check|flag|gate|rule)\b",
+        r"(?<!program )\btemporary\s+(?:fix|hack|patch|solution|work[\s-]?around|measure|shim|code|pin|exception|override|allowlist|branch(?!\s+name\b)|check|flag|gate|rule)\b",
     ),
     ("interim", r"\b(?:is|are|was|were)\s+temporary\b"),
     ("interim", r"\btemporary\s+until\b"),
+    # A filesystem path is a domain noun; a route through code is not.
+    ("interim", r"\btemporary\s+path\s+(?:through|via)\b"),
+    (
+        "interim",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"temporary\s*(?:[.;]|$)",
+    ),
     (
         "interim",
         r"\btemporarily\s+(?:disable\w*|skip\w*|allow\w*|use|using|keep\w*|pin\w*|bypass\w*|ignore\w*)\b",
     ),
+    (
+        "interim",
+        r"\b(?:disabled|skipped|allowed|kept|pinned|bypassed|ignored|"
+        r"removed|dropped)\s+temporarily\b",
+    ),
     ("interim", r"\btemp\s+(?:fix|hack|patch)\b"),
-    ("interim", r"\bquick\s+hack\b"),
+    ("interim", r"\bquick\s+(?:hack|fix)\b"),
+    ("interim", r"\bdirty\s+hack\b"),
+    ("interim", r"\b(?:a\s+)?hack\s+for\b"),
     ("interim", r"\bshort[-\s]term\s+(?:fix|hack|patch|solution)\b"),
     (
         "process-story",
-        r"(?:^|[/!]\s*|[.;:]\s*|\(\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?previously\b"
+        r"(?:^|[/!]\s*|[.;:]\s*|\(\s*)"
+        + _LIST_MARK
+        + r"previously\b"
         r"|\bpreviously\s+(?:this|it|we|the)\b",
     ),
     # A pronoun subject is past habit; a noun subject with a later
     # copula is the purpose form ("a key used to sign tokens is ...").
     (
         "process-story",
-        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}used to\b"
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"used to\b"
         r"|\b(?:this|it|we|they|he|she|you|i)\s+used to\b",
     ),
     (
@@ -102,19 +275,30 @@ PATTERNS = [
         r"(?!(?:\s+(?!be\b|have\b)\w+){1,7}?\s+(?:is|are|was|were)\b)",
     ),
     ("process-story", r"\bin\s+the\s+past\b"),
-    ("process-story", r"\b(?:historically|formerly)\b"),
-    ("process-story", r"\bat\s+the\s+time(?:\s+of\s+writing)?[.,;]|\bat\s+the\s+time\s+this\b"),
-    ("process-story", r"\boriginally\s+(?:we|this|it)\b"),
     (
         "process-story",
-        r"\bwe\s+(?:decided|chose|tried|found|noticed|learned|saw)\b",
+        r"\bhistorically\b(?!\s+significant\b)"
+        r"|\bformerly\b(?![-\w])(?!\s+known\s+as\b)",
+    ),
+    ("process-story", r"\bat\s+the\s+time(?:\s+of\s+writing)?[.,;]|\bat\s+the\s+time\s+this\b"),
+    ("process-story", r"\boriginally\s+(?:we|this|it|the|a|an)\b"),
+    # Runtime observation stays clean: a found or seen object is
+    # current state, a found or seen clause is process history.
+    (
+        "process-story",
+        r"\bwe\s+(?:decided|chose|tried|noticed|learned|changed)\b"
+        r"|\bwe\s+(?:found|saw)\s+that\b",
     ),
     (
         "process-story",
         r"\bproven\s+(?:by|on|in)\s+(?:the\s+)?"
         r"(?:staging|live|production|ci|test|run|SUSE|Factory|Tumbleweed)\b",
     ),
-    ("process-story", r"\bas\s+(?:discussed|agreed)\b"),
+    (
+        "process-story",
+        r"\bas\s+(?:discussed|agreed)\b"
+        r"|\bas\s+requested\s+in\s+(?:the\s+)?(?:review|feedback)\b",
+    ),
     ("process-story", r"\bper\s+(?:the\s+)?discussion\b"),
     ("process-story", r"\baddressing\s+(?:review|feedback)\b"),
     (
@@ -122,8 +306,37 @@ PATTERNS = [
         r"\bper\s+(?:the\s+)?review\s+(?:comment|feedback|request)s?\b",
     ),
     ("process-story", r"\bfollow[\s-]?up\s+to\b"),
-    ("process-story", r"\bintroduced\s+in\s+(?:pr|#)"),
+    (
+        "process-story",
+        r"\b(?:introduced|added|changed|removed|fixed)\s+in\s+(?:pr|#)",
+    ),
     ("process-story", r"\bsee\s+(?:pr|pull\s+request)\s+#\d+"),
+    (
+        "process-story",
+        r"\b(?:before|after)\s+this\s+(?:change|pr|commit)\b",
+    ),
+    (
+        "process-story",
+        r"\bin\s+an?\s+(?:earlier|previous|older)\s+"
+        r"(?:version|release|build)\b",
+    ),
+    (
+        "process-story",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"the\s+old\s+(?:code|behaviour|behavior|"
+        r"implementation|logic)\b",
+    ),
+    (
+        "process-story",
+        r"\bnew\s+(?:behaviour|behavior)\s*(?::|is\b)",
+    ),
+    (
+        "process-story",
+        r"(?:^|[.;:]\s*)"
+        + _LIST_MARK
+        + r"changed\s+to\b",
+    ),
 ]
 
 COMPILED = [(label, re.compile(pat, re.IGNORECASE)) for label, pat in PATTERNS]
@@ -691,7 +904,12 @@ def _hash_comment_at(lang, line, i):
         if lang == "dockerfile":
             head = line.strip().split(None, 1)
             if head and head[0].upper() in ("RUN", "CMD", "ENTRYPOINT"):
-                if "[" not in line[:i]:
+                rest = head[1].lstrip() if len(head) > 1 else ""
+                while rest.startswith("--"):
+                    parts = rest.split(None, 1)
+                    rest = parts[1].lstrip() if len(parts) > 1 else ""
+                # Exec form is a JSON array; a shell bracket is not.
+                if not re.match(r'\[\s*"', rest):
                     return i == 0 or line[i - 1] in " \t;|&()<>"
 
         return False
@@ -1391,12 +1609,22 @@ def _prefix(path, kind, contents, cache):
     return cache[path]
 
 
+_URL_TOKEN = re.compile(r"\b(?:https?|ftp)://\S+")
+_UNICODE_HYPHEN = re.compile("[\u2010-\u2015\u2212]")
+
+
+def _normalize(text):
+    text = _UNICODE_HYPHEN.sub("-", text)
+    return _URL_TOKEN.sub(" ", text)
+
+
 def _search_joined(joined):
     """First pattern match in joined comment text, or None.
 
     A word wrapped with a hyphen joins both ways: "inter- im" is
     "interim" and "red- on-purpose" is "red-on-purpose".
     """
+    joined = _normalize(joined)
     variants = [joined]
     if "- " in joined:
         variants.append(joined.replace("- ", ""))
@@ -1454,11 +1682,10 @@ def _scan_added(path, kind, added, contents, cache):
             continue
         reported = False
         if text:
-            for label, pattern in COMPILED:
-                if pattern.search(text):
-                    findings.append((path, line_no, label, text))
-                    reported = True
-                    break
+            found = _search_joined(text)
+            if found:
+                findings.append((path, line_no, found[0], text))
+                reported = True
             if pending is None:
                 pending = (text, reported)
             else:
@@ -1813,6 +2040,45 @@ def self_test():
         ("Makefile", ["x := 'a # for now'"]),
         ("Makefile", ['x := "a # for now"']),
         ("src/app.php", ["<?php $x = 1; // for now ?>"]),
+        # Bounded pending-state verb forms.
+        ("src/lib.rs", ["// Keep this until upstream merges."]),
+        ("src/lib.rs", ["// Keep this until upstream", "// merges."]),
+        ("src/lib.rs", ["// Keep both paths until upstream is fixed."]),
+        ("src/lib.rs", ["// Red until the crate publishes."]),
+        ("src/lib.rs", ["// Failing on purpose."]),
+        ("src/lib.rs", ["// Intentionally broken until the fix lands."]),
+        ("src/lib.rs", ["// Expected failure until upstream merges."]),
+        ("src/lib.rs", ["// Disabled temporarily until the fix lands."]),
+        ("src/lib.rs", ["// This will be removed once upstream ships."]),
+        ("src/lib.rs", ["// To be removed after the release."]),
+        ("src/lib.rs", ["// Remove in the next release."]),
+        ("src/lib.rs", ["// Only needed until 0.5.0."]),
+        ("src/lib.rs", ["// Remove when the new API is available."]),
+        ("src/lib.rs", ["// Once 0.5.0 is out, remove this."]),
+        ("src/lib.rs", ["// Pending the upstream fix, keep the pin."]),
+        ("src/lib.rs", ["// Waiting on upstream; keep the pin."]),
+        ("src/lib.rs", ["// for\u2011now keep both."]),
+        ("src/lib.rs", ["// Remove this hack when upstream merges."]),
+        ("src/lib.rs", ["// Once upstream merges, remove it."]),
+        # Bounded process-story forms.
+        ("src/lib.rs", ["// We changed this to retry twice."]),
+        ("src/lib.rs", ["// We found that retries were unbounded."]),
+        ("src/lib.rs", ["// Added in PR #1234 for the migration."]),
+        ("src/lib.rs", ["// Originally the token was cached."]),
+        ("src/lib.rs", ["// Before this change, retries were unbounded."]),
+        ("src/lib.rs", ["// In an earlier version this retried."]),
+        ("src/lib.rs", ["// The old code retried three times."]),
+        ("src/lib.rs", ["// New behaviour: retries are bounded."]),
+        ("src/lib.rs", ["// Changed to bound the retries."]),
+        ("src/lib.rs", ["// As requested in review, cache it."]),
+        ("src/lib.rs", ["// A temporary path through the old code."]),
+        ("src/lib.rs", ["// Temporary."]),
+        ("src/lib.rs", ["// Hack for the missing leaf."]),
+        ("src/lib.rs", ["// Quick fix for the missing leaf."]),
+        ("src/lib.rs", ["// Dirty hack."]),
+        ("src/lib.rs", ["// See https://example.invalid/docs/x for now."]),
+        ("Dockerfile", ["RUN echo [x] # for now"]),
+        ("Dockerfile", ["ENTRYPOINT echo [x] # for now"]),
     ]
     flagged_diffs = [
         # An added line that looks like a file header is content.
@@ -1925,6 +2191,36 @@ def self_test():
         ("src/lib.rs", ["// The interim response is skipped."]),
         ("Makefile", ["define FOO", "# for now", "endef"]),
         ("Makefile", ["\techo 'a # for now'"]),
+        # Runtime records at a state change stay clean.
+        ("src/lib.rs", ["// Delete this cache entry when it expires."]),
+        ("src/lib.rs", ["// Delete this entry when it expires."]),
+        ("src/lib.rs", ["// Delete it when it expires."]),
+        ("src/lib.rs", ["// Remove this entry once it is merged."]),
+        ("src/lib.rs", ["// Keep the lock until the write is released."]),
+        ("src/lib.rs", ["// Keep the entry until it is merged into the index."]),
+        ("src/lib.rs", ["// Keep it until it is merged into the index."]),
+        ("src/lib.rs", ["// Once it is merged into the index, remove it."]),
+        ("src/lib.rs", ["// Remove the file once it is published to the repo."]),
+        # Naming and protocol uses stay clean.
+        ("src/lib.rs", ["// See https://example.invalid/docs/for-now for the format."]),
+        ("src/lib.rs", ["// A workaround-free path."]),
+        ("src/lib.rs", ["// The interim-dir is cleaned on drop."]),
+        ("src/lib.rs", ["// Interim certificates are validated."]),
+        ("src/lib.rs", ["// The workaround flag disables the check."]),
+        ("src/lib.rs", ["// A temporary branch name is generated."]),
+        ("src/lib.rs", ["// The temporary file is removed on drop."]),
+        ("src/lib.rs", ["// Historically significant dates parse as-is."]),
+        ("src/lib.rs", ["// The formerly-known-as field is preserved."]),
+        ("src/lib.rs", ["// We found the entry and return it."]),
+        ("src/lib.rs", ["// We saw the error and retry."]),
+        ("src/lib.rs", ["// The state changed to ready."]),
+        ("Dockerfile", ['RUN ["echo", "# for now"]']),
+        ("Dockerfile", ['RUN --mount=type=cache ["echo", "# for now"]']),
+        ("Dockerfile", ["RUN [ -f x ] # Print the label."]),
+        ("src/lib.rs", ["// A temporary path containing a literal."]),
+        ("src/lib.rs", ["// A rename lists both paths: the old path deleted."]),
+        ("src/lib.rs", ["// The next build keeps the old behaviour."]),
+        ("src/lib.rs", ["// This passes on the old code too."]),
     ]
     clean_diffs = [
         # Block state does not leak into the next hunk.

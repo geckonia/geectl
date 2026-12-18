@@ -2105,11 +2105,11 @@ scenario_reclaim_mutex_takeover_never_displaces_live_holder() {
     # pid read, and an mv shim pauses A just after it moves the pid
     # file aside, while B attempts its release. B records whether
     # its release removed the mutex; that file is the verdict, not
-    # A's return value (A waits the live holder out either way). On
-    # the old code B's release misfires and the scenario fails; on
-    # the fixed code A never moves B's pid file and B's release
-    # succeeds. The mutex functions are exercised directly (the lock
-    # functions are sourced, not run through provision.sh).
+    # A's return value (A waits the live holder out either way).
+    # B's release succeeds only when A never moves B's pid file;
+    # a misfired release fails the scenario. The mutex functions
+    # are exercised directly (the lock functions are sourced, not
+    # run through provision.sh).
     setup_scenario reclaim-mutex-takeover-never-displaces-live-holder
     if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
         OBS_SOURCE_DIR="$CHECKOUT" \
