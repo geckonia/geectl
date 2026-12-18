@@ -115,272 +115,1157 @@ PATTERNS = [
 
 COMPILED = [(label, re.compile(pat, re.IGNORECASE)) for label, pat in PATTERNS]
 
-HASH_FILES = {
-    ".py",
-    ".sh",
-    ".bash",
-    ".zsh",
-    ".fish",
-    ".toml",
-    ".yml",
-    ".yaml",
-    ".rb",
-    ".pl",
-    ".mk",
-    ".awk",
-    ".spec",
-    ".service",
-    ".timer",
+HASH_LANG = {
+    ".py": "py",
+    ".sh": "sh",
+    ".bash": "sh",
+    ".zsh": "sh",
+    ".fish": "fish",
+    ".toml": "toml",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".rb": "rb",
+    ".pl": "pl",
+    ".mk": "mk",
+    ".awk": "awk",
+    ".spec": "spec",
+    ".service": "systemd",
+    ".timer": "systemd",
 }
-# In these, # starts a comment anywhere outside a string (x=1# note).
-HASH_ANY_FILES = {".py", ".toml", ".rb"}
-# In these, triple-quoted strings span lines.
-HASH_TRIPLE_FILES = {".py", ".toml"}
-HASH_NAMES = {
-    "dockerfile",
-    "makefile",
-    "justfile",
-    ".gitignore",
-    ".gitattributes",
-    ".dockerignore",
-    "cmakelists.txt",
+HASH_NAME_LANG = {
+    "dockerfile": "dockerfile",
+    "makefile": "mk",
+    "justfile": "just",
+    ".gitignore": "ignore",
+    ".gitattributes": "ignore",
+    ".dockerignore": "ignore",
+    "cmakelists.txt": "cmake",
 }
-SLASH_FILES = {
-    ".rs",
-    ".c",
-    ".h",
-    ".cpp",
-    ".hpp",
-    ".cc",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".ts",
-    ".tsx",
-    ".mts",
-    ".cts",
-    ".css",
-    ".scss",
-    ".proto",
-    ".go",
-    ".java",
-    ".kt",
-    ".swift",
-    ".zig",
-    ".scala",
-    ".cs",
-    ".dart",
-    ".groovy",
-    ".gradle",
-    ".tf",
-    ".hcl",
-    ".php",
+SLASH_LANG = {
+    ".rs": "rust",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".cc": "cpp",
+    ".js": "js",
+    ".jsx": "jsx",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".mts": "ts",
+    ".cts": "ts",
+    ".css": "css",
+    ".scss": "scss",
+    ".proto": "proto",
+    ".go": "go",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".swift": "swift",
+    ".zig": "zig",
+    ".scala": "scala",
+    ".cs": "cs",
+    ".dart": "dart",
+    ".groovy": "groovy",
+    ".gradle": "groovy",
+    ".tf": "tf",
+    ".hcl": "tf",
+    ".php": "php",
 }
 SKIP_SUFFIXES = {".md", ".markdown", ".txt", ".lock", ".snap"}
 
+JS_LANGS = {"js", "jsx", "ts", "tsx"}
+JSX_LANGS = {"js", "jsx", "tsx"}
+# Single quotes delimit strings in these slash languages. In the char
+# languages below they delimit one character, and a Rust lifetime or a
+# Scala symbol has no closing quote at all.
+SINGLE_STRING_LANGS = JS_LANGS | {"css", "scss", "proto", "dart", "php", "groovy"}
+CHAR_LANGS = {"rust", "c", "cpp", "go", "java", "kotlin", "scala", "cs", "zig"}
+# Block comments nest in these languages.
+NESTED_BLOCK_LANGS = {"rust", "kotlin", "scala", "swift", "dart"}
+# A # comment sits beside the slash comments in these languages.
+HASH_COMMENT_SLASH_LANGS = {"php", "tf"}
+# In these hash languages # starts a comment anywhere outside a string
+# (x=1# note). The rest require a token boundary or a line start.
+HASH_ANY_LANGS = {"py", "toml", "rb", "pl", "awk", "cmake"}
+HASH_LINE_LANGS = {"ignore", "systemd", "dockerfile"}
+# Shell-shaped hash languages: quoted words concatenate, a backslash
+# escapes the next character, and heredocs carry literal lines.
+SHELL_HASH_LANGS = {"sh", "mk", "spec", "dockerfile", "just"}
+OPERATOR_KEYWORDS = {
+    "return",
+    "typeof",
+    "case",
+    "delete",
+    "void",
+    "in",
+    "instanceof",
+    "new",
+    "yield",
+    "await",
+    "else",
+    "do",
+    "throw",
+    "import",
+    "from",
+    "of",
+    "print",
+    "puts",
+    "say",
+}
+
 
 def comment_kind(path):
-    """Return a comment kind for a diff path, or None to skip it.
+    """Return a language-tagged comment kind, or None to skip the path.
 
-    Hash kinds carry flags: 'hash-any' (# starts a comment anywhere
-    outside a string) and 'hash-any-triple' (triple-quoted strings).
+    The tag carries the string syntax of the language, so a JS string,
+    a Rust lifetime, and a Dart string each lex by their own rules.
     """
     name = path.rsplit("/", 1)[-1]
     lower = name.lower()
     dot = name.rfind(".")
     suffix = name[dot:].lower() if dot > 0 else ""
-    if lower in HASH_NAMES:
-        return "hash"
+    if lower in HASH_NAME_LANG:
+        return "hash:" + HASH_NAME_LANG[lower]
     if suffix in SKIP_SUFFIXES:
         return None
-    if suffix in HASH_FILES or lower.startswith(("dockerfile.", "makefile.")):
-        kind = "hash"
-        if suffix in HASH_ANY_FILES:
-            kind += "-any"
-        if suffix in HASH_TRIPLE_FILES:
-            kind += "-triple"
-        return kind
-    if suffix in SLASH_FILES:
-        return "slash"
+    if suffix in HASH_LANG:
+        return "hash:" + HASH_LANG[suffix]
+    if lower.startswith("dockerfile."):
+        return "hash:dockerfile"
+    if lower.startswith("makefile."):
+        return "hash:mk"
+    if suffix in SLASH_LANG:
+        return "slash:" + SLASH_LANG[suffix]
     return None
 
 
-CHAR_LITERAL = re.compile(r"'(?:\\.|[^'\\])'")
-RAW_STRING = re.compile(r'[bc]?r(#*)"')
+CHAR_LITERAL = re.compile(
+    r"'(?:\\u\{[0-9A-Fa-f_]+\}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}"
+    r"|\\x[0-9A-Fa-f]+|\\.|[^'\\])'"
+)
+RUST_RAW_STRING = re.compile(r'[bc]?r(#*)"')
+CPP_RAW_STRING = re.compile(r'(?:u8|u|U|L)?R"([^()\s\\]{0,16})\(')
+IDENTIFIER = re.compile(r"[^\W\d]\w*", re.UNICODE)
+NUMBER = re.compile(r"[0-9][0-9A-Za-z_'.]*")
+PAIRED_DELIMITERS = {"{": "}", "[": "]", "(": ")", "<": ">"}
 
 
-def _skip_quoted(line, i, quote, escapes):
-    """Index just past the closing quote, or None if it spans lines."""
-    j = i + 1
-    while j < len(line):
-        if escapes and line[j] == "\\":
-            j += 2
-            continue
-        if line[j] == quote:
-            return j + 1
-        j += 1
+def _copy_frame(frame):
+    copied = dict(frame)
+    if "shell_state" in copied:
+        copied["shell_state"] = _copy_state(copied["shell_state"])
+    return copied
+
+
+def _copy_state(state):
+    return {
+        "stack": [_copy_frame(frame) for frame in state.get("stack", [])],
+        "heredocs": [_copy_frame(item) for item in state.get("heredocs", [])],
+        "prev": state.get("prev"),
+    }
+
+
+def _string_frame(
+    end,
+    esc=True,
+    multi=False,
+    interps=(),
+    open_="{",
+    close="}",
+    double_end=False,
+    brace_escape=False,
+    pair=None,
+    regex=False,
+    then=False,
+    double_dollar=False,
+):
+    return {
+        "t": "str",
+        "end": end,
+        "esc": esc,
+        "multi": multi,
+        "interps": tuple(interps),
+        "open": open_,
+        "close": close,
+        "double_end": double_end,
+        "brace_escape": brace_escape,
+        "pair": pair,
+        "pair_depth": 0,
+        "regex": regex,
+        "in_class": False,
+        "then": then,
+        "double_dollar": double_dollar,
+    }
+
+
+def _prefix_before(line, i, chars):
+    """The run of `chars` ending at i, with a word boundary before it."""
+    start = i
+    while start > 0 and line[start - 1] in chars:
+        start -= 1
+    if start == i:
+        return ""
+    if start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+        return ""
+    return line[start:i]
+
+
+def _word_prefix_before(line, i, words):
+    match = re.search(r"([A-Za-z]+)$", line[:i])
+    if not match or match.group(1).lower() not in words:
+        return ""
+    start = match.start(1)
+    if start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+        return ""
+    return match.group(1).lower()
+
+
+def _double_frame(lang, family, line, i, prev):
+    """Frame and opener width for a double-quoted form at i, or None."""
+    triple = line.startswith('"""', i)
+    if family == "slash":
+        if lang in JS_LANGS:
+            if prev == "operand":
+                return None
+            return _string_frame('"'), 1
+        if lang == "rust":
+            return _string_frame('"', multi=True), 1
+        if lang == "cs":
+            prefix = _prefix_before(line, i, "$@")
+            dollars = prefix.count("$")
+            quotes = len(line[i:]) - len(line[i:].lstrip('"'))
+            if quotes >= 3:
+                interps = ("{" * dollars,) if dollars else ()
+                frame = _string_frame(
+                    '"' * quotes,
+                    esc=False,
+                    multi=True,
+                    interps=interps,
+                    open_="{" * dollars,
+                    close="}" * dollars,
+                )
+                return frame, quotes
+            if "@" in prefix:
+                interps = ("{",) if dollars else ()
+                frame = _string_frame(
+                    '"',
+                    esc=False,
+                    multi=True,
+                    interps=interps,
+                    double_end=True,
+                    brace_escape=bool(dollars),
+                )
+                return frame, 1
+            interps = ("{",) if dollars else ()
+            return _string_frame('"', interps=interps, brace_escape=bool(dollars)), 1
+        if lang == "swift":
+            hashes = _prefix_before(line, i, "#")
+            count = len(hashes)
+            if triple:
+                if count:
+                    frame = _string_frame(
+                        '"""' + hashes,
+                        multi=True,
+                        interps=("\\" + hashes + "(",),
+                        open_="(",
+                        close=")",
+                    )
+                else:
+                    frame = _string_frame(
+                        '"""', multi=True, interps=("\\(",), open_="(", close=")"
+                    )
+                return frame, 3
+            if count:
+                frame = _string_frame(
+                    '"' + hashes,
+                    interps=("\\" + hashes + "(",),
+                    open_="(",
+                    close=")",
+                )
+                return frame, 1
+            return _string_frame('"', interps=("\\(",), open_="(", close=")"), 1
+        if lang in ("java", "kotlin", "scala", "dart", "groovy"):
+            prefix = ""
+            if lang == "scala":
+                prefix = _word_prefix_before(line, i, {"s", "f", "raw"})
+            if lang == "dart":
+                prefix = _word_prefix_before(line, i, {"r"})
+            raw = prefix in ("r", "raw")
+            interps = ()
+            if lang in ("kotlin", "dart", "groovy") and not raw:
+                interps = ("${",)
+            if lang == "scala" and prefix in ("s", "f"):
+                interps = ("${",)
+            if triple:
+                esc = lang in ("java", "dart", "groovy") and not raw
+                return _string_frame('"""', esc=esc, multi=True, interps=interps), 3
+            esc = not raw or lang == "scala"
+            return _string_frame('"', esc=esc, interps=interps), 1
+        if lang == "php":
+            return _string_frame('"', multi=True, interps=("{$", "${")), 1
+        if lang == "tf":
+            frame = _string_frame(
+                '"', interps=("${", "%{"), double_dollar=True
+            )
+            return frame, 1
+        if lang == "scss":
+            return _string_frame('"', interps=("#{",)), 1
+        return _string_frame('"'), 1
+    # Hash family.
+    if lang == "ignore":
+        return None
+    if lang == "yaml":
+        prev_char = line[i - 1] if i else ""
+        if i and prev_char not in " \t=:(,[{-?":
+            return None
+        if prev == "operand":
+            words = line[:i].split()
+            if not words or not words[-1].startswith(("&", "!")):
+                return None
+        return _string_frame('"', multi=True), 1
+    if lang == "systemd":
+        prev_char = line[i - 1] if i else ""
+        if i and prev_char not in " \t=:":
+            return None
+        return _string_frame('"'), 1
+    if lang == "py":
+        prefixes = {"r", "b", "f", "u", "rb", "br", "rf", "fr"}
+        prefix = _word_prefix_before(line, i, prefixes)
+        interps = ("{",) if "f" in prefix.lower() else ()
+        if triple:
+            frame = _string_frame(
+                '"""', multi=True, interps=interps, brace_escape=bool(interps)
+            )
+            return frame, 3
+        return _string_frame('"', interps=interps, brace_escape=bool(interps)), 1
+    if lang == "toml":
+        if triple:
+            return _string_frame('"""', multi=True), 3
+        return _string_frame('"'), 1
+    if lang == "just":
+        if triple:
+            frame = _string_frame(
+                '"""', multi=True, interps=("{{",), close="}}", open_="{{"
+            )
+            return frame, 3
+        return _string_frame('"', interps=("{{",), close="}}", open_="{{"), 1
+    if lang == "rb":
+        return _string_frame('"', multi=True, interps=("#{",)), 1
+    if lang == "pl":
+        return _string_frame('"', multi=True), 1
+    if lang == "awk":
+        return _string_frame('"'), 1
+    if lang == "cmake":
+        return _string_frame('"', multi=True), 1
+    # Shell-shaped and fish double quotes span lines.
+    return _string_frame('"', multi=True), 1
+
+
+def _single_frame(lang, family, line, i, prev):
+    """Frame and opener width for a single-quoted form at i, or None."""
+    triple = line.startswith("'''", i)
+    if family == "slash":
+        if lang in JS_LANGS:
+            if prev == "operand":
+                return None
+            return _string_frame("'"), 1
+        if lang == "dart":
+            prefix = _word_prefix_before(line, i, {"r"})
+            raw = prefix == "r"
+            interps = () if raw else ("${",)
+            if triple:
+                return _string_frame("'''", esc=not raw, multi=True, interps=interps), 3
+            return _string_frame("'", esc=not raw, interps=interps), 1
+        if lang == "groovy":
+            if triple:
+                return _string_frame("'''", multi=True), 3
+            return _string_frame("'"), 1
+        if lang == "php":
+            return _string_frame("'", multi=True), 1
+        if lang == "scss":
+            return _string_frame("'", interps=("#{",)), 1
+        if lang in SINGLE_STRING_LANGS:
+            return _string_frame("'"), 1
+        return None
+    if lang in ("ignore", "awk", "cmake"):
+        return None
+    if lang == "yaml":
+        prev_char = line[i - 1] if i else ""
+        if i and prev_char not in " \t=:(,[{-?":
+            return None
+        if prev == "operand":
+            words = line[:i].split()
+            if not words or not words[-1].startswith(("&", "!")):
+                return None
+        return _string_frame("'", esc=False, multi=True, double_end=True), 1
+    if lang == "systemd":
+        prev_char = line[i - 1] if i else ""
+        if i and prev_char not in " \t=:":
+            return None
+        return _string_frame("'", esc=False), 1
+    if lang == "py":
+        prefixes = {"r", "b", "f", "u", "rb", "br", "rf", "fr"}
+        prefix = _word_prefix_before(line, i, prefixes)
+        interps = ("{",) if "f" in prefix.lower() else ()
+        if triple:
+            frame = _string_frame(
+                "'''", multi=True, interps=interps, brace_escape=bool(interps)
+            )
+            return frame, 3
+        return _string_frame("'", interps=interps, brace_escape=bool(interps)), 1
+    if lang == "toml":
+        if triple:
+            return _string_frame("'''", esc=False, multi=True), 3
+        return _string_frame("'", esc=False), 1
+    if lang == "just":
+        if triple:
+            frame = _string_frame(
+                "'''", esc=False, multi=True, interps=("{{",), close="}}", open_="{{"
+            )
+            return frame, 3
+        return _string_frame("'", esc=False, interps=("{{",), close="}}", open_="{{"), 1
+    if lang == "sh":
+        # $'...' processes escapes; a plain '...' does not.
+        esc = i > 0 and line[i - 1] == "$"
+        return _string_frame("'", esc=esc, multi=True), 1
+    if lang == "fish":
+        return _string_frame("'", esc=True, multi=True), 1
+    if lang in ("rb", "pl"):
+        if lang == "pl" and i and (line[i - 1].isalnum() or line[i - 1] == "_"):
+            # $Foo'bar is a package separator, not a string opener.
+            if i + 1 < len(line) and (line[i + 1].isalpha() or line[i + 1] == "_"):
+                return None
+        return _string_frame("'", multi=True), 1
+    # Shell-shaped single quotes span lines and take no escapes.
+    return _string_frame("'", esc=False, multi=True), 1
+
+
+def _backtick_frame(lang, family, line, i):
+    if family == "slash":
+        if lang in JS_LANGS:
+            return _string_frame("`", multi=True, interps=("${",)), 1
+        if lang == "go":
+            return _string_frame("`", esc=False, multi=True), 1
+        if lang == "php":
+            return _string_frame("`", multi=True, interps=("{$", "${")), 1
+        if lang in ("kotlin", "scala", "swift"):
+            # A backquoted identifier.
+            return _string_frame("`", esc=False), 1
+        return None
+    if lang == "just":
+        if line.startswith("```", i):
+            frame = _string_frame(
+                "```", esc=False, multi=True, interps=("{{",), close="}}", open_="{{"
+            )
+            return frame, 3
+        return _string_frame("`", esc=False, interps=("{{",), close="}}", open_="{{"), 1
+    if lang == "rb":
+        return _string_frame("`", multi=True, interps=("#{",)), 1
+    if lang == "pl":
+        return _string_frame("`", multi=True), 1
     return None
 
 
-def _slash_comment(line, state):
-    """Collect slash-comment segments; state carries block/string spans."""
-    if not state and not any(mark in line for mark in ("//", "/*", '"', "`", "'")):
-        return [], state
+HEREDOC_PATTERNS = {
+    "php": re.compile(r"<<<[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1"),
+    "tf": re.compile(r"<<-?[ \t]*([A-Za-z_][A-Za-z0-9_]*)"),
+    "rb": re.compile(r"<<([-~])?(['\"`]?)([A-Za-z_][A-Za-z0-9_]*)\2"),
+    "pl": re.compile(r"<<(~)?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"),
+}
+SHELL_HEREDOC = re.compile(r"<<(-)?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
+
+
+def _heredoc_at(lang, family, line, i, prev):
+    """Heredoc opener at i as (frame, width, queue), or None.
+
+    A queued heredoc starts its literal lines after the opener line;
+    a PHP or HCL heredoc takes the rest of its opener line as well.
+    """
+    if family == "slash" and lang == "php":
+        match = HEREDOC_PATTERNS["php"].match(line, i)
+        if match:
+            frame = {
+                "t": "heredoc",
+                "marker": match.group(2),
+                "strip": "space",
+                "rest": True,
+            }
+            return frame, match.end() - i, False
+        return None
+    if family == "slash" and lang == "tf":
+        match = HEREDOC_PATTERNS["tf"].match(line, i)
+        if match:
+            frame = {
+                "t": "heredoc",
+                "marker": match.group(1),
+                "strip": "space",
+                "rest": True,
+            }
+            return frame, match.end() - i, False
+        return None
+    if family != "hash":
+        return None
+    if lang == "rb":
+        match = HEREDOC_PATTERNS["rb"].match(line, i)
+        if not match:
+            return None
+        modifier, quote, marker = match.groups()
+        if prev == "operand" and not modifier and not quote:
+            # arr << ITEM appends; a heredoc marker sits in a
+            # value position, or carries a modifier or quotes.
+            return None
+        strip = "space" if modifier else "exact"
+        frame = {"t": "heredoc", "marker": marker, "strip": strip, "rest": False}
+        return frame, match.end() - i, True
+    if lang == "pl":
+        match = HEREDOC_PATTERNS["pl"].match(line, i)
+        if not match:
+            return None
+        modifier, quote, marker = match.groups()
+        if prev == "operand" and not modifier and not quote:
+            return None
+        strip = "space" if modifier else "exact"
+        frame = {"t": "heredoc", "marker": marker, "strip": strip, "rest": False}
+        return frame, match.end() - i, True
+    if lang in SHELL_HASH_LANGS or lang == "fish":
+        if lang == "fish":
+            return None
+        if line.startswith("<<<", i):
+            return None
+        prefix = line[:i]
+        if prefix.count("((") > prefix.count("))"):
+            return None
+        if prefix.count("[[") > prefix.count("]]"):
+            return None
+        match = SHELL_HEREDOC.match(line, i)
+        if not match:
+            return None
+        strip = "tabs" if match.group(1) else "exact"
+        frame = {
+            "t": "heredoc",
+            "marker": match.group(3),
+            "strip": strip,
+            "rest": False,
+        }
+        if lang == "dockerfile" and line.lstrip().upper().startswith("RUN"):
+            frame["shell"] = True
+            frame["shell_state"] = {}
+        return frame, match.end() - i, True
+    return None
+
+
+def _hash_comment_at(lang, line, i):
+    """True when a # at i starts a comment in this hash language."""
+    if i == 0 and line.startswith("#!"):
+        return False
+    if lang in HASH_ANY_LANGS:
+        return True
+    if lang in HASH_LINE_LANGS:
+        if not line[:i].strip():
+            return True
+        if lang == "dockerfile":
+            head = line.strip().split(None, 1)
+            if head and head[0].upper() in ("RUN", "CMD", "ENTRYPOINT"):
+                if "[" not in line[:i]:
+                    return i == 0 or line[i - 1] in " \t;|&()<>"
+
+        return False
+    if lang == "yaml":
+        return i == 0 or line[i - 1] in " \t"
+    # Shell-shaped token rule: # opens a comment at a word boundary.
+    return i == 0 or line[i - 1] in " \t;|&()<>"
+
+
+def _lex_line(line, family, lang, state):
+    """Comment segments on one line; state carries spans across lines.
+
+    The stack holds block comments, string literals with their
+    interpolation frames, heredocs, and JSX text. Code scanning is
+    language-tagged, so each literal form lexes by its own rules and
+    a comment marker inside a literal stays literal text.
+    """
+    stack = state.setdefault("stack", [])
+    heredocs = state.setdefault("heredocs", [])
     segments = []
+    if heredocs and (not stack or stack[-1]["t"] in ("interp", "jsx_expr")):
+        stack.append(heredocs.pop(0))
     i = 0
     while i < len(line):
-        if state.get("raw") is not None:
-            end = line.find('"' + "#" * state["raw"], i)
-            if end < 0:
+        top = stack[-1] if stack else None
+        if top is not None and top["t"] == "eof":
+            return segments, state
+        if top is not None and top["t"] == "heredoc":
+            if i != 0:
                 return segments, state
-            i = end + 1 + state["raw"]
-            state["raw"] = None
-            continue
-        if state.get("quote") is not None:
-            end = _skip_quoted(line, i - 1, state["quote"], state["quote"] == '"')
-            if end is None:
+            marker = top["marker"]
+            if top["strip"] == "exact":
+                candidate = line.rstrip()
+                rest_at = len(marker)
+                matched = candidate == marker
+            elif top["strip"] == "tabs":
+                candidate = line.lstrip("\t").rstrip()
+                rest_at = len(line) - len(line.lstrip("\t")) + len(marker)
+                matched = candidate == marker
+            else:
+                stripped = line.lstrip()
+                rest_at = len(line) - len(stripped) + len(marker)
+                matched = stripped.startswith(marker) and (
+                    len(stripped) == len(marker)
+                    or not (
+                        stripped[len(marker)].isalnum()
+                        or stripped[len(marker)] == "_"
+                    )
+                )
+            if not matched:
+                if top.get("shell"):
+                    shell_segments, _ = _lex_line(
+                        line, "hash", "sh", top["shell_state"]
+                    )
+                    segments.extend(shell_segments)
                 return segments, state
-            i = end
-            state["quote"] = None
+            stack.pop()
+            state["prev"] = "operand"
+            if not top["rest"]:
+                return segments, state
+            i = rest_at
             continue
-        if state.get("block", 0) > 0:
+        if top is not None and top["t"] == "block_scalar":
+            if i != 0:
+                return segments, state
+            if not line.strip():
+                return segments, state
+            indent = len(line) - len(line.lstrip(" "))
+            if indent > top["indent"]:
+                if top.get("shell"):
+                    if "content_indent" not in top:
+                        top["content_indent"] = indent
+                    shell_segments, _ = _lex_line(
+                        line[top["content_indent"] :],
+                        "hash",
+                        "sh",
+                        top["shell_state"],
+                    )
+                    segments.extend(shell_segments)
+                return segments, state
+            stack.pop()
+            continue
+        if top is not None and top["t"] == "block_line":
+            if i == 0 and line.startswith(top["end"]):
+                stack.pop()
+                return segments, state
+            segments.append(line)
+            return segments, state
+        if top is not None and top["t"] == "block":
             start = i
-            while i < len(line) and state["block"] > 0:
-                if line.startswith("/*", i):
-                    state["block"] += 1
+            while i < len(line):
+                if top["nest"] and line.startswith("/*", i):
+                    top["depth"] += 1
                     i += 2
                 elif line.startswith("*/", i):
-                    state["block"] -= 1
-                    if state["block"] == 0:
+                    top["depth"] -= 1
+                    if top["depth"] == 0:
                         segments.append(line[start:i])
+                        stack.pop()
                         i += 2
-                        start = None
                         break
                     i += 2
                 else:
                     i += 1
-            if state["block"] > 0:
+            else:
                 segments.append(line[start:])
                 return segments, state
             continue
-        if line.startswith("//", i):
-            # /// and //! doc markers leave one residue character.
-            segments.append(re.sub(r"^[/!] ?", "", line[i + 2 :]))
-            return segments, state
-        if line.startswith("/*", i):
-            state["block"] = 1
-            i += 2
-            continue
-        raw = RAW_STRING.match(line, i)
-        if raw and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
-            hashes = len(raw.group(1))
-            end = line.find('"' + "#" * hashes, raw.end())
+        if top is not None and top["t"] == "block_end":
+            end = line.find(top["end"], i)
             if end < 0:
-                state["raw"] = hashes
+                segments.append(line[i:])
                 return segments, state
-            i = end + 1 + hashes
+            segments.append(line[i:end])
+            stack.pop()
+            i = end + len(top["end"])
             continue
-        ch = line[i]
-        if ch == '"':
-            end = _skip_quoted(line, i, '"', True)
-            if end is None:
-                state["quote"] = '"'
+        if top is not None and top["t"] == "str":
+            frame = top
+            j = i
+            continued = False
+            while j < len(line):
+                if frame["brace_escape"] and line[j : j + 2] in ("{{", "}}"):
+                    j += 2
+                    continue
+                if frame["double_dollar"] and line[j : j + 2] in ("$$", "%%"):
+                    j += 2
+                    continue
+                opener = None
+                for candidate in frame["interps"]:
+                    if line.startswith(candidate, j):
+                        opener = candidate
+                        break
+                if opener is not None and opener.startswith("\\"):
+                    stack.append(
+                        {
+                            "t": "interp",
+                            "open": frame["open"],
+                            "close": frame["close"],
+                            "depth": 0,
+                        }
+                    )
+                    i = j + len(opener)
+                    state["prev"] = "operator"
+                    break
+                if frame["esc"] and line[j] == "\\":
+                    if j == len(line) - 1:
+                        continued = True
+                    j += 2
+                    continue
+                if opener is not None:
+                    stack.append(
+                        {
+                            "t": "interp",
+                            "open": frame["open"],
+                            "close": frame["close"],
+                            "depth": 0,
+                        }
+                    )
+                    i = j + len(opener)
+                    state["prev"] = "operator"
+                    break
+                if frame["pair"] and line.startswith(frame["pair"][0], j):
+                    frame["pair_depth"] += 1
+                    j += len(frame["pair"][0])
+                    continue
+                if (
+                    frame["pair"]
+                    and frame["pair_depth"] > 0
+                    and line.startswith(frame["pair"][1], j)
+                ):
+                    frame["pair_depth"] -= 1
+                    j += len(frame["pair"][1])
+                    continue
+                if frame["regex"] and line[j] == "[":
+                    frame["in_class"] = True
+                    j += 1
+                    continue
+                if frame["regex"] and line[j] == "]" and frame["in_class"]:
+                    if j == i or line[j - 1] not in "[^":
+                        frame["in_class"] = False
+                    j += 1
+                    continue
+                if not frame["in_class"] and line.startswith(frame["end"], j):
+                    if frame["double_end"] and line.startswith(frame["end"] * 2, j):
+                        j += 2 * len(frame["end"])
+                        continue
+                    stack.pop()
+                    i = j + len(frame["end"])
+                    state["prev"] = "operand"
+                    if frame["then"] == "same":
+                        stack.append(
+                            _string_frame(frame["end"], multi=True)
+                        )
+                    elif frame["then"] == "paired" and i < len(line):
+                        delimiter = line[i]
+                        if not (delimiter.isalnum() or delimiter in "_ \t"):
+                            end = PAIRED_DELIMITERS.get(delimiter, delimiter)
+                            pair = (
+                                (delimiter, end)
+                                if delimiter in PAIRED_DELIMITERS
+                                else None
+                            )
+                            stack.append(
+                                _string_frame(
+                                    end, multi=True, pair=pair
+                                )
+                            )
+                            i += 1
+                    break
+                j += 1
+            else:
+                if not frame["multi"] and not continued:
+                    stack.pop()
                 return segments, state
-            i = end
             continue
-        if ch == "`":
-            end = _skip_quoted(line, i, "`", False)
-            if end is None:
-                state["quote"] = "`"
+        if top is not None and top["t"] == "jsx_text":
+            j = i
+            while j < len(line):
+                if line[j] == "{":
+                    stack.append({"t": "jsx_expr", "depth": 0})
+                    i = j + 1
+                    state["prev"] = "operator"
+                    break
+                if line[j] == "<" and j + 1 < len(line):
+                    following = line[j + 1]
+                    if following == "/":
+                        end = line.find(">", j)
+                        stack.pop()
+                        state["prev"] = "operand"
+                        if end < 0:
+                            return segments, state
+                        i = end + 1
+                        break
+                    if following.isalpha() or following == ">":
+                        stack.append({"t": "jsx_tag"})
+                        i = j + 1
+                        break
+                j += 1
+            else:
                 return segments, state
-            i = end
             continue
-        if ch == "'":
-            char = CHAR_LITERAL.match(line, i)
-            if char:
-                i = char.end()
+        if top is not None and top["t"] == "jsx_tag":
+            ch = line[i]
+            if ch in " \t":
+                i += 1
                 continue
-        i += 1
-    return segments, state
-
-
-def _hash_comment(line, kind, state):
-    """Collect the hash-comment segment; state carries string spans."""
-    if not state and "#" not in line and '"' not in line and "'" not in line:
-        return [], state
-    i = 0
-    while i < len(line):
-        if state.get("triple") is not None:
-            end = line.find(state["triple"], i)
-            if end < 0:
-                return [], state
-            i = end + 3
-            state["triple"] = None
-            continue
-        if state.get("quote") is not None:
-            quote = state["quote"]
-            end = _skip_quoted(line, i - 1, quote, quote == '"' or "triple" in kind)
-            if end is None:
-                return [], state
-            i = end
-            state["quote"] = None
-            continue
-        if "triple" in kind and line[i : i + 3] in ('"""', "'''"):
-            marker = line[i : i + 3]
-            end = line.find(marker, i + 3)
-            if end < 0:
-                state["triple"] = marker
-                return [], state
-            i = end + 3
-            continue
-        ch = line[i]
-        if ch == "#":
-            # ${#name} is a length expansion; a comment marker starts
-            # a word except in hash-any languages (x=1# note).
-            if "any" in kind or i == 0 or line[i - 1] in " \t;|&()":
-                if i == 0 and line.startswith("#!"):
-                    return [], state
-                return [line[i + 1 :]], state
+            if ch == ",":
+                # A generic parameter list, not an element.
+                stack.pop()
+                state["prev"] = "operator"
+                continue
+            if line.startswith("/>", i):
+                stack.pop()
+                state["prev"] = "operand"
+                i += 2
+                continue
+            if ch == ">":
+                stack.pop()
+                stack.append({"t": "jsx_text"})
+                i += 1
+                continue
+            if ch == "{":
+                stack.append({"t": "jsx_expr", "depth": 0})
+                state["prev"] = "operator"
+                i += 1
+                continue
+            if ch in "\"'":
+                stack.append(_string_frame(ch, esc=False, multi=True))
+                i += 1
+                continue
+            word = IDENTIFIER.match(line, i)
+            if word:
+                if word.group(0) == "extends" and top.get("words", 0) == 1:
+                    stack.pop()
+                    state["prev"] = "operator"
+                    continue
+                top["words"] = top.get("words", 0) + 1
+                i = word.end()
+                continue
             i += 1
             continue
-        if ch == '"':
-            end = _skip_quoted(line, i, '"', True)
-            if end is None:
-                state["quote"] = '"'
-                return [], state
-            i = end
+        # Code scanning: the stack is empty, or an interpolation or
+        # JSX expression frame is on top.
+        ch = line[i]
+        if ch in " \t\r":
+            i += 1
             continue
-        if ch == "'":
-            # An apostrophe inside a word (don't) opens no string; a
-            # quote after a prefix (f'...') or a separator does.
-            prev = line[i - 1] if i else ""
-            prefix = prev in "fFrRbB" and (
-                i < 2 or not (line[i - 2].isalnum() or line[i - 2] == "_")
-            )
-            if i == 0 or prev in " \t=:(,[{;|&" or prefix:
-                end = _skip_quoted(line, i, "'", "triple" in kind)
-                if end is None:
-                    state["quote"] = "'"
-                    return [], state
-                i = end
+        if top is not None and top["t"] in ("interp", "jsx_expr"):
+            close = top.get("close", "}")
+            open_ = top.get("open", "{")
+            if line.startswith(close, i):
+                if top["depth"] == 0:
+                    stack.pop()
+                    i += len(close)
+                    state["prev"] = "operand"
+                    continue
+                top["depth"] -= 1
+                i += len(close)
+                state["prev"] = "operand"
                 continue
+            if line.startswith(open_, i):
+                top["depth"] += 1
+                i += len(open_)
+                state["prev"] = "operator"
+                continue
+        if family == "slash":
+            if lang != "css" and line.startswith("//", i):
+                # /// and //! doc markers leave one residue character.
+                segments.append(re.sub(r"^[/!] ?", "", line[i + 2 :]))
+                return segments, state
+            if lang != "zig" and line.startswith("/*", i):
+                stack.append(
+                    {
+                        "t": "block",
+                        "depth": 1,
+                        "nest": lang in NESTED_BLOCK_LANGS,
+                    }
+                )
+                i += 2
+                continue
+            if i == 0 and lang in JS_LANGS and line.startswith("#!"):
+                return segments, state
+            if lang in HASH_COMMENT_SLASH_LANGS and ch == "#":
+                # A PHP attribute #[Name] is code, not a comment.
+                attribute = (
+                    lang == "php"
+                    and line.startswith("#[", i)
+                    and i + 2 < len(line)
+                    and (line[i + 2].isalpha() or line[i + 2] in "_\\")
+                )
+                if not attribute:
+                    segments.append(line[i + 1 :])
+                    return segments, state
+            if lang == "zig" and line.startswith("\\\\", i):
+                # A Zig multiline string literal line.
+                return segments, state
+            if lang == "rust" and ch in "bcr":
+                raw = RUST_RAW_STRING.match(line, i)
+                boundary = i == 0 or not (
+                    line[i - 1].isalnum() or line[i - 1] == "_"
+                )
+                if raw and boundary:
+                    hashes = raw.group(1)
+                    stack.append(
+                        _string_frame('"' + hashes, esc=False, multi=True)
+                    )
+                    i = raw.end()
+                    continue
+            if lang == "cpp" and ch in "uULR":
+                raw = CPP_RAW_STRING.match(line, i)
+                boundary = i == 0 or not (
+                    line[i - 1].isalnum() or line[i - 1] == "_"
+                )
+                if raw and boundary:
+                    stack.append(
+                        _string_frame(")" + raw.group(1) + '"', esc=False, multi=True)
+                    )
+                    i = raw.end()
+                    continue
+        else:
+            if lang == "cmake" and ch == "#":
+                bracket = re.match(r"#\[(=*)\[", line[i:])
+                if bracket:
+                    stack.append(
+                        {"t": "block_end", "end": "]" + bracket.group(1) + "]"}
+                    )
+                    i += bracket.end()
+                    continue
+            if i == 0 and lang == "rb" and line.startswith("=begin"):
+                stack.append({"t": "block_line", "end": "=end"})
+                segments.append(line[len("=begin") :])
+                return segments, state
+            if i == 0 and lang == "pl" and re.match(r"=[A-Za-z]", line):
+                if not line.startswith("=cut"):
+                    stack.append({"t": "block_line", "end": "=cut"})
+                    segments.append(line)
+                    return segments, state
+            if (
+                i == 0
+                and lang in ("rb", "pl")
+                and line.strip() in ("__END__", "__DATA__")
+            ):
+                stack.append({"t": "eof"})
+                return segments, state
+            if lang == "yaml" and ch in "|>":
+                opener = re.match(r"[|>][+-]?[0-9]*[ \t]*(#.*)?$", line[i:])
+                before = line[:i].rstrip()
+                if opener and before and before[-1] in ":-":
+                    indent = len(line) - len(line.lstrip(" "))
+                    frame = {"t": "block_scalar", "indent": indent}
+                    key = re.search(r"([A-Za-z_-]+)\s*:$", before)
+                    shell_keys = {
+                        "run",
+                        "script",
+                        "bash",
+                        "sh",
+                        "command",
+                        "entrypoint",
+                        "before_script",
+                        "after_script",
+                        "pwsh",
+                        "powershell",
+                    }
+                    if key and key.group(1) in shell_keys:
+                        frame["shell"] = True
+                        frame["shell_state"] = {}
+                    stack.append(frame)
+                    if opener.group(1):
+                        segments.append(opener.group(1)[1:])
+                    return segments, state
+            if ch == "#" and _hash_comment_at(lang, line, i):
+                segments.append(line[i + 1 :])
+                return segments, state
+            if lang == "systemd" and ch == ";" and not line[:i].strip():
+                segments.append(line[i + 1 :])
+                return segments, state
+            if lang in SHELL_HASH_LANGS or lang in ("fish", "cmake"):
+                if ch == "\\" and i + 1 < len(line):
+                    i += 2
+                    state["prev"] = "operand"
+                    continue
+        if ch == "<":
+            heredoc = _heredoc_at(lang, family, line, i, state.get("prev"))
+            if heredoc:
+                frame, width, queue = heredoc
+                if queue:
+                    heredocs.append(frame)
+                    i += width
+                    state["prev"] = "operand"
+                    continue
+                stack.append(frame)
+                return segments, state
+            if (
+                family == "slash"
+                and lang in JSX_LANGS
+                and state.get("prev") != "operand"
+                and i + 1 < len(line)
+                and (line[i + 1].isalpha() or line[i + 1] == ">")
+            ):
+                stack.append({"t": "jsx_tag"})
+                i += 1
+                continue
+        if family == "hash" and lang == "cmake" and ch == "[":
+            bracket = re.match(r"\[(=*)\[", line[i:])
+            if bracket and (i == 0 or line[i - 1] not in "${"):
+                stack.append(
+                    _string_frame(
+                        "]" + bracket.group(1) + "]", esc=False, multi=True
+                    )
+                )
+                i += bracket.end()
+                continue
+        if family == "hash" and lang == "rb" and ch == "%":
+            match = re.match(r"%([qQwWiIrsx])?([^A-Za-z0-9_\s])", line[i:])
+            if match and (match.group(1) or state.get("prev") != "operand"):
+                letter, delimiter = match.groups()
+                end = PAIRED_DELIMITERS.get(delimiter, delimiter)
+                pair = (delimiter, end) if delimiter in PAIRED_DELIMITERS else None
+                interps = ("#{",) if letter in ("Q", "W", "I", "r", "x", None) else ()
+                stack.append(
+                    _string_frame(
+                        end,
+                        multi=True,
+                        interps=interps,
+                        pair=pair,
+                        regex=letter == "r",
+                    )
+                )
+                i += match.end()
+                continue
+        if family == "hash" and lang == "pl" and (ch.isalpha() or ch == "_"):
+            match = re.match(
+                r"(qq|qx|qw|qr|q|m|s|tr|y)([^A-Za-z0-9_\s])", line[i:]
+            )
+            boundary = i == 0 or not (
+                line[i - 1].isalnum() or line[i - 1] in "_$@%&"
+            )
+            if match and boundary:
+                operator, delimiter = match.groups()
+                end = PAIRED_DELIMITERS.get(delimiter, delimiter)
+                pair = (delimiter, end) if delimiter in PAIRED_DELIMITERS else None
+                stack.append(
+                    _string_frame(
+                        end,
+                        multi=True,
+                        pair=pair,
+                        regex=operator in ("qr", "m", "s"),
+                        then=(
+                            ("paired" if pair else "same")
+                            if operator in ("s", "tr", "y")
+                            else False
+                        ),
+                    )
+                )
+                i += match.end()
+                continue
+        if family == "slash" and lang == "groovy" and line.startswith("$/", i):
+            if state.get("prev") != "operand":
+                stack.append(
+                    _string_frame("/$", esc=False, multi=True, interps=("${",))
+                )
+                i += 2
+                continue
+        if ch == "/":
+            regex_langs = JS_LANGS | {"groovy", "awk", "rb", "pl"}
+            if lang in regex_langs and state.get("prev") != "operand":
+                if lang == "groovy":
+                    stack.append(
+                        _string_frame("/", multi=True, interps=("${",))
+                    )
+                elif lang == "rb":
+                    stack.append(
+                        _string_frame(
+                            "/", multi=True, interps=("#{",), regex=True
+                        )
+                    )
+                elif lang == "pl":
+                    stack.append(_string_frame("/", multi=True, regex=True))
+                else:
+                    stack.append(_string_frame("/", regex=True))
+                i += 1
+                continue
+        if ch == '"':
+            opened = _double_frame(lang, family, line, i, state.get("prev"))
+            if opened:
+                frame, width = opened
+                stack.append(frame)
+                i += width
+                continue
+        if ch == "'":
+            if family == "slash" and lang in CHAR_LANGS:
+                char = CHAR_LITERAL.match(line, i)
+                if char:
+                    i = char.end()
+                    state["prev"] = "operand"
+                    continue
+            else:
+                opened = _single_frame(lang, family, line, i, state.get("prev"))
+                if opened:
+                    frame, width = opened
+                    stack.append(frame)
+                    i += width
+                    continue
+        if ch == "`":
+            opened = _backtick_frame(lang, family, line, i)
+            if opened:
+                frame, width = opened
+                stack.append(frame)
+                i += width
+                continue
+        word = IDENTIFIER.match(line, i)
+        if word:
+            if family == "slash" and lang in ("css", "scss"):
+                if word.group(0).lower() == "url":
+                    rest = line[word.end() :].lstrip()
+                    if rest.startswith("("):
+                        inner = rest[1:].lstrip()
+                        if inner and inner[0] not in "\"'":
+                            # An unquoted url token is literal text.
+                            interps = ("#{",) if lang == "scss" else ()
+                            stack.append(
+                                _string_frame(")", interps=interps)
+                            )
+                            i = len(line) - len(rest) + 1
+                            continue
+            state["prev"] = (
+                "operator" if word.group(0) in OPERATOR_KEYWORDS else "operand"
+            )
+            i = word.end()
+            continue
+        number = NUMBER.match(line, i)
+        if number:
+            state["prev"] = "operand"
+            i = number.end()
+            continue
+        if line.startswith(("++", "--"), i):
+            state["prev"] = "operand"
+            i += 2
+            continue
+        state["prev"] = "operand" if ch in ")]}" else "operator"
         i += 1
-    return [], state
+    return segments, state
 
 
 def comment_text(line, kind, state):
     """Extract comment text and the lexer state for the next line.
 
     Every comment segment on the line is returned, joined by a space.
-    State spans block comments and multi-line strings within a hunk.
+    State spans block comments and multi-line strings, so an edit
+    inside an existing literal is judged in context.
     """
-    if kind == "slash":
-        segments, state = _slash_comment(line, state)
-    else:
-        segments, state = _hash_comment(line, kind, state)
+    family, _, lang = kind.partition(":")
+    segments, state = _lex_line(line, family, lang, state)
     text = " ".join(segment.strip() for segment in segments if segment.strip())
     return text or None, state
+
 
 
 def _diff_path(target):
@@ -415,7 +1300,7 @@ def _prefix(path, kind, contents, cache):
     texts = []
     state = {}
     for line in lines:
-        states.append(dict(state))
+        states.append(_copy_state(state))
         text, state = comment_text(line, kind, state)
         texts.append(text)
     cache[path] = (states, texts)
@@ -456,7 +1341,7 @@ def _scan_added(path, kind, added, contents, cache):
                     if not any(pattern.search(joined) for _, pattern in COMPILED):
                         pending = (joined, False)
         if states is not None and 1 <= line_no <= len(states):
-            text, _ = comment_text(line, kind, dict(states[line_no - 1]))
+            text, _ = comment_text(line, kind, _copy_state(states[line_no - 1]))
         else:
             text, stream_state = comment_text(line, kind, stream_state)
         previous_no = line_no
@@ -701,6 +1586,40 @@ def self_test():
         ("src/lib.rs", ["// Remove after release; delete when fixed."]),
         ("src/lib.rs", ["// Historically this retried three times."]),
         ("src/lib.rs", ["// It stays red until the Dependabot PR is merged."]),
+        ("src/app.js", ["const s = 'x'; // for now"]),
+        ("src/app.js", [r"const s = `one \` x`; // for now"]),
+        ("src/app.js", ["const s = `x ${y /* for now */} z`;"]),
+        ("src/app.js", ["const re = /'/; // for now"]),
+        ("src/app.js", ["let q = a / b; // for now"]),
+        ("src/app.jsx", ["const el = <p>don't</p>; // for now"]),
+        ("src/app.dart", ["var s = 'x'; // for now"]),
+        ("src/app.php", ["$x = 1; # for now"]),
+        ("src/app.php", ["#[Route('/x')] // for now"]),
+        ("src/app.tf", ["x = 1 # for now"]),
+        ("src/style.css", ["a { color: red; } /* for now */"]),
+        ("src/Main.java", ['String s = """x"""; // for now']),
+        ("src/app.cs", ['string s = @"x"; // for now']),
+        ("src/app.cpp", [r'auto s = R"tag(x)tag"; // for now']),
+        ("src/app.groovy", ["def s = /x/; // for now"]),
+        ("src/app.kt", ['val s = """x"""; // for now']),
+        ("src/app.swift", ['let s = #"x"#; // for now']),
+        ("src/app.php", ["$s = <<<EOT", "body", "EOT; // for now"]),
+        ("src/lib.rs", ["fn f<'a>(x: &'a str) {} // for now"]),
+        ("src/lib.rs", ["let c = '/'; // for now"]),
+        ("config.yml", ["key: 'x' # for now"]),
+        ("config.yml", ["key: |", "  body", "next: 1 # for now"]),
+        ("scripts/tool.sh", ["cat <<EOF", "body", "EOF", "# for now"]),
+        ("scripts/tool.sh", [r"x=$'x' # for now"]),
+        ("src/app.rb", ["x = %q{x} # for now"]),
+        ("src/app.rb", ["=begin", "for now", "=end"]),
+        ("src/app.pl", ["=head1", "for now", "=cut"]),
+        ("src/app.pl", ["my $x = q{x}; # for now"]),
+        ("justfile", ["x := `echo x` # for now"]),
+        ("CMakeLists.txt", ["#[[ for now ]]"]),
+        ("config.toml", [r"x = 'a\' # for now"]),
+        (".github/workflows/x.yml", ["steps:", "  - run: |", "    # for now"]),
+        ("Dockerfile", ["RUN <<EOF", "# for now", "EOF"]),
+        ("src/style.scss", ["a { background: url(x.png); } // for now"]),
     ]
     flagged_diffs = [
         # An added line that looks like a file header is content.
@@ -739,6 +1658,64 @@ def self_test():
         ("src/lib.rs", ["// Clean roots when that request is merged."]),
         ("src/lib.rs", ["// Directories temporarily opened for the test."]),
         ("src/lib.rs", ["// Correctness is proven by induction."]),
+        ("src/app.js", ["const example = '// for now';"]),
+        ("src/app.js", [r"const example = `one \` // for now`;"]),
+        ("src/app.js", [r"const s = 'it\'s // for now';"]),
+        ("src/app.js", [r"const s = `a ${`// for now`} b`;"]),
+        ("src/app.js", ["const s = `line", "// for now", "`;"]),
+        ("src/app.js", ["const re = /'/; // The label."]),
+        ("src/app.jsx", ["const el = <p>// for now</p>;"]),
+        ("src/app.tsx", ["const f = <T,>(x: T) => x;"]),
+        ("src/app.dart", ["var s = '// for now';"]),
+        ("src/app.dart", ["var s = '''// for now''';"]),
+        ("src/app.dart", ["var s = r'// for now';"]),
+        ("src/app.dart", ["var s = 'a ${'// for now'} b';"]),
+        ("src/app.php", ["$s = '// for now';"]),
+        ("src/app.php", ["$s = <<<EOT", "// for now", "EOT;"]),
+        ("src/app.php", [r"$s = `echo // for now`;"]),
+        ("src/style.css", ["a { content: '// for now'; }"]),
+        ("src/style.css", ["a { background: url(//cdn.example.invalid/for-now); }"]),
+        ("src/style.scss", ["a { content: '// for now'; }"]),
+        ("src/app.proto", ["option x = '// for now';"]),
+        ("src/app.groovy", ["def s = '// for now'"]),
+        ("src/app.groovy", ["def s = '''// for now'''"]),
+        ("src/app.groovy", [r"def s = /\/\/ for now/"]),
+        ("build.gradle", ["def s = '// for now'"]),
+        ("src/Main.java", ['String s = """say " // for now""";']),
+        ("src/app.kt", ['val s = """say " // for now"""']),
+        ("src/app.kt", ['val s = "a ${"// for now"} b"']),
+        ("src/app.scala", ['val s = """say " // for now"""']),
+        ("src/app.cs", ['string s = """say " // for now""";']),
+        ("src/app.cs", ['string s = @"say "" // for now";']),
+        ("src/app.cs", ['string s = $"a {"// for now"} b";']),
+        ("src/app.swift", ['let s = #"say " // for now"#']),
+        ("src/app.swift", [r'let s = "a \("// for now") b"']),
+        ("src/app.tf", ["x = <<-EOT", "// for now", "EOT"]),
+        ("src/app.tf", ['x = "${format("// for now")}"']),
+        ("src/app.zig", [r"const s = \\ // for now"]),
+        ("src/app.cpp", [r'auto s = R"tag(say " // for now)tag";']),
+        ("config.yml", ["key: 'it''s # for now'"]),
+        ("config.yml", ["key: |", "  # for now", "next: 1"]),
+        ("config.yml", ['key: say "hi" # The label.']),
+        ("src/tool.py", ['x = f\'{"# for now"}\'']),
+        ("scripts/tool.sh", [r"x=$'it\'s # for now'"]),
+        ("scripts/tool.sh", ["cat <<EOF", "# for now", "EOF"]),
+        ("scripts/tool.sh", ["echo a' # for now 'b"]),
+        ("scripts/tool.fish", [r"echo 'it\'s # for now'"]),
+        ("src/app.rb", ["x = %q{# for now}"]),
+        ("src/app.rb", ["x = <<~EOS", "# for now", "EOS"]),
+        ("src/app.pl", ["my $x = q{# for now};"]),
+        ("src/app.pl", ["$x =~ s/# for now/clean/;"]),
+        ("justfile", ["x := `echo # for now`"]),
+        ("config.toml", [r'x = """say \"\"\" # for now"""']),
+        ("CMakeLists.txt", ["set(x [[# for now]])"]),
+        ("src/tool.awk", ["/[# for now]/ { print }"]),
+        (".gitignore", ["foo # for now"]),
+        ("units/app.service", ["ExecStart=/bin/echo # for now"]),
+        (".github/workflows/x.yml", ["steps:", "  - run: |", "    echo '# for now'"]),
+        ("Dockerfile", ["COPY <<EOF /app/x", "# for now", "EOF"]),
+        ("src/style.css", ["a { background: url(data:image/svg+xml,/*for-now*/); }"]),
+        ("src/style.scss", ["a { background: url(//cdn.example.invalid/for-now); }"]),
     ]
     clean_diffs = [
         # Block state does not leak into the next hunk.
