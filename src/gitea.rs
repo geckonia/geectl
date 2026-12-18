@@ -2812,6 +2812,7 @@ impl<'a> GiteaClient<'a> {
                 )
                 .with_creation_proven()
                 .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal())
             })?
         } else {
             created
@@ -6732,7 +6733,8 @@ impl<'a> GiteaClient<'a> {
                     "{err} (and deleting the just-created {kind} {target} failed: {delete_err})"
                 ),
             )
-            .with_status_opt(err.status());
+            .with_status_opt(err.status())
+            .with_retry_after_signal(err.retry_after_signal());
         }
         err
     }
@@ -6769,6 +6771,17 @@ impl<'a> GiteaClient<'a> {
             match obs.project_meta(target) {
                 Ok(_) => return Ok(()),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // The shared cadence admission: an
+                    // unusable `Retry-After` or a past-cap
+                    // wait returns the error instead of
+                    // re-issuing sooner than asked.
+                    let Some(delay) = crate::http::cadence_retry_delay(
+                        err.retry_after_signal(),
+                        err.kind(),
+                        delay,
+                    ) else {
+                        return Err(err);
+                    };
                     // Retry admission is the shared
                     // [`crate::obs::client::admit_retry_delay`]
                     // decision: only sleep when the full delay still
@@ -20040,6 +20053,28 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn branch_target_project_registration_wait_unusable_retry_after_returns_without_reissue() {
+        // A 404 whose Retry-After is present but unusable:
+        // the wait must not re-read on the 500 ms cadence
+        // sooner than the server asked.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+            ErrorKind::NotFound,
+            crate::error::RetryAfterSignal::Unusable,
+        );
+        let err = client(&gitea_http)
+            .wait_for_branch_target_project(
+                &obs_client(&obs_http),
+                "home:fbui:test:descent3",
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(obs_http.get_calls().len(), 1);
+    }
+
     #[test]
     fn branch_deletes_the_created_target_project_when_the_wait_times_out() {
         // The wait times out after the branch created the target

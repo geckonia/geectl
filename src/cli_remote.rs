@@ -6872,6 +6872,14 @@ fn convert_poll_sync(
     let mut last_seen: Option<String> = None;
     let synced = loop {
         let read = client.scmsync_commit(project, package);
+        // The wait before the next read, floored by any named
+        // `Retry-After` on either read below. Admission is
+        // the shared cadence decision: a headerless 429, an
+        // unusable header, or a wait past the cap returns
+        // that error at once instead of re-reading sooner
+        // than the server asked.
+        let mut wait = poll;
+        let mut named_wait: Option<Duration> = None;
         match &read {
             Ok(Some(commit)) if looks_like_full_commit_sha(commit) && is_current(commit) => {
                 break commit.clone();
@@ -6881,7 +6889,16 @@ fn convert_poll_sync(
                 last_seen = Some(commit.clone());
             }
             Ok(_) => last_err = None,
-            Err(err) => last_err = Some(err.to_string()),
+            Err(err) => {
+                let Some(admitted) =
+                    crate::http::cadence_retry_delay(err.retry_after_signal(), err.kind(), poll)
+                else {
+                    return Err(err.clone());
+                };
+                wait = wait.max(admitted);
+                named_wait = err.retry_after();
+                last_err = Some(err.to_string());
+            }
         }
         // Fail fast when the package is wired to another repo: a
         // concurrent convert overwrote this convert's wire, so the
@@ -6890,13 +6907,14 @@ fn convert_poll_sync(
         // check runs only on the failure path — a read that
         // succeeded without a current commit — and only a
         // successful re-read naming another URL fails: a failed
-        // or absent re-read keeps polling. The success path is
-        // untouched: a current commit breaks above, before this
-        // check, so the wire is never re-read on success.
+        // or absent re-read keeps polling, except a throttling
+        // re-read, which the admission above applies to like
+        // the primary read. The success path is untouched: a
+        // current commit breaks above, before this check, so
+        // the wire is never re-read on success.
         if read.is_ok() {
-            if let Ok(Some((url, _))) = client.package_scmsync_with_obsinfo(None, project, package)
-            {
-                if url != expected_scmsync {
+            match client.package_scmsync_with_obsinfo(None, project, package) {
+                Ok(Some((url, _))) if url != expected_scmsync => {
                     return Err(git_backed_refusal(
                         project,
                         package,
@@ -6904,84 +6922,147 @@ fn convert_poll_sync(
                         &url,
                     ));
                 }
+                Ok(_) => {}
+                Err(err) => {
+                    let Some(admitted) = crate::http::cadence_retry_delay(
+                        err.retry_after_signal(),
+                        err.kind(),
+                        poll,
+                    ) else {
+                        return Err(err);
+                    };
+                    wait = wait.max(admitted);
+                    named_wait = named_wait.max(err.retry_after());
+                }
             }
         }
-        if Instant::now() >= deadline {
-            // The timeout names the last commit the OBS side did
-            // sync, when it synced one that is not the pushed
-            // head: "never synced" and "synced something else"
-            // need different fixes. "Synced something else"
-            // splits again: a package wired to another
-            // repository, where re-triggering the sync only
-            // re-syncs the other repo's head, so its remediation
-            // names the orphan repo instead — and a package
-            // wired to this repository that synced an unexpected
-            // commit, where the fix is re-pushing the head. The
-            // last-seen commit alone cannot tell them apart —
-            // the fail-fast re-reads may have failed or gone
-            // stale — so the arm re-reads the wire once more at
-            // timeout time and names the orphan repo only when
-            // the wire names another repo.
-            let (message, remediation) = match (&last_seen, &last_err) {
-                (Some(seen), _) => {
-                    let message = format!(
-                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
-                        timeout.as_secs()
-                    );
-                    // The wire is re-checked at timeout time: the
-                    // fail-fast re-reads run only on successful
-                    // reads, so a foreign wire can reach this arm
-                    // when every re-read failed — and a wire that
-                    // still names this repo reaches it whenever a
-                    // foreign commit landed on the repo mid-poll.
-                    // Only a re-read naming another repo earns the
-                    // orphan remediation; a wire naming this repo,
-                    // no scmsync info at all, or a re-read that
-                    // fails means the package synced an unexpected
-                    // commit on this repository, so the fix is
-                    // re-pushing the head.
-                    let wired_elsewhere = matches!(
-                        client.package_scmsync_with_obsinfo(None, project, package),
-                        Ok(Some((url, _))) if url != expected_scmsync
-                    );
-                    let remediation = if wired_elsewhere {
-                        format!(
-                            "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
-                        )
-                    } else {
-                        format!(
-                            "the OBS side synced commit {seen}, not the pushed head {head}: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                        )
-                    };
-                    (message, remediation)
-                }
-                (_, Some(last)) => (
-                    format!(
-                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
-                        timeout.as_secs()
-                    ),
-                    format!(
-                        "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                    ),
-                ),
-                (_, None) => (
-                    format!(
-                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
-                        timeout.as_secs()
-                    ),
-                    format!(
-                        "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
-                    ),
-                ),
-            };
-            return Err(GeectlError::new(ErrorKind::Timeout, message).with_remediation(remediation));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if named_wait.is_some_and(|named| named > remaining) {
+            // The named wait itself cannot fit before the
+            // deadline (the poll floor alone never triggers
+            // this): sleep out the remainder and time out
+            // without another request — a clipped sleep
+            // followed by a read would re-ask sooner than
+            // the server asked, and the timeout's wire
+            // re-read would too, so it is skipped here.
+            std::thread::sleep(remaining);
+            return Err(convert_poll_timeout(
+                client,
+                project,
+                package,
+                head,
+                expected_scmsync,
+                timeout,
+                &last_seen,
+                &last_err,
+                false,
+            ));
         }
-        std::thread::sleep(poll);
+        if remaining.is_zero() {
+            return Err(convert_poll_timeout(
+                client,
+                project,
+                package,
+                head,
+                expected_scmsync,
+                timeout,
+                &last_seen,
+                &last_err,
+                true,
+            ));
+        }
+        std::thread::sleep(wait.min(remaining));
     };
     Ok((
         (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         synced,
     ))
+}
+
+/// The convert poll's timeout error: names the last commit
+/// the OBS side did sync, when it synced one that is not
+/// the pushed head, else the last read error.
+#[allow(clippy::too_many_arguments)]
+fn convert_poll_timeout(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    head: &str,
+    expected_scmsync: &str,
+    timeout: Duration,
+    last_seen: &Option<String>,
+    last_err: &Option<String>,
+    reread_wire: bool,
+) -> GeectlError {
+    // The timeout names the last commit the OBS side did
+    // sync, when it synced one that is not the pushed
+    // head: "never synced" and "synced something else"
+    // need different fixes. "Synced something else"
+    // splits again: a package wired to another
+    // repository, where re-triggering the sync only
+    // re-syncs the other repo's head, so its remediation
+    // names the orphan repo instead — and a package
+    // wired to this repository that synced an unexpected
+    // commit, where the fix is re-pushing the head. The
+    // last-seen commit alone cannot tell them apart —
+    // the fail-fast re-reads may have failed or gone
+    // stale — so the arm re-reads the wire once more at
+    // timeout time and names the orphan repo only when
+    // the wire names another repo.
+    let (message, remediation) = match (&last_seen, &last_err) {
+            (Some(seen), _) => {
+                let message = format!(
+                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
+                    timeout.as_secs()
+                );
+                // The wire is re-checked at timeout time: the
+                // fail-fast re-reads run only on successful
+                // reads, so a foreign wire can reach this arm
+                // when every re-read failed — and a wire that
+                // still names this repo reaches it whenever a
+                // foreign commit landed on the repo mid-poll.
+                // Only a re-read naming another repo earns the
+                // orphan remediation; a wire naming this repo,
+                // no scmsync info at all, or a re-read that
+                // fails means the package synced an unexpected
+                // commit on this repository, so the fix is
+                // re-pushing the head.
+                let wired_elsewhere = reread_wire
+                    && matches!(
+                        client.package_scmsync_with_obsinfo(None, project, package),
+                        Ok(Some((url, _))) if url != expected_scmsync
+                    );
+                let remediation = if wired_elsewhere {
+                    format!(
+                        "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
+                    )
+                } else {
+                    format!(
+                        "the OBS side synced commit {seen}, not the pushed head {head}: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                    )
+                };
+                (message, remediation)
+            }
+            (_, Some(last)) => (
+                format!(
+                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
+                    timeout.as_secs()
+                ),
+                format!(
+                    "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                ),
+            ),
+            (_, None) => (
+                format!(
+                    "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
+                    timeout.as_secs()
+                ),
+                format!(
+                    "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                ),
+            ),
+        };
+    GeectlError::new(ErrorKind::Timeout, message).with_remediation(remediation)
 }
 
 /// Convert an existing OBS package to a git-backed (Gitea)
@@ -7370,6 +7451,7 @@ fn team_setup_error(team: &str, org: &str, repo: &str, err: &GeectlError) -> Gee
         ),
     )
     .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal())
 }
 
 /// The failure of a team-setup step after the team is resolved:
@@ -7394,6 +7476,7 @@ fn team_setup_failure(
         ),
     )
     .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal())
 }
 
 /// Create (or reuse) the maintainers team for the new repo and
@@ -17706,6 +17789,141 @@ mod tests {
             "the timeout must name the re-trigger as its fix; remediation: {:?}",
             err.remediation_opt()
         );
+    }
+
+    #[test]
+    fn convert_poll_sync_headerless_429_stops_without_another_read() {
+        // A 429 without a usable Retry-After is never retried:
+        // the poll returns the throttling error after one read
+        // instead of re-reading on the poll cadence.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::RateLimited,
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|_| false,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn convert_poll_sync_past_cap_429_stops_without_another_read() {
+        // A 429 naming a wait past the cap returns at once:
+        // polling again sooner than asked hammers the
+        // throttle, and waiting it out stalls the convert.
+        let http = FakeHttp::new().with_get_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::RateLimited,
+            crate::error::RetryAfterSignal::Wait(Duration::from_secs(120)),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|_| false,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(120)));
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn convert_poll_sync_named_wait_that_cannot_fit_times_out_without_another_read() {
+        // A named wait within the cap but longer than the
+        // time left: the poll sleeps out the remainder and
+        // times out — a clipped sleep followed by a read
+        // would re-ask sooner than the server asked.
+        let http = FakeHttp::new().with_get_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::RateLimited,
+            crate::error::RetryAfterSignal::Wait(Duration::from_secs(2)),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|_| false,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn convert_poll_sync_named_wait_inside_the_poll_floor_still_reads_at_the_deadline() {
+        // A named wait shorter than the poll interval does
+        // not trigger the no-read timeout: the poll floor
+        // governs, and the final deadline read still runs.
+        let http = FakeHttp::new().with_get_error_retry_after_signal(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::RateLimited,
+            crate::error::RetryAfterSignal::Wait(Duration::from_millis(50)),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|_| false,
+            Duration::from_millis(500),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn convert_poll_sync_throttled_wire_read_stops_without_another_read() {
+        // The primary read succeeds with an unrelated
+        // commit; the secondary wire re-read is throttled
+        // headerless. That error is not discarded: the poll
+        // returns it instead of re-reading on cadence.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new().with_get_result_sequence(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &[
+                Ok("mtime: 1763900000\ncommit: cccccccccccccccccccccccccccccccccccccccc\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+                Err(ErrorKind::RateLimited),
+            ],
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]

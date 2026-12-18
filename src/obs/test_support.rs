@@ -3,6 +3,7 @@ use super::SrPayload;
 use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::error::RetryAfterSignal;
 use crate::http::{follow_mirror_redirects, HttpClient, MirrorHop, MAX_BODY_BYTES};
 use crate::url::build_url;
 use std::collections::HashMap;
@@ -133,6 +134,7 @@ pub(crate) struct FakeHttp {
     gets: Mutex<HashMap<String, String>>,
     get_sequences: Mutex<HashMap<String, VecDeque<String>>>,
     get_errors: Mutex<HashMap<String, ErrorKind>>,
+    get_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     get_error_statuses: Mutex<HashMap<String, (ErrorKind, u16)>>,
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
@@ -159,12 +161,14 @@ pub(crate) struct FakeHttp {
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
     post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
+    post_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     patches: Mutex<HashMap<String, String>>,
     patch_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     deletes: Mutex<HashMap<String, String>>,
     delete_errors: Mutex<HashMap<String, ErrorKind>>,
     puts: Mutex<HashMap<String, String>>,
     put_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    put_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     get_calls: Mutex<Vec<(String, bool)>>,
     get_with_headers_calls: Mutex<Vec<HeaderCall>>,
     get_bearer_tokens: Mutex<Vec<(String, Option<String>)>>,
@@ -212,6 +216,7 @@ impl FakeHttp {
             gets: Mutex::new(HashMap::new()),
             get_sequences: Mutex::new(HashMap::new()),
             get_errors: Mutex::new(HashMap::new()),
+            get_error_retry_afters: Mutex::new(HashMap::new()),
             get_error_statuses: Mutex::new(HashMap::new()),
             get_error_sequences: Mutex::new(HashMap::new()),
             get_error_texts: Mutex::new(HashMap::new()),
@@ -227,12 +232,14 @@ impl FakeHttp {
             post_errors: Mutex::new(HashMap::new()),
             post_error_statuses: Mutex::new(HashMap::new()),
             post_error_texts: Mutex::new(HashMap::new()),
+            post_error_retry_afters: Mutex::new(HashMap::new()),
             patches: Mutex::new(HashMap::new()),
             patch_errors: Mutex::new(HashMap::new()),
             deletes: Mutex::new(HashMap::new()),
             delete_errors: Mutex::new(HashMap::new()),
             puts: Mutex::new(HashMap::new()),
             put_errors: Mutex::new(HashMap::new()),
+            put_error_retry_afters: Mutex::new(HashMap::new()),
             get_calls: Mutex::new(Vec::new()),
             get_with_headers_calls: Mutex::new(Vec::new()),
             get_bearer_tokens: Mutex::new(Vec::new()),
@@ -334,6 +341,22 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), kind);
+        self
+    }
+
+    /// Answer GETs of `url` with this error carrying this
+    /// `Retry-After` signal: lets a test model a throttled
+    /// read-back or poll read, headerless or unusable.
+    pub(crate) fn with_get_error_retry_after_signal(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        signal: RetryAfterSignal,
+    ) -> Self {
+        self.get_error_retry_afters
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, signal));
         self
     }
 
@@ -606,6 +629,34 @@ impl FakeHttp {
         self
     }
 
+    /// Answer POSTs of `url` with this error carrying a named
+    /// `Retry-After` wait: lets a test model a 503 that tells
+    /// the caller how long to wait before re-issuing.
+    pub(crate) fn with_post_error_retry_after(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        wait: std::time::Duration,
+    ) -> Self {
+        self.with_post_error_retry_after_signal(url, kind, RetryAfterSignal::Wait(wait))
+    }
+
+    /// Answer POSTs of `url` with this error carrying this
+    /// `Retry-After` signal: lets a test model a 503 whose
+    /// header is present but unusable (HTTP-date form).
+    pub(crate) fn with_post_error_retry_after_signal(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        signal: RetryAfterSignal,
+    ) -> Self {
+        self.post_error_retry_afters
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, signal));
+        self
+    }
+
     /// Answer the next POSTs to `url` with these errors, in order;
     /// once the queue is empty the canned `posts` body answers.
     /// The POST twin of `with_put_error_sequence`: lets a test
@@ -721,6 +772,22 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), std::sync::Arc::from(hook));
+    }
+
+    /// Answer PUTs of `url` with this error carrying this
+    /// `Retry-After` signal: lets a test model a registration
+    /// wait the server throttles.
+    pub(crate) fn with_put_error_retry_after_signal(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        signal: RetryAfterSignal,
+    ) -> Self {
+        self.put_error_retry_afters
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, signal));
+        self
     }
 
     pub(crate) fn with_put_error_sequence(self, url: &str, kinds: &[ErrorKind]) -> Self {
@@ -933,6 +1000,18 @@ impl HttpClient for FakeHttp {
         if let Some((kind, status)) = self.get_error_statuses.lock().unwrap().get(url).cloned() {
             return Err(
                 GeectlError::new(kind, format!("canned GET error for {url}")).with_status(status),
+            );
+        }
+        if let Some((kind, signal)) = self
+            .get_error_retry_afters
+            .lock()
+            .unwrap()
+            .get(url)
+            .copied()
+        {
+            return Err(
+                GeectlError::new(kind, format!("canned GET error for {url}"))
+                    .with_retry_after_signal(signal),
             );
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
@@ -1371,6 +1450,18 @@ impl HttpClient for FakeHttp {
         if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(kind, message));
         }
+        if let Some((kind, signal)) = self
+            .post_error_retry_afters
+            .lock()
+            .unwrap()
+            .get(url)
+            .copied()
+        {
+            return Err(
+                GeectlError::new(kind, format!("canned POST error for {url}"))
+                    .with_retry_after_signal(signal),
+            );
+        }
         if let Some((kind, status)) = self
             .post_error_statuses
             .lock()
@@ -1537,6 +1628,18 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push(("PUT".to_string(), url.to_string()));
+        if let Some((kind, signal)) = self
+            .put_error_retry_afters
+            .lock()
+            .unwrap()
+            .get(url)
+            .copied()
+        {
+            return Err(
+                GeectlError::new(kind, format!("canned PUT error for {url}"))
+                    .with_retry_after_signal(signal),
+            );
+        }
         if let Some(kind) = self
             .put_errors
             .lock()
@@ -1592,6 +1695,18 @@ impl HttpClient for FakeHttp {
         }
         // A byte PUT is a PUT: the same canned error sequence
         // applies as for a text PUT.
+        if let Some((kind, signal)) = self
+            .put_error_retry_afters
+            .lock()
+            .unwrap()
+            .get(url)
+            .copied()
+        {
+            return Err(
+                GeectlError::new(kind, format!("canned PUT error for {url}"))
+                    .with_retry_after_signal(signal),
+            );
+        }
         if let Some(kind) = self
             .put_errors
             .lock()
