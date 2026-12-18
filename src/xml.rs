@@ -298,11 +298,16 @@ fn bare_attr_bound(tag: &str) -> usize {
 /// whose content ends in `=` with garbage abutting its closing
 /// quote (`"a="junk`), dangling off a bare or malformed
 /// occurrence, or carrying garbage after an assignment value,
-/// shifts the iterator's pairing the same way; the scan
-/// segments at the first stray run or hostile occurrence and
-/// rescans the rest, so a following attribute stays readable
-/// however the library iterator would have paired the quotes or
-/// consumed the punctuation.
+/// shifts the iterator's pairing the same way, as do garbage
+/// carrying a `="` sequence or an `=assignment` tail and an
+/// in-word quote before `=`; the scan segments at the first
+/// stray run or hostile occurrence and rescans the rest, so a
+/// following attribute stays readable however the library
+/// iterator would have paired the quotes or consumed the
+/// punctuation. A crossing value carrying `<` that starts no
+/// construct resyncs the same way; one carrying a construct
+/// start still ends the scan, so a following construct's
+/// attributes never leak.
 fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
     // A leading BOM is not attribute text: scan past it and shift
     // the spans back into the caller's coordinates.
@@ -469,92 +474,189 @@ fn starts_attribute_assignment(text: &str) -> bool {
         .starts_with(['\'', '"'])
 }
 
-/// The end of the unquoted token starting at `start`: it runs to
-/// XML whitespace, `>`, or `<`, except that a quoted section —
-/// a quote at the token start or directly after `=` — runs to
-/// its matching quote, whitespace inside included, so a dangling
-/// `' junk '` or `=other='a b'` token is consumed whole instead
-/// of leaving its tail behind. An apostrophe elsewhere in the
-/// token (`don't`) opens nothing.
-fn unquoted_token_end(candidate: &str, start: usize) -> usize {
+/// True when `text` is an `=assignment` tail: one or more `=`
+/// directly before an attribute assignment (`=other='v'`,
+/// `==other='v'`). Abutting a quoted token or its garbage, the
+/// `=` run is garbage and the assignment is the following
+/// attribute, never a malformed `=other` occurrence swallowing
+/// it. A spaced `=other='v'` is that malformed occurrence, as
+/// before; only the abutting form resyncs.
+fn assignment_tail(text: &str) -> bool {
+    let rest = text.trim_start_matches('=');
+    rest.len() < text.len() && starts_attribute_assignment(rest)
+}
+
+/// Scan the token starting at `start`, returning its end and
+/// whether it split before a following assignment. The token
+/// runs to a separator — XML whitespace, `>`, or `<`, plus any
+/// whitespace and `/` when `abutting` (garbage after a closing
+/// quote: a non-XML-whitespace separator ends it, and a slash
+/// ends it so a following `/other='v'` or the self-closing
+/// slash is never swallowed) — except that a quoted section
+/// runs to its matching quote, whitespace inside included, so
+/// a dangling `' junk '` or `=other='a b'` token is consumed
+/// whole instead of leaving its tail behind. A section opens
+/// at the token start or directly after `=` with no quote
+/// earlier in the segment since the last section: a quote
+/// inside a word (`don't`, `bad'a='junk`, garbage
+/// `junk"b="junk`) opens nothing, and neither does the quote
+/// after an `=` that follows it, so the pairing never shifts
+/// into the following attribute. An `=assignment` tail in the
+/// token (`"a="junk=other='v'`, `'junk'=other='v'`) or an
+/// assignment abutting a closing quote (`'junk'other='v'`)
+/// splits the token before the assignment, which is the
+/// following attribute; the `=` run stays with the token.
+fn token_scan(candidate: &str, start: usize, abutting: bool) -> (usize, bool) {
     let mut pos = start;
+    let mut segment = start;
     let mut prev: Option<char> = None;
     while pos < candidate.len() {
         let c = candidate[pos..].chars().next().unwrap();
-        if matches!(c, ' ' | '\t' | '\r' | '\n' | '>' | '<') {
+        let separator = if abutting {
+            c.is_whitespace() || matches!(c, '>' | '<' | '/')
+        } else {
+            matches!(c, ' ' | '\t' | '\r' | '\n' | '>' | '<')
+        };
+        if separator {
             break;
         }
-        if matches!(c, '\'' | '"') && (pos == start || prev == Some('=')) {
+        if c == '=' && pos > start && starts_attribute_assignment(&candidate[pos + 1..]) {
+            return (pos + 1, true);
+        }
+        // An assignment abutting a closing quote splits the
+        // token before it, but only when that quote closed a
+        // section or paired with an earlier in-word quote
+        // (`'junk'other='v'`, `bad'junk'other='v'`): after a
+        // lone in-word quote (`junk"b="junk`) the assignment
+        // shape is garbage, not the following attribute.
+        if pos > start
+            && prev.is_some_and(|p| {
+                matches!(p, '\'' | '"') && candidate[segment..pos].matches(p).count() % 2 == 0
+            })
+            && starts_attribute_assignment(&candidate[pos..])
+        {
+            return (pos, true);
+        }
+        if matches!(c, '\'' | '"')
+            && (pos == start
+                || (prev == Some('=') && !candidate[segment..pos].contains(['\'', '"'])))
+        {
             match candidate[pos + c.len_utf8()..].find(c) {
                 Some(at) => {
                     pos += c.len_utf8() + at + c.len_utf8();
+                    segment = pos;
                     prev = Some(c);
                     continue;
                 }
-                None => return candidate.len(),
+                None => return (candidate.len(), false),
             }
         }
         pos += c.len_utf8();
         prev = Some(c);
     }
-    pos
+    (pos, false)
+}
+
+/// The end of the unquoted token starting at `start`.
+fn unquoted_token_end(candidate: &str, start: usize) -> usize {
+    token_scan(candidate, start, false).0
 }
 
 /// The end of a quoted token plus the garbage abutting its
-/// closing quote (`"a="junk`): like `unquoted_token_end`, except
-/// a slash ends the garbage, so a following `/other='v'` or the
-/// self-closing slash is never swallowed into the token.
+/// closing quote (`"a="junk`).
 fn abutting_token_end(candidate: &str, start: usize) -> usize {
+    token_scan(candidate, start, true).0
+}
+
+/// True when the token at `start..end` is hostile: the scan
+/// split it before a following assignment, it carries a
+/// quoted section whose content ends in `=` (`"a="junk`,
+/// `="a="junk`), or it carries a quote after `=` that opened
+/// no section because a quote came earlier in the segment
+/// (`bad'a='junk`, garbage `junk"b="junk`). Each shape shifts
+/// the library iterator's quote pairing and loses the
+/// following attribute when the token dangles off an
+/// occurrence instead of standing as a stray token the scan
+/// segments at, so the scan segments at the occurrence
+/// carrying it. A quote inside a word with no `=` after it
+/// (`don't`) and a clean assignment section (`=other='a b'`)
+/// are not hostile.
+fn hostile_token(candidate: &str, start: usize, end: usize, split: bool) -> bool {
+    if split {
+        return true;
+    }
     let mut pos = start;
+    let mut segment = start;
     let mut prev: Option<char> = None;
-    while pos < candidate.len() {
+    while pos < end {
         let c = candidate[pos..].chars().next().unwrap();
-        // Any whitespace separates, as in the walk: a
-        // non-XML-whitespace separator (`"a="junk\u{a0}other='v'`)
-        // ends the garbage instead of swallowing what follows.
-        if c.is_whitespace() || matches!(c, '>' | '<' | '/') {
-            break;
-        }
-        if matches!(c, '\'' | '"') && (pos == start || prev == Some('=')) {
-            match candidate[pos + c.len_utf8()..].find(c) {
-                Some(at) => {
-                    pos += c.len_utf8() + at + c.len_utf8();
-                    prev = Some(c);
-                    continue;
+        if matches!(c, '\'' | '"') {
+            if pos == start || (prev == Some('=') && !candidate[segment..pos].contains(['\'', '"']))
+            {
+                let Some(at) = candidate[pos + c.len_utf8()..end].find(c) else {
+                    return false;
+                };
+                if candidate[pos + c.len_utf8()..pos + c.len_utf8() + at].ends_with('=') {
+                    return true;
                 }
-                None => return candidate.len(),
+                pos += c.len_utf8() + at + c.len_utf8();
+                segment = pos;
+                prev = Some(c);
+                continue;
+            }
+            if prev == Some('=') {
+                return true;
             }
         }
         pos += c.len_utf8();
         prev = Some(c);
     }
-    pos
+    false
 }
 
-/// True when the token at `start..end` carries a quoted section
-/// whose content ends in `=` (`"a="junk`, `="a="junk`): the
-/// shape whose quote pairing the library iterator shifts, losing
-/// the following attribute, when it dangles off an occurrence
-/// instead of standing as a stray token the scan segments at. A
-/// quote inside a word (`bad"a="junk`) opens no section.
-fn quoted_equals_token(candidate: &str, start: usize, end: usize) -> bool {
-    let mut pos = start;
-    let mut prev: Option<char> = None;
-    while pos < end {
-        let c = candidate[pos..].chars().next().unwrap();
-        if matches!(c, '\'' | '"') && (pos == start || prev == Some('=')) {
-            let Some(at) = candidate[pos + c.len_utf8()..end].find(c) else {
-                return false;
-            };
-            if candidate[pos + c.len_utf8()..pos + c.len_utf8() + at].ends_with('=') {
-                return true;
-            }
-            pos += c.len_utf8() + at + c.len_utf8();
-            prev = Some(c);
+/// True when an assignment value carries a construct start: a
+/// `<` opening an element, end tag, processing instruction, or
+/// declaration (`<y b=`, `</b>`, `<b/>`, `<b c`, `<?`, `<!`).
+/// A crossing value carrying one may be closed only by that
+/// construct's quote, so the scan ends there and the
+/// construct's attributes never leak as this tag's; a `<`
+/// starting no construct (`a<b`, `a<`, `a < b`, `a<b=`) is
+/// this tag's own value text and resyncs after its garbage
+/// like the `>` and ends-in-`=` forms.
+fn value_has_construct(value: &str) -> bool {
+    for (at, c) in value.char_indices() {
+        if c != '<' {
             continue;
         }
-        pos += c.len_utf8();
-        prev = Some(c);
+        let rest = &value[at + 1..];
+        if rest.starts_with(['?', '!']) {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix('/') {
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | ':'))
+            {
+                return true;
+            }
+            continue;
+        }
+        let name_len = rest
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+            .unwrap_or(rest.len());
+        if name_len > 0
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | ':'))
+            && rest[name_len..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '/' | '>'))
+        {
+            return true;
+        }
     }
     false
 }
@@ -603,13 +705,16 @@ enum Consume {
 /// occurrence, which belong to that occurrence and are not
 /// listed separately — and stops at the first run. It also
 /// stops at a hostile occurrence: one carrying a quoted token
-/// whose content ends in `=`, dangling off a bare or malformed
-/// occurrence or as an assignment value with garbage abutting
-/// its closing quote, which the iterator misreads the same way
-/// and loses the following attribute. It bails (None) on a
-/// shape the iterator recovery already judges: an unclosed
-/// quote, or a crossing value carrying `<`, whose closing quote
-/// may belong to a following construct the scan must not leak.
+/// whose content ends in `=`, garbage carrying a `="` sequence
+/// or an `=assignment` tail, or an in-word quote before `=`,
+/// dangling off a bare or malformed occurrence or as an
+/// assignment value with garbage abutting its closing quote,
+/// which the iterator misreads the same way and loses the
+/// following attribute. It bails (None) on a shape the
+/// iterator recovery already judges: an unclosed quote, or a
+/// crossing value carrying a construct start, whose closing
+/// quote may belong to a following construct the scan must
+/// not leak.
 /// `synthetic_close` says the candidate's final `>` was
 /// appended by the caller, so a slash before it is not a
 /// self-closing slash in a whole-tag text (`offset` 0, the
@@ -652,11 +757,12 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
             // shift the suffix scan's pairing the same way. An
             // abutting assignment is the following attribute,
             // never garbage.
-            let garbage = candidate[pos + 1..close].ends_with('=')
+            let garbage = (candidate[pos + 1..close].ends_with('=')
                 && after.chars().next().is_some_and(|a| {
-                    !a.is_whitespace() && !matches!(a, '>' | '/' | '=' | '\'' | '"' | '<')
+                    !a.is_whitespace() && !matches!(a, '>' | '/' | '\'' | '"' | '<')
                 })
-                && !starts_attribute_assignment(after);
+                && !starts_attribute_assignment(after))
+                || assignment_tail(after);
             return Some((
                 pos,
                 if garbage {
@@ -742,19 +848,14 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
                 let Some(close) = candidate[look + 1..].find(q).map(|at| look + 1 + at) else {
                     return Consume::Bail;
                 };
-                if candidate[look + 1..close].ends_with('=') {
-                    let after = &candidate[close + 1..];
-                    let garbage = after.chars().next().is_some_and(|a| {
-                        !a.is_whitespace() && !matches!(a, '>' | '/' | '=' | '\'' | '"' | '<')
-                    }) && !starts_attribute_assignment(after);
+                let (end, split) = token_scan(candidate, look, true);
+                if candidate[look + 1..close].ends_with('=')
+                    || hostile_token(candidate, look, end, split)
+                {
                     return Consume::Hostile {
                         name: (pos, after_name),
                         has_eq: name_start > pos,
-                        end: if garbage {
-                            abutting_token_end(candidate, look)
-                        } else {
-                            close + 1
-                        },
+                        end,
                     };
                 }
                 return Consume::End(unquoted_token_end(candidate, look));
@@ -775,13 +876,14 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
             // Garbage abutting the closing quote of a value
             // carrying markup or ending in `=` is the crossing
             // shape: the occurrence is malformed. A value
-            // carrying `<` may be closed only by a following
-            // construct's quote, so the iterator recovery ends
-            // the scan there and the walk bails; without `<`
-            // the garbage and the following attribute are this
-            // tag's own, so the scan segments at the occurrence
-            // and rescans after the garbage instead of losing
-            // the following attribute to the shifted pairing.
+            // carrying a construct start may be closed only by
+            // that construct's quote, so the iterator recovery
+            // ends the scan there and the walk bails; without
+            // one the garbage and the following attribute are
+            // this tag's own, so the scan segments at the
+            // occurrence and rescans after the garbage instead
+            // of losing the following attribute to the shifted
+            // pairing.
             let crossing = (value.contains('<') || value.contains('>') || value.ends_with('='))
                 && after.chars().next().is_some_and(|a| {
                     !a.is_whitespace()
@@ -789,7 +891,7 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
                         && !starts_attribute_assignment(after)
                 });
             if crossing {
-                if value.contains('<') {
+                if value_has_construct(value) {
                     return Consume::Bail;
                 }
                 return Consume::Hostile {
@@ -817,8 +919,8 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
         // iterator recovery's run already treats them. A
         // dangling quoted token whose content ends in `=` makes
         // the occurrence hostile, as with a bare name.
-        let mut end = unquoted_token_end(candidate, value_at);
-        let mut hostile = quoted_equals_token(candidate, value_at, end);
+        let (mut end, split) = token_scan(candidate, value_at, false);
+        let mut hostile = hostile_token(candidate, value_at, end, split);
         if hostile {
             end = abutting_token_end(candidate, value_at);
         }
@@ -839,8 +941,8 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
             {
                 break;
             }
-            let mut token_end = unquoted_token_end(candidate, look);
-            if quoted_equals_token(candidate, look, token_end) {
+            let (mut token_end, split) = token_scan(candidate, look, false);
+            if hostile_token(candidate, look, token_end, split) {
                 hostile = true;
                 token_end = abutting_token_end(candidate, look);
             }
@@ -860,9 +962,29 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
     };
     let mut pos = name_end;
     loop {
+        let before_ws = pos;
         pos = skip_ws(pos);
         if pos >= candidate.len() || candidate[pos..].starts_with('>') {
             return None;
+        }
+        // An `=assignment` abutting the previous occurrence
+        // (`name='good'=other='v'`) is the stray `=` run plus
+        // the following attribute: segment at the run so the
+        // assignment stays readable instead of reading as a
+        // malformed `=other` occurrence. A spaced `=other='v'`
+        // keeps that malformed reading, as before.
+        if pos == before_ws && pos > name_end && assignment_tail(&candidate[pos..]) {
+            let mut end = pos;
+            while candidate[end..].starts_with('=') {
+                end += 1;
+            }
+            return Some(Segment {
+                start: pos,
+                explicit: vec![(candidate[pos..end].to_string(), (pos, end), true)],
+                end,
+                preceding_extends: true,
+                suffix_extends_to: Some(pos),
+            });
         }
         if let Some(first) = stray_token_at(pos) {
             let mut tokens = vec![first];
@@ -5800,6 +5922,226 @@ mod tests {
             let mut doc = XmlDoc::parse(xml).unwrap();
             doc.set_root_attr("name", "ok");
             assert_eq!(doc.render(), "<package other='v' name=\"ok\"/>", "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn garbage_with_equals_quote_or_assignment_tail_resyncs() {
+        // Garbage abutting a quoted token that itself carries a
+        // `="` sequence (`"a="junk"b="junk`), an `=assignment`
+        // tail (`"a="=other='v'`, `"a="junk=other='v'`), or an
+        // in-word quote before `=` (`name=bad'a='junk`) shifted
+        // the quote pairing the same way as `"a="junk`: the
+        // following attribute was lost and setting it appended a
+        // duplicate. The garbage token ends before the following
+        // assignment, in stray position, dangling off a bare or
+        // malformed occurrence, and as an assignment value.
+        for (xml, names) in [
+            (
+                "<package name='good' \"a=\"junk\"b=\"junk other='v'/>",
+                vec!["name", "\"a=\"junk\"b=\"junk", "other"],
+            ),
+            (
+                "<package name='good' 'a='junk'b='junk other='v'/>",
+                vec!["name", "'a='junk'b='junk", "other"],
+            ),
+            (
+                "<package name='good' \"a=\"=other='v'/>",
+                vec!["name", "\"a=\"=", "other"],
+            ),
+            (
+                "<package name='good' 'a>'=other='v'/>",
+                vec!["name", "'a>'=", "other"],
+            ),
+            (
+                "<package name='good' \"a=\"junk=other='v'/>",
+                vec!["name", "\"a=\"junk=", "other"],
+            ),
+            (
+                "<package name='good' \"a=\"junk==other='v'/>",
+                vec!["name", "\"a=\"junk==", "other"],
+            ),
+        ] {
+            assert_eq!(xml_attr_names(xml), names, "{xml:?}");
+            assert_eq!(find_attr(xml, "name").as_deref(), Some("good"), "{xml:?}");
+            assert_eq!(find_attr(xml, "other").as_deref(), Some("v"), "{xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("name");
+            assert_eq!(doc.render(), "<package other='v'/>", "remove name {xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("other");
+            assert_eq!(
+                doc.render(),
+                "<package name='good'/>",
+                "remove other {xml:?}"
+            );
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.set_root_attr("other", "ok");
+            assert_eq!(doc.root_attr("other").as_deref(), Some("ok"), "{xml:?}");
+            assert_eq!(
+                doc.render().matches("other=").count(),
+                1,
+                "set other {xml:?} renders {:?}",
+                doc.render()
+            );
+        }
+        for (xml, names) in [
+            (
+                "<package name \"a=\"junk\"b=\"junk other='v'/>",
+                vec!["other"],
+            ),
+            (
+                "<package name=bad \"a=\"junk\"b=\"junk other='v'/>",
+                vec!["name", "other"],
+            ),
+            (
+                "<package name=\"a=\"junk\"b=\"junk other='v'/>",
+                vec!["name", "other"],
+            ),
+            ("<package name='a='=other='v'/>", vec!["name", "other"]),
+            ("<package name='a>'=other='v'/>", vec!["name", "other"]),
+            (
+                "<package name=bad \"a=\"=other='v'/>",
+                vec!["name", "other"],
+            ),
+            ("<package name \"a=\"=other='v'/>", vec!["other"]),
+            ("<package name 'junk'=other='v'/>", vec!["other"]),
+            (
+                "<package name=bad 'junk'=other='v'/>",
+                vec!["name", "other"],
+            ),
+            (
+                "<package name 'junk'junk\"b=\"junk other='v'/>",
+                vec!["other"],
+            ),
+            (
+                "<package name=bad 'junk'junk\"b=\"junk other='v'/>",
+                vec!["name", "other"],
+            ),
+            ("<package name='a='junk=other='v'/>", vec!["name", "other"]),
+            (
+                "<package name=bad \"a=\"junk=other='v'/>",
+                vec!["name", "other"],
+            ),
+            (
+                "<package name=bad'a='junk other='v'/>",
+                vec!["name", "other"],
+            ),
+            ("<package name=bad'a=' other='v'/>", vec!["name", "other"]),
+            (
+                "<package name=bad'a='junk=other='v'/>",
+                vec!["name", "other"],
+            ),
+            ("<package name=bad=other='v'/>", vec!["name", "other"]),
+        ] {
+            assert_eq!(xml_attr_names(xml), names, "{xml:?}");
+            assert_eq!(find_attr(xml, "other").as_deref(), Some("v"), "{xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("name");
+            assert_eq!(doc.render(), "<package other='v'/>", "remove name {xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.set_root_attr("other", "ok");
+            assert_eq!(doc.root_attr("other").as_deref(), Some("ok"), "{xml:?}");
+            assert_eq!(
+                doc.render().matches("other=").count(),
+                1,
+                "set other {xml:?} renders {:?}",
+                doc.render()
+            );
+        }
+        // An `=assignment` abutting a well-formed value is the
+        // stray `=` plus the following attribute, never a
+        // malformed `=other` occurrence swallowing it.
+        for (xml, names) in [
+            (
+                "<package name='good'=other='v'/>",
+                vec!["name", "=", "other"],
+            ),
+            (
+                "<package name='good'==other='v'/>",
+                vec!["name", "==", "other"],
+            ),
+        ] {
+            assert_eq!(xml_attr_names(xml), names, "{xml:?}");
+            assert_eq!(find_attr(xml, "name").as_deref(), Some("good"), "{xml:?}");
+            assert_eq!(find_attr(xml, "other").as_deref(), Some("v"), "{xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("name");
+            assert_eq!(doc.render(), "<package other='v'/>", "remove name {xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("other");
+            assert_eq!(
+                doc.render(),
+                "<package name='good'/>",
+                "remove other {xml:?}"
+            );
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.set_root_attr("other", "ok");
+            assert_eq!(
+                doc.render().matches("other=").count(),
+                1,
+                "set other {xml:?} renders {:?}",
+                doc.render()
+            );
+        }
+        // Bare attribute text agrees.
+        assert_eq!(
+            xml_attr_names("name=bad'a='junk other='v'"),
+            vec!["name", "other"]
+        );
+        assert_eq!(xml_attr_names("name='a='=other='v'"), vec!["name", "other"]);
+    }
+
+    #[test]
+    fn crossing_lt_value_with_garbage_resyncs() {
+        // An assignment value carrying `<` with garbage abutting
+        // its closing quote resyncs like the `>` and ends-in-`=`
+        // forms when the `<` starts no construct in the value:
+        // the document parses, the following attribute is this
+        // tag's own, and setting it must not append a duplicate.
+        // A value carrying a construct start (`<y b=`, `</b>`,
+        // `<b/>`, `<b c`) still ends the scan, so a following
+        // construct's attributes never leak as this tag's.
+        for xml in [
+            "<package name='a<b'junk other='v'/>",
+            "<package name='a<'junk other='v'/>",
+            "<package name=\"a<b\"junk other='v'/>",
+            "<package name='a < b'junk other='v'/>",
+            "<package name='a<b='junk other='v'/>",
+            "<package name='a<b'=other='v'/>",
+            "<package name='a<b'junk=other='v'/>",
+            "<package name='a<b'junk\"b=\"junk other='v'/>",
+        ] {
+            assert_eq!(xml_attr_names(xml), vec!["name", "other"], "{xml:?}");
+            assert_eq!(find_attr(xml, "name"), None, "{xml:?}");
+            assert_eq!(find_attr(xml, "other").as_deref(), Some("v"), "{xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.remove_root_attr("name");
+            assert_eq!(doc.render(), "<package other='v'/>", "remove name {xml:?}");
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.set_root_attr("other", "ok");
+            assert_eq!(
+                doc.render().matches("other=").count(),
+                1,
+                "set other {xml:?} renders {:?}",
+                doc.render()
+            );
+            let mut doc = XmlDoc::parse(xml).unwrap();
+            doc.set_root_attr("name", "ok");
+            assert_eq!(doc.render(), "<package other='v' name=\"ok\"/>", "{xml:?}");
+        }
+        assert_eq!(
+            xml_attr_names("name='a<b'junk other='v'"),
+            vec!["name", "other"]
+        );
+        for xml in [
+            "<package name='a</b>'junk other='v'/>",
+            "<package name='a<b/>'junk other='v'/>",
+            "<package name='a<b c'junk other='v'/>",
+            "<package name='a <y b='junk other='v'/>",
+        ] {
+            assert_eq!(xml_attr_names(xml), vec!["name"], "{xml:?}");
+            assert_eq!(find_attr(xml, "other"), None, "{xml:?}");
         }
     }
 
