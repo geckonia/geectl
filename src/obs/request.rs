@@ -5043,8 +5043,8 @@ impl<'a> ObsClient<'a> {
     /// response lost mid-transfer reads the same as a refused
     /// connection, and the request may already be there. The worst
     /// case is a loud false failure, never a duplicate (this path
-    /// never re-issues) and never a false success. The old code could
-    /// still succeed if the network recovered inside the 60 s budget;
+    /// never re-issues) and never a false success. Waiting out
+    /// the 60 s budget could still succeed if the network recovered;
     /// the fail-fast trades that recovery window for a loud failure
     /// instead. The retry sleeps 500 ms between attempts
     /// (floored by any named `Retry-After` wait), so a request

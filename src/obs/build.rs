@@ -7360,7 +7360,7 @@ mod tests {
         let mut moved = settled.clone();
         moved.state = Some("def".to_string());
         assert!(results_settled(&moved, Some("pkg"), Some("abc"), &[]));
-        // No baseline: the old behaviour, settled.
+        // No baseline settles.
         assert!(results_settled(&settled, Some("pkg"), None, &[]));
         // No state hash on the read: nothing to compare against, so
         // the baseline cannot block it.

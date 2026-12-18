@@ -36448,8 +36448,7 @@ mod tests {
             Some("https://codeberg.org".to_string())
         );
         // The brackets are part of the key, as in the plain
-        // `[::1]` case below: the old implementation dropped
-        // them, the rewrite keeps them.
+        // `[::1]` case below.
         assert_eq!(
             url_host("https://user:pass%40[::1]:3000/owner/repo"),
             Some("https://[::1]:3000".to_string())
