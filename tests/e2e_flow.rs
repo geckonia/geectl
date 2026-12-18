@@ -3348,8 +3348,8 @@ fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
     wait_for_scmsync_commit(&obs_base, &project, &package, &merged_head);
 }
 
-/// Flow 1, Gitea arm, negative companion: `--base factory` is
-/// refused — the `factory` branch never takes pull requests. The
+/// Flow 1, Gitea arm, negative companion: `--base factory` on a
+/// `pool` repo is refused. The
 /// refusal names the devel branch and the OBS submit route. The
 /// flags name the whole target, so the flags-only path is
 /// exercised: the head must be qualified (`owner:branch`), because
@@ -3361,7 +3361,7 @@ fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
 /// copy. The refusal under test comes from the submit path itself,
 /// before anything files.
 #[test]
-fn e2e_flow_gitea_factory_base_is_refused() {
+fn e2e_flow_gitea_pool_factory_base_is_refused() {
     let Some(base) = gitea_url() else {
         return;
     };
@@ -3442,7 +3442,7 @@ fn e2e_flow_gitea_factory_base_is_refused() {
             "pull-request",
             "submit",
             "--repo",
-            &format!("{owner}/{repo}"),
+            &format!("pool/{repo}"),
             "--head",
             &format!("{owner}:feature"),
             "--base",
@@ -3454,7 +3454,7 @@ fn e2e_flow_gitea_factory_base_is_refused() {
         .expect("run the geectl binary");
     assert!(
         !output.status.success(),
-        "a pull request onto the factory branch must be refused; stdout: {}",
+        "a pull request onto a pool factory branch must be refused; stdout: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);

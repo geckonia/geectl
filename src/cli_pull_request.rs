@@ -291,8 +291,8 @@ pub struct SubmitArgs {
     head: Option<String>,
     /// The branch the pull request targets. Gitea only; the
     /// branch the checkout tracks (its scmsync branch) when unset,
-    /// else the target repo's default branch. The `factory`
-    /// branch does not take pull requests.
+    /// else the target repo's default branch. On a `pool` repo,
+    /// the `factory` branch does not take pull requests.
     #[arg(long)]
     base: Option<String>,
     /// The submission title. On Gitea the pull request title,
@@ -6774,9 +6774,20 @@ mod tests {
     }
 
     #[test]
-    fn git_submit_parts_without_a_working_copy_refuses_a_factory_base() {
+    fn git_submit_parts_without_a_working_copy_allows_a_factory_base_outside_pool() {
         let mut args = gitea_submit_args();
-        args.repo = Some("openSUSE/geectl".to_string());
+        args.repo = Some("tree-sitter/tree-sitter-javascript".to_string());
+        args.head = Some("pluskalm:factory".to_string());
+        args.base = Some("factory".to_string());
+        let parts =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        assert_eq!(parts.base.as_deref(), Some("factory"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_a_pool_factory_base() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("pool/foo".to_string());
         args.head = Some("scarabeus_iv:main".to_string());
         args.base = Some("factory".to_string());
         let err =
@@ -6813,28 +6824,20 @@ mod tests {
     }
 
     #[test]
-    fn git_submit_parts_refuses_an_explicit_factory_base() {
+    fn git_submit_parts_defers_an_explicit_factory_base_until_the_target_resolves() {
         let (_dir, wc) = git_parts_checkout(None);
         let mut args = gitea_submit_args();
         args.base = Some("factory".to_string());
-        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string()
-                .contains("the factory branch does not take pull requests"),
-            "err: {err}"
-        );
-        assert!(
-            err.to_string().contains("pull-request submit"),
-            "err: {err}"
-        );
+        let parts =
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        assert_eq!(parts.base.as_deref(), Some("factory"));
     }
 
     #[test]
-    fn git_submit_parts_refuses_a_factory_base_case_insensitively() {
+    fn git_submit_parts_refuses_a_pool_factory_base_case_insensitively() {
         let (_dir, wc) = git_parts_checkout(None);
         let mut args = gitea_submit_args();
+        args.repo = Some("Pool/foo".to_string());
         args.base = Some("Factory".to_string());
         let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
             .unwrap_err();
@@ -6847,17 +6850,12 @@ mod tests {
     }
 
     #[test]
-    fn git_submit_parts_refuses_a_factory_scmsync_branch() {
+    fn git_submit_parts_defers_a_factory_scmsync_branch_until_the_target_resolves() {
         let (_dir, wc) = git_parts_checkout(Some("factory"));
         let args = gitea_submit_args();
-        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string()
-                .contains("the factory branch does not take pull requests"),
-            "err: {err}"
-        );
+        let parts =
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        assert_eq!(parts.base.as_deref(), Some("factory"));
     }
 
     #[test]
@@ -7136,6 +7134,76 @@ mod tests {
                 .contains("the factory branch does not take pull requests"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_git_submit_target_allows_a_non_pool_default_factory_branch() {
+        let (_dir, wc) = git_parts_checkout(None);
+        let mut args = gitea_submit_args();
+        args.repo = Some("tree-sitter/tree-sitter-javascript".to_string());
+        let parts =
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        let http = ResolveHttp::with_get(
+            "https://src.opensuse.org/api/v1/repos/tree-sitter/tree-sitter-javascript",
+            &resolve_repo_json("tree-sitter", "tree-sitter-javascript", "factory", None),
+        );
+        let gitea = resolve_gitea_client(&http);
+        let target = resolve_git_submit_target(parts, &gitea).unwrap();
+        match target {
+            SubmitTarget::Gitea { owner, options, .. } => {
+                assert_eq!(owner, "tree-sitter");
+                assert_eq!(options.base, "factory");
+            }
+            SubmitTarget::Obs(_) => panic!("expected a Gitea target"),
+        }
+    }
+
+    #[test]
+    fn resolve_git_submit_target_refuses_an_explicit_factory_base_on_a_pool_parent() {
+        let (_dir, wc) = git_parts_checkout(None);
+        let mut args = gitea_submit_args();
+        args.base = Some("factory".to_string());
+        let parts =
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        let http = ResolveHttp::with_get(
+            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+            &resolve_repo_json("scarabeus_iv", "foo", "main", Some(("pool", "foo"))),
+        );
+        let gitea = resolve_gitea_client(&http);
+        let err = resolve_git_submit_target(parts, &gitea).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("the factory branch does not take pull requests"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_git_submit_target_allows_an_explicit_factory_base_on_a_non_pool_parent() {
+        let (_dir, wc) = git_parts_checkout(None);
+        let mut args = gitea_submit_args();
+        args.base = Some("factory".to_string());
+        let parts =
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        let http = ResolveHttp::with_get(
+            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+            &resolve_repo_json(
+                "scarabeus_iv",
+                "foo",
+                "main",
+                Some(("tree-sitter", "tree-sitter-javascript")),
+            ),
+        );
+        let gitea = resolve_gitea_client(&http);
+        let target = resolve_git_submit_target(parts, &gitea).unwrap();
+        match target {
+            SubmitTarget::Gitea { owner, options, .. } => {
+                assert_eq!(owner, "tree-sitter");
+                assert_eq!(options.base, "factory");
+            }
+            SubmitTarget::Obs(_) => panic!("expected a Gitea target"),
+        }
     }
 
     #[test]

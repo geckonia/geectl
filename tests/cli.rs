@@ -14551,17 +14551,63 @@ fn pull_request_submit_gitea_base_with_path_reports_the_base() {
 }
 
 #[test]
-fn pull_request_submit_gitea_factory_base_is_invalid_input() {
+fn pull_request_submit_gitea_pool_factory_base_is_invalid_input() {
     let dir = TempDir::new();
     let checkout = git_submit_checkout(&dir);
-    // The refusal precedes any network read (it runs after the
-    // token resolves, inside the flags validation): the factory
-    // branch takes no pull requests.
     assert_submit_invalid_input(
         &dir,
         &checkout,
-        &["--base", "factory", "--title", "Update foo"],
+        &[
+            "--repo",
+            "pool/repo",
+            "--base",
+            "factory",
+            "--title",
+            "Update foo",
+        ],
         "the factory branch does not take pull requests",
+    );
+}
+
+#[test]
+fn pull_request_submit_gitea_non_pool_factory_default_base_plans() {
+    let dir = TempDir::new();
+    let checkout = git_submit_checkout(&dir);
+    let addr = serve_gitea_submit(
+        &[
+            (
+                "/api/v1/repos/owner/repo",
+                r#"{"owner": {"login": "owner"}, "name": "repo", "full_name": "owner/repo", "parent": {"owner": {"login": "tree-sitter"}, "name": "tree-sitter-javascript", "full_name": "tree-sitter/tree-sitter-javascript"}, "default_branch": "main", "private": false, "clone_url": "http://127.0.0.1/owner/repo.git", "ssh_url": "gitea@127.0.0.1:owner/repo.git"}"#,
+            ),
+            (
+                "/api/v1/repos/tree-sitter/tree-sitter-javascript",
+                r#"{"owner": {"login": "tree-sitter"}, "name": "tree-sitter-javascript", "full_name": "tree-sitter/tree-sitter-javascript", "parent": null, "default_branch": "factory", "private": false, "clone_url": "http://127.0.0.1/tree-sitter/tree-sitter-javascript.git", "ssh_url": "gitea@127.0.0.1:tree-sitter/tree-sitter-javascript.git"}"#,
+            ),
+        ],
+        &["factory"],
+    );
+    let origin = format!("http://{addr}/owner/repo");
+    git_in(
+        &checkout,
+        &["config", "--local", "remote.origin.url", origin.as_str()],
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["pull-request", "submit", "--title", "Update foo"])
+        .env("GEECTL_GITEA_URL", format!("http://{addr}"))
+        .env("GEECTL_GITEA_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: create pull request in tree-sitter/tree-sitter-javascript from owner:main to factory"
     );
 }
 
