@@ -1,9 +1,11 @@
 //! Shared helpers for the architecture pin tests: the file
 //! scan (string and comment stripping, tokenising, logical lines
-//! and test module ranges) and the import predicates the pins run
-//! over it. The architecture pins — the `changelog` and `gitea`
-//! pins in `obs`, and the CLI pin in the tests below — share this
-//! one implementation instead of each keeping a private copy.
+//! and test module ranges), the import predicates the pins run
+//! over it, and the `syn` syntax-tree scan behind the
+//! `crate::env` seam pin. The architecture pins — the
+//! `changelog` and `gitea` pins in `obs`, and the CLI and env
+//! pins in the tests below — share this one implementation
+//! instead of each keeping a private copy.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -975,136 +977,728 @@ pub fn declares_test_only_module(text: &str, stem: &str) -> bool {
     false
 }
 
-/// True when one logical library line bypasses `crate::env`:
-/// it reads the process environment or the temporary directory
-/// directly, builds a process command, or spawns a thread
-/// unwrapped. Aliased imports count: `env::var` after
-/// `use std::env;`, a renamed module import, and a grouped
-/// import naming a banned item all bypass, as do a
-/// builder-chained spawn and a spawn on a renamed scope or
-/// builder receiver. A child command spawns through a `cmd` /
-/// `command` receiver or a method chain; any other `.spawn(`
-/// receiver is a thread spawn. `builder_chain` carries a
-/// builder expression split across lines, so its chained
-/// `.spawn(` line counts too.
-pub fn line_bypasses_crate_env(line: &str, builder_chain: bool) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    let compact = compact.replace("crate::env::", "");
-    if [
-        "env::var",
-        "env::set_var",
-        "env::remove_var",
-        "env::temp_dir",
-        "env::home_dir",
-        "try_from_env",
-        "thread::spawn",
-        "std::envas",
-        "crate::envas",
-        "std::threadas",
-        "std::env::*",
-        "std::thread::*",
-        "::Commandas",
-        "{Commandas",
-        ",Commandas",
-    ]
-    .iter()
-    .any(|pattern| compact.contains(pattern))
-    {
-        return true;
-    }
-    if grouped_import_bans(
-        &compact,
-        "std::env::{",
-        &[
-            "var",
-            "var_os",
-            "vars",
-            "vars_os",
-            "set_var",
-            "remove_var",
-            "temp_dir",
-            "home_dir",
-        ],
-    ) || grouped_import_bans(&compact, "std::thread::{", &["spawn"])
-    {
-        return true;
-    }
-    // A clap command on the line does not exempt a process
-    // command beside it: count both shapes.
-    if compact.matches("Command::new(").count() > compact.matches("clap::Command::new(").count() {
-        return true;
-    }
-    if compact.contains(".spawn_scoped(") {
-        return true;
-    }
-    let builder = compact.contains("thread::Builder") || bare_builder(&compact);
-    for (at, _) in compact.match_indices(".spawn(") {
-        let ident: String = compact[..at]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if ident.is_empty() {
-            // A method chain: a child command chain is fine, a
-            // builder chain on this line or split across lines
-            // is a thread spawn.
-            if builder || builder_chain {
-                return true;
-            }
-        } else if !(ident.contains("cmd") || ident.contains("command")) {
-            return true;
+/// The `std::env` functions that read or write the process
+/// environment or resolve the temporary directory: the reads
+/// `crate::env` wraps.
+const ENV_BANNED_FNS: &[&str] = &[
+    "var",
+    "var_os",
+    "vars",
+    "vars_os",
+    "set_var",
+    "remove_var",
+    "temp_dir",
+    "home_dir",
+];
+
+/// Receiver names that count as a child command for `.spawn(`
+/// even when nothing in the file types or builds them as one.
+const COMMAND_RECEIVER_NAMES: &[&str] = &["cmd", "command", "git_cmd"];
+
+/// The lines of one library source file that bypass
+/// `crate::env`, as (1-based line, shape) pairs: a direct
+/// process-environment or temporary-directory read, a process
+/// command built outside `crate::env::command`, or a thread
+/// spawned outside the `crate::env` spawn wrappers. The file
+/// is parsed with `syn` and the scan runs over the syntax
+/// tree, so grouped, nested and renamed imports, type
+/// aliases, function pointers, UFCS calls and parenthesized
+/// receivers read the same as the plain shapes; macro bodies
+/// are scanned as token streams for the same shapes.
+///
+/// A `.spawn(` receiver counts as a child command only when
+/// it provably is one: a `crate::env::command` chain, a
+/// binding or field typed or built as a process command, or a
+/// receiver named exactly `cmd`, `command` or `git_cmd` (a
+/// thread builder reaching one of those exact names as an
+/// untyped parameter is the recorded limit of the name rule;
+/// a builder typed or bound in the file is caught). Renaming
+/// `env`, `thread`, `Command`, `Builder` or `Scope` on import
+/// counts as a bypass: the renamed uses are not recognisable
+/// as the seam.
+pub fn env_bypass_offenders(text: &str) -> Result<Vec<(usize, String)>, syn::Error> {
+    use syn::visit::Visit;
+
+    let file = syn::parse_file(text)?;
+    let mut kinds = ReceiverKinds::default();
+    // Binding kinds propagate through `let` chains, so collect
+    // until the sets stop growing.
+    loop {
+        let before = kinds.len();
+        CollectReceiverKinds { kinds: &mut kinds }.visit_file(&file);
+        if kinds.len() == before {
+            break;
         }
     }
-    false
+    let mut scan = EnvBypassScan {
+        kinds: &kinds,
+        offenders: Vec::new(),
+    };
+    scan.visit_file(&file);
+    let mut offenders = scan.offenders;
+    offenders.sort();
+    offenders.dedup();
+    Ok(offenders)
 }
 
-/// True when a grouped import `prefix...}` names one of the
-/// banned items, plain or renamed (`var as read_var`).
-fn grouped_import_bans(compact: &str, prefix: &str, banned: &[&str]) -> bool {
-    let Some(start) = compact.find(prefix) else {
+/// True when the segments before `at` name this crate:
+/// `crate::env::var` is the seam, `std::env::var` and a bare
+/// `env::var` bypass it.
+fn crate_prefixed(segments: &[String], at: usize) -> bool {
+    at > 0
+        && segments[..at]
+            .iter()
+            .all(|segment| matches!(segment.as_str(), "crate" | "super" | "self" | "geectl"))
+}
+
+/// The bypass a path names, if any: an environment read, a
+/// thread spawn, a process command construction, or a UFCS
+/// thread spawn.
+fn path_bypass(segments: &[String]) -> Option<String> {
+    for (at, segment) in segments.iter().enumerate() {
+        let next = segments.get(at + 1).map(String::as_str);
+        if segment == "try_from_env" {
+            return Some(segments.join("::"));
+        }
+        if segment == "env"
+            && !crate_prefixed(segments, at)
+            && next.is_some_and(|next| ENV_BANNED_FNS.contains(&next))
+        {
+            return Some(segments.join("::"));
+        }
+        if segment == "thread" && !crate_prefixed(segments, at) && next == Some("spawn") {
+            return Some(segments.join("::"));
+        }
+    }
+    let (last, prev) = match segments.split_last() {
+        Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+        None => return None,
+    };
+    let before_prev = segments
+        .len()
+        .checked_sub(3)
+        .and_then(|at| segments.get(at))
+        .map(String::as_str);
+    let bypass = match (prev, last) {
+        (Some("Command"), "new") => before_prev != Some("clap"),
+        (Some("Builder" | "Scope"), "spawn" | "spawn_scoped") => true,
+        (Some(prev), "spawn_scoped") => prev != "env",
+        _ => false,
+    };
+    bypass.then(|| segments.join("::"))
+}
+
+/// The bypass a `use` leaf names, if any: the leaf path
+/// itself, a glob over `env`/`thread`, or a rename of a seam
+/// name.
+fn use_leaf_bypass(segments: &[String], rename: Option<&str>, glob: bool) -> Option<String> {
+    // A `self` leaf names its parent: `std::env::{self as e}`
+    // renames `env`.
+    let effective = match segments.split_last() {
+        Some((last, rest)) if last == "self" && !rest.is_empty() => rest,
+        _ => segments,
+    };
+    let last = effective.last().map(String::as_str)?;
+    if glob {
+        let seam_module =
+            matches!(last, "env" | "thread") && !crate_prefixed(effective, effective.len() - 1);
+        return seam_module.then(|| format!("{}::*", segments.join("::")));
+    }
+    if let Some(shape) = path_bypass(segments) {
+        return Some(shape);
+    }
+    if let Some(rename) = rename
+        && matches!(last, "env" | "thread" | "Command" | "Builder" | "Scope")
+    {
+        return Some(format!("{} as {rename}", segments.join("::")));
+    }
+    None
+}
+
+/// One `use` tree expanded to its leaves: each leaf is its
+/// full path segments, its rename if any, whether it is a
+/// glob, and the line its last segment sits on.
+fn expand_use_tree(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    leaves: &mut Vec<(Vec<String>, Option<String>, bool, usize)>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            expand_use_tree(&path.tree, prefix, leaves);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            let mut segments = prefix.clone();
+            segments.push(name.ident.to_string());
+            leaves.push((segments, None, false, name.ident.span().start().line));
+        }
+        syn::UseTree::Rename(rename) => {
+            let mut segments = prefix.clone();
+            segments.push(rename.ident.to_string());
+            leaves.push((
+                segments,
+                Some(rename.rename.to_string()),
+                false,
+                rename.ident.span().start().line,
+            ));
+        }
+        syn::UseTree::Glob(glob) => {
+            leaves.push((
+                prefix.clone(),
+                None,
+                true,
+                glob.star_token.span.start().line,
+            ));
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                expand_use_tree(item, prefix, leaves);
+            }
+        }
+    }
+}
+
+/// Whether a binding or field is a process command or a
+/// thread builder/scope, as far as the file itself shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverKind {
+    Command,
+    Thread,
+}
+
+/// The receiver kinds one file shows: binding names and field
+/// names typed or built as a process command or a thread
+/// builder/scope.
+#[derive(Default)]
+struct ReceiverKinds {
+    command: std::collections::HashSet<String>,
+    thread: std::collections::HashSet<String>,
+    command_fields: std::collections::HashSet<String>,
+    thread_fields: std::collections::HashSet<String>,
+}
+
+impl ReceiverKinds {
+    fn len(&self) -> usize {
+        self.command.len()
+            + self.thread.len()
+            + self.command_fields.len()
+            + self.thread_fields.len()
+    }
+
+    fn insert(&mut self, name: String, kind: ReceiverKind) {
+        match kind {
+            ReceiverKind::Command => {
+                self.command.insert(name);
+            }
+            ReceiverKind::Thread => {
+                self.thread.insert(name);
+            }
+        }
+    }
+
+    fn insert_field(&mut self, name: String, kind: ReceiverKind) {
+        match kind {
+            ReceiverKind::Command => {
+                self.command_fields.insert(name);
+            }
+            ReceiverKind::Thread => {
+                self.thread_fields.insert(name);
+            }
+        }
+    }
+}
+
+/// The kind a type names, if it names one: a process
+/// `Command` (not clap's) or a thread `Builder`/`Scope`.
+fn type_kind(ty: &syn::Type) -> Option<ReceiverKind> {
+    match ty {
+        syn::Type::Reference(reference) => type_kind(&reference.elem),
+        syn::Type::Paren(paren) => type_kind(&paren.elem),
+        syn::Type::Group(group) => type_kind(&group.elem),
+        syn::Type::Path(path) => {
+            let segments: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let (last, prev) = match segments.split_last() {
+                Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+                None => return None,
+            };
+            match last {
+                "Command" if prev != Some("clap") => Some(ReceiverKind::Command),
+                "Builder" | "Scope" => Some(ReceiverKind::Thread),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The segments of a call's function path, when the function
+/// is a plain path.
+fn call_path_segments(expr: &syn::Expr) -> Option<Vec<String>> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    Some(
+        path.path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect(),
+    )
+}
+
+/// True when a call builds a child command through the seam:
+/// `crate::env::command(...)` in any crate-prefixed spelling.
+fn is_env_command_call(expr: &syn::Expr) -> bool {
+    let Some(segments) = call_path_segments(expr) else {
         return false;
     };
-    let group = &compact[start + prefix.len()..];
-    let group = group.split('}').next().unwrap_or(group);
-    group.split(',').any(|item| {
-        banned
-            .iter()
-            .any(|name| item == *name || item.starts_with(&format!("{name}as")))
-    })
+    segments.len() >= 3
+        && segments[segments.len() - 2] == "env"
+        && segments[segments.len() - 1] == "command"
+        && crate_prefixed(&segments, segments.len() - 2)
 }
 
-/// True when a builder expression is still open after `line`:
-/// a `thread::Builder` (or bare `Builder::`) not yet closed by
-/// a `;`, unless the `crate::env` spawn wrappers consume it on
-/// the same line.
-pub fn builder_chain_open_after(line: &str, was_open: bool) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains(';') {
+/// True when a call is `Command::new(...)` outside clap: the
+/// path itself is the bypass, so a chained `.spawn(` on it
+/// is not reported twice.
+fn is_command_new_call(expr: &syn::Expr) -> bool {
+    let Some(segments) = call_path_segments(expr) else {
         return false;
-    }
-    if compact.contains("spawn_with_builder(") || compact.contains("spawn_scoped_with_builder(") {
-        return was_open;
-    }
-    was_open || compact.contains("thread::Builder") || bare_builder(&compact)
+    };
+    let (last, prev) = match segments.split_last() {
+        Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+        None => return false,
+    };
+    let before_prev = segments
+        .len()
+        .checked_sub(3)
+        .and_then(|at| segments.get(at))
+        .map(String::as_str);
+    last == "new" && prev == Some("Command") && before_prev != Some("clap")
 }
 
-/// True when `compact` names a bare `Builder::` path: not a
-/// longer identifier (`UrlBuilder::`) and not another module's
-/// builder (`tempfile::Builder::`).
-fn bare_builder(compact: &str) -> bool {
-    let mut rest = compact;
-    while let Some(at) = rest.find("Builder::") {
-        let before = &rest[..at];
-        let prev = before.chars().last();
-        if prev.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':')) {
-            return true;
+/// The kind an initializer expression builds, if the file
+/// shows it: a seam command, a `Command::new`, a thread
+/// builder, or a chain or binding of one of those.
+fn expr_kind(expr: &syn::Expr, kinds: &ReceiverKinds) -> Option<ReceiverKind> {
+    match expr {
+        syn::Expr::Paren(paren) => expr_kind(&paren.expr, kinds),
+        syn::Expr::Group(group) => expr_kind(&group.expr, kinds),
+        syn::Expr::Reference(reference) => expr_kind(&reference.expr, kinds),
+        syn::Expr::MethodCall(call) => expr_kind(&call.receiver, kinds),
+        syn::Expr::Call(_) => {
+            if is_env_command_call(expr) || is_command_new_call(expr) {
+                return Some(ReceiverKind::Command);
+            }
+            let segments = call_path_segments(expr)?;
+            let (last, prev) = match segments.split_last() {
+                Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+                None => return None,
+            };
+            if last == "new" && prev == Some("Builder") {
+                return Some(ReceiverKind::Thread);
+            }
+            None
         }
-        rest = &rest[at + "Builder::".len()..];
+        syn::Expr::Path(path) if path.path.segments.len() == 1 => {
+            let name = path.path.segments[0].ident.to_string();
+            if kinds.thread.contains(&name) {
+                Some(ReceiverKind::Thread)
+            } else if kinds.command.contains(&name) {
+                Some(ReceiverKind::Command)
+            } else {
+                None
+            }
+        }
+        syn::Expr::Field(field) => {
+            let syn::Member::Named(name) = &field.member else {
+                return None;
+            };
+            let name = name.to_string();
+            if kinds.thread_fields.contains(&name) {
+                Some(ReceiverKind::Thread)
+            } else if kinds.command_fields.contains(&name) {
+                Some(ReceiverKind::Command)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    false
+}
+
+/// The binding names a pattern introduces.
+fn pat_idents(pat: &syn::Pat, names: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(ident) => names.push(ident.ident.to_string()),
+        syn::Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                pat_idents(elem, names);
+            }
+        }
+        syn::Pat::TupleStruct(tuple) => {
+            for elem in &tuple.elems {
+                pat_idents(elem, names);
+            }
+        }
+        syn::Pat::Struct(struct_pat) => {
+            for field in &struct_pat.fields {
+                pat_idents(&field.pat, names);
+            }
+        }
+        syn::Pat::Or(or) => {
+            for case in &or.cases {
+                pat_idents(case, names);
+            }
+        }
+        syn::Pat::Reference(reference) => pat_idents(&reference.pat, names),
+        syn::Pat::Type(typed) => pat_idents(&typed.pat, names),
+        syn::Pat::Slice(slice) => {
+            for elem in &slice.elems {
+                pat_idents(elem, names);
+            }
+        }
+        syn::Pat::Paren(paren) => pat_idents(&paren.pat, names),
+        _ => {}
+    }
+}
+
+/// Collects the receiver kinds a file shows.
+struct CollectReceiverKinds<'a> {
+    kinds: &'a mut ReceiverKinds,
+}
+
+impl syn::visit::Visit<'_> for CollectReceiverKinds<'_> {
+    fn visit_pat_type(&mut self, node: &syn::PatType) {
+        if let Some(kind) = type_kind(&node.ty) {
+            let mut names = Vec::new();
+            pat_idents(&node.pat, &mut names);
+            for name in names {
+                self.kinds.insert(name, kind);
+            }
+        }
+        syn::visit::visit_pat_type(self, node);
+    }
+
+    fn visit_local(&mut self, node: &syn::Local) {
+        // A typed binding is collected by `visit_pat_type`;
+        // an untyped one takes the kind of its initializer.
+        if !matches!(node.pat, syn::Pat::Type(_))
+            && let Some(init) = &node.init
+            && let Some(kind) = expr_kind(&init.expr, self.kinds)
+        {
+            let mut names = Vec::new();
+            pat_idents(&node.pat, &mut names);
+            for name in names {
+                self.kinds.insert(name, kind);
+            }
+        }
+        syn::visit::visit_local(self, node);
+    }
+
+    fn visit_field(&mut self, node: &syn::Field) {
+        if let Some(name) = &node.ident
+            && let Some(kind) = type_kind(&node.ty)
+        {
+            self.kinds.insert_field(name.to_string(), kind);
+        }
+        syn::visit::visit_field(self, node);
+    }
+}
+
+/// True when a `.spawn(` receiver provably is a child
+/// command: a seam command chain, a binding or field the
+/// file types or builds as a command, or an exact
+/// `cmd`/`command`/`git_cmd` name the file does not show as
+/// a thread builder/scope.
+fn receiver_is_command(expr: &syn::Expr, kinds: &ReceiverKinds) -> bool {
+    match expr {
+        syn::Expr::Paren(paren) => receiver_is_command(&paren.expr, kinds),
+        syn::Expr::Group(group) => receiver_is_command(&group.expr, kinds),
+        syn::Expr::Reference(reference) => receiver_is_command(&reference.expr, kinds),
+        syn::Expr::MethodCall(call) => receiver_is_command(&call.receiver, kinds),
+        syn::Expr::Call(_) => is_env_command_call(expr),
+        syn::Expr::Path(path) if path.path.segments.len() == 1 => {
+            let name = path.path.segments[0].ident.to_string();
+            !kinds.thread.contains(&name)
+                && (kinds.command.contains(&name)
+                    || COMMAND_RECEIVER_NAMES.contains(&name.as_str()))
+        }
+        syn::Expr::Field(field) => {
+            let syn::Member::Named(name) = &field.member else {
+                return false;
+            };
+            let name = name.to_string();
+            !kinds.thread_fields.contains(&name)
+                && (kinds.command_fields.contains(&name)
+                    || COMMAND_RECEIVER_NAMES.contains(&name.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// True when a `.spawn(` receiver chain roots at
+/// `Command::new(...)`, whose path is already the bypass.
+fn receiver_roots_at_command_new(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Paren(paren) => receiver_roots_at_command_new(&paren.expr),
+        syn::Expr::Group(group) => receiver_roots_at_command_new(&group.expr),
+        syn::Expr::Reference(reference) => receiver_roots_at_command_new(&reference.expr),
+        syn::Expr::MethodCall(call) => receiver_roots_at_command_new(&call.receiver),
+        syn::Expr::Call(_) => is_command_new_call(expr),
+        _ => false,
+    }
+}
+
+/// One flattened macro-body token: an identifier with its
+/// line, a punctuation character, or anything else (a
+/// literal or a group boundary).
+enum MacroToken {
+    Ident(String, usize),
+    Punct(char),
+    Other,
+}
+
+fn flatten_macro_tokens(stream: &proc_macro2::TokenStream, tokens: &mut Vec<MacroToken>) {
+    for token in stream.clone() {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => {
+                tokens.push(MacroToken::Ident(
+                    ident.to_string(),
+                    ident.span().start().line,
+                ));
+            }
+            proc_macro2::TokenTree::Punct(punct) => {
+                tokens.push(MacroToken::Punct(punct.as_char()));
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                tokens.push(MacroToken::Other);
+                flatten_macro_tokens(&group.stream(), tokens);
+                tokens.push(MacroToken::Other);
+            }
+            proc_macro2::TokenTree::Literal(_) => tokens.push(MacroToken::Other),
+        }
+    }
+}
+
+/// The bypasses a macro body names, scanned as a token
+/// stream for the same shapes the syntax tree scan catches:
+/// environment reads, thread spawns, command construction,
+/// and `.spawn(` on a receiver that is not a known command
+/// name. A `.spawn(` on a chained receiver reads as a group
+/// boundary before the dot and is left alone: the chain root
+/// is not visible in the token stream.
+fn macro_bypasses(
+    stream: &proc_macro2::TokenStream,
+    kinds: &ReceiverKinds,
+) -> Vec<(usize, String)> {
+    let mut tokens = Vec::new();
+    flatten_macro_tokens(stream, &mut tokens);
+    let ident_at = |at: usize| -> Option<(&str, usize)> {
+        match tokens.get(at) {
+            Some(MacroToken::Ident(name, line)) => Some((name.as_str(), *line)),
+            _ => None,
+        }
+    };
+    let punct_at =
+        |at: usize, want: char| matches!(tokens.get(at), Some(MacroToken::Punct(c)) if *c == want);
+    let crate_before = |at: usize| {
+        at >= 3
+            && matches!(
+                ident_at(at - 3),
+                Some(("crate" | "super" | "self" | "geectl", _))
+            )
+            && punct_at(at - 2, ':')
+            && punct_at(at - 1, ':')
+    };
+    let mut offenders = Vec::new();
+    for at in 0..tokens.len() {
+        let Some((name, line)) = ident_at(at) else {
+            continue;
+        };
+        let path_shape = |last: &str| format!("{name}::{last}");
+        if name == "try_from_env" {
+            offenders.push((line, name.to_string()));
+        }
+        if punct_at(at + 1, ':')
+            && punct_at(at + 2, ':')
+            && let Some((next, _)) = ident_at(at + 3)
+        {
+            let bypass = match (name, next) {
+                ("env", next) if ENV_BANNED_FNS.contains(&next) => !crate_before(at),
+                ("thread", "spawn") => !crate_before(at),
+                ("Command", "new") => {
+                    !(at >= 3
+                        && matches!(ident_at(at - 3), Some(("clap", _)))
+                        && punct_at(at - 2, ':')
+                        && punct_at(at - 1, ':'))
+                }
+                ("Builder" | "Scope", "spawn" | "spawn_scoped") => true,
+                (prev, "spawn_scoped") => prev != "env",
+                _ => false,
+            };
+            if bypass {
+                offenders.push((line, path_shape(next)));
+            }
+        }
+        if punct_at(at + 1, '.')
+            && let Some((method, _)) = ident_at(at + 2)
+        {
+            let bypass = match method {
+                "spawn_scoped" => true,
+                "spawn" => {
+                    kinds.thread.contains(name)
+                        || !(kinds.command.contains(name) || COMMAND_RECEIVER_NAMES.contains(&name))
+                }
+                _ => false,
+            };
+            if bypass {
+                offenders.push((line, format!("{name}.{method}")));
+            }
+        }
+    }
+    offenders
+}
+
+/// The env seam scan over one parsed file.
+struct EnvBypassScan<'a> {
+    kinds: &'a ReceiverKinds,
+    offenders: Vec<(usize, String)>,
+}
+
+impl EnvBypassScan<'_> {
+    fn flag_path(&mut self, path: &syn::Path) {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(shape) = path_bypass(&segments) {
+            let line = path
+                .segments
+                .first()
+                .map_or(0, |segment| segment.ident.span().start().line);
+            self.offenders.push((line, shape));
+        }
+    }
+
+    fn flag_tokens(&mut self, stream: &proc_macro2::TokenStream) {
+        self.offenders.extend(macro_bypasses(stream, self.kinds));
+    }
+}
+
+impl syn::visit::Visit<'_> for EnvBypassScan<'_> {
+    fn visit_path(&mut self, node: &syn::Path) {
+        self.flag_path(node);
+        syn::visit::visit_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &syn::ExprPath) {
+        // A qualified UFCS call: `<Builder>::spawn(..)`,
+        // `<Command>::new(..)`. The path alone names only the
+        // function, so the qualified type decides.
+        if let Some(qself) = &node.qself
+            && let Some(kind) = type_kind(&qself.ty)
+            && let Some(last) = node.path.segments.last()
+        {
+            let function = last.ident.to_string();
+            let bypass = matches!(
+                (kind, function.as_str()),
+                (ReceiverKind::Thread, "spawn" | "spawn_scoped") | (ReceiverKind::Command, "new")
+            );
+            if bypass {
+                self.offenders
+                    .push((last.ident.span().start().line, format!("<...>::{function}")));
+            }
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &syn::ItemUse) {
+        let mut prefix = Vec::new();
+        if node.leading_colon.is_some() {
+            prefix.push(String::new());
+        }
+        let mut leaves = Vec::new();
+        expand_use_tree(&node.tree, &mut prefix, &mut leaves);
+        for (segments, rename, glob, line) in leaves {
+            let segments: Vec<String> = segments
+                .into_iter()
+                .filter(|segment| !segment.is_empty())
+                .collect();
+            if let Some(shape) = use_leaf_bypass(&segments, rename.as_deref(), glob) {
+                self.offenders.push((line, shape));
+            }
+        }
+    }
+
+    fn visit_item_type(&mut self, node: &syn::ItemType) {
+        // A type alias to a seam type: `type B =
+        // std::thread::Builder;` then `B::new().spawn(..)`
+        // names no seam path at the use site.
+        if let syn::Type::Path(path) = &*node.ty {
+            let segments: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let (last, prev) = match segments.split_last() {
+                Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+                None => ("", None),
+            };
+            let seam_alias = matches!(last, "Builder" | "Command" | "Scope")
+                && prev.is_none_or(|prev| matches!(prev, "std" | "thread" | "process"));
+            if seam_alias {
+                self.offenders.push((
+                    node.ident.span().start().line,
+                    format!("type {} = {}", node.ident, segments.join("::")),
+                ));
+            }
+        }
+        syn::visit::visit_item_type(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &syn::ExprMethodCall) {
+        let method = node.method.to_string();
+        let bypass = match method.as_str() {
+            "spawn_scoped" => true,
+            "spawn" => {
+                !receiver_is_command(&node.receiver, self.kinds)
+                    && !receiver_roots_at_command_new(&node.receiver)
+            }
+            _ => false,
+        };
+        if bypass {
+            self.offenders
+                .push((node.method.span().start().line, format!(".{method}(")));
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &syn::Macro) {
+        // Every macro position (expression, item, statement,
+        // type, pattern) visits its `Macro` node here.
+        self.flag_tokens(&node.tokens);
+        syn::visit::visit_macro(self, node);
+    }
+
+    fn visit_attribute(&mut self, node: &syn::Attribute) {
+        if let syn::Meta::List(list) = &node.meta {
+            self.flag_tokens(&list.tokens);
+        }
+        syn::visit::visit_attribute(self, node);
+    }
 }
 
 #[cfg(test)]
@@ -1694,7 +2288,7 @@ mod tests {
 
     /// Environment access, child commands, and thread spawns go
     /// through `crate::env`, so a test pin reaches every read:
-    /// no library line outside `src/env.rs` reads the process
+    /// no library file outside `src/env.rs` reads the process
     /// environment or the temporary directory directly, builds
     /// a process command, or spawns a thread unwrapped. The
     /// binary entry points (`src/main.rs` and `src/bin/`) read
@@ -1720,12 +2314,10 @@ mod tests {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("library source reads");
-            let mut builder_chain = false;
-            for (index, line) in logical_lines(&text) {
-                if line_bypasses_crate_env(&line, builder_chain) {
-                    offenders.push(format!("{}:{}: {}", file.display(), index + 1, line.trim()));
-                }
-                builder_chain = builder_chain_open_after(&line, builder_chain);
+            let found = env_bypass_offenders(&text)
+                .unwrap_or_else(|err| panic!("{} parses: {err}", file.display()));
+            for (line, shape) in found {
+                offenders.push(format!("{}:{line}: {shape}", file.display()));
             }
         }
         assert!(
@@ -1737,76 +2329,115 @@ mod tests {
 
     #[test]
     fn env_bypass_scan_catches_aliased_and_chained_shapes() {
-        for line in [
-            "let v = std::env::var(\"X\");",
-            "let v = env::var(\"X\");",
-            "let v = env::var_os(\"X\");",
-            "let v = env::vars();",
-            "let v = env::vars_os();",
-            "env::set_var(\"X\", \"y\");",
-            "env::remove_var(\"X\");",
-            "let d = env::temp_dir();",
-            "let d = env::home_dir();",
+        for source in [
+            "fn f() { let v = std::env::var(\"X\"); }",
+            "use std::env; fn f() { let v = env::var(\"X\"); }",
             "use std::env as e;",
             "use crate::env as e;",
             "use std::env::{var, temp_dir};",
             "use std::env::var as read_var;",
-            "thread::spawn(|| {});",
+            "use std::thread; fn f() { thread::spawn(|| {}); }",
             "use std::thread as t;",
             "use std::thread::{spawn};",
             "use std::env::*;",
             "use std::thread::*;",
-            "std::thread::Builder::new().spawn(|| {});",
-            "Builder::new().spawn(|| {});",
-            "fn d(s: &Scope) { s.spawn(|| {}); }",
-            "b.spawn(|| {});",
-            "builder.spawn_scoped(scope, || {});",
-            "x.spawn_scoped(scope, || {});",
-            "let c = clap::Command::new(\"x\"); let p = std::process::Command::new(\"git\");",
+            "fn f() { std::thread::Builder::new().spawn(|| {}); }",
+            "use std::thread::Builder; fn f() { Builder::new().spawn(|| {}); }",
+            "use std::thread::Scope; fn d(s: &Scope) { s.spawn(|| {}); }",
+            "fn f(b: std::thread::Builder) { b.spawn(|| {}); }",
+            "fn f(builder: std::thread::Builder, scope: &std::thread::Scope) { builder.spawn_scoped(scope, || {}); }",
+            "fn f(x: std::thread::Builder, scope: &std::thread::Scope) { x.spawn_scoped(scope, || {}); }",
+            "fn f() { let c = clap::Command::new(\"x\"); let p = std::process::Command::new(\"git\"); }",
             "use std::process::Command as Cmd;",
             "use std::process::{Child, Command as Cmd};",
-            "scope.spawn(|| {});",
+            "fn f(scope: &std::thread::Scope) { scope.spawn(|| {}); }",
+            // Grouped and nested renamed imports.
+            "use std::{env as e, thread as t}; fn f() { let v = e::var(\"X\"); t::spawn(|| {}); }",
+            "use std::env::{self as e2}; fn f() { let v = e2::var(\"X\"); }",
+            "use std::thread::{self as t2}; fn f() { t2::spawn(|| {}); }",
+            "use std::{env::{var as read_var}}; fn f() { let v = read_var(\"X\"); }",
+            "use std::{thread::{spawn as go}}; fn f() { go(|| {}); }",
+            "use std::{\n    env as e3,\n};\nfn f() { let v = e3::var(\"X\"); }",
+            // Type aliases and function pointers.
+            "type B = std::thread::Builder; fn f() { B::new().spawn(|| {}); }",
+            "type Cmd = std::process::Command; fn f() { Cmd::new(\"git\"); }",
+            "fn f() { let make = std::process::Command::new; let c = make(\"git\"); }",
+            "fn f() { let go = std::thread::spawn; go(|| {}); }",
+            "use clap::Command as Cmd; fn f() { Cmd::new(\"build\"); }",
+            "use std::thread::Builder as B; fn f() { B::new().spawn(|| {}); }",
+            "use std::thread::Scope as S; fn f(s: &S) { s.spawn(|| {}); }",
+            "fn f() { let x = 1; std::thread::Builder::new()\n.spawn(|| {}); }",
+            // UFCS spawns.
+            "fn f() { std::thread::Builder::spawn(std::thread::Builder::new(), || {}); }",
+            "fn f(s: &std::thread::Scope) { std::thread::Scope::spawn(s, || {}); }",
+            "fn f(s: &std::thread::Scope) { std::thread::Builder::spawn_scoped(std::thread::Builder::new(), s, || {}); }",
+            "fn f(b: std::thread::Builder) { <std::thread::Builder>::spawn(b, || {}); }",
+            // Receivers named for commands, factories, and
+            // parenthesized receivers.
+            "fn f() { let command_builder = std::thread::Builder::new(); command_builder.spawn(|| {}); }",
+            "fn f() { std::thread::scope(|cmd_scope| { cmd_scope.spawn(|| {}); }); }",
+            "fn make_builder() -> std::thread::Builder { std::thread::Builder::new() } fn f() { make_builder().spawn(|| {}); }",
+            "fn f() { let b = std::thread::Builder::new(); (b).spawn(|| {}); }",
+            "fn f() { std::thread::scope(|s| { (&*s).spawn(|| {}); }); }",
+            // An exact command name the file shows as a thread
+            // builder, bound or typed.
+            "fn f() { let cmd = std::thread::Builder::new(); cmd.spawn(|| {}); }",
+            "fn f(cmd: std::thread::Builder) { cmd.spawn(|| {}); }",
+            // A bypass inside a macro body.
+            "fn f() { let s = format!(\"{:?}\", std::env::var(\"X\")); }",
+            "fn f(s: &std::thread::Scope) { assert!(s.spawn(|| {}).join().is_ok()); }",
         ] {
-            assert!(line_bypasses_crate_env(line, false), "missed: {line}");
+            let offenders = env_bypass_offenders(source).expect("probe source parses");
+            assert!(!offenders.is_empty(), "missed: {source}");
         }
-        // A builder expression split across lines: the chained
-        // spawn line counts while the chain is open.
-        assert!(builder_chain_open_after(
-            "std::thread::Builder::new()",
-            false
-        ));
-        assert!(builder_chain_open_after("    .name(\"w\".into())", true));
-        assert!(line_bypasses_crate_env("    .spawn(|| {})", true));
-        assert!(!builder_chain_open_after("    .spawn(|| {});", true));
+        // Every banned environment function, plain and grouped.
+        for name in ENV_BANNED_FNS {
+            for source in [
+                format!("fn f() {{ let v = std::env::{name}(\"X\"); }}"),
+                format!("use std::env::{{{name}}};"),
+                format!("use std::{{env::{{{name} as renamed}}}};"),
+            ] {
+                let offenders = env_bypass_offenders(&source).expect("probe source parses");
+                assert!(!offenders.is_empty(), "missed: {source}");
+            }
+        }
     }
 
     #[test]
     fn env_bypass_scan_leaves_wrapped_and_unrelated_shapes() {
-        for line in [
-            "let v = crate::env::var(\"X\");",
-            "let d = crate::env::temp_dir();",
-            "crate::env::spawn_thread(|| {});",
-            "crate::env::spawn_scoped(scope, || {});",
-            "crate::env::spawn_with_builder(std::thread::Builder::new(), || {});",
-            "let c = clap::Command::new(\"build\");",
-            "std::thread::sleep(d);",
-            "std::thread::scope(|scope| { crate::env::spawn_scoped(scope, f); });",
-            "let a = std::env::consts::ARCH;",
-            "let d = std::env::current_dir();",
-            "for p in std::env::split_paths(&path) {}",
-            "let mut child = cmd.spawn()?;",
-            "let mut child = git_cmd.spawn()?;",
-            "    .spawn()",
-            "crate::env::command(\"git\").spawn()",
-            "use std::process::Command;",
-            "use std::process::{Child, Stdio};",
-            "cmd: &mut Command,",
-            "tempfile::Builder::new().tempdir()",
-            "UrlBuilder::new(base)",
+        for source in [
+            "fn f() { let v = crate::env::var(\"X\"); }",
+            "fn f() { let d = crate::env::temp_dir(); }",
+            "fn f() { crate::env::spawn_thread(|| {}); }",
+            "fn f(scope: &std::thread::Scope) { crate::env::spawn_scoped(scope, || {}); }",
+            "fn f() { crate::env::spawn_with_builder(std::thread::Builder::new(), || {}); }",
+            "fn f() { let v = super::env::var(\"X\"); }",
+            "fn f() { let c = clap::Command::new(\"build\"); }",
+            "type Cmd = clap::Command;",
+            "fn f(d: std::time::Duration) { std::thread::sleep(d); }",
+            "fn f() { std::thread::scope(|scope| { crate::env::spawn_scoped(scope, || {}); }); }",
+            "fn f() { let a = std::env::consts::ARCH; }",
+            "fn f() { let d = std::env::current_dir(); }",
+            "fn f(path: &std::ffi::OsStr) { for p in std::env::split_paths(path) {} }",
             "use std::env::consts;",
+            "use std::process::Command; fn f(cmd: &mut Command) { cmd.spawn(); }",
+            "use std::process::{Child, Stdio};",
+            "fn f(git_cmd: &mut std::process::Command) { git_cmd.spawn(); }",
+            "fn f() { crate::env::command(\"git\").spawn(); }",
+            "fn f() { crate::env::command(\"git\").args([\"status\"]).stdin(std::process::Stdio::null()).spawn(); }",
+            "fn f() { let mut cmd = crate::env::command(\"git\"); cmd.arg(\"status\"); cmd.spawn(); }",
+            "fn f(create: &mut std::process::Command, extract: &mut std::process::Command) { create.stdin(std::process::Stdio::piped()).spawn(); extract.spawn(); }",
+            "fn f(cmd: &mut std::process::Command) { (cmd).spawn(); }",
+            "struct S { cmd: std::process::Command } impl S { fn f(&mut self) { self.cmd.spawn(); } }",
+            "fn f() { tempfile::Builder::new().tempdir(); }",
+            "type B = tempfile::Builder;",
+            "fn f(base: &str) { UrlBuilder::new(base); }",
+            "fn f() { let s = format!(\"{}\", crate::env::temp_dir().display()); }",
+            "fn f(cmd: &mut std::process::Command) { assert!(cmd.spawn().is_ok()); }",
+            "fn f() { let s = \"std::env::var\"; }",
         ] {
-            assert!(!line_bypasses_crate_env(line, false), "flagged: {line}");
+            let offenders = env_bypass_offenders(source).expect("probe source parses");
+            assert!(offenders.is_empty(), "flagged {source}: {offenders:?}");
         }
-        assert!(!line_bypasses_crate_env("    .spawn()", false));
     }
 }

@@ -75,6 +75,11 @@ url = "2.5.9"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Used only by the #[cfg(test)] test_scan module.
 unicode-ident = "1"
+# The env seam scan in test_scan parses each library file with
+# syn and walks the syntax tree; proc-macro2 is its token type.
+# span-locations gives the scan real line numbers.
+syn = { version = "2", features = ["full", "parsing", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints.rust]
 unsafe_code = "forbid"
