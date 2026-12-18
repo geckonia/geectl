@@ -393,7 +393,9 @@ jobs:
           # instead of publishing over an unknown state.
           code=""
           for attempt in 1 2 3; do
-            code=$(curl -sS --connect-timeout 10 --max-time 30 -A "geectl-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/geectl/$version" || true)
+            # A failed transfer retries even when curl already printed
+            # a status: dispatch only on a completed lookup.
+            code=$(curl -sS --connect-timeout 10 --max-time 30 -A "geectl-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/geectl/$version") || code=000
             case "$code" in
               200|404) break ;;
               000|429|5??)
