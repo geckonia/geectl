@@ -789,7 +789,7 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -797,25 +797,25 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(gen.entry.contains("  * Add new.patch"));
-        assert!(gen.entry.contains("  * Drop old.patch"));
-        assert!(gen.entry.contains("  * Add BuildRequires: pkgconfig"));
-        assert!(gen
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("  * Add new.patch"));
+        assert!(generated.entry.contains("  * Drop old.patch"));
+        assert!(generated.entry.contains("  * Add BuildRequires: pkgconfig"));
+        assert!(generated
             .entry
             .contains("  * Change License: MIT -> GPL-3.0-only"));
-        assert!(gen.entry.contains("Upstream highlights (TODO: distill"));
-        assert!(gen.entry.contains("Fix a crash"));
-        assert!(!gen.entry.contains("tar.gz"));
-        assert!(gen.news_found);
+        assert!(generated.entry.contains("Upstream highlights (TODO: distill"));
+        assert!(generated.entry.contains("Fix a crash"));
+        assert!(!generated.entry.contains("tar.gz"));
+        assert!(generated.news_found);
         // Mechanical lines only (patch, dependency, license, source
         // add/drop): none of them is substantive, so the draft still
         // needs detail even though it is not version-line-only.
-        assert!(gen.needs_detail);
-        assert!(gen.slots >= 3);
+        assert!(generated.needs_detail);
+        assert!(generated.slots >= 3);
         // The entry ends with a blank line, and the header is canonical.
-        assert!(gen.entry.ends_with("\n\n"));
-        assert!(gen.entry.starts_with(&"-".repeat(67)));
+        assert!(generated.entry.ends_with("\n\n"));
+        assert!(generated.entry.starts_with(&"-".repeat(67)));
     }
 
     #[test]
@@ -828,7 +828,7 @@ mod tests {
         // surface as a removed one.
         let target = snapshot(&[("foo.spec", SPEC_V1), ("foo-1.0.tar.gz", "binary")]);
         let local = snapshot(&[("FOO.SPEC", SPEC_V2), ("foo-2.0.tar.gz", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -836,14 +836,14 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(!gen.entry.contains("FOO.SPEC"), "entry: {}", gen.entry);
+        assert!(!generated.entry.contains("FOO.SPEC"), "entry: {}", generated.entry);
         let target = snapshot(&[
             ("FOO.SPEC", SPEC_V1),
             ("FOO.CHANGES", "old changes"),
             ("foo-1.0.tar.gz", "binary"),
         ]);
         let local = snapshot(&[("foo.spec", SPEC_V2), ("foo-2.0.tar.gz", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -851,19 +851,19 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(!gen.entry.contains("FOO.SPEC"), "entry: {}", gen.entry);
-        assert!(!gen.entry.contains("FOO.CHANGES"), "entry: {}", gen.entry);
+        assert!(!generated.entry.contains("FOO.SPEC"), "entry: {}", generated.entry);
+        assert!(!generated.entry.contains("FOO.CHANGES"), "entry: {}", generated.entry);
     }
 
     #[test]
     fn generate_without_a_target_emits_the_version_line_and_a_slot() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
+        let generated = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
             .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
-        assert!(!gen.news_found);
-        assert!(!gen.needs_detail);
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(!generated.news_found);
+        assert!(!generated.needs_detail);
     }
 
     #[test]
@@ -878,7 +878,7 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -886,7 +886,7 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.needs_detail);
+        assert!(generated.needs_detail);
     }
 
     #[test]
@@ -897,7 +897,7 @@ mod tests {
         let target = snapshot(&[("foo.spec", SPEC_V1)]);
         let local_spec = SPEC_V1.replace("License:        MIT", "License:        GPL-3.0-only");
         let local = snapshot(&[("foo.spec", &local_spec)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -905,9 +905,9 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Change License: MIT -> GPL-3.0-only"));
-        assert_eq!(gen.slots, 0);
-        assert!(!gen.needs_detail);
+        assert!(generated.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert_eq!(generated.slots, 0);
+        assert!(!generated.needs_detail);
     }
 
     #[test]
@@ -1078,7 +1078,7 @@ mod tests {
         // the summarize TODO slot; with one, the slot is replaced
         // by the message bullet and the draft is complete.
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1086,16 +1086,16 @@ mod tests {
             &messages(&["Fix the parser crash"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * Fix the parser crash"));
-        assert!(!gen.entry.contains("TODO"));
-        assert_eq!(gen.slots, 0);
-        assert!(!gen.needs_detail);
+        assert!(generated.entry.contains("  * Fix the parser crash"));
+        assert!(!generated.entry.contains("TODO"));
+        assert_eq!(generated.slots, 0);
+        assert!(!generated.needs_detail);
     }
 
     #[test]
     fn message_multiline_newlines_become_continuation_lines() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1103,10 +1103,10 @@ mod tests {
             &messages(&["First line\nsecond line here"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * First line\n    second line here\n"));
+        assert!(generated.entry.contains("  * First line\n    second line here\n"));
         // One bullet in the parser's model: the continuation joins
         // it, it does not start a second bullet.
-        let file = parse_changes(&gen.entry);
+        let file = parse_changes(&generated.entry);
         assert_eq!(file.entries.len(), 1);
         assert_eq!(file.entries[0].bullets().len(), 2);
         assert!(file.entries[0].bullets()[1]
@@ -1117,7 +1117,7 @@ mod tests {
     #[test]
     fn message_long_lines_wrap_at_67() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1127,8 +1127,8 @@ mod tests {
             ]),
         )
         .expect("generation runs");
-        assert!(gen.entry.lines().all(|line| line.chars().count() <= 67));
-        assert!(gen
+        assert!(generated.entry.lines().all(|line| line.chars().count() <= 67));
+        assert!(generated
             .entry
             .contains("  * Fix a very long crash in the parser that runs past"));
     }
@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn message_repeatable_gives_separate_bullets_in_order() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1144,13 +1144,13 @@ mod tests {
             &messages(&["First bullet", "Second bullet"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * First bullet\n  * Second bullet\n"));
+        assert!(generated.entry.contains("  * First bullet\n  * Second bullet\n"));
     }
 
     #[test]
     fn message_leading_marker_is_stripped_not_doubled() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1158,16 +1158,16 @@ mod tests {
             &messages(&["- Fix it", "* Also this", "+ Third"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * Fix it\n"));
-        assert!(gen.entry.contains("  * Also this\n"));
-        assert!(gen.entry.contains("  * Third\n"));
-        assert!(!gen.entry.contains("- - "));
-        assert!(!gen.entry.contains("\n* "));
-        assert!(!gen.entry.contains("\n+ "));
+        assert!(generated.entry.contains("  * Fix it\n"));
+        assert!(generated.entry.contains("  * Also this\n"));
+        assert!(generated.entry.contains("  * Third\n"));
+        assert!(!generated.entry.contains("- - "));
+        assert!(!generated.entry.contains("\n* "));
+        assert!(!generated.entry.contains("\n+ "));
         // A marker on a continuation line is stripped too: the
         // marker check in `bullets()` runs before the indent
         // check, so an indented `- ` line would split the bullet.
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1175,7 +1175,7 @@ mod tests {
             &messages(&["Fix foo\n- Fix bar"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * Fix foo\n    Fix bar\n"));
+        assert!(generated.entry.contains("  * Fix foo\n    Fix bar\n"));
     }
 
     #[test]
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn message_blank_line_is_a_paragraph_break_within_the_bullet() {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1217,9 +1217,9 @@ mod tests {
             &messages(&["Para one.\n\nPara two."]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("  * Para one.\n\n    Para two.\n"));
+        assert!(generated.entry.contains("  * Para one.\n\n    Para two.\n"));
         // The parser joins over the blank line: still one bullet.
-        let file = parse_changes(&gen.entry);
+        let file = parse_changes(&generated.entry);
         assert_eq!(file.entries[0].bullets().len(), 2);
         assert!(file.entries[0].bullets()[1]
             .1
@@ -1235,7 +1235,7 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1243,13 +1243,13 @@ mod tests {
             &messages(&["Rework the parser error path"]),
         )
         .expect("generation runs");
-        assert!(gen.news_found);
-        assert!(gen.entry.contains("  * Rework the parser error path"));
-        assert!(!gen.entry.contains("Upstream highlights"));
-        assert!(!gen.entry.contains("Fix a crash"));
-        assert!(!gen.entry.contains("TODO"));
-        assert_eq!(gen.slots, 0);
-        assert!(!gen.needs_detail);
+        assert!(generated.news_found);
+        assert!(generated.entry.contains("  * Rework the parser error path"));
+        assert!(!generated.entry.contains("Upstream highlights"));
+        assert!(!generated.entry.contains("Fix a crash"));
+        assert!(!generated.entry.contains("TODO"));
+        assert_eq!(generated.slots, 0);
+        assert!(!generated.needs_detail);
     }
 
     #[test]
@@ -1268,7 +1268,7 @@ mod tests {
             ("foo-2.0.tar.gz", "binary"),
             ("new.patch", "diff"),
         ]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1276,9 +1276,9 @@ mod tests {
             &messages(&["Rework the parser error path"]),
         )
         .expect("generation runs");
-        assert!(!gen.needs_detail);
-        assert!(gen.slots > 0);
-        assert!(gen.entry.contains("reason: TODO"));
+        assert!(!generated.needs_detail);
+        assert!(generated.slots > 0);
+        assert!(generated.entry.contains("reason: TODO"));
     }
 
     #[test]
@@ -1287,7 +1287,7 @@ mod tests {
         // `.changes` file the way `--write` writes it, passes the
         // V-rules.
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1298,7 +1298,7 @@ mod tests {
             ]),
         )
         .expect("generation runs");
-        let written_content = prepend_entry(b"", &gen.entry)
+        let written_content = prepend_entry(b"", &generated.entry)
             .expect("prepend onto an empty file runs")
             .content;
         assert!(written_content.ends_with("\n\n") && !written_content.ends_with("\n\n\n"));
@@ -1387,7 +1387,7 @@ mod tests {
             "-".repeat(67)
         );
         let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &changes)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1395,8 +1395,8 @@ mod tests {
             &messages(&["fix bug124"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- fix bug124"));
-        assert!(!gen.entry.contains("Update to"));
+        assert!(generated.entry.contains("- fix bug124"));
+        assert!(!generated.entry.contains("Update to"));
         // Without a message there is nothing to generate.
         let err = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
             .expect_err("nothing to generate");
@@ -1463,7 +1463,7 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &changes)]);
         assert!(version_is_new(&local, None));
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1471,7 +1471,7 @@ mod tests {
             &messages(&["fix bug125"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("- Update to version 2.0:"));
         // A lone generic header word is prose too: it must not
         // record the version as baseline and suppress the Update-to.
         let changes = format!(
@@ -1480,7 +1480,7 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &changes)]);
         assert!(version_is_new(&local, None));
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1488,7 +1488,7 @@ mod tests {
             &messages(&["fix bug125"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("- Update to version 2.0:"));
     }
 
     #[test]
@@ -1578,7 +1578,7 @@ mod tests {
             ("foo.changes", &changes_at("2.0-RC1")),
         ]);
         assert!(!version_is_new(&local, None));
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1586,9 +1586,9 @@ mod tests {
             &messages(&["fix bug124"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- fix bug124"));
-        assert!(!gen.entry.contains("Update to"));
-        assert!(!gen.entry.contains("TODO"));
+        assert!(generated.entry.contains("- fix bug124"));
+        assert!(!generated.entry.contains("Update to"));
+        assert!(!generated.entry.contains("TODO"));
     }
 
     #[test]
@@ -1624,7 +1624,7 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1632,13 +1632,13 @@ mod tests {
             &messages(&["fix bug123"]),
         )
         .expect("generation runs");
-        assert!(!gen.news_found);
-        assert!(gen.entry.contains("- fix bug123"));
-        assert!(!gen.entry.contains("Update to"));
-        assert!(!gen.entry.contains("Fix a crash"));
-        assert!(!gen.entry.contains("TODO"));
-        assert_eq!(gen.slots, 0);
-        assert!(!gen.needs_detail);
+        assert!(!generated.news_found);
+        assert!(generated.entry.contains("- fix bug123"));
+        assert!(!generated.entry.contains("Update to"));
+        assert!(!generated.entry.contains("Fix a crash"));
+        assert!(!generated.entry.contains("TODO"));
+        assert_eq!(generated.slots, 0);
+        assert!(!generated.needs_detail);
     }
 
     #[test]
@@ -1681,7 +1681,7 @@ mod tests {
             ("foo-2.0.tar.gz", "binary"),
             ("new.patch", "diff"),
         ]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1689,13 +1689,13 @@ mod tests {
             &messages(&["fix bug123"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Add new.patch"));
-        assert!(gen.entry.contains("- Drop old.patch"));
-        assert!(gen.entry.contains("- fix bug123"));
-        assert!(!gen.entry.contains("Update to"));
-        assert!(!gen.needs_detail);
-        assert_eq!(gen.slots, 2);
-        assert!(gen.entry.contains("reason: TODO"));
+        assert!(generated.entry.contains("- Add new.patch"));
+        assert!(generated.entry.contains("- Drop old.patch"));
+        assert!(generated.entry.contains("- fix bug123"));
+        assert!(!generated.entry.contains("Update to"));
+        assert!(!generated.needs_detail);
+        assert_eq!(generated.slots, 2);
+        assert!(generated.entry.contains("reason: TODO"));
     }
 
     #[test]
@@ -1708,7 +1708,7 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        let gen = generate(
+        let generated = generate(
             &local,
             None,
             "Jane Packager <jane@example.com>",
@@ -1716,12 +1716,12 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.news_found);
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(gen.entry.contains("Upstream highlights (TODO: distill"));
-        assert!(gen.entry.contains("Fix a crash"));
-        assert!(gen.needs_detail);
-        assert!(gen.slots >= 1);
+        assert!(generated.news_found);
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("Upstream highlights (TODO: distill"));
+        assert!(generated.entry.contains("Fix a crash"));
+        assert!(generated.needs_detail);
+        assert!(generated.slots >= 1);
     }
 
     #[test]
@@ -1739,7 +1739,7 @@ mod tests {
             ("foo-2.0.tar.gz", "binary"),
             ("new.patch", "diff"),
         ]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1747,20 +1747,20 @@ mod tests {
             &messages(&["Fix the parser crash"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(gen.entry.contains("  * Add new.patch"));
-        assert!(gen.entry.contains("  * Drop old.patch"));
-        assert!(gen.entry.contains("  * Add BuildRequires: pkgconfig"));
-        assert!(gen
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(generated.entry.contains("  * Add new.patch"));
+        assert!(generated.entry.contains("  * Drop old.patch"));
+        assert!(generated.entry.contains("  * Add BuildRequires: pkgconfig"));
+        assert!(generated
             .entry
             .contains("  * Change License: MIT -> GPL-3.0-only"));
-        assert!(gen.entry.contains("  * Fix the parser crash"));
-        assert!(!gen.entry.contains("tar.gz"));
+        assert!(generated.entry.contains("  * Fix the parser crash"));
+        assert!(!generated.entry.contains("tar.gz"));
         // The draft, written the way `--write` writes it, passes
         // the format checks — the generator's output is valid input
         // for its own validator.
         use crate::changelog::validate::Rule;
-        let written = prepend_entry(changes_at("1.0").as_bytes(), &gen.entry)
+        let written = prepend_entry(changes_at("1.0").as_bytes(), &generated.entry)
             .expect("prepend runs")
             .content;
         let written = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &written)]);
@@ -1783,7 +1783,7 @@ mod tests {
         const SPEC_V2_TAR: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.tar.zst\n%changelog\n";
         let target = snapshot(&[("foo.spec", SPEC_V1_TAR), ("foo-1.0.tar.zst", "binary")]);
         let local = snapshot(&[("foo.spec", SPEC_V2_TAR), ("foo-2.0.tar.zst", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1791,10 +1791,10 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(!gen.entry.contains("tar.zst"));
-        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
-        assert_eq!(gen.slots, 1);
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(!generated.entry.contains("tar.zst"));
+        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(generated.slots, 1);
     }
 
     #[test]
@@ -1809,7 +1809,7 @@ mod tests {
         const SPEC_VV2_TAR: &str = "Name:           foo\nVersion:        v2.0\nLicense:        MIT\nSource0:        foo-v2.0.tar.zst\n%changelog\n";
         let target = snapshot(&[("foo.spec", SPEC_VV2_TAR), ("foo-v2.0.tar.zst", "binary")]);
         let local = snapshot(&[("foo.spec", SPEC_V2_TAR), ("foo-2.0.tar.zst", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1817,9 +1817,9 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(!gen.entry.contains("- Update to version"));
-        assert!(gen.entry.contains("- Add foo-2.0.tar.zst"));
-        assert!(gen.entry.contains("- Drop foo-v2.0.tar.zst"));
+        assert!(!generated.entry.contains("- Update to version"));
+        assert!(generated.entry.contains("- Add foo-2.0.tar.zst"));
+        assert!(generated.entry.contains("- Drop foo-v2.0.tar.zst"));
     }
 
     #[test]
@@ -1877,7 +1877,7 @@ mod tests {
             "Handle signals from the worker thread",
             "Refresh signal-handler.patch for the new release",
         ] {
-            let gen = generate(
+            let generated = generate(
                 &local,
                 None,
                 "Jane Packager <jane@example.com>",
@@ -1885,7 +1885,7 @@ mod tests {
                 &messages(&[message]),
             )
             .expect("generation runs");
-            assert!(gen.entry.contains(message));
+            assert!(generated.entry.contains(message));
         }
     }
 
@@ -1899,7 +1899,7 @@ mod tests {
         const SPEC_V3_FOO2: &str = "Name:           foo2\nVersion:        3\nLicense:        MIT\nSource0:        foo2-3.tar.gz\n%changelog\n";
         let target = snapshot(&[("foo2.spec", SPEC_V2_FOO2), ("foo2-2.tar.gz", "binary")]);
         let local = snapshot(&[("foo2.spec", SPEC_V3_FOO2), ("foo2-3.tar.gz", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1907,11 +1907,11 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 3:"));
-        assert!(!gen.entry.contains("foo2-2.tar.gz"));
-        assert!(!gen.entry.contains("foo2-3.tar.gz"));
-        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
-        assert_eq!(gen.slots, 1);
+        assert!(generated.entry.contains("- Update to version 3:"));
+        assert!(!generated.entry.contains("foo2-2.tar.gz"));
+        assert!(!generated.entry.contains("foo2-3.tar.gz"));
+        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(generated.slots, 1);
     }
 
     #[test]
@@ -1937,7 +1937,7 @@ mod tests {
         const SPEC_V2_XZ: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.tar.xz\n%changelog\n";
         let target = snapshot(&[("foo.spec", SPEC_V1_GZ), ("foo-1.0.tar.gz", "binary")]);
         let local = snapshot(&[("foo.spec", SPEC_V2_XZ), ("foo-2.0.tar.xz", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1945,11 +1945,11 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 2.0:"));
-        assert!(!gen.entry.contains("tar.gz"));
-        assert!(!gen.entry.contains("tar.xz"));
-        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
-        assert_eq!(gen.slots, 1);
+        assert!(generated.entry.contains("- Update to version 2.0:"));
+        assert!(!generated.entry.contains("tar.gz"));
+        assert!(!generated.entry.contains("tar.xz"));
+        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(generated.slots, 1);
     }
 
     #[test]
@@ -1962,7 +1962,7 @@ mod tests {
         const SPEC_V2_DOT: &str = "Name:           foo\nVersion:        3.0\nLicense:        MIT\nSource0:        foo-3.0.1.tar.gz\n%changelog\n";
         let target = snapshot(&[("foo.spec", SPEC_V1_DOT), ("foo-2.0.1.tar.gz", "binary")]);
         let local = snapshot(&[("foo.spec", SPEC_V2_DOT), ("foo-3.0.1.tar.gz", "binary")]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1970,10 +1970,10 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to version 3.0:"));
-        assert!(!gen.entry.contains("tar.gz"));
-        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
-        assert_eq!(gen.slots, 1);
+        assert!(generated.entry.contains("- Update to version 3.0:"));
+        assert!(!generated.entry.contains("tar.gz"));
+        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(generated.slots, 1);
     }
 
     #[test]
@@ -1983,7 +1983,7 @@ mod tests {
         let target = snapshot(&[("foo.spec", SPEC_V1)]);
         let local_spec = SPEC_V1.replace("License:        MIT", "License:        GPL-3.0-only");
         let local = snapshot(&[("foo.spec", &local_spec)]);
-        let gen = generate(
+        let generated = generate(
             &local,
             Some(&target),
             "Jane Packager <jane@example.com>",
@@ -1991,8 +1991,8 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Change License: MIT -> GPL-3.0-only"));
-        assert!(!gen.entry.contains("Update to"));
-        assert!(!gen.entry.contains("\n  * "));
+        assert!(generated.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert!(!generated.entry.contains("Update to"));
+        assert!(!generated.entry.contains("\n  * "));
     }
 }
