@@ -40,16 +40,20 @@
 //! (`<titleé/>`, `</päcke>`), never the ASCII prefix
 //! element, in the empty and close-tag shapes exactly as in the
 //! non-empty shape. The descendant search fails on a malformed
-//! tag that names the searched element (a construct inside its
-//! tag, a non-XML-whitespace separator, junk abutting its name)
-//! instead of silently dropping it, matching the child search,
-//! the gate, and the document parser; malformed content naming
-//! some other element is still skipped. A `<!...>` span whose
-//! bracket or quote section never closes properly is still
-//! markup when its `>` comes before any `<` of its own
-//! (`<!FOO don't>`, `<!FOO [x>`), so the classification does not
-//! flip between consumers; a construct that never terminates as
-//! markup at all is a bare fragment everywhere.
+//! tag that names the searched element (a construct, element, or
+//! close tag inside its tag, a non-XML-whitespace separator, junk
+//! abutting its name) instead of silently dropping it, matching
+//! the child search, the gate, and the document parser; malformed
+//! content naming some other element is still skipped, so the
+//! element interrupting another element's tag is still found. A
+//! `<!...>` span whose bracket or quote section never closes
+//! properly is still markup when its `>` comes before any `<` of
+//! its own (`<!FOO don't>`, `<!FOO [x>`), and a span carrying a
+//! nested construct that terminates as one is markup whole or
+//! truncated at that construct (`<![INCLUDE[ <!FOO [x ]]>`), so
+//! the classification does not flip between consumers; a
+//! construct that never terminates as markup at all is a bare
+//! fragment everywhere.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -267,26 +271,6 @@ fn purported_element(inner: &str, at: usize, name: &str) -> bool {
     }
 }
 
-/// True when the invalid tag at `at` carries a construct or a
-/// bare fragment before its `>` (`<title <!-- c --> >`,
-/// `<title < >`), rather than an element or close tag
-/// (`<b c</b>`, `<x <b>`). The latter was never a tag: the
-/// bare `<` is text and the element inside it is real, the
-/// recovery the descendant search has always made. The former
-/// is the searched element's own tag carrying content the
-/// typed model drops, which the search refuses.
-fn invalid_tag_hides_construct(inner: &str, at: usize) -> bool {
-    match first_tag_boundary(&inner[at..], 1) {
-        Some((rel, '<')) => {
-            let rest = &inner[at + rel..];
-            !(rest[1..].starts_with(is_name_start_char)
-                || (rest.starts_with("</") && rest[2..].starts_with(is_name_start_char)))
-        }
-        Some(_) => false,
-        None => true,
-    }
-}
-
 /// One direct scan of the `<!...>` markup construct at `at`:
 /// where it ends, where the proper scan stopped, and whether
 /// it terminated properly as markup.
@@ -312,8 +296,10 @@ struct MarkupScan {
 /// assignment or a closed quoted section
 /// (`<!FOO [x name="last">` inside a tag): that span is
 /// attribute text the attribute scan reads, not a declaration
-/// swallowing the attributes after it. Either way the
-/// classification is the shared walk's, so no consumer flips.
+/// swallowing the attributes after it. A span carrying a nested
+/// construct is judged by the extension in [`markup_end`]
+/// instead. Either way the classification is the shared walk's,
+/// so no consumer flips.
 fn markup_fallback_end(text: &str, at: usize) -> Option<usize> {
     let rel = text[at + 2..].find(['<', '>'])?;
     let pos = at + 2 + rel;
@@ -614,24 +600,415 @@ impl MarkupCache {
     }
 }
 
-/// The end of the markup construct at `at`, just past its
-/// closing `>`, or None when it is a bare fragment. A failed
-/// scan long enough to matter leaves its profile in `cache`
-/// for the constructs inside it; a short failed scan is
-/// bounded work however often it repeats.
-fn markup_end(cache: &mut Option<MarkupCache>, text: &str, at: usize) -> Option<usize> {
-    if let Some(cached) = cache.as_mut() {
+/// The shared state of one walk's (or one tag scan's) markup
+/// classification: the failed-scan profile, the classified end
+/// of every construct already judged in this text, and the
+/// outcome of every trailing-sequence lookahead already made.
+/// The memos are what keep the nested-construct extension in
+/// [`markup_end`] linear: a construct inside a failed outer
+/// span, or a sequence a parent lookahead already scanned, is
+/// answered from the memo when the walk reaches it instead of
+/// rescanning the suffix from every enclosing construct.
+#[derive(Default)]
+struct MarkupState {
+    profile: Option<MarkupCache>,
+    memo: HashMap<usize, Option<usize>>,
+    /// Trailing-sequence lookaheads by scan offset, whether
+    /// element units are included, and the quote state the scan
+    /// starts in: the standalone `>` end it found, if any.
+    sequence_memo: HashMap<(usize, bool, Option<char>), Option<usize>>,
+}
+
+/// The core markup end at `at`: the profile's answer when it
+/// has one, else a direct scan, leaving a fresh profile behind
+/// a long failed scan exactly as before. The nested-construct
+/// extension in [`markup_end`] judges only a core failure, so
+/// every proper and fallback classification is unchanged.
+fn markup_core_end(state: &mut MarkupState, text: &str, at: usize) -> Option<usize> {
+    if let Some(cached) = state.profile.as_mut() {
         if let Some(answer) = cached.query(text, at) {
             return answer;
         }
     }
     let scan = markup_scan_direct(text, at);
     if scan.proper {
-        *cache = None;
+        state.profile = None;
     } else if scan.scan_end - at > 512 && text.len() <= u32::MAX as usize {
-        *cache = Some(MarkupCache::build(text, at, scan.scan_end));
+        state.profile = Some(MarkupCache::build(text, at, scan.scan_end));
     }
     scan.end
+}
+
+/// What a nested `<` inside a markup span starts: a construct
+/// with a direct terminator (a comment, a CDATA section, a
+/// processing instruction), a markup or DOCTYPE construct
+/// judged by [`markup_end`] itself, or an element, close, empty,
+/// or invalid tag.
+enum NestedUnit {
+    Direct,
+    Dependency,
+    Element,
+}
+
+fn nested_unit(text: &str, at: usize) -> NestedUnit {
+    let rest = &text[at..];
+    if rest.starts_with("<!--") || rest.starts_with("<![CDATA[") || rest.starts_with("<?") {
+        NestedUnit::Direct
+    } else if rest.starts_with("<!") {
+        NestedUnit::Dependency
+    } else {
+        NestedUnit::Element
+    }
+}
+
+/// The end of a comment, CDATA section, or processing
+/// instruction at `at`, memoized in the walk state: an
+/// unterminated one inside a failed outer span is searched for
+/// once, not once per enclosing construct.
+fn direct_unit_end(state: &mut MarkupState, text: &str, at: usize) -> Option<usize> {
+    if let Some(&answer) = state.memo.get(&at) {
+        return answer;
+    }
+    let rest = &text[at..];
+    let (opener, terminator) = if rest.starts_with("<!--") {
+        (4, "-->")
+    } else if rest.starts_with("<![CDATA[") {
+        (9, "]]>")
+    } else {
+        (2, "?>")
+    };
+    let answer = rest[opener..]
+        .find(terminator)
+        .map(|rel| at + opener + rel + terminator.len());
+    state.memo.insert(at, answer);
+    answer
+}
+
+/// The end of an element, close, empty, or invalid tag at `at`:
+/// its first unquoted `>`, when that comes before any other
+/// `<`. A tag carrying a construct before its `>` is no unit.
+fn element_unit_end(text: &str, at: usize) -> Option<usize> {
+    match first_tag_boundary(&text[at..], 1) {
+        Some((rel, '>')) => Some(at + rel + 1),
+        _ => None,
+    }
+}
+
+/// The first nested `<` in the markup span at `at`, with the
+/// bracket depth and quote state there, or None when an
+/// unquoted `>` comes first (the span's own terminator, which
+/// the core scan already judged) or no nested `<` exists. A
+/// `<` inside a quoted section that later closes is quoted
+/// text and is skipped; one inside a quote that never closes
+/// is the candidate, as in `<!FOO 'x <!BAR> >`, where the
+/// nested construct is the only terminator the span has.
+fn nested_candidate(text: &str, at: usize) -> Option<(usize, usize, Option<char>)> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let mut skipped: Option<(usize, usize, Option<char>)> = None;
+    for (rel, c) in text[at + 2..].char_indices() {
+        let pos = at + 2 + rel;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+                skipped = None;
+            } else if c == '<' && skipped.is_none() {
+                skipped = Some((pos, depth, Some(q)));
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '>' => return None,
+            '<' => return Some((pos, depth, None)),
+            _ => {}
+        }
+    }
+    skipped
+}
+
+/// One markup construct whose core scan failed, being judged
+/// by the nested-construct extension: the nested unit it
+/// carries, then a trailing-sequence lookahead for its own
+/// standalone `>`. Frames form an explicit stack in
+/// [`markup_end`], so a chain of nested constructs
+/// (`<!A <!B <!C ...`) is heap depth, never call-stack depth.
+struct MarkupFrame {
+    at: usize,
+    started: bool,
+    /// The first nested unit is an element tag inside a
+    /// bracketed section: the span is markup only when a
+    /// standalone `>` terminates the sequence after it, since
+    /// without one the element is real content after a bare
+    /// fragment (`<!FOO [x <b>x</b>`), never hidden content.
+    require_gt: bool,
+    /// Element units belong to the trailing sequence: the
+    /// first unit was an element, or it sat inside a bracketed
+    /// section whose content is hidden whole.
+    include_elements: bool,
+    first_unit_end: Option<usize>,
+    scan_pos: usize,
+    trailing_quote: Option<char>,
+    sequence_key: Option<(usize, bool, Option<char>)>,
+    pending_first: bool,
+    pending_result: Option<Option<usize>>,
+}
+
+enum FrameAction {
+    Finish(Option<usize>),
+    Depend(usize),
+}
+
+impl MarkupFrame {
+    fn new(at: usize) -> Self {
+        MarkupFrame {
+            at,
+            started: false,
+            require_gt: false,
+            include_elements: false,
+            first_unit_end: None,
+            scan_pos: at,
+            trailing_quote: None,
+            sequence_key: None,
+            pending_first: false,
+            pending_result: None,
+        }
+    }
+
+    /// Finish the trailing-sequence lookahead: a standalone
+    /// `>` makes the whole sequence the markup span; without
+    /// one the span truncates at its first nested construct
+    /// (the element after it is real), or is a bare fragment
+    /// when the first unit was an element.
+    fn finish_trailing(
+        &mut self,
+        state: &mut MarkupState,
+        standalone_gt: Option<usize>,
+    ) -> FrameAction {
+        if let Some(key) = self.sequence_key {
+            state.sequence_memo.insert(key, standalone_gt);
+        }
+        FrameAction::Finish(match standalone_gt {
+            Some(end) => Some(end),
+            None if self.require_gt => None,
+            None => self.first_unit_end,
+        })
+    }
+
+    fn advance(&mut self, state: &mut MarkupState, text: &str) -> FrameAction {
+        if let Some(result) = self.pending_result.take() {
+            if self.pending_first {
+                match result {
+                    // The nested construct is itself a bare
+                    // fragment: so is the span carrying it, and
+                    // the walk resumes inside it as before.
+                    None => return FrameAction::Finish(None),
+                    Some(end) => {
+                        self.first_unit_end = Some(end);
+                        self.scan_pos = end;
+                    }
+                }
+            } else {
+                match result {
+                    None => return self.finish_trailing(state, None),
+                    Some(end) => {
+                        self.scan_pos = end;
+                        self.trailing_quote = None;
+                    }
+                }
+            }
+        }
+        if !self.started {
+            self.started = true;
+            let Some((inner, depth, quote)) = nested_candidate(text, self.at) else {
+                return FrameAction::Finish(None);
+            };
+            self.include_elements = depth > 0;
+            self.trailing_quote = quote;
+            match nested_unit(text, inner) {
+                NestedUnit::Direct => match direct_unit_end(state, text, inner) {
+                    Some(end) => {
+                        self.first_unit_end = Some(end);
+                        self.scan_pos = end;
+                    }
+                    None => return FrameAction::Finish(None),
+                },
+                NestedUnit::Dependency => {
+                    self.pending_first = true;
+                    return FrameAction::Depend(inner);
+                }
+                NestedUnit::Element => {
+                    // An element interrupting a declaration
+                    // outside a bracketed section is a real
+                    // element after a bare fragment, exactly as
+                    // the core scan's abort judged it. Inside a
+                    // section it is hidden content, but only a
+                    // standalone `>` after it proves the section
+                    // was a construct at all.
+                    if depth == 0 {
+                        return FrameAction::Finish(None);
+                    }
+                    match element_unit_end(text, inner) {
+                        Some(end) => {
+                            self.require_gt = true;
+                            self.include_elements = true;
+                            self.first_unit_end = Some(end);
+                            self.scan_pos = end;
+                        }
+                        None => return FrameAction::Finish(None),
+                    }
+                }
+            }
+        }
+        // The trailing-sequence lookahead: text and nested
+        // units up to a standalone `>`, which terminates the
+        // span whole, junk and further constructs included.
+        if self.sequence_key.is_none() {
+            self.sequence_key = Some((self.scan_pos, self.include_elements, self.trailing_quote));
+        }
+        loop {
+            let key = (self.scan_pos, self.include_elements, self.trailing_quote);
+            if let Some(&standalone_gt) = state.sequence_memo.get(&key) {
+                return self.finish_trailing(state, standalone_gt);
+            }
+            let mut quote = self.trailing_quote;
+            // The first `>` inside a quote section that never
+            // closes is the span's terminator, as the fallback
+            // judges an apostrophe span (`<!FOO 'x <!BAR> >`):
+            // a quote that does close discards the candidate,
+            // and the standalone `>` after it terminates. A
+            // `<` earlier in the quote section makes the `>`
+            // that construct's own, never a candidate.
+            let mut quote_gt = None;
+            let mut quote_lt = false;
+            let mut unit_at = None;
+            for (rel, c) in text[self.scan_pos..].char_indices() {
+                let pos = self.scan_pos + rel;
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                        quote_gt = None;
+                        quote_lt = false;
+                    } else if c == '<' && quote_gt.is_none() {
+                        quote_lt = true;
+                    } else if c == '>' && quote_gt.is_none() && !quote_lt {
+                        quote_gt = Some(pos + 1);
+                    }
+                    continue;
+                }
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    // An assignment in the trailing text is
+                    // attribute text after the construct, not
+                    // declaration content: inside a tag the
+                    // standalone `>` after it is the tag's own
+                    // close, and swallowing the assignment
+                    // would lose the attribute the fallback
+                    // exception exists to keep. The span
+                    // truncates at its nested construct and the
+                    // assignment reads (or strays) separately.
+                    '=' => return self.finish_trailing(state, None),
+                    '>' => return self.finish_trailing(state, Some(pos + 1)),
+                    '<' => {
+                        unit_at = Some(pos);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(pos) = unit_at else {
+                return self.finish_trailing(state, quote_gt);
+            };
+            match nested_unit(text, pos) {
+                NestedUnit::Direct => match direct_unit_end(state, text, pos) {
+                    Some(end) => {
+                        self.scan_pos = end;
+                        self.trailing_quote = None;
+                    }
+                    None => return self.finish_trailing(state, None),
+                },
+                NestedUnit::Dependency => {
+                    self.pending_first = false;
+                    self.trailing_quote = None;
+                    return FrameAction::Depend(pos);
+                }
+                NestedUnit::Element => {
+                    if !self.include_elements {
+                        return self.finish_trailing(state, None);
+                    }
+                    match element_unit_end(text, pos) {
+                        Some(end) => {
+                            self.scan_pos = end;
+                            self.trailing_quote = None;
+                        }
+                        None => return self.finish_trailing(state, None),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The end of the markup construct at `at`, just past its
+/// closing `>`, or None when it is a bare fragment. The core
+/// scan judges the proper and fallback shapes; a core failure
+/// carrying a nested construct that terminates as one is
+/// markup truncated at that construct, extended whole to a
+/// standalone `>` after it when one follows
+/// (`<![INCLUDE[ <!FOO [x ]]>`, `<!FOO <!BAR> >`,
+/// `<![INCLUDE[ <!-- [ --> ]]>`): the nested construct's own
+/// bracket or quote no longer flips the outer span to stray
+/// text at the gate while the searches skip it and the parser
+/// refuses it as markup. An element inside a bracketed
+/// section is hidden the same way when a standalone `>`
+/// terminates the span (`<![INCLUDE[ <b a=[> ]]>`); without
+/// one, and everywhere outside a section, the element is real
+/// and the span stays the bare fragment it was. Every
+/// construct is classified once per walk and memoized, and
+/// trailing-sequence lookaheads are memoized by offset, so
+/// nested and repeated constructs stay linear.
+fn markup_end(state: &mut MarkupState, text: &str, at: usize) -> Option<usize> {
+    if let Some(&answer) = state.memo.get(&at) {
+        return answer;
+    }
+    if let Some(end) = markup_core_end(state, text, at) {
+        state.memo.insert(at, Some(end));
+        return Some(end);
+    }
+    let mut stack = vec![MarkupFrame::new(at)];
+    loop {
+        let action = stack.last_mut().unwrap().advance(state, text);
+        match action {
+            FrameAction::Finish(result) => {
+                let frame = stack.pop().unwrap();
+                state.memo.insert(frame.at, result);
+                match stack.last_mut() {
+                    None => return result,
+                    Some(parent) => parent.pending_result = Some(result),
+                }
+            }
+            FrameAction::Depend(inner) => {
+                let immediate = match state.memo.get(&inner) {
+                    Some(&answer) => Some(answer),
+                    None => match markup_core_end(state, text, inner) {
+                        Some(end) => {
+                            state.memo.insert(inner, Some(end));
+                            Some(Some(end))
+                        }
+                        None => None,
+                    },
+                };
+                match immediate {
+                    Some(result) => {
+                        stack.last_mut().unwrap().pending_result = Some(result);
+                    }
+                    None => stack.push(MarkupFrame::new(inner)),
+                }
+            }
+        }
+    }
 }
 
 /// The first unquoted `<` or `>` in `rest` at or after `from`, as
@@ -708,9 +1085,10 @@ struct EventWalk<'a> {
     /// a construct that failed to scan.
     base: usize,
     reader: Reader<&'a [u8]>,
-    /// The profile of the last failed markup scan, answering
-    /// later constructs inside its region without a rescan.
-    markup_cache: Option<MarkupCache>,
+    /// The markup classification state: the failed-scan
+    /// profile and the memos answering later constructs inside
+    /// a scanned region without a rescan.
+    markup_cache: MarkupState,
 }
 
 impl<'a> EventWalk<'a> {
@@ -740,16 +1118,16 @@ impl<'a> EventWalk<'a> {
             xml,
             base,
             reader,
-            markup_cache: None,
+            markup_cache: MarkupState::default(),
         }
     }
 
     /// Resume scanning at `offset`, past a construct that failed.
     fn resume_at(&mut self, offset: usize) {
-        // The markup profile is keyed by absolute offset in the
+        // The markup state is keyed by absolute offset in the
         // same input, so it survives the resume: dropping it
         // would rescan the region it already profiled.
-        let cache = self.markup_cache.take();
+        let cache = std::mem::take(&mut self.markup_cache);
         *self = Self::from_offset(self.xml, offset);
         self.markup_cache = cache;
     }
@@ -1141,11 +1519,11 @@ fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
     }
     let mut occurrences = Vec::new();
     let mut from = 0usize;
-    // The markup profile carries across boundaries in this
-    // tag, so unbalanced-bracket markup repeated inside it
-    // answers from the profile instead of rescanning the tag
+    // The markup state carries across boundaries in this tag,
+    // so unbalanced-bracket markup repeated inside it answers
+    // from the profile and memos instead of rescanning the tag
     // from every construct.
-    let mut markup_cache: Option<MarkupCache> = None;
+    let mut markup_cache = MarkupState::default();
     loop {
         let Some(boundary) = attr_boundary(tag, from, &mut markup_cache) else {
             for mut occurrence in scan_attributes_segment(&tag[from..]) {
@@ -1213,11 +1591,7 @@ struct AttrBoundary {
 /// never a modeled prefix, and ends the tag's attributes
 /// whatever its name's validity: its attributes are never
 /// this tag's.
-fn attr_boundary(
-    tag: &str,
-    from: usize,
-    markup_cache: &mut Option<MarkupCache>,
-) -> Option<AttrBoundary> {
+fn attr_boundary(tag: &str, from: usize, markup_cache: &mut MarkupState) -> Option<AttrBoundary> {
     let mut tracker = QuoteTracker::new();
     let mut tag_closed = false;
     for (rel, c) in tag[from..].char_indices() {
@@ -4252,18 +4626,17 @@ pub(crate) fn xml_descendant_spans<'a>(
                 // the former scanner ignored it.
             }
             // A tag naming the searched element but carrying
-            // a construct or a bare `<` before its `>`
-            // (`<title <!-- c --> >`) fails the search
-            // instead of silently dropping the element, at
-            // any depth: nested inside an open match it
-            // would otherwise truncate the match at the
-            // next close tag. An invalid tag naming some
-            // other element is skipped past its `<`, so the
-            // element after it is still found.
-            WalkEvent::InvalidTag
-                if purported_element(inner, start, name)
-                    && invalid_tag_hides_construct(inner, start) =>
-            {
+            // a construct, an element, or a close tag before
+            // its `>` (`<title <!-- c --> >`,
+            // `<b <c>x</c> >y</b>`) fails the search instead
+            // of silently dropping the element, at any depth:
+            // nested inside an open match it would otherwise
+            // truncate the match at the next close tag, and
+            // after a complete element it would return a
+            // partial list. An invalid tag naming some other
+            // element is skipped past its `<`, so the element
+            // interrupting it is still found.
+            WalkEvent::InvalidTag if purported_element(inner, start, name) => {
                 return Err(XmlScanError::InvalidName { at: start });
             }
             // Markup, a bare fragment, and an empty tag are
@@ -6372,7 +6745,6 @@ mod tests {
             ("<x <b>y</b>", vec!["<b>y</b>"]),
             ("<x <b/>", vec!["<b/>"]),
             ("<a href='v' <b>x</b></a>", vec!["<b>x</b>"]),
-            ("<b c</b><b>x</b>", vec!["<b>x</b>"]),
             ("<a>1 < 2 <b>x</b></a>", vec!["<b>x</b>"]),
             ("<<b>x</b>", vec!["<b>x</b>"]),
             ("<!-- <b> --><b>x</b>", vec!["<b>x</b>"]),
@@ -7997,10 +8369,11 @@ mod tests {
 
     #[test]
     fn descendant_search_fails_on_a_malformed_searched_tag() {
-        // The searched element's own tag carrying a construct, a
-        // non-XML-whitespace separator, or junk abutting its name
-        // fails the descendant search exactly as the child search,
-        // the gate, and the document parser refuse it: never a
+        // The searched element's own tag carrying a construct, an
+        // element, or a close tag, a non-XML-whitespace
+        // separator, or junk abutting its name fails the
+        // descendant search exactly as the child search, the
+        // gate, and the document parser refuse it: never a
         // silently empty or partial list.
         for inner in [
             "<title <!-- c --> >x</title>",
@@ -8016,6 +8389,16 @@ mod tests {
             "<b=x>x</b>",
             "<title><title <!-- c --> >x</title>y</title>",
             "<title><title\u{c}>x</title>y</title>",
+            "<b <c>x</c> >y</b>",
+            "<b <c> >x</b>",
+            "<b </c> >x</b>",
+            "<b <c/> >x</b>",
+            "<b </b> >x",
+            "<b c</b><b>x</b>",
+            "<b>y</b><b <c>x</c> >z</b>",
+            "<b><b <c>x</c> >y</b></b>",
+            "<b a=\"1\" <c>x</c> >y</b>",
+            "<b! <c>x</c> >y</b>",
         ] {
             let name = if inner.contains("build") {
                 "build"
@@ -8039,16 +8422,24 @@ mod tests {
             xml_elements("<x\u{c}><b>y</b></x>", "b").unwrap(),
             vec!["<b>y</b>"]
         );
-        // A tag interrupted by an element or close tag was
-        // never a tag: the recovery finds the element inside.
+        // A tag naming some other element interrupted by an
+        // element was never a tag: the recovery finds the
+        // interrupting element inside it. The interrupted
+        // element's own name fails the search above, exactly
+        // as the construct-interrupted shape does.
         assert_eq!(
-            xml_elements("<b c</b><b>x</b>", "b").unwrap(),
-            vec!["<b>x</b>"]
+            xml_elements("<b <c>x</c> >y</b>", "c").unwrap(),
+            vec!["<c>x</c>"]
+        );
+        assert_eq!(
+            xml_elements("<other <b>inner</b> >x</other>", "b").unwrap(),
+            vec!["<b>inner</b>"]
         );
         assert_eq!(
             xml_elements("<title <b>x</b></title>", "b").unwrap(),
             vec!["<b>x</b>"]
         );
+        assert!(xml_elements("<title <b>x</b></title>", "title").is_err());
         assert!(xml_elements("<title < >x</title>", "title").is_err());
         // The spaced-slash empty rule keeps its pinned shape: a
         // form-feed before the slash is spacing, so the empty
@@ -8130,6 +8521,97 @@ mod tests {
             xml_reject_stray_text("<![INCLUDE[<title>hidden</title>]]>", "package", "probe")
                 .is_err()
         );
+        // A nested construct carrying an unbalanced bracket or
+        // quote inside a bracketed section, or nested in a
+        // declaration with no section at all, is markup whole
+        // or truncated at the nested construct in every
+        // consumer: the nested bracket no longer flips the
+        // outer span to stray text at the gate while the
+        // searches skip it and the parser refuses it as markup.
+        for markup in [
+            "<![INCLUDE[ <!FOO [x ]]>",
+            "<!FOO [ <!BAR [x ]>",
+            "<![INCLUDE[ <!FOO 'x ]]>",
+            "<![INCLUDE[ <!-- [ --> ]]>",
+            "<![INCLUDE[ <?pi [ ?> ]]>",
+            "<![INCLUDE[ <![CDATA[[ ]]> ]]>",
+            "<!FOO <!BAR>",
+            "<!FOO <!BAR> <!BAZ> >",
+            "<!A <!B <!BAR> > >",
+            "<!FOO <!BAR> junk >",
+            "<!FOO a=\"b\" <!BAR> >",
+            "<!FOO 'x <!BAR> >",
+            "<!FOO <!-- c --> >",
+            "<!FOO <?pi?> >",
+            "<!FOO <![CDATA[z]]> >",
+            "<!FOO <!DOCTYPE x> >",
+            "<![INCLUDE[ <b a=[> ]]>",
+            "<![INCLUDE[ <!-- [ --> <b>hidden</b> ]]>",
+        ] {
+            let inner = format!("{markup}<b>x</b>");
+            assert_eq!(
+                xml_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert_eq!(
+                xml_child_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert!(
+                xml_reject_stray_text(&inner, "package", "probe").is_ok(),
+                "{inner:?}"
+            );
+            let xml = format!("<package>{inner}</package>");
+            let err = XmlDoc::parse(&xml).unwrap_err();
+            assert!(
+                err.context.contains("markup inside the root element"),
+                "{xml:?}: {}",
+                err.context
+            );
+            assert_eq!(
+                scan_tag(markup, 0),
+                Some((markup.len(), false)),
+                "{markup:?}"
+            );
+            let xml = format!("<package><title>{markup}</title></package>");
+            assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{xml:?}");
+            let tag = format!("<package {markup} project=\"p\"/>");
+            assert_eq!(find_attr(&tag, "project").as_deref(), Some("p"), "{tag:?}");
+        }
+        // A modeled tag hidden in the nested construct is
+        // rejected at the gate like one hidden in a properly
+        // closed section.
+        assert!(xml_reject_stray_text(
+            "<![INCLUDE[ <!FOO [x <title>hidden</title> ]]>",
+            "package",
+            "probe"
+        )
+        .is_err());
+        // Trailing text after the nested construct with no
+        // standalone `>` of its own, and an assignment in that
+        // text, are not swallowed: the span truncates at the
+        // nested construct, the text strays at the gate, and
+        // inside a tag the assignment still reads as the
+        // attribute it is.
+        for inner in [
+            "<!FOO <!BAR> junk<b>x</b>",
+            "<!FOO <!BAR> name=\"x\" ><b>x</b>",
+        ] {
+            assert_eq!(
+                xml_elements(inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert!(
+                xml_reject_stray_text(inner, "package", "probe").is_err(),
+                "{inner:?}"
+            );
+            assert_eq!(scan_tag(inner, 0), Some((12, false)), "{inner:?}");
+        }
+        let tag = "<package <!FOO <!BAR> name=\"x\" > project=\"p\"/>";
+        assert_eq!(find_attr(tag, "name").as_deref(), Some("x"), "{tag:?}");
         // A construct that never terminates as markup is a bare
         // fragment everywhere: the search finds the element
         // after it, the gate refuses the stray text, and the
@@ -8138,6 +8620,7 @@ mod tests {
             "<!FOO [x <b>x</b>",
             "<![INCLUDE[ x <b>x</b>",
             "<!FOO [x a=\"b\"><b>x</b>",
+            "<!FOO <b>x</b>",
         ] {
             assert_eq!(
                 xml_elements(inner, "b").unwrap(),
@@ -8228,7 +8711,14 @@ mod tests {
         // Correctness at a scale the rescanning walk made
         // multi-second: unbalanced-bracket markup repeated
         // before the element, in every consumer that walks it.
-        for construct in ["<!FOO [x ", "<![INCLUDE[ x ", "<!FOO [ 'x "] {
+        for construct in [
+            "<!FOO [x ",
+            "<![INCLUDE[ x ",
+            "<!FOO [ 'x ",
+            "<![INCLUDE[ <!FOO [x ]]>",
+            "<!FOO <!BAR> ",
+            "<!A ",
+        ] {
             let inner = format!("{}<b>x</b>", construct.repeat(20_000));
             assert_eq!(
                 xml_elements(&inner, "b").unwrap(),
@@ -8243,7 +8733,11 @@ mod tests {
             assert!(!xml_has_markup(&inner, "<!--"), "{construct:?}");
             let xml = format!("<package><title>{inner}</title></package>");
             assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{construct:?}");
-            if !construct.contains('\'') {
+            // The `<!A ` chain's innermost construct is core
+            // markup ending at the tag's `>` in a tag, swallowing
+            // the name there; the searches above are its
+            // linearity shape.
+            if !construct.contains('\'') && construct != "<!A " {
                 let tag = format!("<package {}name=\"last\">", construct.repeat(20_000));
                 assert_eq!(
                     find_attr(&tag, "name").as_deref(),
