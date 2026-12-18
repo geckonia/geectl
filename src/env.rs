@@ -171,9 +171,11 @@ pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
 /// The system temporary directory, as [`std::env::temp_dir`]:
 /// production is the standard lookup unchanged (`TMPDIR` on
 /// Unix, the `TMP`/`TEMP` chain on Windows). Under `cfg(test)`
-/// a pinned `TMPDIR` (Unix) or `TMP`/`TEMP` (Windows) wins, and
-/// pinning it unset reads as the platform default, so a test
-/// can pin the temporary directory like any other variable.
+/// a pinned `TMPDIR` (Unix) or `TMP`/`TEMP` (Windows) wins:
+/// the Windows chain resolves per name, so pinning `TMP` unset
+/// skips it and `TEMP` answers, and pinning the whole chain
+/// unset reads as the platform default, so a test can pin the
+/// temporary directory like any other variable.
 pub(crate) fn temp_dir() -> PathBuf {
     #[cfg(all(test, unix))]
     {
@@ -186,15 +188,63 @@ pub(crate) fn temp_dir() -> PathBuf {
     }
     #[cfg(all(test, windows))]
     {
-        for name in ["TMP", "TEMP"] {
-            if let Some(pinned) = pinned(name) {
-                if let Some(dir) = pinned.filter(|dir| !dir.is_empty()) {
-                    return PathBuf::from(dir);
-                }
-            }
+        if pinned("TMP").is_some() || pinned("TEMP").is_some() || pinned("USERPROFILE").is_some() {
+            // std::env::temp_dir cannot answer here, it
+            // would read the ambient values the pins removed.
+            return windows_temp_dir_chain(pinned("TMP"), pinned("TEMP"), |name| {
+                std::env::var_os(name)
+            })
+            .unwrap_or_else(|| {
+                windows_temp_fallback(
+                    var_os("USERPROFILE"),
+                    var_os("SystemRoot"),
+                    var_os("WINDIR"),
+                )
+            });
         }
     }
     std::env::temp_dir()
+}
+
+/// Resolve the Windows `TMP`/`TEMP` temporary-directory chain
+/// under test pins, per name: `tmp` and `temp` are the pinned
+/// states (`None` unpinned, `Some(state)` pinned), a pinned
+/// value wins, a pinned unset or empty value skips the name,
+/// and `ambient` reads an unpinned name from the process
+/// environment. `None` when the resolved chain is empty.
+#[cfg(test)]
+fn windows_temp_dir_chain(
+    tmp: Option<Option<OsString>>,
+    temp: Option<Option<OsString>>,
+    ambient: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    for (name, pinned) in [("TMP", tmp), ("TEMP", temp)] {
+        let resolved = match pinned {
+            Some(state) => state,
+            None => ambient(name),
+        };
+        if let Some(dir) = resolved.filter(|dir| !dir.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    None
+}
+
+/// Fallback after the Windows TMP/TEMP chain:
+/// USERPROFILE, then the Windows directory from
+/// SystemRoot or WINDIR.
+#[cfg(test)]
+fn windows_temp_fallback(
+    userprofile: Option<OsString>,
+    system_root: Option<OsString>,
+    windir: Option<OsString>,
+) -> PathBuf {
+    [userprofile, system_root, windir]
+        .into_iter()
+        .flatten()
+        .find(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
 /// Build a child-process command. Under `cfg(test)` the
@@ -441,6 +491,62 @@ mod tests {
         let unset = set_override("TMPDIR", None);
         assert_eq!(temp_dir(), PathBuf::from("/tmp"));
         restore_override("TMPDIR", unset);
+    }
+
+    #[test]
+    fn windows_temp_dir_chain_resolves_pins_per_name() {
+        let ambient = |name: &str| match name {
+            "TMP" => Some(OsString::from("C:\\ambient-tmp")),
+            "TEMP" => Some(OsString::from("C:\\ambient-temp")),
+            _ => None,
+        };
+        // A pinned value wins over the ambient chain.
+        assert_eq!(
+            windows_temp_dir_chain(Some(Some(OsString::from("C:\\pinned"))), None, ambient),
+            Some(PathBuf::from("C:\\pinned"))
+        );
+        // Pinning TMP unset skips TMP: the ambient TEMP answers,
+        // never the ambient TMP the pin removed.
+        assert_eq!(
+            windows_temp_dir_chain(Some(None), None, ambient),
+            Some(PathBuf::from("C:\\ambient-temp"))
+        );
+        // Pinning TMP empty reads as unset, the same skip.
+        assert_eq!(
+            windows_temp_dir_chain(Some(Some(OsString::new())), None, ambient),
+            Some(PathBuf::from("C:\\ambient-temp"))
+        );
+        // Pinning TEMP unset leaves the ambient TMP in place.
+        assert_eq!(
+            windows_temp_dir_chain(None, Some(None), ambient),
+            Some(PathBuf::from("C:\\ambient-tmp"))
+        );
+        // Both pinned unset: the chain is empty.
+        assert_eq!(
+            windows_temp_dir_chain(Some(None), Some(None), ambient),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_temp_fallback_prefers_userprofile_then_system_root() {
+        let some = |v: &str| Some(OsString::from(v));
+        assert_eq!(
+            windows_temp_fallback(some(r"C:\Users\x"), some(r"D:\Windows"), None),
+            PathBuf::from(r"C:\Users\x")
+        );
+        assert_eq!(
+            windows_temp_fallback(None, some(r"D:\Windows"), some(r"E:\Windows")),
+            PathBuf::from(r"D:\Windows")
+        );
+        assert_eq!(
+            windows_temp_fallback(Some(OsString::new()), None, some(r"E:\Windows")),
+            PathBuf::from(r"E:\Windows")
+        );
+        assert_eq!(
+            windows_temp_fallback(None, None, None),
+            PathBuf::from(r"C:\Windows")
+        );
     }
 
     #[test]
