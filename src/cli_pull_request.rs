@@ -1057,20 +1057,19 @@ fn search_query(args: &SearchArgs) -> Result<(PullRequestSearch, String), Geectl
 /// Gitea, so the OBS client only verifies the forward. The
 /// library skips the forward preflight in dry-run without one
 /// and fails closed live, so the absence is carried, not papered
-/// over with a credential-less client. Only
-/// `Credentials::None` reads as absent: a credential resolution
-/// error still fails the merge, even in dry-run — a broken
-/// credential file is not an unconfigured arm.
+/// over with a credential-less client. Only an absent
+/// resolution reads as absent: a credential resolution error
+/// still fails the merge, even in dry-run — a broken credential
+/// file is not an unconfigured arm.
 fn merge_obs_client<'a>(
     http: &'a UreqClient,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
     let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if matches!(credentials, Credentials::None) {
+    let Some(credentials) = resolve? else {
         return Ok(None);
-    }
+    };
     Ok(Some(
         ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
     ))

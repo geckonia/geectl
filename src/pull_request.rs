@@ -4567,8 +4567,10 @@ struct GiteaMergeHeadInputs {
 }
 
 /// Whether the OBS arm carries credentials that can act: a Basic
-/// pair or a Bearer token. `Credentials::None` reads public data
-/// only and cannot file, forward, or clean up.
+/// pair or a Bearer token. A constructed client always carries
+/// one — credential-less resolution and construction refuse with
+/// `MissingCredentials`, reads included — so this is the
+/// defence-in-depth check before filing, forwarding, or cleanup.
 fn obs_ready(obs: &ObsClient) -> bool {
     matches!(
         obs.credentials(),

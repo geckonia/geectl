@@ -7801,7 +7801,7 @@ mod tests {
                 ),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -14274,7 +14274,7 @@ mod tests {
                 (dependents_url.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -14338,7 +14338,7 @@ mod tests {
                 (dependents_url.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -14489,7 +14489,7 @@ mod tests {
                 (DEVEL_SEARCH_URL.to_string(), true),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -18978,7 +18978,7 @@ mod tests {
                 ),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -19156,7 +19156,7 @@ mod tests {
                 ),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
-                    false
+                    true
                 ),
             ]
         );

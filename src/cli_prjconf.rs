@@ -171,9 +171,8 @@ fn run_validate(
 
 /// An `ObsClient` for the effective OBS base (config file / env /
 /// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. Credentials resolve to `None`
-/// when unconfigured; the operations fail closed themselves when
-/// they need them.
+/// reporting on the debug channel. A missing credential refuses
+/// at resolution with `MissingCredentials`, reads included.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,

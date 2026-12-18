@@ -594,6 +594,21 @@ impl FakeHttp {
         self
     }
 
+    /// Answer the next POSTs to `url` with these status errors,
+    /// in order; once the queue is empty the canned `posts`
+    /// body answers.
+    pub(crate) fn with_post_error_status_sequence(
+        self,
+        url: &str,
+        errors: &[(ErrorKind, u16)],
+    ) -> Self {
+        self.post_error_statuses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), errors.iter().copied().collect());
+        self
+    }
+
     /// Answer POSTs of `url` with this error and message: lets a
     /// test model an error the verdict reads by substring (a 404
     /// carrying the server's diagnosis). The POST twin of

@@ -41,6 +41,30 @@ pub struct ObsClient<'a> {
     /// this client: a client for another instance never reads
     /// it, and a foreign base never fetches at all.
     pub(crate) devel_packages_memo: OnceLock<Arc<DevelPackagesIndex>>,
+    /// Gitea credentials for the Factory devel-packages index,
+    /// a Gitea API raw read on src.opensuse.org: injected by a
+    /// caller that already resolved them, or `None` to resolve
+    /// strictly from the environment and config file when the
+    /// index is first consulted. Never the OBS credentials —
+    /// those belong to the OBS host and are not forwarded.
+    pub(crate) devel_packages_credentials: Option<Credentials>,
+}
+
+/// The devel-packages credentials a fresh client starts with:
+/// none injected, so the index read resolves strictly at
+/// consult time. Unit tests inject a test token instead, so a
+/// test never reads the developer's environment or config.
+fn default_devel_packages_credentials() -> Option<Credentials> {
+    #[cfg(test)]
+    {
+        Some(Credentials::Bearer {
+            token: "test-gitea-token".to_string(),
+        })
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 /// The clock a deadline-bounded OBS retry reads and sleeps on.
@@ -127,6 +151,7 @@ impl<'a> ObsClient<'a> {
                     debug: Debug::disabled(),
                     retry_clock: system_retry_clock(),
                     devel_packages_memo: OnceLock::new(),
+                    devel_packages_credentials: default_devel_packages_credentials(),
                 })
             }
             Credentials::None => Err(GeectlError::new(
@@ -170,6 +195,7 @@ impl<'a> ObsClient<'a> {
                     debug: Debug::disabled(),
                     retry_clock: system_retry_clock(),
                     devel_packages_memo: OnceLock::new(),
+                    devel_packages_credentials: default_devel_packages_credentials(),
                 })
             }
             Credentials::None => Err(GeectlError::new(
@@ -179,6 +205,26 @@ impl<'a> ObsClient<'a> {
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+            )),
+        }
+    }
+
+    /// Inject the Gitea credentials the devel-packages index
+    /// read authenticates with: a Bearer token for
+    /// src.opensuse.org. Anything else cannot authenticate the
+    /// Gitea API and is refused with `MissingCredentials`, like
+    /// a credential-less client. Without injection the read
+    /// resolves strictly from the environment and config file
+    /// when the index is first consulted.
+    pub fn with_gitea_credentials(mut self, credentials: Credentials) -> Result<Self, GeectlError> {
+        match credentials {
+            Credentials::Bearer { .. } => {
+                self.devel_packages_credentials = Some(credentials);
+                Ok(self)
+            }
+            _ => Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "the devel-packages index is a Gitea API read and needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
             )),
         }
     }

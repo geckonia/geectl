@@ -130,8 +130,8 @@ fn gitea_auth(
             Some(Credentials::Bearer { token }) => Ok(Some(token)),
             _ => Ok(None),
         },
-        || match EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)? {
-            Credentials::Bearer { token } => Ok(Some(token)),
+        || match EnvGiteaAuth::credentials_for_url_optional(&url, &url, &endpoints.instances)? {
+            Some(Credentials::Bearer { token }) => Ok(Some(token)),
             _ => Ok(None),
         },
     )?;

@@ -100,20 +100,22 @@ the same way. A token takes precedence over a Basic pair for the
 same instance: both set resolve to the token, and a 401 on the token
 fails closed instead of falling back to the password. Every remote
 operation needs credentials: a missing credential fails closed
-before any backend is contacted. There is no anonymous read, no
-credential-free filing preview, and no token-free Gitea planning
-client. Local argument validation runs after credential resolution,
+at resolution, before any backend is contacted. There is no
+anonymous read, no credential-free filing preview, and no
+token-free Gitea planning client. The only credential-less
+resolution is the explicitly optional form, for a status display
+or an arm that is skipped whole — never for a read. Local argument validation runs after credential resolution,
 so a bad flag fails as `InvalidInput` only once credentials resolve,
 and as `MissingCredentials` without them. The same rule applies to
 the Gitea token: a half-configured or malformed token fails fast
 wherever it is resolved, and a missing token fails closed live and
 in dry-run alike.
 
-One deliberate exception: the devel-packages index is a public
-static file, fetched without attaching credentials (the client is
-still built with credentials; the fetch just sends none). It is
-not a remote operation on a caller's behalf, only a lookup in a
-published mapping.
+The devel-packages index lookup is no exception: it is a Gitea
+API raw read on src.opensuse.org and authenticates with the
+Gitea token, resolved strictly when the index is consulted; a
+missing token fails closed with `MissingCredentials` before the
+fetch. The OBS credentials are never attached to it.
 
 Git transport is outside this contract for the leaves that create
 a checkout: `checkout`, `adopt`, and `checkout-pr` may invoke Git

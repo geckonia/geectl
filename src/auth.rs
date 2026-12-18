@@ -30,8 +30,11 @@
 //! error messages name the variable, never the value.
 //!
 //! [`NoAuth`] is the only provider that supplies no credentials.
-//! It exists so the HTTP client compiles and runs without
-//! credentials; it is not a credential store.
+//! It exists for the HTTP client's unauthenticated sub-reads
+//! (published-repo mirrors) and test harnesses; no OBS or
+//! Gitea operation resolves through it — the operation-level
+//! resolvers below refuse a missing credential with
+//! `MissingCredentials`, reads included.
 
 use crate::error::{ErrorKind, GeectlError};
 use std::collections::HashMap;
@@ -564,8 +567,11 @@ fn read_secret_file(path: &Path, read_file: FileReader<'_>) -> Result<String, Ge
 /// - `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD_FILE` (a file whose
 ///   whole content is the password).
 ///
-/// Returns [`Credentials::None`] when nothing is configured —
-/// client construction refuses it with `MissingCredentials`.
+/// Returns [`Credentials::None`] when nothing is configured: this
+/// is one credential source, not an operation resolution — the
+/// operation-level resolvers ([`resolve_obs_for_url`]) refuse a
+/// missing credential with `MissingCredentials`, and client
+/// construction refuses it the same way.
 /// A half-configured pair (a username with
 /// no password source, or a password source with no username) is a
 /// `ConfigError`: silently dropping half the credential would fail
@@ -652,9 +658,11 @@ fn resolve_obs_basic_with(
 ///
 /// Sources (at most one): `GEECTL_OBS_APIKEY`, or
 /// `GEECTL_OBS_APIKEY_FILE` (a file whose whole content is the token).
-/// Returns [`Credentials::None`] when neither is set. Both set is a
-/// `ConfigError`: the source must be unambiguous. A malformed token
-/// fails here, as `ConfigError` naming the variable.
+/// Returns [`Credentials::None`] when neither is set: one
+/// credential source, not an operation resolution (see
+/// [`resolve_obs_basic`]). Both set is a `ConfigError`: the source
+/// must be unambiguous. A malformed token fails here, as
+/// `ConfigError` naming the variable.
 pub fn resolve_obs_bearer(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
@@ -995,6 +1003,146 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
     )
 }
 
+/// The `MissingCredentials` refusal for an OBS URL with nothing
+/// configured anywhere, naming what to set: the matching alias's
+/// variables (plus the plain variables when the URL is also the
+/// configured default), the plain variables for the default URL,
+/// or the `[instances]` entry to add for another URL. `basic_only`
+/// names only the Basic variables, for
+/// [`resolve_obs_basic_for_url`].
+fn missing_obs_credentials(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    basic_only: bool,
+) -> GeectlError {
+    let plain = if basic_only {
+        format!("({OBS_USERNAME_VAR} + {OBS_PASSWORD_VAR}[_FILE])")
+    } else {
+        OBS_CREDENTIALS_HINT.to_string()
+    };
+    if let Ok(Some(alias)) = alias_for_url(url, instances) {
+        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+            obs_alias_vars(alias);
+        let alias_vars = if basic_only {
+            format!("{username_var} and {password_var} (or {password_file_var})")
+        } else {
+            format!(
+                "{apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var})"
+            )
+        };
+        let default_suffix = if same_api_url(url, default_url).unwrap_or(false) {
+            format!(
+                " — or the plain variables {plain}, since this URL is also the configured default"
+            )
+        } else {
+            String::new()
+        };
+        return GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "no OBS credentials configured for {url}; instance alias '{alias}' matches this URL — set {alias_vars}{default_suffix}"
+            ),
+        );
+    }
+    if same_api_url(url, default_url).unwrap_or(false) {
+        return GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!("no OBS credentials configured {plain}"),
+        );
+    }
+    let alias_vars = if basic_only {
+        "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
+    } else {
+        "GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
+    };
+    GeectlError::new(
+        ErrorKind::MissingCredentials,
+        format!(
+            "no OBS credentials configured for {url}; no instance alias matches it — add an [instances] entry for it in the config file and set {alias_vars} for that alias"
+        ),
+    )
+}
+
+/// The `MissingCredentials` refusal for a Gitea URL with nothing
+/// configured anywhere, naming what to set — the Gitea twin of
+/// [`missing_obs_credentials`].
+fn missing_gitea_credentials(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+) -> GeectlError {
+    if let Ok(Some(alias)) = alias_for_url(url, instances) {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let default_suffix = if same_api_url(url, default_url).unwrap_or(false) {
+            format!(
+                " — or the plain {GITEA_TOKEN_VAR} (or {GITEA_TOKEN_FILE_VAR}), since this URL is also the configured default"
+            )
+        } else {
+            String::new()
+        };
+        return GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "no Gitea token configured for {url}; instance alias '{alias}' matches this URL — set {token_var} (or {token_file_var}){default_suffix}"
+            ),
+        );
+    }
+    if same_api_url(url, default_url).unwrap_or(false) {
+        return GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!("no Gitea token configured ({GITEA_TOKEN_VAR} or {GITEA_TOKEN_FILE_VAR})"),
+        );
+    }
+    GeectlError::new(
+        ErrorKind::MissingCredentials,
+        format!(
+            "no Gitea token configured for {url}; no instance alias matches it — add an [instances] entry for it in the config file and set GEECTL_GITEA_TOKEN_<ALIAS> (or GEECTL_GITEA_TOKEN_FILE_<ALIAS>) for that alias"
+        ),
+    )
+}
+
+/// Resolve OBS Basic credentials for one API URL, strictly:
+/// everything authenticated, reads included — when nothing is
+/// configured at all the resolution refuses with
+/// `MissingCredentials` naming what to set, like a mutation,
+/// instead of handing back a credential-less credential a caller
+/// could read anonymously with. Precedence and the
+/// never-forward rule are the inner resolution's (see
+/// `resolve_obs_basic_for_url_inner`).
+pub fn resolve_obs_basic_for_url(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Err(missing_obs_credentials(url, default_url, instances, true)),
+        credentials => Ok(credentials),
+    }
+}
+
+/// The optional form of [`resolve_obs_basic_for_url`]: `None`
+/// when nothing is configured at all, for a caller that must tell
+/// absent from misconfigured (a status display, an optional arm
+/// that is skipped, never read anonymously). A half-configured,
+/// conflicting, or malformed set still fails closed, and
+/// credentials configured for another instance still refuse to
+/// forward.
+pub fn resolve_obs_basic_for_url_optional(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Ok(None),
+        credentials => Ok(Some(credentials)),
+    }
+}
+
 /// Resolve OBS Basic credentials for one API URL.
 ///
 /// Precedence, in order:
@@ -1014,9 +1162,10 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
 ///    the `[instances]` entry to add when none does. The default's
 ///    credentials are never forwarded to another instance.
 ///
-/// When nothing is configured at all the result is [`Credentials::None`]:
-/// client construction refuses it with `MissingCredentials`.
-pub fn resolve_obs_basic_for_url(
+/// When nothing is configured at all the result is
+/// [`Credentials::None`] — the inner sentinel the strict and
+/// optional wrappers above judge; it never reaches a caller.
+fn resolve_obs_basic_for_url_inner(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -1126,9 +1275,8 @@ fn resolve_obs_plain(
 /// never apply here, and another instance's variables are never
 /// borrowed. A missing credential for the named instance is a
 /// `MissingCredentials` naming the variables to set — it fails closed
-/// even when nothing is configured anywhere, unlike
-/// [`resolve_obs_for_url`], which returns [`Credentials::None`]
-/// in that case.
+/// even when nothing is configured anywhere, like
+/// [`resolve_obs_for_url`] — both refuse a missing credential.
 pub fn resolve_obs_for_instance(
     alias: &str,
     instances: &[(String, String)],
@@ -1208,6 +1356,47 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
     .any(|name| vars(name).is_some())
 }
 
+/// Resolve OBS credentials for one API URL, strictly:
+/// everything authenticated, reads included — when nothing is
+/// configured at all the resolution refuses with
+/// `MissingCredentials` naming what to set, like a mutation,
+/// instead of handing back a credential-less credential a caller
+/// could read anonymously with. Precedence and the
+/// never-forward rule are the inner resolution's (see
+/// `resolve_obs_for_url_inner`).
+pub fn resolve_obs_for_url(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Err(missing_obs_credentials(url, default_url, instances, false)),
+        credentials => Ok(credentials),
+    }
+}
+
+/// The optional form of [`resolve_obs_for_url`]: `None` when
+/// nothing is configured at all, for a caller that must tell
+/// absent from misconfigured (a status display, an optional arm
+/// that is skipped, never read anonymously). A half-configured,
+/// conflicting, or malformed set still fails closed, and
+/// credentials configured for another instance still refuse to
+/// forward.
+pub fn resolve_obs_for_url_optional(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Ok(None),
+        credentials => Ok(Some(credentials)),
+    }
+}
+
 /// Resolve OBS credentials — an API token (Bearer) or a
 /// username/password pair (Basic) — for one API URL.
 ///
@@ -1217,9 +1406,10 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
 /// set. The default's credentials are never forwarded to another
 /// instance.
 ///
-/// When nothing is configured at all the result is [`Credentials::None`]:
-/// client construction refuses it with `MissingCredentials`.
-pub fn resolve_obs_for_url(
+/// When nothing is configured at all the result is
+/// [`Credentials::None`] — the inner sentinel the strict and
+/// optional wrappers above judge; it never reaches a caller.
+fn resolve_obs_for_url_inner(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -1286,8 +1476,9 @@ pub fn resolve_obs_for_url(
 /// [`resolve_obs_for_url`]): the matching alias's variables when
 /// one matches, else the plain variables for the call's URL —
 /// `url` is both the call URL and its own default here, so the
-/// plain variables belong to it. Absent credentials on the
-/// per-URL path resolve to [`Credentials::None`]; half-configured
+/// plain variables belong to it. Absent credentials refuse with
+/// `MissingCredentials` on both paths — everything
+/// authenticated, reads included; half-configured
 /// or malformed credentials are a `ConfigError` — in both modes,
 /// so no group needs its own dry-run leniency branch — unless a
 /// token is set for the same scope, in which case a half-configured
@@ -1393,9 +1584,13 @@ fn resolve_unmatched_url(
 ///
 /// Sources (at most one): `GEECTL_GITEA_TOKEN`, or
 /// `GEECTL_GITEA_TOKEN_FILE` (a file whose whole content is the token).
-/// Returns [`Credentials::None`] when neither is set. Both set is a
-/// `ConfigError`: the source must be unambiguous. A malformed token
-/// fails here, as `ConfigError` naming the variable.
+/// Returns [`Credentials::None`] when neither is set: one
+/// credential source, not an operation resolution — the
+/// operation-level resolver ([`resolve_gitea_bearer_for_url`])
+/// refuses a missing token with `MissingCredentials`, and client
+/// construction refuses it the same way. Both set is a
+/// `ConfigError`: the source must be unambiguous. A malformed
+/// token fails here, as `ConfigError` naming the variable.
 pub fn resolve_gitea_bearer(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
@@ -1509,9 +1704,9 @@ pub fn gitea_alias_vars(alias: &str) -> (String, String) {
 /// never apply here, and another instance's variables are never
 /// borrowed. A missing token for the named instance is a
 /// `MissingCredentials` naming the variables to set — it fails closed
-/// even when nothing is configured anywhere, unlike
-/// [`resolve_gitea_bearer_for_url`], which returns
-/// [`Credentials::None`] in that case. This resolves only the
+/// even when nothing is configured anywhere, like
+/// [`resolve_gitea_bearer_for_url`] — both refuse a missing
+/// token. This resolves only the
 /// token: the flag selects the account, never the host — the
 /// caller pairs the token with the effective Gitea URL (see
 /// [`crate::config::gitea_base_url`]), not the alias's URL.
@@ -1557,6 +1752,47 @@ pub fn resolve_gitea_for_instance_optional(
     )?))
 }
 
+/// Resolve the Gitea API token for one Gitea URL, strictly:
+/// everything authenticated, reads included — when nothing is
+/// configured at all the resolution refuses with
+/// `MissingCredentials` naming what to set, like a mutation,
+/// instead of handing back a credential-less credential a caller
+/// could read anonymously with. Precedence and the
+/// never-forward rule are the inner resolution's (see
+/// `resolve_gitea_bearer_for_url_inner`).
+pub fn resolve_gitea_bearer_for_url(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match resolve_gitea_bearer_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Err(missing_gitea_credentials(url, default_url, instances)),
+        credentials => Ok(credentials),
+    }
+}
+
+/// The optional form of [`resolve_gitea_bearer_for_url`]: `None`
+/// when nothing is configured at all, for a caller that must tell
+/// absent from misconfigured (a status display, an optional arm
+/// that is skipped, never read anonymously). A half-configured,
+/// conflicting, or malformed set still fails closed, and
+/// credentials configured for another instance still refuse to
+/// forward.
+pub fn resolve_gitea_bearer_for_url_optional(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    match resolve_gitea_bearer_for_url_inner(url, default_url, instances, vars, read_file)? {
+        Credentials::None => Ok(None),
+        credentials => Ok(Some(credentials)),
+    }
+}
+
 /// Resolve the Gitea API token for one Gitea URL.
 ///
 /// Precedence, in order:
@@ -1576,9 +1812,10 @@ pub fn resolve_gitea_for_instance_optional(
 ///    the `[instances]` entry to add when none does. The default's
 ///    credentials are never forwarded to another instance.
 ///
-/// When nothing is configured at all the result is [`Credentials::None`]:
-/// client construction refuses it with `MissingCredentials`.
-pub fn resolve_gitea_bearer_for_url(
+/// When nothing is configured at all the result is
+/// [`Credentials::None`] — the inner sentinel the strict and
+/// optional wrappers above judge; it never reaches a caller.
+fn resolve_gitea_bearer_for_url_inner(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
@@ -2116,6 +2353,43 @@ impl EnvObsAuth {
         default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
+        let env = Self::snapshot_for_url(url, instances)?;
+        resolve_obs_for_url(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// The optional form of [`credentials_for_url`]: `None` when
+    /// nothing is configured at all (see
+    /// [`resolve_obs_for_url_optional`]), for a caller that must
+    /// tell absent from misconfigured. Never a credential-less
+    /// read: the caller skips the arm or reports it unconfigured.
+    pub fn credentials_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<Credentials>, GeectlError> {
+        let env = Self::snapshot_for_url(url, instances)?;
+        resolve_obs_for_url_optional(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// One environment snapshot for a URL resolution: the plain
+    /// variables plus the matching alias's, so the strict and
+    /// optional forms read the same consistent view.
+    fn snapshot_for_url(
+        url: &str,
+        instances: &[(String, String)],
+    ) -> Result<HashMap<String, String>, GeectlError> {
         let mut names: Vec<String> = vec![
             OBS_USERNAME_VAR.to_string(),
             OBS_PASSWORD_VAR.to_string(),
@@ -2133,14 +2407,7 @@ impl EnvObsAuth {
             names.push(apikey_file_var);
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        resolve_obs_for_url(
-            url,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
-        )
+        snapshot_env(&refs)
     }
 
     /// OBS credentials strictly for one named instance from the
@@ -2331,6 +2598,29 @@ impl EnvGiteaAuth {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env(&refs)?;
         resolve_gitea_bearer_for_url(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// The optional form of [`credentials_for_url`]: `None` when
+    /// nothing is configured at all (see
+    /// [`resolve_gitea_bearer_for_url_optional`]), for a caller
+    /// that must tell absent from misconfigured. Never a
+    /// credential-less read: the caller skips the arm or reports
+    /// it unconfigured.
+    pub fn credentials_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<Credentials>, GeectlError> {
+        let names = Self::snapshot_names_for_url(url, instances)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_bearer_for_url_optional(
             url,
             default_url,
             instances,
@@ -3049,12 +3339,23 @@ mod tests {
     }
 
     #[test]
-    fn gitea_unmatched_url_with_nothing_configured_is_none() {
+    fn gitea_unmatched_url_with_nothing_configured_refuses_and_optional_is_none() {
         // Nothing configured anywhere: a second instance with no
-        // token resolves to none, not an error — the failure only
-        // bites when credentials exist for another instance.
+        // token refuses with MissingCredentials naming the
+        // [instances] entry to add — everything authenticated,
+        // reads included. The optional form reads absent.
         let map = vars(&[]);
-        let creds = resolve_gitea_bearer_for_url(
+        let err = resolve_gitea_bearer_for_url(
+            "https://gitea.example.org",
+            "https://src.opensuse.org",
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(err.context.contains("[instances]"));
+        let creds = resolve_gitea_bearer_for_url_optional(
             "https://gitea.example.org",
             "https://src.opensuse.org",
             &instances(&[]),
@@ -3062,7 +3363,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap();
-        assert!(matches!(creds, Credentials::None));
+        assert!(creds.is_none());
     }
 
     /// The TOML string literal at the start of `text`: from the
@@ -4055,9 +4356,23 @@ mod tests {
     }
 
     #[test]
-    fn other_url_with_nothing_configured_is_none() {
+    fn other_url_with_nothing_configured_refuses_and_optional_is_none() {
         let map = vars(&[]);
-        let creds = resolve_obs_basic_for_url(
+        let err = resolve_obs_basic_for_url(
+            "https://api.example.org",
+            "https://api.opensuse.org",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
+            "alias guidance missing: {}",
+            err.context
+        );
+        let creds = resolve_obs_basic_for_url_optional(
             "https://api.example.org",
             "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
@@ -4065,7 +4380,83 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap();
-        assert!(matches!(creds, Credentials::None));
+        assert!(creds.is_none());
+    }
+
+    #[test]
+    fn obs_for_url_with_nothing_configured_refuses_missing_credentials() {
+        // Everything authenticated: a credential-less read refuses
+        // at resolution, like a mutation — the resolver never hands
+        // back a credential-less credential a caller could read with.
+        let map = vars(&[]);
+        for (url, default_url, table) in [
+            (
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                instances(&[]),
+            ),
+            (
+                "https://api.example.org",
+                "https://api.opensuse.org",
+                instances(&[("example", "https://api.example.org")]),
+            ),
+            (
+                "https://api.example.org",
+                "https://api.opensuse.org",
+                instances(&[]),
+            ),
+        ] {
+            let err = resolve_obs_for_url(
+                url,
+                default_url,
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials, "url {url}");
+        }
+        let err = resolve_for_call(
+            "https://api.opensuse.org",
+            None,
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+    }
+
+    #[test]
+    fn gitea_for_url_with_nothing_configured_refuses_missing_credentials() {
+        let map = vars(&[]);
+        for (url, default_url, table) in [
+            (
+                "https://src.opensuse.org",
+                "https://src.opensuse.org",
+                instances(&[]),
+            ),
+            (
+                "https://gitea.example.org",
+                "https://src.opensuse.org",
+                instances(&[("example", "https://gitea.example.org")]),
+            ),
+            (
+                "https://gitea.example.org",
+                "https://src.opensuse.org",
+                instances(&[]),
+            ),
+        ] {
+            let err = resolve_gitea_bearer_for_url(
+                url,
+                default_url,
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials, "url {url}");
+        }
     }
 
     #[test]
@@ -4145,8 +4536,18 @@ mod tests {
             ("GEECTL_OBS_USERNAME_LIVE2", "target-user"),
             ("GEECTL_OBS_PASSWORD_LIVE2", "target-secret"),
         ]);
-        // Port 3000 sees none of the 3001 variables.
-        let creds = resolve_obs_basic_for_url(
+        // Port 3000 sees none of the 3001 variables: the strict
+        // resolution refuses, the optional form reads absent.
+        let err = resolve_obs_basic_for_url(
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:3000",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let creds = resolve_obs_basic_for_url_optional(
             "http://127.0.0.1:3000",
             "http://127.0.0.1:3000",
             &table,
@@ -4154,7 +4555,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap();
-        assert!(matches!(creds, Credentials::None));
+        assert!(creds.is_none());
         // Port 3001 sees its own.
         let creds = resolve_obs_basic_for_url(
             "http://127.0.0.1:3001",

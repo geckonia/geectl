@@ -11,11 +11,12 @@
 //!
 //! Every remote operation needs its credentials: the resolvers
 //! below are always strict — a missing credential fails closed
-//! with `MissingCredentials` at client construction, before any
-//! backend is contacted, in dry-run as in live runs. The only
-//! exception is an absent arm: the try-client pair returns `None`
-//! when an unflagged arm has no credentials configured, and the
-//! caller skips that arm instead of building a client for it.
+//! with `MissingCredentials` at resolution, before any backend
+//! is contacted, in dry-run as in live runs, reads included.
+//! The only exception is an absent arm: the try-client pair
+//! returns `None` when an unflagged arm has no credentials
+//! configured, and the caller skips that arm instead of
+//! building a client for it or reading anonymously.
 //!
 //! The strict resolution lives here: every OBS/Gitea client for
 //! a call resolves through it, so a change to the resolution, or
@@ -38,23 +39,29 @@ pub use crate::backend::{parse_backend, unknown_value, Arm};
 /// The configured base URL, the config file's `[instances]`
 /// table, and the environment credentials resolution for the
 /// base: the resolution itself, unjudged — the caller decides
-/// what a failure means. `Ok(Credentials::None)` is "nothing
-/// configured", not an error. The resolution is the one
-/// mode-independent rule (see `auth::dispatch_for_call`). The
-/// instances ride along so the caller can tell a flagged alias's
-/// absence from a misconfiguration before running the strict
-/// resolution.
+/// what a failure means. `Ok(None)` is "nothing configured" on
+/// the unflagged path, not an error and never a credential-less
+/// credential: the caller skips the absent arm or refuses with
+/// `MissingCredentials`. A flagged alias resolves strictly, so
+/// its absence is already the refusal. The instances ride along
+/// so the caller can tell a flagged alias's absence from a
+/// misconfiguration before running the strict resolution.
 pub type ArmCredentials = (
     String,
     Vec<(String, String)>,
-    Result<Credentials, GeectlError>,
+    Result<Option<Credentials>, GeectlError>,
 );
 
 pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
-    let resolve = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances);
+    let resolve = match instance {
+        Some(_) => {
+            EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances).map(Some)
+        }
+        None => EnvObsAuth::credentials_for_url_optional(&base, &base, &file_config.instances),
+    };
     Ok((base, file_config.instances, resolve))
 }
 
@@ -78,17 +85,17 @@ pub fn resolve_obs(instance: Option<&str>) -> Result<(String, Credentials), Geec
 /// credential is `MissingCredentials`, not an unauthenticated
 /// client.
 fn require_obs_credentials(
-    resolve: Result<Credentials, GeectlError>,
+    resolve: Result<Option<Credentials>, GeectlError>,
 ) -> Result<Credentials, GeectlError> {
     match resolve? {
-        Credentials::None => Err(GeectlError::new(
+        None => Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
                 "no OBS credentials configured {}",
                 crate::auth::OBS_CREDENTIALS_HINT
             ),
         )),
-        credentials => Ok(credentials),
+        Some(credentials) => Ok(credentials),
     }
 }
 
@@ -106,8 +113,8 @@ fn require_obs_credentials(
 pub fn resolve_production_obs() -> Result<(String, Credentials), GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
-    let resolve = EnvObsAuth::credentials_for_call(DEFAULT_OBS_URL, None, &file_config.instances);
-    let credentials = require_obs_credentials(resolve)?;
+    let credentials =
+        EnvObsAuth::credentials_for_call(DEFAULT_OBS_URL, None, &file_config.instances)?;
     Ok((DEFAULT_OBS_URL.to_string(), credentials))
 }
 
@@ -134,13 +141,13 @@ pub fn resolve_gitea(instance: Option<&str>) -> Result<GiteaResolution, GeectlEr
         let _ = url_for_alias(&instances, alias)?;
     }
     let credentials = match resolve? {
-        Credentials::None => {
+        None => {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
             ));
         }
-        credentials => credentials,
+        Some(credentials) => credentials,
     };
     Ok((base, instances, credentials))
 }
@@ -148,9 +155,9 @@ pub fn resolve_gitea(instance: Option<&str>) -> Result<GiteaResolution, GeectlEr
 /// The configured Gitea base URL, the config file's `[instances]`
 /// table, and the environment token resolution for it: the same
 /// unjudged shape as the OBS arm — the caller decides what a
-/// failure, or `Credentials::None`, means. The instances ride
-/// along with the OBS builder's, for the alias validation and
-/// the optional-arm resolution.
+/// failure, or `Ok(None)`, means. The instances ride along with
+/// the OBS builder's, for the alias validation and the
+/// optional-arm resolution.
 pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
@@ -164,7 +171,12 @@ pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentia
         .as_deref()
         .unwrap_or(DEFAULT_GITEA_URL)
         .to_string();
-    let resolve = EnvGiteaAuth::credentials_for_call(&base, instance, &file_config.instances);
+    let resolve = match instance {
+        Some(_) => {
+            EnvGiteaAuth::credentials_for_call(&base, instance, &file_config.instances).map(Some)
+        }
+        None => EnvGiteaAuth::credentials_for_url_optional(&base, &base, &file_config.instances),
+    };
     Ok((base, file_config.instances, resolve))
 }
 
@@ -229,10 +241,12 @@ pub fn try_obs_client<'a>(
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
     let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
+    let Some(credentials) = resolve? else {
+        // Nothing configured on the unflagged path: the absent
+        // arm, skipped — never read anonymously. A flagged alias
+        // resolves strictly above, so it never reaches here.
         return Ok(None);
-    }
+    };
     Ok(Some(
         ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
     ))
@@ -268,10 +282,12 @@ pub fn try_obs_client_optional<'a>(
             }
         }
     }
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
+    let Some(credentials) = resolve? else {
+        // Nothing configured on the unflagged path: the absent
+        // arm, skipped — never read anonymously. A flagged alias
+        // resolves strictly above, so it never reaches here.
         return Ok(None);
-    }
+    };
     Ok(Some(
         ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
     ))
@@ -288,10 +304,12 @@ pub fn try_gitea_client<'a>(
     instance: Option<&str>,
 ) -> Result<Option<GiteaClient<'a>>, GeectlError> {
     let (base, _instances, resolve) = gitea_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
+    let Some(credentials) = resolve? else {
+        // Nothing configured on the unflagged path: the absent
+        // arm, skipped — never read anonymously. A flagged alias
+        // resolves strictly above, so it never reaches here.
         return Ok(None);
-    }
+    };
     Ok(Some(
         GiteaClient::with_base(http, &base, credentials)
             .map(|client| client.with_debug(debug.clone()))?,
@@ -327,10 +345,12 @@ pub fn try_gitea_client_optional<'a>(
             }
         }
     }
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
+    let Some(credentials) = resolve? else {
+        // Nothing configured on the unflagged path: the absent
+        // arm, skipped — never read anonymously. A flagged alias
+        // resolves strictly above, so it never reaches here.
         return Ok(None);
-    }
+    };
     Ok(Some(
         GiteaClient::with_base(http, &base, credentials)
             .map(|client| client.with_debug(debug.clone()))?,
