@@ -975,6 +975,138 @@ pub fn declares_test_only_module(text: &str, stem: &str) -> bool {
     false
 }
 
+/// True when one logical library line bypasses `crate::env`:
+/// it reads the process environment or the temporary directory
+/// directly, builds a process command, or spawns a thread
+/// unwrapped. Aliased imports count: `env::var` after
+/// `use std::env;`, a renamed module import, and a grouped
+/// import naming a banned item all bypass, as do a
+/// builder-chained spawn and a spawn on a renamed scope or
+/// builder receiver. A child command spawns through a `cmd` /
+/// `command` receiver or a method chain; any other `.spawn(`
+/// receiver is a thread spawn. `builder_chain` carries a
+/// builder expression split across lines, so its chained
+/// `.spawn(` line counts too.
+pub fn line_bypasses_crate_env(line: &str, builder_chain: bool) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.replace("crate::env::", "");
+    if [
+        "env::var",
+        "env::set_var",
+        "env::remove_var",
+        "env::temp_dir",
+        "env::home_dir",
+        "try_from_env",
+        "thread::spawn",
+        "std::envas",
+        "crate::envas",
+        "std::threadas",
+        "std::env::*",
+        "std::thread::*",
+        "::Commandas",
+        "{Commandas",
+        ",Commandas",
+    ]
+    .iter()
+    .any(|pattern| compact.contains(pattern))
+    {
+        return true;
+    }
+    if grouped_import_bans(
+        &compact,
+        "std::env::{",
+        &[
+            "var",
+            "var_os",
+            "vars",
+            "vars_os",
+            "set_var",
+            "remove_var",
+            "temp_dir",
+            "home_dir",
+        ],
+    ) || grouped_import_bans(&compact, "std::thread::{", &["spawn"])
+    {
+        return true;
+    }
+    // A clap command on the line does not exempt a process
+    // command beside it: count both shapes.
+    if compact.matches("Command::new(").count() > compact.matches("clap::Command::new(").count() {
+        return true;
+    }
+    if compact.contains(".spawn_scoped(") {
+        return true;
+    }
+    let builder = compact.contains("thread::Builder") || bare_builder(&compact);
+    for (at, _) in compact.match_indices(".spawn(") {
+        let ident: String = compact[..at]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if ident.is_empty() {
+            // A method chain: a child command chain is fine, a
+            // builder chain on this line or split across lines
+            // is a thread spawn.
+            if builder || builder_chain {
+                return true;
+            }
+        } else if !(ident.contains("cmd") || ident.contains("command")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a grouped import `prefix...}` names one of the
+/// banned items, plain or renamed (`var as read_var`).
+fn grouped_import_bans(compact: &str, prefix: &str, banned: &[&str]) -> bool {
+    let Some(start) = compact.find(prefix) else {
+        return false;
+    };
+    let group = &compact[start + prefix.len()..];
+    let group = group.split('}').next().unwrap_or(group);
+    group.split(',').any(|item| {
+        banned
+            .iter()
+            .any(|name| item == *name || item.starts_with(&format!("{name}as")))
+    })
+}
+
+/// True when a builder expression is still open after `line`:
+/// a `thread::Builder` (or bare `Builder::`) not yet closed by
+/// a `;`, unless the `crate::env` spawn wrappers consume it on
+/// the same line.
+pub fn builder_chain_open_after(line: &str, was_open: bool) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(';') {
+        return false;
+    }
+    if compact.contains("spawn_with_builder(") || compact.contains("spawn_scoped_with_builder(") {
+        return was_open;
+    }
+    was_open || compact.contains("thread::Builder") || bare_builder(&compact)
+}
+
+/// True when `compact` names a bare `Builder::` path: not a
+/// longer identifier (`UrlBuilder::`) and not another module's
+/// builder (`tempfile::Builder::`).
+fn bare_builder(compact: &str) -> bool {
+    let mut rest = compact;
+    while let Some(at) = rest.find("Builder::") {
+        let before = &rest[..at];
+        let prev = before.chars().last();
+        if prev.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':')) {
+            return true;
+        }
+        rest = &rest[at + "Builder::".len()..];
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,27 +1720,12 @@ mod tests {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("library source reads");
+            let mut builder_chain = false;
             for (index, line) in logical_lines(&text) {
-                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-                let bypass = [
-                    "std::env::var",
-                    "std::env::temp_dir",
-                    "std::env::set_var",
-                    "std::env::remove_var",
-                    "std::env::vars",
-                    "try_from_env",
-                    "std::thread::spawn",
-                    "scope.spawn(",
-                    "builder.spawn(",
-                    "builder.spawn_scoped(",
-                ]
-                .iter()
-                .any(|pattern| compact.contains(pattern))
-                    || (compact.contains("Command::new(")
-                        && !compact.contains("clap::Command::new("));
-                if bypass {
+                if line_bypasses_crate_env(&line, builder_chain) {
                     offenders.push(format!("{}:{}: {}", file.display(), index + 1, line.trim()));
                 }
+                builder_chain = builder_chain_open_after(&line, builder_chain);
             }
         }
         assert!(
@@ -1616,5 +1733,80 @@ mod tests {
             "library lines bypass crate::env:\n{}",
             offenders.join("\n")
         );
+    }
+
+    #[test]
+    fn env_bypass_scan_catches_aliased_and_chained_shapes() {
+        for line in [
+            "let v = std::env::var(\"X\");",
+            "let v = env::var(\"X\");",
+            "let v = env::var_os(\"X\");",
+            "let v = env::vars();",
+            "let v = env::vars_os();",
+            "env::set_var(\"X\", \"y\");",
+            "env::remove_var(\"X\");",
+            "let d = env::temp_dir();",
+            "let d = env::home_dir();",
+            "use std::env as e;",
+            "use crate::env as e;",
+            "use std::env::{var, temp_dir};",
+            "use std::env::var as read_var;",
+            "thread::spawn(|| {});",
+            "use std::thread as t;",
+            "use std::thread::{spawn};",
+            "use std::env::*;",
+            "use std::thread::*;",
+            "std::thread::Builder::new().spawn(|| {});",
+            "Builder::new().spawn(|| {});",
+            "fn d(s: &Scope) { s.spawn(|| {}); }",
+            "b.spawn(|| {});",
+            "builder.spawn_scoped(scope, || {});",
+            "x.spawn_scoped(scope, || {});",
+            "let c = clap::Command::new(\"x\"); let p = std::process::Command::new(\"git\");",
+            "use std::process::Command as Cmd;",
+            "use std::process::{Child, Command as Cmd};",
+            "scope.spawn(|| {});",
+        ] {
+            assert!(line_bypasses_crate_env(line, false), "missed: {line}");
+        }
+        // A builder expression split across lines: the chained
+        // spawn line counts while the chain is open.
+        assert!(builder_chain_open_after(
+            "std::thread::Builder::new()",
+            false
+        ));
+        assert!(builder_chain_open_after("    .name(\"w\".into())", true));
+        assert!(line_bypasses_crate_env("    .spawn(|| {})", true));
+        assert!(!builder_chain_open_after("    .spawn(|| {});", true));
+    }
+
+    #[test]
+    fn env_bypass_scan_leaves_wrapped_and_unrelated_shapes() {
+        for line in [
+            "let v = crate::env::var(\"X\");",
+            "let d = crate::env::temp_dir();",
+            "crate::env::spawn_thread(|| {});",
+            "crate::env::spawn_scoped(scope, || {});",
+            "crate::env::spawn_with_builder(std::thread::Builder::new(), || {});",
+            "let c = clap::Command::new(\"build\");",
+            "std::thread::sleep(d);",
+            "std::thread::scope(|scope| { crate::env::spawn_scoped(scope, f); });",
+            "let a = std::env::consts::ARCH;",
+            "let d = std::env::current_dir();",
+            "for p in std::env::split_paths(&path) {}",
+            "let mut child = cmd.spawn()?;",
+            "let mut child = git_cmd.spawn()?;",
+            "    .spawn()",
+            "crate::env::command(\"git\").spawn()",
+            "use std::process::Command;",
+            "use std::process::{Child, Stdio};",
+            "cmd: &mut Command,",
+            "tempfile::Builder::new().tempdir()",
+            "UrlBuilder::new(base)",
+            "use std::env::consts;",
+        ] {
+            assert!(!line_bypasses_crate_env(line, false), "flagged: {line}");
+        }
+        assert!(!line_bypasses_crate_env("    .spawn()", false));
     }
 }
