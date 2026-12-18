@@ -7432,7 +7432,7 @@ fn team_reuse_refusal(team: &GiteaTeam) -> Option<String> {
                     .to_string(),
             );
         }
-        Some(GiteaAccessMode::Unknown(ref level)) => {
+        Some(GiteaAccessMode::Unknown(level)) => {
             return Some(format!(
                 "it grants an unknown access level {level} to the repository code; narrow it to write access, or rename it"
             ));
@@ -7467,7 +7467,7 @@ fn team_reuse_refusal(team: &GiteaTeam) -> Option<String> {
                     "it grants owner access to {unit}; narrow it to write access on every unit, or rename it"
                 ));
             }
-            GiteaAccessMode::Unknown(ref level) => {
+            GiteaAccessMode::Unknown(level) => {
                 return Some(format!(
                     "it grants an unknown access level {level} to {unit}; narrow it to write access on every unit, or rename it"
                 ));
