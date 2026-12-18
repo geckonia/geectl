@@ -11826,7 +11826,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].1,
-            r#"{"Do":"squash","MergeMessageField":"Merging."}"#
+            r#"{"Do":"squash","MergeMessageField":"Merging.","head_commit_id":"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"}"#
         );
         assert!(calls[0].2);
         assert_eq!(

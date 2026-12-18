@@ -972,17 +972,35 @@ const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1)
 #[cfg(test)]
 const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::ZERO;
 
-/// The body of a merge POST: the merge style and the merge commit
-/// message. The style is always sent: Gitea requires `Do` — an
-/// empty body answers 422 `[Do]: Required` — so an unset method
-/// sends `merge`, the server default style. The message is
-/// omitted when unset: the server applies its default message.
+/// The body of a merge POST: the merge style, the merge commit
+/// message, and the checked head. The style is always sent:
+/// Gitea requires `Do` — an empty body answers 422 `[Do]:
+/// Required` — so an unset method sends `merge`, the server
+/// default style. The message is omitted when unset: the server
+/// applies its default message. `head_commit_id` is the head
+/// the pre-check read: the server refuses the merge with 409
+/// "head out of date" when a push moved the head since, so a
+/// merge never lands a head nobody checked.
 #[derive(Serialize)]
 struct MergePullRequestRequest {
     #[serde(rename = "Do")]
     do_: &'static str,
     #[serde(rename = "MergeMessageField", skip_serializing_if = "Option::is_none")]
     merge_message_field: Option<String>,
+    head_commit_id: String,
+}
+
+/// The verdict of re-reading a pull request before a merge retry
+/// (or after the retry bound ran out): the checked head still
+/// stands and the merge may proceed, the checked head merged
+/// meanwhile, or the merge is refused naming the current state.
+/// A failed re-read is the `Err` arm, distinct from a refusal:
+/// the caller returns the merge POST's own error rather than
+/// replaying a retry it cannot guard.
+enum MergeRecheck {
+    Proceed,
+    AlreadyMerged,
+    Refused(GeectlError),
 }
 
 /// The body of an issue PATCH: the state the issue moves to.
@@ -5319,7 +5337,13 @@ impl<'a> GiteaClient<'a> {
     /// remediation field — instead of a 405/422 from the POST,
     /// which would map to `InvalidInput` with no remedy at all. A
     /// mergeability the server has not computed (`None`) still
-    /// lets the server decide. DryRun-guarded like `pr_review`:
+    /// lets the server decide. Every POST pins the head the
+    /// pre-check read (`head_commit_id`), and a 405 retry
+    /// re-reads the PR first: a head that moved, or a state that
+    /// turned closed, draft, or unmergeable, refuses instead of
+    /// merging what was never checked; a concurrent merge counts
+    /// as success only at the checked head. DryRun-guarded like
+    /// `pr_review`:
     /// the guard runs before the POST, and the result is `None`
     /// in dry-run — and no pre-check read runs in dry-run either.
     pub fn pr_merge(
@@ -5385,11 +5409,25 @@ impl<'a> GiteaClient<'a> {
                 "resolve the conflict or satisfy the required checks and reviews, then retry",
             ));
         }
+        // No head revision means no pin: an unguarded POST could
+        // merge whatever head stands when it lands, so refuse as
+        // a server error naming the missing revision — the same
+        // shape as the tree read's empty-head refusal.
+        if pr.head.sha.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the pull request {owner}/{repo}#{number} reports no head revision: an empty head SHA cannot pin the merge to the checked head"
+                ),
+            ));
+        }
+        let checked_head = pr.head.sha.clone();
         let request = MergePullRequestRequest {
             do_: method.map(|method| method.as_str()).unwrap_or("merge"),
             merge_message_field: message
                 .filter(|message| !message.is_empty())
                 .map(str::to_string),
+            head_commit_id: checked_head.clone(),
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -5415,9 +5453,16 @@ impl<'a> GiteaClient<'a> {
         // POST before the check settles answers 405 "Please try
         // again later" even when the pre-check read mergeable —
         // the flag is recomputed between the read and the POST.
-        // Retry that answer boundedly; any other error returns
-        // as-is, and a 405 that outlasts the bound re-reads the
-        // PR so the refusal names its current state and remedy.
+        // Retry that answer boundedly, re-reading the PR before
+        // every replay: the pin binds the POST to the checked
+        // head server-side, and the re-read refuses a moved head
+        // (or a state that turned) with both heads named instead
+        // of replaying blindly — and a re-read that fails returns
+        // the 405, since an unguardable retry must not replay.
+        // A terminal 405 (the bound ran out) and a 409 (the pin
+        // tripped, or the merge conflicted) re-read the same way,
+        // so the refusal names the current state and remedy, not
+        // the bare status; any other error returns as-is.
         let mut attempt = 0;
         loop {
             match self.http.post_json_with(&url, &body, &self.credentials) {
@@ -5428,45 +5473,105 @@ impl<'a> GiteaClient<'a> {
                         "retry: merge {owner}/{repo}#{number} answered 405 (mergeability not settled), attempt {attempt}/{MERGE_RETRY_ATTEMPTS}"
                     ));
                     std::thread::sleep(MERGE_RETRY_DELAY);
+                    match self.merge_recheck(owner, repo, number, &checked_head) {
+                        Ok(MergeRecheck::Proceed) => {}
+                        Ok(MergeRecheck::AlreadyMerged) => return Ok(Some(())),
+                        Ok(MergeRecheck::Refused(refusal)) => return Err(refusal),
+                        Err(_) => return Err(err),
+                    }
                 }
                 Err(err) => {
-                    if err.status() == Some(405) {
-                        // The bound ran out: re-read the PR so
-                        // the refusal names the current state
-                        // and remedy, not the bare 405.
-                        if let Ok(pr) = self.pr_get(owner, repo, number) {
-                            if pr.merged {
-                                return Ok(Some(()));
+                    if matches!(err.status(), Some(405) | Some(409)) {
+                        match self.merge_recheck(owner, repo, number, &checked_head) {
+                            Ok(MergeRecheck::AlreadyMerged) => return Ok(Some(())),
+                            Ok(MergeRecheck::Refused(refusal)) => {
+                                // The 409 keeps its status on the
+                                // refusal it explains; the terminal
+                                // 405's refusal stands on its own,
+                                // as the exhaustion refusal always
+                                // has.
+                                return Err(if err.status() == Some(409) {
+                                    refusal.with_status_opt(err.status())
+                                } else {
+                                    refusal
+                                });
                             }
-                            if pr.state == "closed" {
-                                return Err(GeectlError::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("pull request {owner}/{repo}#{number} is closed without being merged"),
-                                )
-                                .with_remediation("reopen it before merging"));
-                            }
-                            if pr.draft {
-                                return Err(GeectlError::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("pull request {owner}/{repo}#{number} is a draft"),
-                                )
-                                .with_remediation(
-                                    "mark the pull request ready for review before merging",
-                                ));
-                            }
-                            if pr.mergeable == Some(false) {
-                                return Err(GeectlError::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("pull request {owner}/{repo}#{number} is not mergeable"),
-                                )
-                                .with_remediation("resolve the conflict or satisfy the required checks and reviews, then retry"));
-                            }
+                            Ok(MergeRecheck::Proceed) | Err(_) => {}
                         }
                     }
                     return Err(err);
                 }
             }
         }
+    }
+
+    /// Re-read a pull request mid-merge and judge it against the
+    /// head the pre-check saw. A moved head refuses first,
+    /// naming both heads — including a concurrent merge of the
+    /// new head, which is not this merge's success. The checked
+    /// head merged meanwhile is success; closed, draft, and
+    /// unmergeable refuse with the pre-check's remedies. An
+    /// uncomputed mergeability (`None`) still proceeds: the
+    /// server decides.
+    fn merge_recheck(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        checked_head: &str,
+    ) -> Result<MergeRecheck, GeectlError> {
+        let pr = self.pr_get(owner, repo, number)?;
+        if pr.head.sha != checked_head {
+            let current = if pr.head.sha.is_empty() {
+                "(no head revision)".to_string()
+            } else {
+                pr.head.sha.clone()
+            };
+            return Ok(MergeRecheck::Refused(
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "pull request {owner}/{repo}#{number} head changed from {checked_head} to {current} while merging; refusing to merge a head that was not checked"
+                    ),
+                )
+                .with_remediation(
+                    "re-check the pull request at its new head, then retry the merge",
+                ),
+            ));
+        }
+        if pr.merged {
+            return Ok(MergeRecheck::AlreadyMerged);
+        }
+        if pr.state == "closed" {
+            return Ok(MergeRecheck::Refused(
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("pull request {owner}/{repo}#{number} is closed without being merged"),
+                )
+                .with_remediation("reopen it before merging"),
+            ));
+        }
+        if pr.draft {
+            return Ok(MergeRecheck::Refused(
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("pull request {owner}/{repo}#{number} is a draft"),
+                )
+                .with_remediation("mark the pull request ready for review before merging"),
+            ));
+        }
+        if pr.mergeable == Some(false) {
+            return Ok(MergeRecheck::Refused(
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("pull request {owner}/{repo}#{number} is not mergeable"),
+                )
+                .with_remediation(
+                    "resolve the conflict or satisfy the required checks and reviews, then retry",
+                ),
+            ));
+        }
+        Ok(MergeRecheck::Proceed)
     }
 
     /// Close a pull request (`PATCH
@@ -12923,10 +13028,11 @@ mod tests {
     }
 
     #[test]
-    fn pr_merge_405_exhaustion_names_the_current_state() {
+    fn pr_merge_405_retry_names_the_current_state() {
         // The PR turns closed, draft, or unmergeable during the
-        // retries: exhaustion re-reads it and the refusal names
-        // that state; a PR merged meanwhile reads as success.
+        // retries: the re-check before the first retry names
+        // that state and no further POST goes out; a PR merged
+        // meanwhile at the checked head reads as success.
         let open = pr_json(122, "open", false);
         let draft = open.replace("\"draft\": false", "\"draft\": true");
         let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
@@ -12958,8 +13064,176 @@ mod tests {
                 let err = result.unwrap_err();
                 assert!(err.to_string().contains(needle), "{err}");
             }
-            assert_eq!(http.post_calls().len(), 31);
+            assert_eq!(http.post_calls().len(), 1);
         }
+    }
+
+    #[test]
+    fn pr_merge_405_retry_refuses_when_the_recheck_read_fails() {
+        // The re-check read fails: the retry cannot be guarded,
+        // so the original 405 returns instead of a blind replay.
+        let checked = pr_json(122, "open", false);
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[checked.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("an unguardable retry must return the 405");
+        assert_eq!(err.status(), Some(405));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_405_then_a_head_change_refuses_without_reposting() {
+        // A push lands during the 405 sleep: the retry must not
+        // merge the new head the pre-check never saw. The
+        // re-read before the retry refuses, naming both heads,
+        // and no second POST goes out.
+        let checked = pr_json(122, "open", false);
+        let moved = pr_json_with_shas(
+            122,
+            "open",
+            false,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[checked.as_str(), moved.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a head change during the 405 retry must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("head changed"), "got {err}");
+        assert!(
+            err.to_string()
+                .contains("e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"),
+            "got {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            "got {err}"
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_405_then_merged_at_a_new_head_is_not_success() {
+        // Someone pushes B and merges B during the retries: the
+        // checked head A never merged, so the concurrent merge
+        // is not this call's success.
+        let checked = pr_json(122, "open", false);
+        let merged_moved = pr_json_with_shas(
+            122,
+            "closed",
+            true,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[checked.as_str(), merged_moved.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a merge of a different head must not read as success");
+        assert!(err.to_string().contains("head changed"), "got {err}");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_409_head_out_of_date_names_the_change() {
+        // The pin trips server-side: a push lands between the
+        // pre-check read and the POST, Gitea answers 409 "head
+        // out of date", and the refusal names both heads
+        // instead of surfacing as a bare conflict.
+        let checked = pr_json(122, "open", false);
+        let moved = pr_json_with_shas(
+            122,
+            "open",
+            false,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[checked.as_str(), moved.as_str()],
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::AlreadyExists,
+                409,
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a 409 head mismatch must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.status(), Some(409));
+        assert!(err.to_string().contains("head changed"), "got {err}");
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_merge_refuses_a_pr_with_no_head_revision() {
+        // No head SHA means no pin: the merge cannot be bound
+        // to the checked head, so it refuses before the POST
+        // instead of merging unguarded.
+        let body = pr_json_with_shas(
+            122,
+            "open",
+            false,
+            "",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a PR with no head revision must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("no head revision"), "got {err}");
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -13007,7 +13281,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].1,
-            r#"{"Do":"squash","MergeMessageField":"Merging."}"#
+            r#"{"Do":"squash","MergeMessageField":"Merging.","head_commit_id":"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"}"#
         );
         assert!(calls[0].2);
     }
@@ -13026,7 +13300,10 @@ mod tests {
         client(&http)
             .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
             .unwrap();
-        assert_eq!(http.post_calls()[0].1, r#"{"Do":"merge"}"#);
+        assert_eq!(
+            http.post_calls()[0].1,
+            r#"{"Do":"merge","head_commit_id":"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"}"#
+        );
     }
 
     #[test]
@@ -13050,7 +13327,10 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap();
-        assert_eq!(http.post_calls()[0].1, r#"{"Do":"merge"}"#);
+        assert_eq!(
+            http.post_calls()[0].1,
+            r#"{"Do":"merge","head_commit_id":"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"}"#
+        );
     }
 
     #[test]
