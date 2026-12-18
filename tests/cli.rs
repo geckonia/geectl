@@ -13350,6 +13350,100 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
+/// Stale check scopes to release surfaces: docs copy fails,
+/// unrelated workflow occurrence does not.
+#[test]
+#[cfg(unix)]
+fn bump_version_stale_check_scopes_to_release_surfaces() {
+    let current = env!("CARGO_PKG_VERSION");
+    let mut parts: Vec<u64> = current
+        .split('.')
+        .map(|p| p.parse().expect("semver part"))
+        .collect();
+    assert_eq!(parts.len(), 3, "CARGO_PKG_VERSION is X.Y.Z");
+    parts[2] += 1;
+    let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = TempDir::new();
+    fs::remove_dir(&dir.0).expect("remove temp dir for worktree");
+    let wt = dir.0.to_str().expect("temp path is UTF-8");
+    let git = |args: &[&str], cwd: &PathBuf| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git")
+    };
+    let out = git(&["worktree", "add", wt, "HEAD"], &repo);
+    assert!(
+        out.status.success(),
+        "git worktree add: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Plant a stale release-surface copy and an unrelated workflow
+    // occurrence of the same string; commit both (the script refuses
+    // a dirty tree).
+    fs::write(
+        dir.0.join("docs/stale-version-fixture.md"),
+        format!("geectl {current}\n"),
+    )
+    .expect("write docs fixture");
+    let workflow = dir.0.join(".github/workflows/dependency-review.yml");
+    let mut text = fs::read_to_string(&workflow).expect("read workflow");
+    text.push_str(&format!("# unrelated tool {current}\n"));
+    fs::write(&workflow, text).expect("write workflow fixture");
+    for args in [
+        vec![
+            "add",
+            "docs/stale-version-fixture.md",
+            ".github/workflows/dependency-review.yml",
+        ],
+        vec![
+            "-c",
+            "user.name=geectl",
+            "-c",
+            "user.email=geectl@localhost",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            "fixture stale",
+        ],
+    ] {
+        let out = git(&args, &dir.0);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let bump = Command::new("bash")
+        .args(["scripts/bump-version.sh", &next])
+        .current_dir(&dir.0)
+        .output()
+        .expect("run bump-version.sh");
+    let stderr = String::from_utf8_lossy(&bump.stderr);
+    assert!(
+        !bump.status.success(),
+        "bump-version.sh succeeded with a stale docs copy"
+    );
+    assert!(
+        stderr.contains("docs/stale-version-fixture.md"),
+        "bump names the stale docs copy: {stderr}"
+    );
+    assert!(
+        !stderr.contains("dependency-review.yml"),
+        "bump does not name the unrelated workflow occurrence: {stderr}"
+    );
+    let out = git(&["worktree", "remove", "--force", wt], &repo);
+    assert!(
+        out.status.success(),
+        "git worktree remove: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A hand-built OBS-native checkout at `<dir>/checkout`: a root
 /// commit with the base message and the `geectl.*` record, base
 /// rev 1, srcmd5 of all `a`s, apiurl the fixture URL.
@@ -20443,17 +20537,25 @@ fn bump_version_service_verification_is_per_service() {
                 .output()
                 .expect("run git in worktree")
         };
-        let out = git_wt(&["config", "--local", "user.name", "geectl"]);
-        assert!(out.status.success(), "git config user.name");
-        let out = git_wt(&["config", "--local", "user.email", "geectl@localhost"]);
-        assert!(out.status.success(), "git config user.email");
         let out = git_wt(&["add", "packaging/obs/_service"]);
         assert!(
             out.status.success(),
             "git add: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let out = git_wt(&["commit", "--quiet", "--no-verify", "-m", "fixture _service"]);
+        // -c, not config --local: a worktree shares the main repo
+        // config, so writing identity there clobbers the developer's.
+        let out = git_wt(&[
+            "-c",
+            "user.name=geectl",
+            "-c",
+            "user.email=geectl@localhost",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            "fixture _service",
+        ]);
         assert!(
             out.status.success(),
             "git commit: {}",

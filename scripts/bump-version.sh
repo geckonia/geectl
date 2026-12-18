@@ -240,7 +240,9 @@ stale_rc=0
 # it (a 10.x release contains the 0.x string). The ERE requires a
 # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
 # or quoted occurrence still matches while the longer one does not.
-git grep -E -l "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
+# Scoped to release surfaces: .github/, src/ and tests/ carry other
+# tools' and fixture versions, not geectl's.
+git grep -E -l "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' ':!.github/' ':!src/' ':!tests/' >"$stale_tmp" || stale_rc=$?
 if [ "$stale_rc" -gt 1 ]; then
   echo "stale-version check failed (git grep exit $stale_rc)" >&2
   exit 1
