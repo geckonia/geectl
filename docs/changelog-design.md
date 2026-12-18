@@ -107,7 +107,10 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   (bullets `- ` at indent 0, `* ` nested at indent 2; the header day
   space-padded, `Jul  9` not `Jul 09`; no request numbers, staging
   orders, review status, or branch/scratch project names), the file ends
-  with exactly one newline, a newest entry carries at most ~20
+  with a newline and at most one blank line closing the last entry
+  (that blank line is optional at EOF — inherited either way, never
+  trimmed into an unrelated deletion hunk), a newest entry carries
+  at most ~20
   non-blank body lines, and the submission carries at most N new
   entries vs the target; older
   entries match the target's up to the whole-file normalization
