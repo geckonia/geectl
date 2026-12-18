@@ -5549,9 +5549,11 @@ static INVOCATION_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// One patch-in-place hunk for the installed engine scripts: the
 /// anchor line the installed text must carry exactly once, and the
 /// lines inserted after it. The hunks are the upstream mounts
-/// bind-fallback patch (plus the devpts fallback it lacks), in the
-/// shape they will later go upstream: try the fresh mount, bind
-/// the container's own mount on failure, no new modes.
+/// bind-fallback patch (plus the devpts fallback it lacks): try
+/// the fresh mount, bind the container's own mount on failure,
+/// no new modes. Upstream obs-build is not keen to merge this,
+/// so geectl carries the patch in place permanently; it is not
+/// pending an upstream landing.
 struct EnginePatch {
     /// The installed script, absolute in the container.
     file: &'static str,
