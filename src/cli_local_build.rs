@@ -2384,14 +2384,13 @@ mod tests {
     }
 
     #[test]
-    fn precommit_credentials_resolve_when_configured_and_refuse_at_construction_when_absent() {
+    fn precommit_credentials_resolve_when_configured_and_refuse_at_resolution_when_absent() {
         // The precommit gate reads the base revision, so it needs
         // the call's credentials when any are configured — a hidden
         // package takes the authed route, not the public one — and
         // when nothing is configured anywhere the resolution
-        // returns no credentials, which the client construction
-        // refuses with MissingCredentials before any backend is
-        // contacted.
+        // itself refuses with MissingCredentials before any
+        // backend is contacted: no credential-less read.
         use crate::obs::test_support::{FakeHttp, RestoreVar, OBS_ENV_LOCK};
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
@@ -2400,14 +2399,10 @@ mod tests {
         let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let instances: Vec<(String, String)> = vec![];
-        let creds =
-            EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances).unwrap();
-        assert!(matches!(creds, Credentials::None));
-        let http = FakeHttp::new();
-        let err = ObsClient::with_credentials(&http, creds)
-            .err()
-            .expect("a credential-less client must refuse");
+        let err = EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances)
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let http = FakeHttp::new();
         assert!(http.get_calls().is_empty());
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _plain_pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");

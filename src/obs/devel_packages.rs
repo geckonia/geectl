@@ -14,7 +14,11 @@ use std::sync::Arc;
 
 use super::is_production_obs_base;
 use super::ObsClient;
-use crate::auth::Credentials;
+use crate::auth::{
+    alias_for_url, resolve_gitea_bearer_for_url, resolve_gitea_for_instance_optional, Credentials,
+    EnvGiteaAuth, FileReader, VarLookup,
+};
+use crate::config;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -24,6 +28,95 @@ use crate::obs_name::valid_obs_name;
 /// pkgs/_meta/devel_packages` reads.
 pub const DEVEL_PACKAGES_URL: &str =
     "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages";
+
+/// The Gitea instance serving the index: the credential
+/// resolution target for the fetch.
+const DEVEL_PACKAGES_GITEA_URL: &str = "https://src.opensuse.org";
+
+/// Resolve the Gitea token for the index fetch strictly from
+/// the environment and config file: the matching alias's
+/// variables, the plain variables when src.opensuse.org is
+/// the configured Gitea default, or the dual-host account —
+/// an alias naming the production OBS host, whose alias
+/// variables carry the Gitea token — when src.opensuse.org is
+/// the configured default. Nothing configured refuses
+/// `MissingCredentials`; a token configured for another
+/// instance is never forwarded.
+fn resolve_devel_packages_credentials() -> Result<Credentials, GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    let effective = config::effective_config(&file_config)?;
+    let default_url = effective
+        .config
+        .gitea_url
+        .as_deref()
+        .unwrap_or(config::DEFAULT_GITEA_URL)
+        .to_string();
+    // Snapshot every name either resolution can read — plain,
+    // the src.opensuse.org alias's, and the production-OBS
+    // alias's (the dual-host account) — so both see one
+    // consistent environment.
+    let mut names =
+        EnvGiteaAuth::snapshot_names_for_url(DEVEL_PACKAGES_GITEA_URL, &file_config.instances)?;
+    if let Some(alias) = alias_for_url(super::OBS_API_BASE, &file_config.instances)? {
+        let (token_var, token_file_var) = crate::auth::gitea_alias_vars(alias);
+        names.push(token_var);
+        names.push(token_file_var);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let env = crate::auth::snapshot_env(&refs)?;
+    resolve_devel_packages_credentials_with(
+        default_url.as_str(),
+        &file_config.instances,
+        &|name| env.get(name).cloned(),
+        &crate::auth::read_secret_file_production,
+    )
+}
+
+/// The consult-time resolution over an explicit environment:
+/// the strict per-URL Gitea resolution for src.opensuse.org
+/// first; when nothing is configured for it, the dual-host
+/// account — an alias naming the production OBS host carries
+/// the Gitea token in its alias variables, the form
+/// `--instance <alias>` selects on the Gitea leaves. A token
+/// configured for another instance still refuses to forward,
+/// and nothing configured anywhere refuses
+/// `MissingCredentials`.
+fn resolve_devel_packages_credentials_with(
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match resolve_gitea_bearer_for_url(
+        DEVEL_PACKAGES_GITEA_URL,
+        default_url,
+        instances,
+        vars,
+        read_file,
+    ) {
+        Ok(credentials) => Ok(credentials),
+        Err(err) if err.kind() == ErrorKind::MissingCredentials => {
+            // The dual-host alias token pairs with the
+            // configured Gitea host, like `--instance` on the
+            // Gitea leaves: it is this index's token only when
+            // that host is src.opensuse.org. Another default
+            // means the alias token belongs there and is never
+            // forwarded here.
+            if crate::auth::same_api_url(default_url, DEVEL_PACKAGES_GITEA_URL)? {
+                if let Some(alias) = alias_for_url(super::OBS_API_BASE, instances)? {
+                    if let Some(credentials) =
+                        resolve_gitea_for_instance_optional(alias, instances, vars, read_file)?
+                    {
+                        return Ok(credentials);
+                    }
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// The parsed Factory devel-packages index: `(package, devel
 /// project)` pairs, the package itself when the file maps no
@@ -93,9 +186,12 @@ pub(crate) fn parse_devel_packages(body: &str) -> Result<DevelPackagesIndex, Gee
 }
 
 impl<'a> ObsClient<'a> {
-    /// Fetch and parse the index: a public read, no credentials —
-    /// the file is world-readable, like the raw-file leaf serves
-    /// it unauthenticated. The index exists only for the real
+    /// Fetch and parse the index: an authenticated Gitea API
+    /// raw read, with the injected Gitea token or one resolved
+    /// strictly at consult time — a missing token refuses
+    /// `MissingCredentials` before any fetch, like the raw-file
+    /// leaf. The OBS credentials are never attached: they
+    /// belong to the OBS host. The index exists only for the real
     /// Factory: a client for another OBS instance reads an empty
     /// index without fetching — the file names the real Factory's
     /// mappings, never a foreign instance's. The production base
@@ -118,7 +214,11 @@ impl<'a> ObsClient<'a> {
         if let Some(index) = self.devel_packages_memo.get() {
             return Ok(index.clone());
         }
-        let body = self.http.get_with(DEVEL_PACKAGES_URL, &Credentials::None)?;
+        let credentials = match &self.devel_packages_credentials {
+            Some(credentials) => credentials.clone(),
+            None => resolve_devel_packages_credentials()?,
+        };
+        let body = self.http.get_with(DEVEL_PACKAGES_URL, &credentials)?;
         let index = Arc::new(parse_devel_packages(&body)?);
         Ok(self.devel_packages_memo.get_or_init(|| index).clone())
     }
@@ -255,6 +355,126 @@ mod tests {
             client.devel_packages_lookup("hwdata").unwrap(),
             Some(("devel:openSUSE:Factory".to_string(), "hwdata".to_string()))
         );
+    }
+
+    #[test]
+    fn devel_packages_lookup_authenticates_with_the_gitea_token() {
+        // The index is a Gitea API raw read: the fetch carries
+        // the injected Gitea Bearer token, never no credentials
+        // and never the OBS credentials.
+        let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:tools\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_gitea_credentials(Credentials::Bearer {
+                token: "gitea-token".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            client.devel_packages_lookup("hwdata").unwrap(),
+            Some(("devel:tools".to_string(), "hwdata".to_string()))
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(DEVEL_PACKAGES_URL.to_string(), true)]
+        );
+        assert_eq!(
+            http.get_bearer_tokens(),
+            vec![(
+                DEVEL_PACKAGES_URL.to_string(),
+                Some("gitea-token".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn with_gitea_credentials_refuses_a_non_bearer_credential() {
+        let http = FakeHttp::new();
+        let result = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_gitea_credentials(Credentials::None);
+        match result {
+            Ok(_) => panic!("a non-Bearer credential must be refused"),
+            Err(err) => assert_eq!(err.kind(), ErrorKind::MissingCredentials),
+        }
+        assert!(http.get_calls().is_empty());
+    }
+
+    fn resolve_with(
+        default_url: &str,
+        instances: &[(String, String)],
+        vars: &[(&str, &str)],
+    ) -> Result<Credentials, GeectlError> {
+        let map: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        resolve_devel_packages_credentials_with(
+            default_url,
+            instances,
+            &|name| map.get(name).cloned(),
+            &|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        )
+    }
+
+    #[test]
+    fn devel_packages_resolve_refuses_when_nothing_is_configured() {
+        let err = resolve_with("https://src.opensuse.org", &[], &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+    }
+
+    #[test]
+    fn devel_packages_resolve_never_forwards_another_instances_token() {
+        let err = resolve_with(
+            "https://gitea.example.org",
+            &[],
+            &[("GEECTL_GITEA_TOKEN", "other-token")],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
+    }
+
+    #[test]
+    fn devel_packages_resolve_uses_the_dual_host_alias_token() {
+        // The flagged-alias form: the alias names the production
+        // OBS host and carries the Gitea token in its alias
+        // variables; no plain token is configured.
+        let instances = vec![("live".to_string(), "https://api.opensuse.org".to_string())];
+        let credentials = resolve_with(
+            "https://src.opensuse.org",
+            &instances,
+            &[("GEECTL_GITEA_TOKEN_LIVE", "alias-token")],
+        )
+        .unwrap();
+        match credentials {
+            Credentials::Bearer { token } => assert_eq!(token, "alias-token"),
+            _ => panic!("the alias token resolves as a Bearer credential"),
+        }
+    }
+
+    #[test]
+    fn devel_packages_resolve_dual_host_token_never_forwards_to_another_default() {
+        // The dual-host alias token pairs with the configured
+        // Gitea host: when that host is not src.opensuse.org it
+        // belongs there, with or without a plain token beside
+        // it — both configurations refuse, neither forwards.
+        let instances = vec![("live".to_string(), "https://api.opensuse.org".to_string())];
+        let err = resolve_with(
+            "https://gitea.example.org",
+            &instances,
+            &[("GEECTL_GITEA_TOKEN_LIVE", "alias-token")],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let err = resolve_with(
+            "https://gitea.example.org",
+            &instances,
+            &[
+                ("GEECTL_GITEA_TOKEN", "plain-token"),
+                ("GEECTL_GITEA_TOKEN_LIVE", "alias-token"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
     }
 
     #[test]

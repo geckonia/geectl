@@ -7730,16 +7730,16 @@ mod tests {
             "testproject",
             &ResultsQuery::default(),
             |url, project, query| {
-                let credentials =
-                    EnvObsAuth::credentials_for_url(url, "https://api.one.example", &instances)?;
+                let credentials = EnvObsAuth::credentials_for_url_optional(
+                    url,
+                    "https://api.one.example",
+                    &instances,
+                )?;
                 // The build-state read needs credentials; the test
                 // pins the malformed-URL failure, not credential
                 // resolution, so an unconfigured instance reads
                 // with the test pair.
-                let credentials = match credentials {
-                    Credentials::None => basic_credentials(),
-                    credentials => credentials,
-                };
+                let credentials = credentials.unwrap_or_else(basic_credentials);
                 let client = ObsClient::with_base_and_credentials(&http, url, credentials).unwrap();
                 client.results(project, query)
             },

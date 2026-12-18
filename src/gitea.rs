@@ -963,6 +963,15 @@ struct RepoLabel {
     name: String,
 }
 
+/// Bounded retries of a merge POST answering 405 while Gitea
+/// recomputes mergeability: attempts after the first, one
+/// second apart in production, no delay in tests.
+const MERGE_RETRY_ATTEMPTS: u32 = 30;
+#[cfg(not(test))]
+const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::ZERO;
+
 /// The body of a merge POST: the merge style and the merge commit
 /// message. The style is always sent: Gitea requires `Do` — an
 /// empty body answers 422 `[Do]: Required` — so an unset method
@@ -2017,7 +2026,7 @@ impl<'a> GiteaClient<'a> {
         let credentials = dispatch_for_call(
             instance,
             |alias| EnvGiteaAuth::credentials_for_instance_optional(alias, &file_config.instances),
-            || EnvGiteaAuth::credentials_for_call(&base, None, &file_config.instances).map(Some),
+            || EnvGiteaAuth::credentials_for_url_optional(&base, &base, &file_config.instances),
         )?;
         let Some(credentials) = credentials else {
             debug.emit(
@@ -2025,12 +2034,6 @@ impl<'a> GiteaClient<'a> {
             );
             return Ok(None);
         };
-        if matches!(credentials, Credentials::None) {
-            debug.emit(
-                "decision: no Gitea token configured; the filing-path freshness check is off",
-            );
-            return Ok(None);
-        }
         Self::with_base(http, &base, credentials)
             .map(|client| client.with_debug(debug.clone()))
             .map(Some)
@@ -5408,8 +5411,62 @@ impl<'a> GiteaClient<'a> {
             ],
             &[],
         );
-        self.http.post_json_with(&url, &body, &self.credentials)?;
-        Ok(Some(()))
+        // Gitea computes mergeability asynchronously: a merge
+        // POST before the check settles answers 405 "Please try
+        // again later" even when the pre-check read mergeable —
+        // the flag is recomputed between the read and the POST.
+        // Retry that answer boundedly; any other error returns
+        // as-is, and a 405 that outlasts the bound re-reads the
+        // PR so the refusal names its current state and remedy.
+        let mut attempt = 0;
+        loop {
+            match self.http.post_json_with(&url, &body, &self.credentials) {
+                Ok(_) => return Ok(Some(())),
+                Err(err) if err.status() == Some(405) && attempt < MERGE_RETRY_ATTEMPTS => {
+                    attempt += 1;
+                    self.debug.emit(&format!(
+                        "retry: merge {owner}/{repo}#{number} answered 405 (mergeability not settled), attempt {attempt}/{MERGE_RETRY_ATTEMPTS}"
+                    ));
+                    std::thread::sleep(MERGE_RETRY_DELAY);
+                }
+                Err(err) => {
+                    if err.status() == Some(405) {
+                        // The bound ran out: re-read the PR so
+                        // the refusal names the current state
+                        // and remedy, not the bare 405.
+                        if let Ok(pr) = self.pr_get(owner, repo, number) {
+                            if pr.merged {
+                                return Ok(Some(()));
+                            }
+                            if pr.state == "closed" {
+                                return Err(GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!("pull request {owner}/{repo}#{number} is closed without being merged"),
+                                )
+                                .with_remediation("reopen it before merging"));
+                            }
+                            if pr.draft {
+                                return Err(GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!("pull request {owner}/{repo}#{number} is a draft"),
+                                )
+                                .with_remediation(
+                                    "mark the pull request ready for review before merging",
+                                ));
+                            }
+                            if pr.mergeable == Some(false) {
+                                return Err(GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!("pull request {owner}/{repo}#{number} is not mergeable"),
+                                )
+                                .with_remediation("resolve the conflict or satisfy the required checks and reviews, then retry"));
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
     /// Close a pull request (`PATCH
@@ -12815,6 +12872,113 @@ mod tests {
             GiteaMergeMethod::from_str("cherry-pick").expect_err("an unknown merge method fails");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("cherry-pick"));
+    }
+
+    #[test]
+    fn pr_merge_retries_a_405_while_mergeability_settles() {
+        // Gitea recomputes mergeability between the pre-check
+        // read and the POST: the first POST answers 405 "Please
+        // try again later", the retry lands.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn pr_merge_405_exhaustion_is_bounded_and_names_the_state() {
+        // A permanent 405 retries the bounded attempts, then
+        // re-reads the PR: still open and mergeable, so the
+        // original 405 returns — after exactly 31 posts.
+        let errors = vec![(ErrorKind::InvalidInput, 405); 40];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post_error_status_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                &errors,
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(405));
+        assert_eq!(http.post_calls().len(), 31);
+    }
+
+    #[test]
+    fn pr_merge_405_exhaustion_names_the_current_state() {
+        // The PR turns closed, draft, or unmergeable during the
+        // retries: exhaustion re-reads it and the refusal names
+        // that state; a PR merged meanwhile reads as success.
+        let open = pr_json(122, "open", false);
+        let draft = open.replace("\"draft\": false", "\"draft\": true");
+        let unmergeable = open.replace("\"mergeable\": true", "\"mergeable\": false");
+        for (second, expect_ok, needle) in [
+            (
+                pr_json(122, "closed", false),
+                false,
+                "closed without being merged",
+            ),
+            (draft, false, "is a draft"),
+            (unmergeable, false, "is not mergeable"),
+            (pr_json(122, "closed", true), true, ""),
+        ] {
+            let errors = vec![(ErrorKind::InvalidInput, 405); 40];
+            let http = FakeHttp::new()
+                .with_get_sequence(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                    &[open.as_str(), second.as_str()],
+                )
+                .with_post_error_status_sequence(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                    &errors,
+                );
+            let result =
+                client(&http).pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false));
+            if expect_ok {
+                assert!(result.unwrap().is_some());
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(needle), "{err}");
+            }
+            assert_eq!(http.post_calls().len(), 31);
+        }
+    }
+
+    #[test]
+    fn pr_merge_does_not_retry_a_non_405_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::InvalidInput,
+                422,
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.status(), Some(422));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]

@@ -340,7 +340,10 @@ fn obs_auth_kind(
             EnvObsAuth::credentials_for_instance_optional(alias, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
-        || EnvObsAuth::credentials_for_url(url, url, instances),
+        || {
+            EnvObsAuth::credentials_for_url_optional(url, url, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
     );
     match resolved {
         Ok(Credentials::None) => "none",
@@ -374,7 +377,10 @@ fn gitea_auth_kind(
             EnvGiteaAuth::credentials_for_instance_optional(alias, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
-        || EnvGiteaAuth::credentials_for_url(gitea_url, gitea_url, instances),
+        || {
+            EnvGiteaAuth::credentials_for_url_optional(gitea_url, gitea_url, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
     );
     let key = dispatch_for_call(
         instance,
@@ -514,7 +520,14 @@ fn config_show_payload(
             EnvGiteaAuth::credentials_for_instance_optional(alias, &effective.config.instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
-        || EnvGiteaAuth::credentials_for_url(&gitea_url, &gitea_url, &effective.config.instances),
+        || {
+            EnvGiteaAuth::credentials_for_url_optional(
+                &gitea_url,
+                &gitea_url,
+                &effective.config.instances,
+            )
+            .map(|creds| creds.unwrap_or(Credentials::None))
+        },
     ));
     // The resolved identity and its source, from the same funnel
     // as `changelog generate` — the local levels without the
@@ -577,7 +590,10 @@ fn obs_auth_status(
             EnvObsAuth::credentials_for_instance_optional(alias, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
-        || EnvObsAuth::credentials_for_url(url, url, instances),
+        || {
+            EnvObsAuth::credentials_for_url_optional(url, url, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
     ))
 }
 
