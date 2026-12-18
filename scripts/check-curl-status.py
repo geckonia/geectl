@@ -25,13 +25,14 @@ lines with capture spans located by a small shell tokenizer:
   (`404|200) test ...`) counts in its split segment;
 - an `http_code`/`response_code` line, or a curl write-out
   line, masked outside the capture by `|| true`/`:`/`echo`/
-  `printf`/`exit 0`, by a lookup of one of those words
-  (`command -v true`, `type true`, `which true`), by a
-  pipeline, by a background `&`, or by a following
-  `; true`.
+  `printf`/`exit 0`, by a lookup naming one of those
+  words (`command -v -p true`, `command -v curl true`,
+  `type true`, `which true`), by a pipeline, by a
+  background `&`, or by a following `; true`.
 
-Command words are decoded (quotes, escapes, ANSI-C
-including octal and `\\U` escapes, path spellings) and
+Command words are decoded (quotes, locale quotes
+`$"..."`, escapes, ANSI-C including octal and `\\U`
+escapes, path spellings) and
 resolved through assignment, redirect, and keyword
 (`do`, `then`, ...) command position and through
 `command`/`builtin`/`exec`/`env` prefixes with their flags
@@ -737,8 +738,9 @@ class _Resolved:
     """The command a command position resolves to.
 
     `word` is the decoded command word (None for a
-    `command -v`/`-V` lookup, whose named word is
-    `lookup`), `raw` its raw spelling, `end` the offset
+    `command -v`/`-V` lookup, whose masking named word,
+    or first named word when none masks, is `lookup`),
+    `raw` its raw spelling, `end` the offset
     just past it, `args` the tokens after it, and
     `negated` whether a `!` prefix inverts it.
     """
@@ -822,13 +824,35 @@ def _resolve_command(tokens, i):
                 if not flag.startswith("-") or flag == "-":
                     break
                 if word == "command" and any(mark in flag for mark in "vV"):
-                    lookup = None
+                    # Lookup flags (`-p`, `-v`, `-V` clusters)
+                    # and `--` precede the named words; every
+                    # word after the first named word is an
+                    # operand, and a masking operand masks
+                    # wherever it sits. An invalid option
+                    # before any operand is no lookup.
+                    operands = []
+                    dashed = False
                     for following in tokens[i + 1 :]:
-                        if following.kind == "word" and following.word != "--":
-                            lookup = following.word
-                            break
                         if following.kind != "word":
                             break
+                        named = following.word
+                        if not operands and not dashed:
+                            if named == "--":
+                                dashed = True
+                                continue
+                            if re.fullmatch(r"-[pVv]+", named):
+                                continue
+                            if named.startswith("-") and named != "-":
+                                break
+                        operands.append(named)
+                    lookup = next(
+                        (
+                            named
+                            for named in operands
+                            if named.rsplit("/", 1)[-1] in _MASKING_WORDS
+                        ),
+                        operands[0] if operands else None,
+                    )
                     return _Resolved(
                         None, token.raw, token.end, tokens[i + 1 :],
                         lookup=lookup, negated=negated,
@@ -1066,11 +1090,22 @@ def _ansi_c_decode(body):
 
 
 def _decode_word(text):
-    """Decode one shell word: quotes, escapes, ANSI-C escapes."""
+    """Decode one shell word: quotes, locale quotes, escapes.
+
+    A locale quote `$"..."` decodes as the double-quoted
+    word it runs; ANSI-C `$'...'` decodes its escapes.
+    """
     out = []
     i = 0
     while i < len(text):
         c = text[i]
+        if c == "$" and text[i + 1 : i + 2] == '"':
+            end = text.find('"', i + 2)
+            if end == -1:
+                break
+            out.append(text[i + 2 : end])
+            i = end + 1
+            continue
         if c == "$" and text[i + 1 : i + 2] == "'":
             end = text.find("'", i + 2)
             if end == -1:
@@ -1122,17 +1157,27 @@ def _masking_rhs(rhs, semicolon):
     if resolved is None:
         return False
     negated = resolved.negated
-    # A lookup of a masking word (`command -v true`,
-    # `type true`, `which true`) exits 0 and masks the
-    # same way the word itself does.
+    # A lookup naming a masking word (`command -v -p
+    # true`, `command -v curl true`, `type true`,
+    # `which true`) exits 0 and masks the same way the
+    # word itself does.
     lookup = resolved.lookup
     if lookup is None and resolved.word in ("type", "which", "hash"):
+        operands = []
         for token in resolved.args:
-            if token.kind == "word" and not token.word.startswith("-"):
-                lookup = token.word
-                break
             if token.kind != "word":
                 break
+            if not operands and token.word.startswith("-") and token.word != "-":
+                continue
+            operands.append(token.word)
+        lookup = next(
+            (
+                named
+                for named in operands
+                if named.rsplit("/", 1)[-1] in _MASKING_WORDS
+            ),
+            operands[0] if operands else None,
+        )
     if lookup is not None:
         return (
             not negated
@@ -1546,6 +1591,37 @@ _HIT_CASES = [
     'code=$(curl -w "$fmt" https://x) || which true',
     'code=$(curl -w "$fmt" https://x) &',
     'curl -w "%{http_code}" https://x &',
+    # Locale-quote command words decode like double quotes,
+    # for the capture command, dispatch head, masking
+    # command, lookup word, and prefix alike.
+    'code=$($"curl" -w "$fmt" https://x || true)',
+    'code=$($"status" || true)',
+    '$"test" "$(curl -w "%{http_code}" https://x)" = 404',
+    '$"[" "$(curl -w "%{http_code}" https://x)" = 404 ]',
+    'code=$(curl -w "$fmt" https://x) || $"true"',
+    'code=$(curl -w "$fmt" https://x) || $"echo" 404',
+    'code=$(curl -w "$fmt" https://x) || $"printf" 404',
+    'code=$(curl -w "$fmt" https://x) || command -v $"true"',
+    'code=$($"command" curl -w "$fmt" https://x || true)',
+    'code=$(env -S $"curl -w $fmt https://x" || true)',
+    'code=$(curl -w "$fmt" https://x) || env -S $"true"',
+    'code=$(curl -w "$fmt" https://x) || $"t"rue',
+    'code=$(curl -w "$fmt" https://x) || exit $"0"',
+    'code=$(curl $"-w" "$fmt" https://x) || true',
+    'code=$(curl -w "$fmt" https://x) || $"/bin/true"',
+    # Lookup flags before the named word, and a masking
+    # word among several lookup operands, still mask.
+    'code=$(curl -w "$fmt" https://x) || command -v -p true',
+    'code=$(curl -w "$fmt" https://x) || command -V -p true',
+    'code=$(curl -w "$fmt" https://x) || command -v -vp true',
+    'code=$(curl -w "$fmt" https://x) || command -v -p -- true',
+    'code=$(curl -w "$fmt" https://x) || command -v curl true',
+    'code=$(curl -w "$fmt" https://x) || command -v -- -p true',
+    'code=$(curl -w "$fmt" https://x) || type curl true',
+    'code=$(curl -w "$fmt" https://x) || which curl true',
+    'code=$(curl -w "$fmt" https://x) || hash curl true',
+    "code=$(curl -w \"$fmt\" https://x) || env -S 'command -v -p true'",
+    'code=$(curl -w "$fmt" https://x) || $"command" -v -p $"true"',
 ]
 
 _MISS_CASES = [
@@ -1579,6 +1655,12 @@ _MISS_CASES = [
     'code=$(env -S "curl -w $fmt https://x") || code=000',
     'case 200 in 404|200) echo "$(curl -w "%{http_code}" https://x)";; esac',
     'curl -fsSL https://x &',
+    'code=$($"curl" -w "$fmt" https://x) || code=000',
+    'code=$(curl -w "$fmt" https://x) || $"false"',
+    'code=$(curl -w "$fmt" https://x) || command -v -p curl',
+    'code=$(curl -w "$fmt" https://x) || ! command -v -p true',
+    'code=$(curl -w "$fmt" https://x) || command -v -x true',
+    'cat <<$"EOF"\ncode=$(curl -w "$fmt" https://x || true)\nEOF',
 ]
 
 
