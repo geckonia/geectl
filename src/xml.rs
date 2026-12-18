@@ -1702,10 +1702,11 @@ impl XmlDoc {
                     .unwrap_or("");
                 // Judged on bytes: a multibyte target's third byte
                 // need not be a char boundary.
-                if target
-                    .as_bytes()
-                    .get(..3)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xml"))
+                if !target.eq_ignore_ascii_case("xml-stylesheet")
+                    && target
+                        .as_bytes()
+                        .get(..3)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xml"))
                 {
                     return Err(malformed("no root element"));
                 }
@@ -4740,6 +4741,8 @@ mod tests {
             "<?\u{1f600}?><package/>",
             "<?x\u{1f600}?><package/>",
             "<?xm\u{301}l?><package/>",
+            "<?xml-stylesheet type='text/xsl' href='a'?>\n<package/>",
+            "<?XML-STYLESHEET type='text/xsl' href='a'?>\n<package/>",
         ] {
             assert_eq!(
                 XmlDoc::parse(xml).unwrap().render(),
