@@ -10223,7 +10223,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn aggregate_package_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -14289,7 +14289,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn delete_link_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -14411,7 +14411,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn delete_package_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -14464,7 +14464,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn delete_package_force_without_bypass_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // `force` skips the open-requests precheck and is forwarded
@@ -14578,7 +14578,7 @@ mod tests {
     /// process read. Run directly it does nothing.
     #[test]
     fn delete_package_bypass_skips_enabled_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The guard is on, but the bypass skips it: the delete
@@ -16200,7 +16200,7 @@ mod tests {
     /// A scratch destination for a download test: unique per test
     /// name, removed before use so the exclusive create succeeds.
     fn download_dest(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-download-source-{name}-{}.bin",
             std::process::id()
         ));

@@ -2459,7 +2459,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_refusal_names_each_guarded_operation_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The refusal names the leaf it refused, so the caller
@@ -2518,7 +2518,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_guard_off_by_default_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // Guard off: a devel-project target writes, with no HTTP
@@ -2555,7 +2555,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_refused_when_guard_on_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new().with_get(
@@ -2594,7 +2594,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_force_bypasses_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new();
@@ -2629,7 +2629,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_home_target_allowed_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // A home project is never a guard target, even when it is
@@ -2667,7 +2667,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_other_project_allowed_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new().with_get(
@@ -2704,7 +2704,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_no_devel_mapping_allowed_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // A package with no devel mapping in Factory (or not in
@@ -2748,7 +2748,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_lookup_failure_is_error_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // Any failed lookup other than a 404 stays an error, never
@@ -2786,7 +2786,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn devel_project_target_implausible_target_skips_the_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // A target that cannot be a devel project never reaches

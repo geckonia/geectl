@@ -70,7 +70,6 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -84,8 +83,8 @@ const DEFAULT_GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parse the network git timeout from `GEectl_GIT_NETWORK_TIMEOUT_SECS`:
 /// invalid, zero, or unset values fall back to the default. Split
-/// out of `git_network_timeout` so the parsing is testable: the
-/// cached value cannot be re-read in-process.
+/// out of `git_network_timeout` so the parsing is testable
+/// without the process-wide cache.
 fn parse_git_network_timeout(value: Option<String>) -> Duration {
     value
         .and_then(|value| value.parse::<u64>().ok())
@@ -95,10 +94,20 @@ fn parse_git_network_timeout(value: Option<String>) -> Duration {
 }
 
 fn git_network_timeout() -> Duration {
-    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
-    *TIMEOUT.get_or_init(|| {
+    // Under `cfg(test)` the variable is pinned per test thread
+    // (see `crate::env`), so the process-wide cache would leak
+    // one test's value into every later test: read uncached.
+    #[cfg(test)]
+    {
         parse_git_network_timeout(crate::env::var("GEectl_GIT_NETWORK_TIMEOUT_SECS").ok())
-    })
+    }
+    #[cfg(not(test))]
+    {
+        static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *TIMEOUT.get_or_init(|| {
+            parse_git_network_timeout(crate::env::var("GEectl_GIT_NETWORK_TIMEOUT_SECS").ok())
+        })
+    }
 }
 
 /// The precommit gate's budget: source services plus
@@ -1573,7 +1582,7 @@ fn ssh_control_dir() -> Option<PathBuf> {
     return None;
     #[cfg(unix)]
     {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "{SSH_CONTROL_DIR_LEAF_PREFIX}{}",
             std::process::id()
         ));
@@ -13770,7 +13779,7 @@ mod tests {
     impl TempDirGuard {
         fn new(name: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir()
+            let path = crate::env::temp_dir()
                 .join(format!("geectl-wc-test-{}-{name}-{n}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             TempDirGuard {
@@ -26387,7 +26396,7 @@ mod tests {
         let path = format!(
             "{}:{}",
             bin.display(),
-            std::env::var("PATH").unwrap_or_default()
+            crate::env::var("PATH").unwrap_or_default()
         );
         let key = dir.path.join("id_example");
         let _ = git_network(
@@ -32917,9 +32926,7 @@ mod tests {
     #[test]
     fn git_network_timeout_parsing_falls_back_to_the_default() {
         // Unset, invalid, zero, and negative values fall back to
-        // the 300s default; a valid value is used as-is. The
-        // parsing is tested directly: the cached value cannot be
-        // re-read in-process.
+        // the 300s default; a valid value is used as-is.
         assert_eq!(parse_git_network_timeout(None), Duration::from_secs(300));
         assert_eq!(
             parse_git_network_timeout(Some("abc".to_string())),
@@ -32941,6 +32948,13 @@ mod tests {
             parse_git_network_timeout(Some("60".to_string())),
             Duration::from_secs(60)
         );
+        // The pinned variable moves the read: no process-wide
+        // cache stands between the pin and `git_network_timeout`
+        // under `cfg(test)`.
+        let _unset = RestoreVar::remove("GEectl_GIT_NETWORK_TIMEOUT_SECS");
+        assert_eq!(git_network_timeout(), Duration::from_secs(300));
+        let _pinned = RestoreVar::set("GEectl_GIT_NETWORK_TIMEOUT_SECS", "7");
+        assert_eq!(git_network_timeout(), Duration::from_secs(7));
     }
 
     #[test]
@@ -34113,9 +34127,9 @@ mod tests {
         // exists on every platform, so their name is the portable
         // `~user/` case: a user that does not exist makes git's
         // own expansion fail instead (see the refusal test below).
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .or_else(|_| std::env::var("LOGNAME"))
+        let user = crate::env::var("USER")
+            .or_else(|_| crate::env::var("USERNAME"))
+            .or_else(|_| crate::env::var("LOGNAME"))
             .expect("current username");
         let named = format!("~{user}/my-hooks");
         git_ok(
@@ -37432,7 +37446,7 @@ mod tests {
     /// `--get`. Run directly it does nothing.
     #[test]
     fn submitted_record_reads_tolerate_git_trace_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let dir = TempDirGuard::new("submitted-pr-trace-reads");
@@ -37482,7 +37496,7 @@ mod tests {
     /// trace output on stderr.
     #[test]
     fn git_config_unset_clears_duplicate_values_under_git_trace_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let dir = TempDirGuard::new("git-config-unset-duplicates");
@@ -37604,7 +37618,7 @@ mod tests {
     /// is not a failure.
     #[test]
     fn merge_base_is_ancestor_classifies_by_exit_code_under_git_trace_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let dir = TempDirGuard::new("merge-base-trace");
@@ -37841,7 +37855,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn record_submitted_request_clears_the_stale_record_when_the_write_fails_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -37849,7 +37863,7 @@ mod tests {
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         record_submitted_request(&dir.path, 1398492).unwrap();
         assert_eq!(submitted_request(&dir.path).unwrap(), Some(1398492));
-        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        let real_git = std::env::split_paths(&crate::env::var_os("PATH").unwrap_or_default())
             .map(|dir| dir.join("git"))
             .find(|candidate| candidate.is_file())
             .expect("git must be on PATH");
@@ -41162,7 +41176,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn update_git_separate_reader_merged_pr_falls_back_to_upstream_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -41257,7 +41271,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn update_git_key_only_ssh_origin_still_updates_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -41471,7 +41485,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -41511,7 +41525,7 @@ mod tests {
         // git invokes the same transport for all three, with the
         // same user, port, and path (plusky CR on #1264).
         let scheme =
-            std::env::var("GEectl_PR_BASE_ORIGIN_SCHEME").unwrap_or_else(|_| "ssh".to_string());
+            crate::env::var("GEectl_PR_BASE_ORIGIN_SCHEME").unwrap_or_else(|_| "ssh".to_string());
         let ssh_url = format!("{scheme}://git@src.opensuse.org{}", origin.path.display());
         git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
         let bin = dir.path.join("bin");

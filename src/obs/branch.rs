@@ -4082,7 +4082,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn branch_package_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -4147,7 +4147,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn branch_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // `force` is the server overwrite now: with `bypass` held
@@ -4212,7 +4212,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn branch_package_bypass_without_overwrite_passes_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The target is the package's devel project, but the
@@ -4963,7 +4963,7 @@ mod tests {
         // as the package's devel; the source's names another
         // project. The copy is refused: the target's mapping
         // decides, not the source's.
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = cross_instance_source_http()
@@ -5029,7 +5029,7 @@ mod tests {
         // as the package's devel; the target's names another
         // project. The copy proceeds: the source's mapping is
         // never consulted.
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = cross_instance_target_missing(cross_instance_source_http())
@@ -5408,7 +5408,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn link_package_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -5462,7 +5462,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn link_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // `force` is the link replacement now: with `bypass` held
@@ -5518,7 +5518,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn link_package_bypass_without_replace_passes_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The target is the package's devel project, but the
@@ -6457,7 +6457,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn repair_link_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -7364,7 +7364,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_link_rev_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -7567,7 +7567,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_link_rev_project_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The bulk guard needs the project listing before the plan,
@@ -7663,7 +7663,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_link_rev_project_guard_refuses_in_dry_run_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The dry-run plan must refuse what live would refuse:
@@ -7754,7 +7754,7 @@ mod tests {
     /// in the shared process read. Run directly it does nothing.
     #[test]
     fn set_link_rev_project_guard_skips_link_less_packages_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // pkgB has no link: the guard never looks it up, so the
@@ -7844,7 +7844,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_link_rev_project_bypass_sets_without_guard_lookup_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // With the bypass set, the bulk path skips the guard
@@ -7924,7 +7924,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn link_to_branch_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project
@@ -8418,7 +8418,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_devel_project_guard_refuses_devel_project_target_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // The package's Factory mapping names the target project

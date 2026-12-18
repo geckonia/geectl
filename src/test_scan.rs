@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn probe_lib_rs_declaring_module() {
-        let root = std::env::temp_dir().join(format!("geectl-pin-probe-{}", std::process::id()));
+        let root = crate::env::temp_dir().join(format!("geectl-pin-probe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("scratch dir creates");
         fs::write(
@@ -1556,6 +1556,64 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "non-test library lines name the CLI layer:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Environment access, child commands, and thread spawns go
+    /// through `crate::env`, so a test pin reaches every read:
+    /// no library line outside `src/env.rs` reads the process
+    /// environment or the temporary directory directly, builds
+    /// a process command, or spawns a thread unwrapped. The
+    /// binary entry points (`src/main.rs` and `src/bin/`) read
+    /// argv and their startup variables directly and are
+    /// outside the pin.
+    #[test]
+    fn library_env_access_goes_through_crate_env() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        files.sort();
+        let mut offenders = Vec::new();
+        for file in files {
+            let is_entry = file
+                .strip_prefix(&root)
+                .is_ok_and(|rel| rel == Path::new("main.rs") || rel == Path::new("env.rs"));
+            let is_bin = file.strip_prefix(&root).is_ok_and(|rel| {
+                rel.components()
+                    .next()
+                    .is_some_and(|first| first.as_os_str() == "bin")
+            });
+            if is_entry || is_bin {
+                continue;
+            }
+            let text = fs::read_to_string(&file).expect("library source reads");
+            for (index, line) in logical_lines(&text) {
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                let bypass = [
+                    "std::env::var",
+                    "std::env::temp_dir",
+                    "std::env::set_var",
+                    "std::env::remove_var",
+                    "std::env::vars",
+                    "try_from_env",
+                    "std::thread::spawn",
+                    "scope.spawn(",
+                    "builder.spawn(",
+                    "builder.spawn_scoped(",
+                ]
+                .iter()
+                .any(|pattern| compact.contains(pattern))
+                    || (compact.contains("Command::new(")
+                        && !compact.contains("clap::Command::new("));
+                if bypass {
+                    offenders.push(format!("{}:{}: {}", file.display(), index + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "library lines bypass crate::env:\n{}",
             offenders.join("\n")
         );
     }

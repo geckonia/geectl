@@ -1,6 +1,10 @@
 //! Environment access: the one place the library reads process
 //! environment variables, builds child-process commands, and
-//! spawns threads.
+//! spawns threads. The binary entry points (`src/main.rs`,
+//! `src/bin/`) read argv and their startup variables directly,
+//! and `tempfile` resolves its own temporary directory inside
+//! the dependency; everything else in the library goes through
+//! here, pinned by the scan in `crate::test_scan`.
 //!
 //! Production reads are the process environment, unchanged.
 //! Under `cfg(test)` a thread may pin overrides (see
@@ -14,42 +18,115 @@
 //! crate that forbids `unsafe_code`.
 
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::process::Command;
+
+#[cfg(test)]
+struct OverrideEntry {
+    /// The pinned value: `Some(value)` reads as set, `None` as
+    /// unset.
+    value: Option<OsString>,
+    /// The live guards on this name, innermost last. An entry
+    /// inherited from a spawning thread has no guards: the
+    /// guards stay on the thread that pinned them.
+    guards: Vec<u64>,
+}
 
 #[cfg(test)]
 thread_local! {
     /// Per-thread environment overrides for tests: a name mapped
-    /// to `Some(value)` reads as set to that value, a name mapped
-    /// to `None` reads as unset, and an unmapped name falls
-    /// through to the process environment.
+    /// to an entry reads as the entry's value, and an unmapped
+    /// name falls through to the process environment.
     static OVERRIDES: std::cell::RefCell<
-        std::collections::HashMap<String, Option<OsString>>,
+        std::collections::HashMap<String, OverrideEntry>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+
+    /// The next guard id on this thread. Ids only have to be
+    /// unique within one name's guard stack on one thread.
+    static NEXT_GUARD_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 /// The previous override state of one variable, for restoring
-/// it when a test guard drops: `None` when the variable had no
-/// override, `Some(state)` when it had one.
+/// it when a test guard drops. The token is not `Send`: the
+/// override lives on the thread that pinned it, and restoring
+/// from another thread would leave the pin behind there and
+/// clobber that thread's state for the name.
 #[cfg(test)]
-pub(crate) type PreviousOverride = Option<Option<OsString>>;
+pub(crate) struct PreviousOverride {
+    /// `None` when the variable had no override, `Some(state)`
+    /// when it had one.
+    previous: Option<Option<OsString>>,
+    id: u64,
+    thread: std::thread::ThreadId,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
 
 /// Pin one environment variable on this thread, returning its
 /// previous override state for [`restore_override`]. `None`
-/// pins the variable as unset.
+/// pins the variable as unset. Guards on one name restore in
+/// LIFO order: [`restore_override`] panics when a guard drops
+/// while a later guard on the same name is still live, because
+/// restoring out of order would resurrect the outer pin.
 #[cfg(test)]
 pub(crate) fn set_override(name: &str, value: Option<OsString>) -> PreviousOverride {
-    OVERRIDES.with(|overrides| overrides.borrow_mut().insert(name.to_string(), value))
+    let id = NEXT_GUARD_ID.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    let previous = OVERRIDES.with(|overrides| {
+        let mut overrides = overrides.borrow_mut();
+        match overrides.get_mut(name) {
+            Some(entry) => {
+                entry.guards.push(id);
+                Some(std::mem::replace(&mut entry.value, value))
+            }
+            None => {
+                overrides.insert(
+                    name.to_string(),
+                    OverrideEntry {
+                        value,
+                        guards: vec![id],
+                    },
+                );
+                None
+            }
+        }
+    });
+    PreviousOverride {
+        previous,
+        id,
+        thread: std::thread::current().id(),
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// Restore one variable's override state from
-/// [`set_override`]'s return value.
+/// [`set_override`]'s return value. Panics when called from a
+/// different thread than the one that pinned, or while a later
+/// guard on the same name is still live.
 #[cfg(test)]
 pub(crate) fn restore_override(name: &str, previous: PreviousOverride) {
+    assert_eq!(
+        previous.thread,
+        std::thread::current().id(),
+        "environment override for {name} restored on a different thread than it was pinned on"
+    );
     OVERRIDES.with(|overrides| {
         let mut overrides = overrides.borrow_mut();
-        match previous {
+        let entry = overrides
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("environment override for {name} restored with no live pin"));
+        assert_eq!(
+            entry.guards.last(),
+            Some(&previous.id),
+            "environment override for {name} restored out of order: \
+             guards on one name drop in LIFO order"
+        );
+        entry.guards.pop();
+        match previous.previous {
             Some(state) => {
-                overrides.insert(name.to_string(), state);
+                entry.value = state;
             }
             None => {
                 overrides.remove(name);
@@ -58,12 +135,23 @@ pub(crate) fn restore_override(name: &str, previous: PreviousOverride) {
     });
 }
 
+/// The pinned state of one variable on this thread: `None`
+/// when the name is unpinned, `Some(state)` when it is pinned.
+#[cfg(test)]
+fn pinned(name: &str) -> Option<Option<OsString>> {
+    OVERRIDES.with(|overrides| {
+        overrides
+            .borrow()
+            .get(name)
+            .map(|entry| entry.value.clone())
+    })
+}
+
 /// Read one environment variable, as [`std::env::var_os`].
 pub(crate) fn var_os(name: &str) -> Option<OsString> {
     #[cfg(test)]
     {
-        let pinned = OVERRIDES.with(|overrides| overrides.borrow().get(name).cloned());
-        if let Some(pinned) = pinned {
+        if let Some(pinned) = pinned(name) {
             return pinned;
         }
     }
@@ -80,6 +168,35 @@ pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
     }
 }
 
+/// The system temporary directory, as [`std::env::temp_dir`]:
+/// production is the standard lookup unchanged (`TMPDIR` on
+/// Unix, the `TMP`/`TEMP` chain on Windows). Under `cfg(test)`
+/// a pinned `TMPDIR` (Unix) or `TMP`/`TEMP` (Windows) wins, and
+/// pinning it unset reads as the platform default, so a test
+/// can pin the temporary directory like any other variable.
+pub(crate) fn temp_dir() -> PathBuf {
+    #[cfg(all(test, unix))]
+    {
+        if let Some(pinned) = pinned("TMPDIR") {
+            return match pinned {
+                Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+                _ => PathBuf::from("/tmp"),
+            };
+        }
+    }
+    #[cfg(all(test, windows))]
+    {
+        for name in ["TMP", "TEMP"] {
+            if let Some(pinned) = pinned(name) {
+                if let Some(dir) = pinned.filter(|dir| !dir.is_empty()) {
+                    return PathBuf::from(dir);
+                }
+            }
+        }
+    }
+    std::env::temp_dir()
+}
+
 /// Build a child-process command. Under `cfg(test)` the
 /// thread's pinned overrides ride in the child's own
 /// environment — a pinned `PATH`, `HOME`, or `GIT_*` date must
@@ -93,8 +210,8 @@ pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(test)]
     OVERRIDES.with(|overrides| {
-        for (name, value) in overrides.borrow().iter() {
-            match value {
+        for (name, entry) in overrides.borrow().iter() {
+            match &entry.value {
                 Some(value) => {
                     cmd.env(name, value);
                 }
@@ -107,15 +224,31 @@ pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
     cmd
 }
 
-/// Capture this thread's overrides for a spawned thread.
+/// Capture this thread's overrides for a spawned thread. The
+/// guards stay behind: the spawned thread inherits the values,
+/// and restoring them remains the pinning thread's job.
 #[cfg(test)]
-fn capture_overrides() -> std::collections::HashMap<String, Option<OsString>> {
-    OVERRIDES.with(|overrides| overrides.borrow().clone())
+fn capture_overrides() -> std::collections::HashMap<String, OverrideEntry> {
+    OVERRIDES.with(|overrides| {
+        overrides
+            .borrow()
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    OverrideEntry {
+                        value: entry.value.clone(),
+                        guards: Vec::new(),
+                    },
+                )
+            })
+            .collect()
+    })
 }
 
 /// Install captured overrides on a spawned thread.
 #[cfg(test)]
-fn install_overrides(overrides: std::collections::HashMap<String, Option<OsString>>) {
+fn install_overrides(overrides: std::collections::HashMap<String, OverrideEntry>) {
     OVERRIDES.with(|slot| *slot.borrow_mut() = overrides);
 }
 
@@ -237,6 +370,55 @@ mod tests {
     }
 
     #[test]
+    fn override_restore_out_of_order_panics() {
+        let name = "GEectl_ENV_OVERRIDE_ORDER";
+        let outer = set_override(name, Some(OsString::from("outer")));
+        let inner = set_override(name, Some(OsString::from("inner")));
+        // Restoring the outer guard while the inner is live
+        // panics and leaves the inner pin in place.
+        let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restore_override(name, outer);
+        }));
+        assert!(restored.is_err());
+        assert_eq!(var(name).unwrap(), "inner");
+        restore_override(name, inner);
+    }
+
+    #[test]
+    fn override_restore_on_another_thread_panics() {
+        let name = "GEectl_ENV_OVERRIDE_THREAD_AFFINITY";
+        let token = set_override(name, Some(OsString::from("pinned")));
+        // The token itself is not `Send`, so the parts move and
+        // the token is rebuilt on the other thread: the restore
+        // must still refuse, and the pin must survive here.
+        let id = token.id;
+        let parts = (token.previous, token.id, token.thread);
+        let handle = std::thread::spawn(move || {
+            let rebuilt = PreviousOverride {
+                previous: parts.0,
+                id: parts.1,
+                thread: parts.2,
+                _not_send: std::marker::PhantomData,
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                restore_override(name, rebuilt);
+            }))
+            .is_err()
+        });
+        assert!(handle.join().unwrap());
+        assert_eq!(var(name).unwrap(), "pinned");
+        restore_override(
+            name,
+            PreviousOverride {
+                previous: None,
+                id,
+                thread: std::thread::current().id(),
+                _not_send: std::marker::PhantomData,
+            },
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
     fn override_non_utf8_reads_as_not_unicode() {
         use std::os::unix::ffi::OsStrExt;
@@ -248,6 +430,17 @@ mod tests {
             Some(OsStr::from_bytes(b"\xff").to_os_string())
         );
         restore_override(name, previous);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn temp_dir_honours_the_tmpdir_pin() {
+        let pinned = set_override("TMPDIR", Some(OsString::from("/pinned/tmp")));
+        assert_eq!(temp_dir(), PathBuf::from("/pinned/tmp"));
+        restore_override("TMPDIR", pinned);
+        let unset = set_override("TMPDIR", None);
+        assert_eq!(temp_dir(), PathBuf::from("/tmp"));
+        restore_override("TMPDIR", unset);
     }
 
     #[test]

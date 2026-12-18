@@ -243,7 +243,7 @@ mod tests {
         let counters = Counters::new();
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope.spawn(|| {
+                crate::env::spawn_scoped(scope, || {
                     for _ in 0..1_000 {
                         counters.record_http_request(true);
                         counters.record_cache_hit();

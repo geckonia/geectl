@@ -4310,8 +4310,8 @@ mod tests {
 
     #[test]
     fn check_sonames_run_passes_a_clean_rpm() {
-        let dir =
-            std::env::temp_dir().join(format!("geectl-check-sonames-clean-{}", std::process::id()));
+        let dir = crate::env::temp_dir()
+            .join(format!("geectl-check-sonames-clean-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let clean = dir.join("libmupdf28_1.rpm");
         std::fs::write(
@@ -4348,7 +4348,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_fails_a_hazard_and_proves_the_conflict() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-hazard-{}",
             std::process::id()
         ));
@@ -4384,7 +4384,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_refuses_nothing_to_check() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-refuse-{}",
             std::process::id()
         ));
@@ -4407,7 +4407,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_refuses_an_unreadable_against_path() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-against-{}",
             std::process::id()
         ));
@@ -4455,7 +4455,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_reports_skipped_inputs_with_findings() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-skipped-findings-{}",
             std::process::id()
         ));
@@ -4482,7 +4482,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_names_an_empty_build_root() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-empty-root-{}",
             std::process::id()
         ));
@@ -4505,7 +4505,7 @@ mod tests {
 
     #[test]
     fn check_sonames_run_names_a_positional_directory() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-positional-dir-{}",
             std::process::id()
         ));
@@ -4529,7 +4529,7 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_falls_back_to_the_default_cache_dir_on_a_malformed_config() {
         use crate::obs::test_support::RestoreVar;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-malformed-config-{}",
             std::process::id()
         ));
@@ -4580,7 +4580,7 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_keeps_the_two_configs_guard_loud() {
         use crate::obs::test_support::RestoreVar;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-two-configs-{}",
             std::process::id()
         ));
@@ -4644,7 +4644,7 @@ mod tests {
     fn check_sonames_auto_detect_uses_the_valid_sibling_config() {
         // XDG malformed, HOME valid: the valid sibling governs.
         use crate::obs::test_support::RestoreVar;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-valid-sibling-{}",
             std::process::id()
         ));
@@ -4673,7 +4673,7 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_uses_the_xdg_config_when_home_is_malformed() {
         use crate::obs::test_support::RestoreVar;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-xdg-sibling-{}",
             std::process::id()
         ));
@@ -4706,7 +4706,7 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_falls_back_when_both_configs_are_malformed() {
         use crate::obs::test_support::RestoreVar;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-both-malformed-{}",
             std::process::id()
         ));
@@ -4736,7 +4736,7 @@ mod tests {
         // home/abuild/rpmbuild/RPMS, no .build.packages tree.
         // The replaced script's `find` covered this; the port
         // must not answer "nothing could be checked".
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-check-sonames-osc-root-{}",
             std::process::id()
         ));
@@ -4887,7 +4887,7 @@ mod tests {
 
     #[test]
     fn partition_downloads_skips_what_exists_and_keeps_the_rest() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-{}-partition",
             std::process::id()
         ));
@@ -4938,7 +4938,7 @@ mod tests {
 
     #[test]
     fn recheck_skipped_returns_what_vanished_since_partition() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-{}-recheck",
             std::process::id()
         ));
@@ -4972,7 +4972,7 @@ mod tests {
 
     #[test]
     fn download_one_file_removes_only_what_this_run_created() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-{}-one-file",
             std::process::id()
         ));
@@ -5569,7 +5569,7 @@ mod tests {
     #[test]
     fn write_downloaded_writes_bytes_and_fails_on_missing_parent() {
         let dir =
-            std::env::temp_dir().join(format!("geectl-cli-build-test-{}", std::process::id()));
+            crate::env::temp_dir().join(format!("geectl-cli-build-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("foo.rpm");
         write_downloaded(&path, b"bytes").unwrap();
@@ -5587,7 +5587,7 @@ mod tests {
         // The destination is created exclusively: a second write to
         // the same path is refused and the existing file is left
         // intact, never silently overwritten.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-refuse-{}",
             std::process::id()
         ));
@@ -5603,8 +5603,8 @@ mod tests {
 
     #[test]
     fn check_disk_space_probes_and_leaves_nothing_behind() {
-        let dir =
-            std::env::temp_dir().join(format!("geectl-cli-build-test-{}-disk", std::process::id()));
+        let dir = crate::env::temp_dir()
+            .join(format!("geectl-cli-build-test-{}-disk", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(check_disk_space(&dir, 0).is_ok());
         assert!(check_disk_space(&dir, 1024).is_ok());
@@ -5618,7 +5618,7 @@ mod tests {
 
     #[test]
     fn check_disk_space_removes_a_stale_probe_and_still_checks() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-{}-disk-stale",
             std::process::id()
         ));
@@ -5636,7 +5636,7 @@ mod tests {
 
     #[test]
     fn check_disk_space_ignores_an_unusable_directory() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-cli-build-test-{}-disk-ro",
             std::process::id()
         ));

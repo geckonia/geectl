@@ -4498,10 +4498,10 @@ mod tests {
     /// the gate that fails (the marker set, the URL missing),
     /// not a URL the calling test may not use.
     fn live_url_or_skip() -> Option<String> {
-        match std::env::var("GEECTL_LIVE_URL") {
+        match crate::env::var("GEECTL_LIVE_URL") {
             Ok(v) if !v.trim().is_empty() => Some(v),
             _ => {
-                if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
+                if crate::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
                     panic!(
                         "GEECTL_LIVE_REQUIRED is set but GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
                     );
@@ -4540,9 +4540,9 @@ mod tests {
             );
         }
         let username =
-            std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
+            crate::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
         let password =
-            std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
+            crate::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
         let credentials = Credentials::Basic { username, password };
         let http: &'static UreqClient =
             Box::leak(Box::new(UreqClient::new(Timeout::default()).ok()?));

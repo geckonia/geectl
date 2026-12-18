@@ -259,7 +259,7 @@ pub const SCM_TOKEN_FILE_VAR: &str = "GEECTL_SCM_TOKEN_FILE";
 pub const GITEA_SSH_KEY_VAR: &str = "GEECTL_GITEA_SSH_KEY";
 
 /// Lookup for one environment variable. Production passes a closure
-/// over `std::env::var`; tests pass a closure over a fixed map, so
+/// over `crate::env::var`; tests pass a closure over a fixed map, so
 /// resolution is hermetic: no process-global env mutation and no
 /// parallel-test interference.
 pub type VarLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -3967,8 +3967,8 @@ mod tests {
     impl TempSecretFile {
         fn write(contents: &[u8]) -> Self {
             let n = SECRET_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("geectl-secret-test-{}-{n}", std::process::id()));
+            let path = crate::env::temp_dir()
+                .join(format!("geectl-secret-test-{}-{n}", std::process::id()));
             std::fs::write(&path, contents).expect("write temp secret file");
             TempSecretFile(path)
         }
@@ -4056,7 +4056,7 @@ mod tests {
         // The no-follow open refuses the link itself, before any
         // target is opened — refused, not silently read.
         let file = TempSecretFile::write(b"tok3n\n");
-        let link = std::env::temp_dir().join(format!(
+        let link = crate::env::temp_dir().join(format!(
             "geectl-secret-link-{}-{}",
             std::process::id(),
             SECRET_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -4100,7 +4100,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn production_secret_opener_refuses_a_directory() {
-        let err = open_secret_file_production(&std::env::temp_dir()).unwrap_err();
+        let err = open_secret_file_production(&crate::env::temp_dir()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
@@ -4111,7 +4111,7 @@ mod tests {
         // non-blocking open returns at once, and the regular-file
         // check refuses it. If the open ever blocked, this test
         // would hang rather than fail — that is the signal.
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-secret-fifo-{}-{}",
             std::process::id(),
             SECRET_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)

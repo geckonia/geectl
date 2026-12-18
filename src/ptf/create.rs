@@ -189,7 +189,7 @@ pub fn create(
             return Err(invalid("existing PTF package is managed in git"));
         }
         let scratch = tempfile::tempdir().map_err(|err| {
-            super::spec_io("create temporary checkout in", &std::env::temp_dir(), err)
+            super::spec_io("create temporary checkout in", &crate::env::temp_dir(), err)
         })?;
         let mut checkout =
             working_copy::checkout(client, &project, package, None, scratch.path(), None, mode)

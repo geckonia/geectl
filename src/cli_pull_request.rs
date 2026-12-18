@@ -6072,7 +6072,7 @@ mod tests {
     /// missing-key `--get`. Run directly it does nothing.
     #[test]
     fn cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let (_dir, wc) = git_parts_checkout(None);

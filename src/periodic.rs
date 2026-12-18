@@ -485,7 +485,7 @@ pub fn install_plan(
             // followed. The path is bound once so the file and
             // the command agree.
             let xml_path =
-                std::env::temp_dir().join(format!("{TASK_NAME}-{}.xml", unique_suffix()));
+                crate::env::temp_dir().join(format!("{TASK_NAME}-{}.xml", unique_suffix()));
             Ok(PeriodicPlan {
                 os,
                 label: TASK_NAME.to_string(),
@@ -1778,7 +1778,7 @@ mod tests {
         let file_name = plan.files[0].path.file_name().unwrap().to_string_lossy();
         assert!(file_name.starts_with("geectl-prune-"));
         assert!(file_name.ends_with(".xml"));
-        assert_eq!(plan.files[0].path.parent().unwrap(), std::env::temp_dir());
+        assert_eq!(plan.files[0].path.parent().unwrap(), crate::env::temp_dir());
         assert!(
             plan.files[0]
                 .content
@@ -1864,7 +1864,8 @@ mod tests {
 
     #[test]
     fn dry_run_install_and_uninstall_touch_nothing() {
-        let home = std::env::temp_dir().join(format!("geectl-191-dry-run-{}", std::process::id()));
+        let home =
+            crate::env::temp_dir().join(format!("geectl-191-dry-run-{}", std::process::id()));
         assert!(!home.exists());
         let outcome = install(PeriodicOs::Linux, &exe(), &home, None, true).unwrap();
         assert!(outcome.dry_run);
@@ -1982,7 +1983,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> TempDir {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::env::temp_dir().join(format!(
                 "geectl-periodic-test-{name}-{}",
                 std::process::id()
             ));

@@ -20,7 +20,7 @@ pub(crate) struct TestTempDir(pub(crate) std::path::PathBuf, std::sync::atomic::
 impl TestTempDir {
     pub(crate) fn new(tag: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-test-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -78,29 +78,49 @@ pub(crate) fn run_test_in_subprocess(path: &str, vars: &[(&str, &str)]) {
 /// guard's lifetime, restored on drop (see `crate::env`): the
 /// process environment is never mutated, so parallel tests
 /// cannot race each other through it, and child commands and
-/// spawned threads see the pinned value.
-pub(crate) struct RestoreVar(&'static str, crate::env::PreviousOverride);
+/// spawned threads see the pinned value. The guard is not
+/// `Send`: the pin lives on the pinning thread. Guards on one
+/// name drop in LIFO order; dropping out of order panics.
+pub(crate) struct RestoreVar(
+    &'static str,
+    Option<crate::env::PreviousOverride>,
+    std::marker::PhantomData<*mut ()>,
+);
 
 impl RestoreVar {
     pub(crate) fn set(name: &'static str, value: &str) -> Self {
         RestoreVar(
             name,
-            crate::env::set_override(name, Some(std::ffi::OsString::from(value))),
+            Some(crate::env::set_override(
+                name,
+                Some(std::ffi::OsString::from(value)),
+            )),
+            std::marker::PhantomData,
         )
     }
 
     pub(crate) fn set_os(name: &'static str, value: std::ffi::OsString) -> Self {
-        RestoreVar(name, crate::env::set_override(name, Some(value)))
+        RestoreVar(
+            name,
+            Some(crate::env::set_override(name, Some(value))),
+            std::marker::PhantomData,
+        )
     }
 
     pub(crate) fn remove(name: &'static str) -> Self {
-        RestoreVar(name, crate::env::set_override(name, None))
+        RestoreVar(
+            name,
+            Some(crate::env::set_override(name, None)),
+            std::marker::PhantomData,
+        )
     }
 }
 
 impl Drop for RestoreVar {
     fn drop(&mut self) {
-        crate::env::restore_override(self.0, self.1.take());
+        if let Some(previous) = self.1.take() {
+            crate::env::restore_override(self.0, previous);
+        }
     }
 }
 
@@ -2044,7 +2064,7 @@ mod tests {
         // the same way as in the real client.
         let http =
             FakeHttp::new().with_mirror_file("https://mirror.example.com/pkg.rpm", &[b'a'; 100]);
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-fake-mirror-over-cap-{}.rpm",
             std::process::id()
         ));
