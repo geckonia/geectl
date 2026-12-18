@@ -4489,7 +4489,7 @@ impl<'a> LocalBuild<'a> {
     /// a build whatever the dep count, and each dep still gets one
     /// warm attempt — it triggers the fetch. Once the retries are
     /// spent, a warm that still times out returns a timeout error
-    /// naming the dep, not the original 404. Any other warm failure keeps
+    /// naming the dep, not the original download error. Any other warm failure keeps
     /// the original 404, and a download retry failure is returned
     /// as-is. The retry runs even when the warm reports the binary
     /// unavailable: the listing only triggers the fetch, the
@@ -4527,29 +4527,34 @@ impl<'a> LocalBuild<'a> {
         // through to the API path below as if the mirror had never
         // been tried — a stale mirror file fails the hdrmd5 check
         // inside the attempt, never the build.
-        let mirror_key = (project.to_string(), repo.to_string());
         if let Some(expected) = Self::effective_hdrmd5(dep, None) {
-            if !dead_mirrors
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&mirror_key)
-            {
-                if let Some(url) = self.mirror_url(info, project, dep, req, filename) {
-                    match self.download_mirror(
-                        filename,
-                        &url,
-                        dir,
-                        expected,
-                        dead_mirrors,
-                        &mirror_key,
-                    ) {
-                        Ok(downloaded) => return Ok(downloaded),
-                        Err(e) => {
-                            self.debug.emit(&format!(
-                                "local-build: mirror download of {filename} from {} failed ({e}); falling back to the API",
-                                crate::url::sanitize_url_for_error(&url),
-                            ));
-                        }
+            // Every mirror the buildinfo names, not only the dep's
+            // own project: a dep resolving from SUSE:SLFO:1.2 under
+            // Leap 16.0 (or a SLE GA project under Leap 15.6) has a
+            // published-repo mirror that carries no such file,
+            // while the target project's distribution mirror
+            // carries the identical binary. The hdrmd5 verifies
+            // identity regardless of source, so each named mirror
+            // is tried before the authenticated API — which also
+            // keeps parallel dep downloads from hammering OBS
+            // basic auth, the failure this ordering fixes
+            // (intermittent 401s on unfetched binaries).
+            for (mirror_key, url) in self.mirror_urls(info, project, dep, req, filename) {
+                if dead_mirrors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&mirror_key)
+                {
+                    continue;
+                }
+                match self.download_mirror(filename, &url, dir, expected, dead_mirrors, &mirror_key)
+                {
+                    Ok(downloaded) => return Ok(downloaded),
+                    Err(e) => {
+                        self.debug.emit(&format!(
+                            "local-build: mirror download of {filename} from {} failed ({e}); trying the next mirror or the API",
+                            crate::url::sanitize_url_for_error(&url),
+                        ));
                     }
                 }
             }
@@ -4562,7 +4567,18 @@ impl<'a> LocalBuild<'a> {
             Err(e) if is_transport_cap_error(&e) => {
                 self.stream_dep(req, dep, project, filename, None, dir)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            // An unfetched download-on-demand binary answers 404
+            // or 401 (both proven live, SUSE:SLFO:1.2 under Leap
+            // 16.0): the buildinfo read already authenticated
+            // with these credentials, so either status here is
+            // the not-fetched signal and the warm listing runs.
+            // Genuinely bad credentials fail the warm too, and
+            // the original error is kept below.
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    || (e.kind() == ErrorKind::AuthFailed
+                        && matches!(e.status(), None | Some(401))) =>
+            {
                 // A warm that times out retries: re-asking only
                 // triggers (or joins) the server-side fetch, so a
                 // later attempt succeeds once the binary lands.
@@ -4666,7 +4682,7 @@ impl<'a> LocalBuild<'a> {
                             && self.warm_retries_used.load(Ordering::Relaxed)
                                 >= self.warm_retry_budget;
                         self.debug.emit(&format!(
-                            "local-build: warming dependency {} timed out after {} warm {}{}; reporting the timeout, not the original 404",
+                            "local-build: warming dependency {} timed out after {} warm {}{}; reporting the timeout, not the original download error",
                             dep.name,
                             attempts,
                             attempt_word,
@@ -4679,7 +4695,7 @@ impl<'a> LocalBuild<'a> {
                         Err(GeectlError::new(
                             ErrorKind::Timeout,
                             format!(
-                                "warming dependency {} timed out after {} warm {}; the download 404'd and the binary never landed",
+                                "warming dependency {} timed out after {} warm {}; the download found no binary and the warm never landed it",
                                 dep.name, attempts, attempt_word
                             ),
                         )
@@ -4688,7 +4704,7 @@ impl<'a> LocalBuild<'a> {
                     }
                     Err(warm) => {
                         self.debug.emit(&format!(
-                            "local-build: warming dependency {} failed ({}); keeping the original 404",
+                            "local-build: warming dependency {} failed ({}); keeping the original download error",
                             dep.name, warm
                         ));
                         Err(e)
@@ -4699,60 +4715,95 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// The mirror URL for one dep RPM: the buildinfo `<path url>`
-    /// for the dep's (project, repo), with the `<arch>/<filename>`
-    /// suffix. None when the buildinfo names no mirror for the
-    /// pair, when the URL is not a public `https` URL (see
-    /// `valid_mirror_url`), or when the arch or file name cannot
-    /// name a path segment: the API path is the fallback in every
-    /// case, and it fails closed on a bad name itself. A mirror
-    /// URL with a trailing slash reads the same as one without.
-    /// The arch is the dep's own package arch — published repos
-    /// file each RPM under its own arch, so a noarch dep reads
-    /// from `noarch/`, not from the repo arch — falling back to
-    /// the repo arch only when the dep names none. Arch and file
+    /// The mirror URLs for one dep RPM: every `<path url>` the
+    /// buildinfo names, each with the `<arch>/<filename>` suffix.
+    /// The dep's own (project, repo) mirror first, then the
+    /// target project's, then the rest in (project, repo) order;
+    /// duplicate base URLs collapse to their first entry. A dep
+    /// resolving from a base project (SUSE:SLFO:1.2 under Leap
+    /// 16.0, a SLE GA project under Leap 15.6) is carried by the
+    /// target distribution mirror even though its own project's
+    /// published repo has no such file, and the hdrmd5 check in
+    /// `download_mirror` verifies the bytes regardless of source.
+    /// Entries whose URL is not a public `https` URL (see
+    /// `valid_mirror_url`) are skipped; an arch or file name that
+    /// cannot name a path segment yields no mirrors at all. The
+    /// arch is the dep's own package arch — published repos file
+    /// each RPM under its own arch, so a noarch dep reads from
+    /// `noarch/`, not from the repo arch — falling back to the
+    /// repo arch only when the dep names none. Arch and file
     /// name are percent-encoded like the API path, so a `?`, `#`,
     /// or space in a name cannot truncate the path or become a
-    /// query.
-    fn mirror_url(
+    /// query. Each entry carries its (project, repo) key for the
+    /// dead-mirror set.
+    fn mirror_urls(
         &self,
         info: &crate::obs::BuildInfo,
         project: &str,
         dep: &BuildDep,
         req: &BuildRequest,
         filename: &str,
-    ) -> Option<String> {
+    ) -> Vec<((String, String), String)> {
         let repo = Self::dep_repo(dep, req);
         let arch = dep
             .arch
             .as_deref()
             .filter(|arch| !arch.is_empty())
             .unwrap_or_else(|| Self::dep_arch(dep, req));
-        let base = info.urls.get(&(project.to_string(), repo.to_string()))?;
-        let base = base.trim();
-        if !crate::http::valid_mirror_url(base) {
-            self.debug.emit(&format!(
-                "local-build: ignoring mirror URL for {project}/{repo}: not a public https URL"
-            ));
-            return None;
-        }
         if !valid_obs_name(arch)
             || validate_path_component("dependency architecture", arch).is_err()
         {
             self.debug.emit(&format!(
-                "local-build: ignoring mirror URL for {project}/{repo}: invalid arch {arch:?}"
+                "local-build: ignoring mirror URLs for {project}/{repo}: invalid arch {arch:?}"
             ));
-            return None;
+            return Vec::new();
         }
         if validate_path_component("dependency binary", filename).is_err() {
-            return None;
+            return Vec::new();
         }
-        Some(format!(
-            "{}/{}/{}",
-            base.trim_end_matches('/'),
-            encode_path_segment(arch),
-            encode_path_segment(filename)
-        ))
+        let mut keys: Vec<&(String, String)> = info.urls.keys().collect();
+        keys.sort();
+        // Dep's own mirror first, target project's second, the
+        // rest in sorted order: the distribution mirror is the
+        // one that carries base-project binaries, so it must not
+        // sit behind every SLE GA entry alphabetically.
+        let own = (project.to_string(), repo.to_string());
+        let target = (req.fetch_project().to_string(), req.repo.clone());
+        keys.sort_by_key(|key| {
+            if **key == own {
+                0
+            } else if **key == target {
+                1
+            } else {
+                2
+            }
+        });
+        let mut seen_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut urls = Vec::new();
+        for key in keys {
+            let base = info.urls[key].trim();
+            if !crate::http::valid_mirror_url(base) {
+                self.debug.emit(&format!(
+                    "local-build: ignoring mirror URL for {}/{}: not a public https URL",
+                    key.0, key.1
+                ));
+                continue;
+            }
+            let base = base.trim_end_matches('/');
+            if !seen_bases.insert(base.to_string()) {
+                continue;
+            }
+            urls.push((
+                key.clone(),
+                format!(
+                    "{}/{}/{}",
+                    base,
+                    encode_path_segment(arch),
+                    encode_path_segment(filename)
+                ),
+            ));
+        }
+        urls
     }
 
     /// Download one dep RPM from its mirror URL, streaming
@@ -23734,7 +23785,7 @@ exit 0
         #[test]
         fn download_dep_warm_timeout_three_times_reports_the_timeout() {
             // Three consecutive timed-out warms report the timeout,
-            // not the original 404: the caller sees the stall, not
+            // not the original download error: the caller sees the stall, not
             // a missing binary. Exactly three warm calls: the
             // per-dep attempts cap binds, not the per-build
             // budget (six retries, two used). The delay is
@@ -24168,7 +24219,7 @@ exit 0
 
         #[test]
         fn download_dep_warm_failure_keeps_the_original_404() {
-            // A warm that itself fails keeps the original 404: the
+            // A warm that itself fails keeps the original download error: the
             // caller sees the missing binary, not the warm failure.
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
@@ -24236,7 +24287,7 @@ exit 0
         fn download_dep_warm_network_error_is_attempted_once() {
             // A warm that fails with a network error is attempted
             // exactly once: only a timeout retries, and the caller
-            // still sees the original 404, not the warm failure.
+            // still sees the original download error, not the warm failure.
 
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
@@ -24303,7 +24354,8 @@ exit 0
 
         #[test]
         fn download_dep_other_errors_do_not_warm() {
-            // Only a 404 warms: a server error fails straight away
+            // Only a not-fetched signal (404, or 401) warms: a server
+            // error fails straight away
             // with no listing request.
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
@@ -24737,6 +24789,162 @@ exit 0
             // to try — the API path runs next.
             assert_eq!(http.mirror_calls(), vec![(mirror_url, false)]);
             assert_eq!(http.get_bytes_calls(), vec![(api_url, true)]);
+        }
+
+        #[test]
+        fn download_dep_tries_the_other_buildinfo_mirrors() {
+            // The dep resolves from a project whose published repo
+            // carries no such file (SUSE:SLFO:1.2 under Leap 16.0:
+            // its mirror 404s), but the buildinfo also names the
+            // target project's mirror, which carries the identical
+            // binary. The hdrmd5 verifies identity regardless of
+            // source, so the other buildinfo mirrors are tried
+            // before the authenticated API.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let rpm = make_rpm(b"glibc payload");
+            let hdrmd5 = format!("{:x}", md5::compute(&rpm[112..]));
+            let dep_mirror = format!(
+                "https://mirror.example.com/repos/baseproject/standard/{arch}/glibc-2.38-1.{arch}.rpm"
+            );
+            let target_mirror = format!(
+                "https://mirror.example.com/distribution/leap/repo/oss/{arch}/glibc-2.38-1.{arch}.rpm"
+            );
+            let http = FakeHttp::new()
+                .with_mirror_error(&dep_mirror, ErrorKind::NotFound)
+                .with_mirror_file(&target_mirror, &rpm);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let dep = BuildDep {
+                name: "glibc".to_string(),
+                project: Some("baseproject".to_string()),
+                repository: Some("standard".to_string()),
+                package: None,
+                binary: None,
+                version: None,
+                release: None,
+                arch: None,
+                epoch: None,
+                hdrmd5: Some(hdrmd5),
+                preinstall: true,
+                vminstall: false,
+                runscripts: false,
+                noinstall: false,
+                repoarch: None,
+                installonly: false,
+                sysroot: false,
+            };
+            let mut urls = HashMap::new();
+            urls.insert(
+                ("baseproject".to_string(), "standard".to_string()),
+                "https://mirror.example.com/repos/baseproject/standard/".to_string(),
+            );
+            urls.insert(
+                ("testproject".to_string(), "standard".to_string()),
+                "https://mirror.example.com/distribution/leap/repo/oss/".to_string(),
+            );
+            let info = crate::obs::BuildInfo {
+                error: None,
+                bdeps: Vec::new(),
+                preinstall_image: None,
+                urls,
+                skipped_paths: 0,
+            };
+            let downloaded = vertical
+                .download_dep(
+                    &req,
+                    &info,
+                    &dep,
+                    "baseproject",
+                    &format!("glibc-2.38-1.{arch}.rpm"),
+                    dir.path(),
+                    &std::sync::Mutex::new(std::collections::HashSet::new()),
+                )
+                .unwrap();
+            let DownloadedDep::StreamedVerified(tmp) = downloaded else {
+                panic!("expected a verified streamed download");
+            };
+            assert_eq!(fs::read(&tmp).unwrap(), rpm);
+            assert_eq!(
+                http.mirror_calls(),
+                vec![(dep_mirror, false), (target_mirror, false)]
+            );
+            assert!(http.get_bytes_calls().is_empty());
+        }
+
+        #[test]
+        fn download_dep_warms_after_an_auth_failed_download() {
+            // OBS answers an unfetched download-on-demand binary
+            // with 401 as well as 404 (proven on SUSE:SLFO:1.2
+            // under Leap 16.0, 2026-12-18): the buildinfo read
+            // already authenticated with the same credentials, so
+            // a 401 here is the not-fetched signal, not bad
+            // credentials. The warm listing runs once and the
+            // stored name downloads; genuinely bad credentials
+            // fail the warm too and keep the original error.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let rpm = make_rpm(b"bash payload");
+            let real_hdrmd5 = format!("{:x}", md5::compute(&rpm[112..]));
+            let download_url = format!(
+                "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/bash-5.3.20-11.1.{arch}.rpm"
+            );
+            let warm_url = format!(
+                "https://api.opensuse.org/build/testproject/standard/{arch}/_repository?view=binaryversions&binary=bash"
+            );
+            let warmed_url = format!(
+                "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/bash.rpm"
+            );
+            let http = FakeHttp::new()
+                .with_get_bytes_error_sequence(&download_url, &[ErrorKind::AuthFailed])
+                .with_get_bytes(&warmed_url, &rpm)
+                .with_get(
+                    &warm_url,
+                    &format!(
+                        "<binaryversionlist><binary name=\"bash.rpm\" hdrmd5=\"{real_hdrmd5}\" sizek=\"10\"/></binaryversionlist>"
+                    ),
+                );
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let dep = BuildDep {
+                name: "bash".to_string(),
+                project: Some("testproject".to_string()),
+                repository: Some("standard".to_string()),
+                package: None,
+                binary: None,
+                version: None,
+                release: None,
+                arch: None,
+                epoch: None,
+                hdrmd5: Some(DOD_PLACEHOLDER_HDRMD5.to_string()),
+                preinstall: true,
+                vminstall: false,
+                runscripts: false,
+                noinstall: false,
+                repoarch: None,
+                installonly: false,
+                sysroot: false,
+            };
+            let DownloadedDep::InMemory(bytes, warmed) = vertical
+                .download_dep(
+                    &req,
+                    &empty_info(),
+                    &dep,
+                    "testproject",
+                    &format!("bash-5.3.20-11.1.{arch}.rpm"),
+                    dir.path(),
+                    &std::sync::Mutex::new(std::collections::HashSet::new()),
+                )
+                .unwrap()
+            else {
+                panic!("expected an in-memory download");
+            };
+            assert_eq!(bytes, rpm);
+            assert_eq!(warmed.as_deref(), Some(real_hdrmd5.as_str()));
         }
 
         #[test]
