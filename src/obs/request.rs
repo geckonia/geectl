@@ -5076,7 +5076,8 @@ impl<'a> ObsClient<'a> {
     /// never re-issues) and never a false success. The old code could
     /// still succeed if the network recovered inside the 60 s budget;
     /// the fail-fast trades that recovery window for a loud failure
-    /// instead. The retry sleeps 500 ms between
+    /// instead. The retry sleeps 500 ms between attempts
+    /// (floored by any named `Retry-After` wait),
     /// attempts, so a request that never changes state still fails
     /// loudly once the budget runs out instead of hanging.
     ///
@@ -5137,11 +5138,38 @@ impl<'a> ObsClient<'a> {
                         format!("unexpected OBS changestate response for submit request {id}"),
                     ));
                 }
+                // A 429 is the server throttling: never re-issue
+                // the POST on the 500 ms retry cadence — that
+                // hammers the throttle for the whole budget. One
+                // read-back still settles the already-in-target
+                // case; otherwise the RateLimited error returns
+                // for the caller to schedule around.
+                Err(err) if err.kind() == ErrorKind::RateLimited => {
+                    match self.show_request(&id.to_string()) {
+                        Ok(request) if request.state.name == state => {
+                            self.debug.emit(&format!(
+                                "decision: request {id} already in target state {}; not re-issuing",
+                                state.as_str()
+                            ));
+                            return Ok(());
+                        }
+                        // The returned error carries the
+                        // longer of the two legs' named waits:
+                        // a read-back naming 1 s never shortens
+                        // a POST that named 120 s.
+                        Err(read_err) => {
+                            let signal = err
+                                .retry_after_signal()
+                                .combine(read_err.retry_after_signal());
+                            return Err(err.with_retry_after_signal(signal));
+                        }
+                        Ok(_) => return Err(err),
+                    }
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
                         ErrorKind::ServerError
-                            | ErrorKind::RateLimited
                             | ErrorKind::Timeout
                             | ErrorKind::NetworkError
                             | ErrorKind::NotFound
@@ -5155,7 +5183,7 @@ impl<'a> ObsClient<'a> {
                     // point on the debug channel, and the probe that
                     // carries it reports its number against the
                     // retry budget.
-                    let decision = match self.show_request(&id.to_string()) {
+                    let (decision, read_back_signal) = match self.show_request(&id.to_string()) {
                         Ok(request) if request.state.name == state => {
                             self.debug.emit(&format!(
                                 "decision: request {id} already in target state {}; not re-issuing",
@@ -5170,10 +5198,13 @@ impl<'a> ObsClient<'a> {
                                 Self::format_budget(budget),
                                 request.state.name.as_str()
                             ));
-                            format!(
-                                "decision: request {id} still {}, re-issuing {}",
-                                request.state.name.as_str(),
-                                state.as_str()
+                            (
+                                format!(
+                                    "decision: request {id} still {}, re-issuing {}",
+                                    request.state.name.as_str(),
+                                    state.as_str()
+                                ),
+                                crate::error::RetryAfterSignal::Absent,
                             )
                         }
                         Err(read_err) => {
@@ -5199,6 +5230,21 @@ impl<'a> ObsClient<'a> {
                             // unreachable read-back still retries,
                             // because the request may already be in the
                             // target state while the network broke.
+                            // A throttled read-back means the
+                            // server is rate-limiting us now:
+                            // re-issuing the POST on the retry
+                            // cadence hammers the throttle, so
+                            // the POST error returns instead.
+                            if read_err.kind() == ErrorKind::RateLimited {
+                                self.debug.emit(&format!(
+                                    "decision: request {id} read-back rate-limited, not re-issuing {}",
+                                    state.as_str()
+                                ));
+                                let signal = err
+                                    .retry_after_signal()
+                                    .combine(read_err.retry_after_signal());
+                                return Err(err.with_retry_after_signal(signal));
+                            }
                             if matches!(err.kind(), ErrorKind::NetworkError)
                                 && matches!(read_err.kind(), ErrorKind::NetworkError)
                             {
@@ -5206,26 +5252,67 @@ impl<'a> ObsClient<'a> {
                                     "decision: request {id} state unknown, treating server as unreachable for this attempt, not re-issuing {}",
                                     state.as_str()
                                 ));
-                                return Err(err);
+                                let signal = err
+                                    .retry_after_signal()
+                                    .combine(read_err.retry_after_signal());
+                                return Err(err.with_retry_after_signal(signal));
+                            }
+                            // The combined signal decides
+                            // admission: an unusable header or
+                            // a past-cap wait on either leg
+                            // returns the POST error (carrying
+                            // the combined signal) instead of
+                            // re-issuing sooner than asked.
+                            let signal = err
+                                .retry_after_signal()
+                                .combine(read_err.retry_after_signal());
+                            if crate::http::cadence_retry_delay(
+                                signal,
+                                err.kind(),
+                                std::time::Duration::from_millis(500),
+                            )
+                            .is_none()
+                            {
+                                return Err(err.with_retry_after_signal(signal));
                             }
                             probe += 1;
                             self.debug.emit(&format!(
                                 "retry: change_state request {id} probe {probe}/{}: state unknown",
                                 Self::format_budget(budget)
                             ));
-                            format!(
-                                "decision: request {id} state unknown, re-issuing {}",
-                                state.as_str()
+                            (
+                                format!(
+                                    "decision: request {id} state unknown, re-issuing {}",
+                                    state.as_str()
+                                ),
+                                read_err.retry_after_signal(),
                             )
                         }
                     };
-                    let delay = std::time::Duration::from_millis(500);
+                    // The shared cadence admission: a named
+                    // wait floors the cadence; an unusable
+                    // header or a past-cap wait returns the
+                    // error instead of re-issuing sooner
+                    // than the server asked.
+                    let Some(delay) = crate::http::cadence_retry_delay(
+                        err.retry_after_signal(),
+                        err.kind(),
+                        std::time::Duration::from_millis(500),
+                    ) else {
+                        return Err(err);
+                    };
+                    let delay = delay.max(read_back_signal.wait().unwrap_or_default());
                     if !crate::obs::client::admit_retry_delay(
                         self.retry_clock.as_ref(),
                         deadline,
                         delay,
                     ) {
-                        return Err(err);
+                        // The budget cannot fit the delay:
+                        // the returned error still carries
+                        // the combined signal, so the caller
+                        // schedules around the longer leg.
+                        let signal = err.retry_after_signal().combine(read_back_signal);
+                        return Err(err.with_retry_after_signal(signal));
                     }
                     self.debug.emit(&decision);
                 }
@@ -12275,11 +12362,11 @@ description</description>
     }
 
     #[test]
-    fn change_state_retries_rate_limited_then_succeeds() {
-        // A 429 is the server throttling, not a verdict: the
-        // command-level retry re-reads the state and re-issues
-        // the POST while the request is still pending, exactly
-        // as for a 500.
+    fn change_state_rate_limited_returns_without_reissuing() {
+        // A 429 is the server throttling: the POST is never
+        // re-issued on the retry cadence. One read-back shows
+        // the request still pending, so the RateLimited error
+        // returns for the caller to schedule around.
         let http = FakeHttp::new()
             .with_post_error_sequence(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
@@ -12295,10 +12382,178 @@ description</description>
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        obs.change_state("42", RequestState::Accepted, "looks good", false, &dry)
-            .expect("accept retries and lands");
-        assert_eq!(http.post_calls().len(), 2);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("a throttled changestate returns RateLimited");
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.post_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_rate_limited_read_back_does_not_reissue() {
+        // POST 500, read-back 429: the server is throttling
+        // now, so the POST is not re-issued on the retry
+        // cadence; the original POST error returns.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::RateLimited,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("a throttled read-back stops the retry");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_retry_after_past_cap_returns_without_reissuing() {
+        // A 503 naming a wait past the cap: the error returns
+        // instead of re-issuing sooner than the server asked.
+        let http = FakeHttp::new()
+            .with_post_error_retry_after(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                ErrorKind::ServerError,
+                std::time::Duration::from_secs(3600),
+            )
+            .with_get(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                &REQUEST1_XML.replace("name=\"accepted\"", "name=\"new\""),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("a past-cap wait returns the error");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_unusable_retry_after_returns_without_reissuing() {
+        // A 503 with an HTTP-date Retry-After: the header is
+        // present but unusable, so the no-retry decision
+        // rides the error and the outer cadence must not
+        // re-POST after 500 ms when the read-back still
+        // shows the old state.
+        let http = FakeHttp::new()
+            .with_post_error_retry_after_signal(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Unusable,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                &REQUEST1_XML.replace("name=\"accepted\"", "name=\"new\""),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("an unusable Retry-After returns the error");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.retry_after_signal(),
+            crate::error::RetryAfterSignal::Unusable
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_unusable_read_back_retry_after_returns_without_reissuing() {
+        // POST 500, read-back 503 with an unusable
+        // Retry-After: the combined signal refuses, so the
+        // POST is not re-issued on the cadence.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Unusable,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("an unusable read-back Retry-After stops the retry");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_keeps_the_longer_wait_when_combining_legs() {
+        // POST names 120 s, the throttled read-back names
+        // 1 s: the returned error keeps 120 s — the shorter
+        // leg never shortens the longer wait.
+        let http = FakeHttp::new()
+            .with_post_error_retry_after(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                ErrorKind::ServerError,
+                std::time::Duration::from_secs(120),
+            )
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::RateLimited,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(1)),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("a throttled read-back stops the retry");
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(120)));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_budget_refusal_keeps_the_read_back_wait() {
+        // POST names no wait, the read-back names 60 s:
+        // the delay cannot fit the 60 s budget, and the
+        // returned error carries the read-back's wait for
+        // the caller to schedule around.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error_retry_after_signal(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::ServerError,
+                crate::error::RetryAfterSignal::Wait(std::time::Duration::from_secs(60)),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect_err("a delay past the budget returns the error");
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(60)));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]

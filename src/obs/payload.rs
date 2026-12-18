@@ -5837,7 +5837,8 @@ impl<'a> SrFiling<'a> {
                             remaining.join(", ")
                         ),
                     )
-                    .with_status_opt(err.status()));
+                    .with_status_opt(err.status())
+.with_retry_after_signal(err.retry_after_signal()));
                 }
             }
         }
@@ -5896,7 +5897,9 @@ impl<'a> SrFiling<'a> {
                 foreign.join(", ")
             ));
         }
-        GeectlError::new(err.kind(), message).with_status_opt(err.status())
+        GeectlError::new(err.kind(), message)
+            .with_status_opt(err.status())
+            .with_retry_after_signal(err.retry_after_signal())
     }
 
     /// Re-verify each foreign id at report time: a request that
