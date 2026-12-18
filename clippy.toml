@@ -6,8 +6,10 @@
 # catches shapes a syntax scan cannot. src/env.rs allows the
 # lint on the wrapper functions; the binary entry points,
 # integration tests, and benchmarks allow it at the crate
-# root. The scan in src/test_scan.rs flags an allow anywhere
-# else in library code.
+# root. The scan in src/test_scan.rs flags an allow covering
+# the lint anywhere else in library code, and parses this
+# file and the Cargo lint tables so the config cannot be
+# weakened silently.
 disallowed-methods = [
   { path = "std::env::var", reason = "use crate::env::var so test pins apply" },
   { path = "std::env::var_os", reason = "use crate::env::var_os so test pins apply" },
