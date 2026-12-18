@@ -16,6 +16,7 @@ use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
+use crate::xml::xml_attr_names;
 use crate::xml::xml_content_blank;
 use crate::xml::xml_descendant_spans;
 use crate::xml::xml_element_end;
@@ -934,46 +935,7 @@ pub(crate) fn find_element_tag<'a>(body: &'a str, name: &str) -> Option<&'a str>
 /// an attribute. An occurrence without a following `=` is not an
 /// attribute, like [`tag_attr`].
 pub(crate) fn tag_attr_names(element: &str) -> Vec<String> {
-    let bytes = element.as_bytes();
-    let mut names = Vec::new();
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(quote) = in_quote {
-            if b == quote {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if (b.is_ascii_alphabetic() || b == b'_') && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric()
-                    || matches!(bytes[i], b'_' | b'-' | b'.' | b':'))
-            {
-                i += 1;
-            }
-            let name = &element[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' && !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
-            }
-            continue;
-        }
-        i += 1;
-    }
-    names
+    xml_attr_names(element)
 }
 
 /// The text of the first `<data name="NAME">VALUE</data>` element in

@@ -1,23 +1,33 @@
-//! Minimal XML document editing for the small documents geectl
-//! rewrites in place: a package `_meta`, a project `_meta`, and a `_link`.
+//! XML document editing and scanning for the small documents geectl
+//! rewrites in place — a package `_meta`, a project `_meta`, and a
+//! `_link` — and for OBS response parsing.
 //!
-//! The editor is `pub(crate)`: XML never leaves the library. Callers
-//! work with typed values; the edited document is only ever PUT back
-//! to the server, which validates it. The parser keeps the root open
-//! tag plus the child elements as raw text, so unknown elements
-//! survive an edit untouched — an edit never drops a part of the
-//! document it does not understand.
+//! Tokenizing is `quick-xml`'s job: its event reader scans tags,
+//! attributes, comments, processing instructions, CDATA sections,
+//! and entity references. What stays here is the domain policy over
+//! those events: raw-span preservation (an edit never drops or
+//! reformats a part of the document it does not understand, so
+//! unknown elements survive verbatim, attribute order and quoting
+//! included), the blank-attribute rule, the modeled-child stray-text
+//! gate, and fail-closed refusal of malformed input.
 //!
-//! The parser is hand-rolled, like the `parse_*` functions in `obs`:
-//! no XML crate is a dependency. It handles what these documents
-//! carry — elements (nested, self-closing), attributes (single or
-//! double quoted), comments, processing instructions, CDATA sections,
-//! and text — and refuses anything else: a malformed document is an
-//! error, never a guess.
+//! The reader is configured for the leniency OBS responses have
+//! always been read with: a bare `&` is text, an unmatched close tag
+//! is an event the policy judges, and end-tag names are matched by
+//! the stack policy here, not the reader. A bare `<` in element text
+//! (a `_service` parameter value, a title) is text too: the library
+//! scans it as a tag, the name check refuses the name, and the scan
+//! resumes past the `<` as character data.
+
+use std::borrow::Cow;
+
+use quick_xml::escape::{resolve_xml_entity, EscapeError};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 
 use crate::error::{ErrorKind, GeectlError};
 
-/// A parsed XML document: the root open tag plus its child elements
+/// A parsed XML document: the root open tag plus its child entries
 /// as raw text, in document order.
 ///
 /// Text between elements (usually just whitespace) and comments are
@@ -32,38 +42,47 @@ pub(crate) struct XmlDoc {
     root_open: String,
     /// The root element name, e.g. `package`.
     root_name: String,
-    /// The child entries, each a complete element (`<title>..</title>`,
-    /// `<lock/>`) or an opaque chunk (a comment, a processing
-    /// instruction, text), in document order.
-    children: Vec<String>,
+    /// The child entries, in document order.
+    children: Vec<XmlEntry>,
     /// True when the root was self-closing (`<link .../>`): there are
     /// no children and no close tag.
     self_closing: bool,
 }
 
-/// True when `c` can appear in an XML element or attribute name here:
-/// ASCII alphanumerics plus `_`, `-`, `.`, `:`. The documents geectl
-/// edits use plain names (`package`, `devel`, `build`); anything else
-/// is not a name.
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+/// One child of an [`XmlDoc`]: a complete element, or an opaque chunk
+/// (a comment, a processing instruction, a CDATA section, text), kept
+/// as its raw source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XmlEntry {
+    /// The element name, or None for an opaque chunk.
+    name: Option<String>,
+    /// The raw source text of the entry.
+    raw: String,
+    /// True for character data, which merges with adjacent text.
+    text: bool,
 }
 
-/// True when `c` can start an XML element or attribute name here:
-/// ASCII alphabetic plus `_` and `:`. Digits, `-` and `.` can
-/// appear in a name but never start one, so a `<` followed by
-/// one of those is bare text, not a tag.
-fn is_name_start_char(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, '_' | ':')
+/// True when `name` is a name this layer accepts for an element or
+/// attribute: ASCII alphanumerics plus `_`, `-`, `.`, `:`, starting
+/// with an alphabetic, `_`, or `:`. The documents geectl edits use
+/// plain names (`package`, `devel`, `build`); anything else — a bare
+/// `<` scanned as a tag, an empty name — is malformed, not a name.
+fn is_valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || matches!(c, '_' | ':') => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
-/// True when `text` holds a `<` outside a quoted section (either
-/// quote kind). A nested tag's own span cannot hold one: a `<`
-/// there means the `>` that ended the span belongs to a later
-/// construct, not to this tag.
-fn has_bare_lt(text: &str) -> bool {
+/// True when a tag's raw content holds a `<` outside a quoted
+/// attribute value. The library scans such a span as one tag, but
+/// the `>` that ended it belongs to a later construct (`<b c</a>`):
+/// it is bare text, not a tag. A `<` inside quotes is a value.
+fn tag_has_bare_lt(content: &str) -> bool {
     let mut quote: Option<char> = None;
-    for c in text.chars() {
+    for c in content.chars() {
         match quote {
             Some(q) => {
                 if c == q {
@@ -80,19 +99,51 @@ fn has_bare_lt(text: &str) -> bool {
     false
 }
 
-/// The element name starting at `start` (just past the `<`, or past
-/// the `</` for a close tag): the name and the index just past it.
-/// None when there is no name there.
-fn parse_name(xml: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = xml.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && is_name_char(bytes[end] as char) {
-        end += 1;
+/// An event walk over `xml` (or a fragment of it): each event with
+/// its raw byte span. The reader never trims text, never matches end
+/// names itself, and reports a bare `&` and an unmatched close tag
+/// as events for the policy here to judge.
+struct EventWalk<'a> {
+    xml: &'a str,
+    /// Offset of the slice the reader is scanning, for resuming past
+    /// a construct that failed to scan.
+    base: usize,
+    reader: Reader<&'a [u8]>,
+}
+
+impl<'a> EventWalk<'a> {
+    fn new(xml: &'a str) -> Self {
+        Self::from_offset(xml, 0)
     }
-    if end == start {
-        return None;
+
+    fn from_offset(xml: &'a str, base: usize) -> Self {
+        let mut reader = Reader::from_str(&xml[base..]);
+        let config = reader.config_mut();
+        config.trim_text(false);
+        config.check_end_names = false;
+        config.allow_dangling_amp = true;
+        config.allow_unmatched_ends = true;
+        EventWalk { xml, base, reader }
     }
-    Some((xml[start..end].to_string(), end))
+
+    /// Resume scanning at `offset`, past a construct that failed.
+    fn resume_at(&mut self, offset: usize) {
+        *self = Self::from_offset(self.xml, offset);
+    }
+
+    /// The next event and its raw span, None at the end of input, or
+    /// the offset of a construct the reader could not scan.
+    fn next_event(&mut self) -> Option<Result<(usize, usize, Event<'a>), usize>> {
+        let start = self.base + self.reader.buffer_position() as usize;
+        match self.reader.read_event() {
+            Ok(Event::Eof) => None,
+            Ok(event) => {
+                let end = self.base + self.reader.buffer_position() as usize;
+                Some(Ok((start, end, event)))
+            }
+            Err(_) => Some(Err(start)),
+        }
+    }
 }
 
 /// Scan a tag starting at `start` (the `<`) to just past its closing
@@ -100,121 +151,100 @@ fn parse_name(xml: &str, start: usize) -> Option<(String, usize)> {
 /// not end the tag). Returns the end index and whether the tag is
 /// self-closing (`/>`). None when the tag never closes.
 pub(crate) fn scan_tag(xml: &str, start: usize) -> Option<(usize, bool)> {
-    let bytes = xml.as_bytes();
-    let mut i = start + 1;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => {
-                    let self_closing = i > start + 1 && bytes[i - 1] == b'/';
-                    return Some((i + 1, self_closing));
-                }
-                _ => {}
-            },
+    let mut walk = EventWalk::from_offset(xml, start);
+    match walk.next_event()? {
+        Ok((_, end, Event::Empty(_))) => Some((end, true)),
+        Ok((_, end, Event::Start(_) | Event::End(_))) => Some((end, false)),
+        Ok((_, end, Event::Comment(_) | Event::PI(_) | Event::Decl(_))) => Some((end, false)),
+        Ok((_, end, Event::CData(_) | Event::DocType(_))) => Some((end, false)),
+        _ => None,
+    }
+}
+
+/// Run `read` over the attributes of a tag's text, as the library
+/// scans them: the text may be a whole element, an open tag with or
+/// without its brackets, or bare attribute text
+/// (`name="foo" project="bar"`). `read` also gets the candidate tag
+/// text the attributes borrow from and the offset of the caller's
+/// text inside it, so a value's span maps back to the caller's
+/// slice. Malformed attributes are skipped by the caller, never
+/// fatal: a malformed occurrence does not stop the scan, and the
+/// first well-formed occurrence of a name wins.
+fn with_tag_attributes<R>(
+    tag: &str,
+    read: impl FnOnce(&str, usize, BytesStart<'_>) -> R,
+) -> Option<R> {
+    let (candidate, offset) = if tag.starts_with('<') {
+        let mut candidate = tag.to_string();
+        if !candidate.ends_with('>') {
+            candidate.push('>');
         }
-        i += 1;
-    }
-    None
+        (candidate, 0)
+    } else {
+        (format!("<x {tag}>"), 3)
+    };
+    let mut walk = EventWalk::new(&candidate);
+    let start = match walk.next_event()? {
+        Ok((_, _, Event::Start(start) | Event::Empty(start))) => start,
+        _ => return None,
+    };
+    Some(read(&candidate, offset, start))
 }
 
-/// The tag name of a child entry, or None when the entry is not an
-/// element (a comment, a processing instruction, or text).
-fn element_name(entry: &str) -> Option<&str> {
-    let after_open = entry.strip_prefix('<')?;
-    if after_open.starts_with(['/', '!', '?']) {
-        return None;
-    }
-    let end = after_open
-        .find(|c: char| !is_name_char(c))
-        .unwrap_or(after_open.len());
-    if end == 0 {
-        return None;
-    }
-    Some(&after_open[..end])
-}
-
-/// The value of attribute `attr` on the open tag of the child element
-/// `entry`, or None when the entry is not an element (a comment, a
-/// processing instruction, or text) or the attribute is absent. The
-/// open tag ends at the first `>` outside a quoted value, so a `>`
-/// inside a value cannot end it early.
-fn child_open_tag_attr(entry: &str, attr: &str) -> Option<String> {
-    let (end, _) = scan_tag(entry, 0)?;
-    find_attr(&entry[..end], attr)
-}
-
-/// Find attribute `name` in a tag's text (an open tag without its
-/// closing `>`, or a whole element's open tag): the attribute value
-/// with its quotes stripped, unescaped. The name must match exactly
-/// and be preceded by whitespace, so `project=` does not match
-/// `target_project=`. None when the attribute is absent, blank
-/// (whitespace-only, after unescaping), or malformed.
-/// The scan is quote-aware: a `name=` inside an earlier attribute's
-/// value (e.g. `title="see name=x"`) must not match, and a malformed
-/// occurrence (an unquoted value) is skipped, not fatal — the
-/// attribute may still follow. Whitespace around `=` is allowed:
-/// `name = "value"` is the same attribute.
 /// The raw slice of attribute `name` in a tag's text, quotes stripped
 /// and nothing else done: no unescaping, no blank rule. The one scan
 /// `find_attr` and `tag_attr` share — the readers differ only in what
 /// they do with the slice (unescape it, or hand it back raw), never in
-/// how they find it.
+/// how they find it. The name must match exactly, so `project=` does
+/// not match `target_project=`, and a `name=` inside an earlier
+/// attribute's value does not match either. Whitespace around `=` is
+/// allowed, either quote style works, and a malformed occurrence (an
+/// unquoted value) is skipped, not fatal — the attribute may still
+/// follow. None when the attribute is absent or malformed throughout.
 pub(crate) fn find_attr_raw<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     if name.is_empty() {
         return None;
     }
-    let bytes = tag.as_bytes();
-    let first = name.as_bytes()[0];
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
+    let span = with_tag_attributes(tag, |candidate, offset, start| {
+        for attribute in start.attributes().with_checks(false) {
+            let Ok(attribute) = attribute else {
+                continue;
+            };
+            if attribute.key.as_ref() != name {
+                continue;
             }
-            i += 1;
-            continue;
+            let Cow::Borrowed(value) = attribute.value else {
+                return None;
+            };
+            // The value borrows from the candidate, which carries
+            // the caller's text verbatim at `offset`: map its span
+            // back.
+            let value_start = value.as_ptr() as usize - candidate.as_ptr() as usize;
+            let start = value_start.checked_sub(offset)?;
+            return Some((start, start + value.len()));
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == first
-            && tag[i..].starts_with(name)
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        {
-            // The name must be followed by `=`, with optional
-            // whitespace around it.
-            let mut j = i + name.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let after = &tag[j + 1..];
-                    let close = after.find(quote as char)?;
-                    return Some(&after[..close]);
-                }
+        None
+    })??;
+    tag.get(span.0..span.1)
+}
+
+/// The attribute names on a tag's text, in order, without
+/// duplicates. A name inside an earlier attribute's value is not an
+/// attribute, and a malformed occurrence carries no name.
+pub(crate) fn xml_attr_names(tag: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let _ = with_tag_attributes(tag, |_, _, start| {
+        for attribute in start.attributes().with_checks(false) {
+            let Ok(attribute) = attribute else {
+                continue;
+            };
+            let name = attribute.key.as_ref();
+            if !names.iter().any(|seen| seen == name) {
+                names.push(name.to_string());
             }
         }
-        i += 1;
-    }
-    None
+    });
+    names
 }
 
 pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
@@ -252,83 +282,97 @@ pub(crate) fn xml_content_blank(text: &str) -> bool {
 
 /// Unescape XML text or an attribute value: the five entities
 /// [`xml_escape`] produces, plus numeric character references
-/// (`&#65;`, `&#x41;`). Anything else is left verbatim: an unknown
-/// entity is a server response the library does not understand, and
-/// passing it through beats inventing a character.
+/// (`&#65;`, `&#x41;`, `&#X41;`). Anything else is left verbatim: an
+/// unknown entity or a bare `&` is a server response the library
+/// does not understand, and passing it through beats inventing a
+/// character. The library decodes; the splice around its errors is
+/// what keeps the unrecognized parts verbatim.
 pub(crate) fn xml_unescape(s: &str) -> String {
-    // Fast path: nothing to unescape.
     if !s.contains('&') {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        match after.find(';') {
-            Some(semi) => {
-                let entity = &after[..semi];
-                match entity {
-                    "amp" => out.push('&'),
-                    "lt" => out.push('<'),
-                    "gt" => out.push('>'),
-                    "quot" => out.push('"'),
-                    "apos" => out.push('\''),
-                    _ => {
-                        let numeric = entity
-                            .strip_prefix("#x")
-                            .or_else(|| entity.strip_prefix("#X"))
-                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                            .or_else(|| {
-                                entity
-                                    .strip_prefix('#')
-                                    .and_then(|dec| dec.parse::<u32>().ok())
-                            })
-                            .and_then(char::from_u32);
-                        match numeric {
-                            Some(c) => out.push(c),
-                            // Unknown entity: keep it verbatim.
-                            None => {
-                                out.push('&');
-                                out.push_str(entity);
-                                out.push(';');
-                            }
-                        }
-                    }
+    loop {
+        match quick_xml::escape::unescape_with(rest, resolve_xml_entity) {
+            Ok(unescaped) => {
+                out.push_str(&unescaped);
+                return out;
+            }
+            Err(EscapeError::UnrecognizedEntity(range, entity)) => {
+                // `range` covers the entity name; the `&` sits just
+                // before it and the `;` just after. The prefix
+                // before the `&` decodes cleanly — this entity is
+                // the first thing the library refused.
+                let amp = range.start - 1;
+                if let Ok(prefix) =
+                    quick_xml::escape::unescape_with(&rest[..amp], resolve_xml_entity)
+                {
+                    out.push_str(&prefix);
                 }
-                rest = &after[semi + 1..];
-            }
-            None => {
-                // A bare `&` with no `;` after it: keep it verbatim.
                 out.push('&');
-                rest = after;
+                out.push_str(&entity);
+                out.push(';');
+                rest = &rest[range.end + 1..];
+            }
+            Err(EscapeError::UnterminatedEntity(range)) => {
+                if let Ok(prefix) =
+                    quick_xml::escape::unescape_with(&rest[..range.start], resolve_xml_entity)
+                {
+                    out.push_str(&prefix);
+                }
+                out.push_str(&rest[range.start..]);
+                return out;
+            }
+            Err(_) => {
+                // An invalid character reference carries no range.
+                // Find the first `&#...;` the library refuses: an
+                // uppercase `&#X41;` decodes here, anything else
+                // (a non-character, a bad number) stays verbatim.
+                let Some((amp, semi)) = first_bad_char_ref(rest) else {
+                    out.push_str(rest);
+                    return out;
+                };
+                if let Ok(prefix) =
+                    quick_xml::escape::unescape_with(&rest[..amp], resolve_xml_entity)
+                {
+                    out.push_str(&prefix);
+                }
+                let entity = &rest[amp + 2..semi];
+                match entity
+                    .strip_prefix('X')
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .and_then(char::from_u32)
+                {
+                    Some(c) => out.push(c),
+                    None => out.push_str(&rest[amp..=semi]),
+                }
+                rest = &rest[semi + 1..];
             }
         }
     }
-    out.push_str(rest);
-    out
 }
 
-/// Escape text for an XML element or attribute value.
-pub(crate) fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
+/// The span of the first character reference in `s` that the library
+/// refuses to decode, as the offsets of its `&` and `;`.
+fn first_bad_char_ref(s: &str) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(rel) = s[from..].find("&#") {
+        let amp = from + rel;
+        let semi_rel = s[amp..].find(';')?;
+        let semi = amp + semi_rel;
+        if quick_xml::escape::unescape_with(&s[amp..=semi], resolve_xml_entity).is_err() {
+            return Some((amp, semi));
         }
+        from = semi + 1;
     }
-    out
+    None
 }
 
-/// Byte length of the character at byte position `pos` in `s`
-/// (1 when `pos` is at the end of the string).
-fn char_len_at(s: &str, pos: usize) -> usize {
-    s[pos..].chars().next().map_or(1, |c| c.len_utf8())
+/// Escape text for an XML element or attribute value: the five XML
+/// specials, as the library escapes them.
+pub(crate) fn xml_escape(s: &str) -> String {
+    quick_xml::escape::escape(s).into_owned()
 }
 
 /// The root element's span of `text`, with XML misc (whitespace, comments,
@@ -337,47 +381,93 @@ fn char_len_at(s: &str, pos: usize) -> usize {
 /// unchanged; the skipped misc is dropped, so only read-only callers
 /// may use this.
 pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
-    fn skip_misc(mut rest: &str) -> Option<&str> {
+    fn skip_misc(walk: &mut EventWalk<'_>, text: &str) -> Option<(usize, usize, Event<'static>)> {
         loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest.strip_prefix("<!--") {
-                let end = after.find("-->")?;
-                rest = &after[end + 3..];
-            } else if let Some(after) = rest.strip_prefix("<?") {
-                let end = after.find("?>")?;
-                rest = &after[end + 2..];
-            } else {
-                return Some(rest);
+            let (start, end, event) = match walk.next_event()? {
+                Ok(found) => found,
+                Err(_) => return None,
+            };
+            match event {
+                Event::Text(_) | Event::GeneralRef(_) if xml_content_blank(&text[start..end]) => {
+                    continue;
+                }
+                Event::Comment(_) | Event::PI(_) | Event::Decl(_) => continue,
+                event => return Some((start, end, event.into_owned())),
             }
         }
     }
-    let Some(rest) = skip_misc(text) else {
+    let mut walk = EventWalk::new(text);
+    let Some((root_start, tag_end, root)) = skip_misc(&mut walk, text) else {
         return text;
     };
-    if !rest.starts_with('<') || rest[1..].starts_with(['/', '!', '?']) {
-        return text;
+    let root_end = match &root {
+        Event::Empty(start) if is_valid_name(start.name().as_ref()) => tag_end,
+        Event::Start(start) if is_valid_name(start.name().as_ref()) => {
+            match scan_element_end(&mut walk, start.name().as_ref()) {
+                Some(end) => end,
+                None => return text,
+            }
+        }
+        _ => return text,
+    };
+    // Only misc may follow the root.
+    loop {
+        match walk.next_event() {
+            None => return &text[root_start..root_end],
+            Some(Ok((start, end, Event::Text(_) | Event::GeneralRef(_))))
+                if xml_content_blank(&text[start..end]) => {}
+            Some(Ok((_, _, Event::Comment(_) | Event::PI(_) | Event::Decl(_)))) => {}
+            _ => return text,
+        }
     }
-    let Some((root_name, _)) = parse_name(rest, 1) else {
-        return text;
-    };
-    let Some((tag_end, self_closing)) = scan_tag(rest, 0) else {
-        return text;
-    };
-    let root_end = if self_closing {
-        tag_end
-    } else {
-        let Some(end) = xml_element_end(rest, 0, &root_name) else {
-            return text;
+}
+
+/// Scan from just past an element's open tag to just past its close
+/// tag, honouring nesting. A close tag that matches an open element
+/// on the stack closes everything up to it; a close tag matching
+/// nothing open is ignored, as the former scanner ignored it. None
+/// when the element never closes or a construct inside it cannot be
+/// scanned.
+fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> Option<usize> {
+    let mut stack: Vec<String> = vec![name.to_string()];
+    loop {
+        let (event_start, end, event) = match walk.next_event()? {
+            Ok(found) => found,
+            Err(_) => return None,
         };
-        end
-    };
-    let Some(tail) = skip_misc(&rest[root_end..]) else {
-        return text;
-    };
-    if !tail.is_empty() {
-        return text;
+        match event {
+            Event::Start(start) => {
+                let qname = start.name();
+                let nested = qname.as_ref();
+                if !is_valid_name(nested) || tag_has_bare_lt(&start) {
+                    // A bare `<` in element text, scanned as a tag
+                    // with no valid name: it is character data, so
+                    // resume past it and keep looking for the close
+                    // tag it may have swallowed.
+                    walk.resume_at(event_start + 1);
+                    continue;
+                }
+                stack.push(nested.to_string());
+            }
+            Event::Empty(start) => {
+                if !is_valid_name(start.name().as_ref()) || tag_has_bare_lt(&start) {
+                    walk.resume_at(event_start + 1);
+                    continue;
+                }
+            }
+            Event::End(close) => {
+                let qname = close.name();
+                let close = qname.as_ref();
+                if let Some(at) = stack.iter().rposition(|open| open == close) {
+                    stack.truncate(at);
+                    if stack.is_empty() {
+                        return Some(end);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    &rest[..root_end]
 }
 
 impl XmlDoc {
@@ -391,182 +481,125 @@ impl XmlDoc {
                 format!("unexpected OBS XML document: {what}"),
             )
         };
-        let mut text = xml.trim();
-        // An optional prolog: `<?xml ...?>`, then the root element.
-        if let Some(after_prolog) = text.strip_prefix("<?") {
-            let Some(end) = after_prolog.find("?>") else {
-                return Err(malformed("unterminated prolog"));
-            };
-            text = after_prolog[end + 2..].trim();
+        let text = xml.trim();
+        let mut walk = EventWalk::new(text);
+        let mut event = walk.next_event();
+        // An optional prolog: one processing instruction, then the
+        // root element.
+        if let Some(Ok((_, _, Event::Decl(_) | Event::PI(_)))) = event {
+            event = walk.next_event();
         }
-        let Some(after_open) = text.strip_prefix('<') else {
-            return Err(malformed("no root element"));
+        let (root_start, tag_end, root) = match event {
+            Some(Ok(found)) => found,
+            Some(Err(_)) => return Err(malformed("unterminated root tag")),
+            None => return Err(malformed("no root element")),
         };
-        if after_open.starts_with(['/', '!', '?']) {
-            return Err(malformed("no root element"));
+        let (root_name, self_closing) = match &root {
+            Event::Start(start) => (start.name().as_ref().to_string(), false),
+            Event::Empty(start) => (start.name().as_ref().to_string(), true),
+            _ => return Err(malformed("no root element")),
+        };
+        if !is_valid_name(&root_name) {
+            return Err(malformed("bad root name"));
         }
-        let (root_name, _) = parse_name(text, 1).ok_or_else(|| malformed("bad root name"))?;
-        let (tag_end, self_closing) =
-            scan_tag(text, 0).ok_or_else(|| malformed("unterminated root tag"))?;
         // The root open tag without its closing `>` (and without a
         // trailing `/` for a self-closing root). A self-closing root
         // written `<tag ... />` also leaves a trailing space in the
         // open tag; drop it so attribute edits render cleanly
         // (`<tag ... rev="42"/>`, not `<tag ...  rev="42"/>`).
-        let mut root_open = text[..tag_end - 1].to_string();
+        let mut root_open = text[root_start..tag_end - 1].to_string();
         if self_closing {
             root_open.pop();
             root_open.truncate(root_open.trim_end().len());
         }
         if self_closing {
-            if !text[tag_end..].trim().is_empty() {
-                return Err(malformed("content after the root element"));
-            }
-            return Ok(XmlDoc {
-                root_open,
-                root_name,
-                children: Vec::new(),
-                self_closing: true,
-            });
-        }
-        let mut children: Vec<String> = Vec::new();
-        let mut pos = tag_end;
-        let close_tag = format!("</{root_name}>");
-        loop {
-            if pos >= text.len() {
-                return Err(malformed("unclosed root element"));
-            }
-            if text[pos..].starts_with(&close_tag) {
-                let after = &text[pos + close_tag.len()..];
-                if !after.trim().is_empty() {
-                    return Err(malformed("content after the root element"));
-                }
-                return Ok(XmlDoc {
+            return match walk.next_event() {
+                None => Ok(XmlDoc {
                     root_open,
                     root_name,
-                    children,
-                    self_closing: false,
-                });
-            }
-            if text[pos..].starts_with("</") {
-                return Err(malformed("mismatched close tag"));
-            }
-            if text[pos..].starts_with("<!--") {
-                let Some(end) = text[pos + 4..].find("-->") else {
-                    return Err(malformed("unterminated comment"));
-                };
-                children.push(text[pos..pos + 4 + end + 3].to_string());
-                pos += 4 + end + 3;
-                continue;
-            }
-            if text[pos..].starts_with("<?") {
-                let Some(end) = text[pos + 2..].find("?>") else {
-                    return Err(malformed("unterminated processing instruction"));
-                };
-                children.push(text[pos..pos + 2 + end + 2].to_string());
-                pos += 2 + end + 2;
-                continue;
-            }
-            if text[pos..].starts_with("<![CDATA[") {
-                // A CDATA section is character data, kept verbatim as
-                // an opaque entry like text: it carries no element
-                // name, so the name-based edits never touch it.
-                let Some(end) = text[pos + 9..].find("]]>") else {
-                    return Err(malformed("unterminated CDATA section"));
-                };
-                children.push(text[pos..pos + 9 + end + 3].to_string());
-                pos += 9 + end + 3;
-                continue;
-            }
-            if text[pos..].starts_with('<') {
-                let element = Self::scan_element(text, pos)?;
-                pos += element.len();
-                children.push(element);
-                continue;
-            }
-            // Text up to the next tag, kept verbatim.
-            let next = text[pos..].find('<').unwrap_or(text.len() - pos);
-            children.push(text[pos..pos + next].to_string());
-            pos += next;
+                    children: Vec::new(),
+                    self_closing: true,
+                }),
+                _ => Err(malformed("content after the root element")),
+            };
         }
-    }
-
-    /// Scan one complete element starting at `start` (the `<`):
-    /// a self-closing element, or an open tag with its matching close
-    /// tag, counting nested elements of the same name. Comments,
-    /// processing instructions, and CDATA sections inside are skipped
-    /// as opaque text, so a `<` inside them cannot end the element.
-    fn scan_element(xml: &str, start: usize) -> Result<String, GeectlError> {
-        let malformed = || {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                "unexpected OBS XML document: unterminated element".to_string(),
-            )
-        };
-        let (name, _) = parse_name(xml, start + 1).ok_or_else(malformed)?;
-        let (tag_end, self_closing) = scan_tag(xml, start).ok_or_else(malformed)?;
-        if self_closing {
-            return Ok(xml[start..tag_end].to_string());
+        let mut children: Vec<XmlEntry> = Vec::new();
+        loop {
+            let (start, end, event) = match walk.next_event() {
+                Some(Ok(found)) => found,
+                Some(Err(_)) => return Err(malformed("unterminated element")),
+                None => return Err(malformed("unclosed root element")),
+            };
+            match event {
+                Event::End(close) => {
+                    if close.name().as_ref() != root_name {
+                        return Err(malformed("mismatched close tag"));
+                    }
+                    return match walk.next_event() {
+                        None => Ok(XmlDoc {
+                            root_open,
+                            root_name,
+                            children,
+                            self_closing: false,
+                        }),
+                        _ => Err(malformed("content after the root element")),
+                    };
+                }
+                Event::Start(child) => {
+                    let name = child.name().as_ref().to_string();
+                    if !is_valid_name(&name) {
+                        return Err(malformed("bad element name"));
+                    }
+                    let Some(elem_end) = scan_element_end(&mut walk, &name) else {
+                        return Err(malformed("unterminated element"));
+                    };
+                    children.push(XmlEntry {
+                        name: Some(name),
+                        raw: text[start..elem_end].to_string(),
+                        text: false,
+                    });
+                }
+                Event::Empty(child) => {
+                    let name = child.name().as_ref().to_string();
+                    if !is_valid_name(&name) {
+                        return Err(malformed("bad element name"));
+                    }
+                    children.push(XmlEntry {
+                        name: Some(name),
+                        raw: text[start..end].to_string(),
+                        text: false,
+                    });
+                }
+                Event::Text(_) | Event::GeneralRef(_) => {
+                    // Character data, kept verbatim; adjacent text
+                    // (an entity reference splits it) is one entry.
+                    match children.last_mut() {
+                        Some(last) if last.text => last.raw.push_str(&text[start..end]),
+                        _ => children.push(XmlEntry {
+                            name: None,
+                            raw: text[start..end].to_string(),
+                            text: true,
+                        }),
+                    }
+                }
+                Event::Comment(_)
+                | Event::PI(_)
+                | Event::Decl(_)
+                | Event::CData(_)
+                | Event::DocType(_) => {
+                    // Opaque entries, kept verbatim: a comment, a
+                    // processing instruction, a CDATA section. They
+                    // carry no element name, so the name-based edits
+                    // never touch them.
+                    children.push(XmlEntry {
+                        name: None,
+                        raw: text[start..end].to_string(),
+                        text: false,
+                    });
+                }
+                Event::Eof => return Err(malformed("unclosed root element")),
+            }
         }
-        let mut depth = 1;
-        let mut pos = tag_end;
-        let open_prefix = format!("<{name}");
-        let close_tag = format!("</{name}>");
-        while pos < xml.len() {
-            if xml[pos..].starts_with("<!--") {
-                let Some(end) = xml[pos + 4..].find("-->") else {
-                    return Err(malformed());
-                };
-                pos += 4 + end + 3;
-                continue;
-            }
-            if xml[pos..].starts_with("<?") {
-                let Some(end) = xml[pos + 2..].find("?>") else {
-                    return Err(malformed());
-                };
-                pos += 2 + end + 2;
-                continue;
-            }
-            if xml[pos..].starts_with("<![CDATA[") {
-                let Some(end) = xml[pos + 9..].find("]]>") else {
-                    return Err(malformed());
-                };
-                pos += 9 + end + 3;
-                continue;
-            }
-            if xml[pos..].starts_with(&close_tag) {
-                depth -= 1;
-                pos += close_tag.len();
-                if depth == 0 {
-                    return Ok(xml[start..pos].to_string());
-                }
-                continue;
-            }
-            if xml[pos..].starts_with(&open_prefix) {
-                // A nested element of the same name: it opens a new
-                // level unless it is self-closing. The name must end
-                // here, so `<linkage>` does not count as `<link>`.
-                let after = &xml[pos + open_prefix.len()..];
-                let Some(first) = after.chars().next() else {
-                    return Err(malformed());
-                };
-                if !(first.is_whitespace() || first == '/' || first == '>') {
-                    pos += char_len_at(xml, pos);
-                    continue;
-                }
-                let (end, nested_self_closing) = scan_tag(xml, pos).ok_or_else(malformed)?;
-                if !nested_self_closing {
-                    depth += 1;
-                }
-                pos = end;
-                continue;
-            }
-            // Step one character, not one byte: the text here can
-            // hold multi-byte characters (non-ASCII titles or
-            // descriptions), and slicing at a byte inside one panics.
-            pos += char_len_at(xml, pos);
-        }
-        Err(malformed())
     }
 
     /// The value of attribute `name` on the root element, or None
@@ -580,33 +613,20 @@ impl XmlDoc {
         &self.root_name
     }
 
+    /// The span of attribute `name`'s value in the root open tag.
+    fn root_attr_value_span(&self, name: &str) -> Option<(usize, usize)> {
+        let raw = find_attr_raw(&self.root_open, name)?;
+        let start = raw.as_ptr() as usize - self.root_open.as_ptr() as usize;
+        Some((start, start + raw.len()))
+    }
+
     /// Set attribute `name` on the root element to `value`, replacing
-    /// it when it is already there. The value range is computed first
-    /// and replaced in place; the root open tag is never cloned.
+    /// it when it is already there. The value is replaced in place,
+    /// keeping the attribute's position and quoting.
     pub(crate) fn set_root_attr(&mut self, name: &str, value: &str) {
         let escaped = xml_escape(value);
-        let needle = format!("{name}=");
-        let mut search_from = 0;
-        while let Some(pos) = self.root_open[search_from..].find(&needle) {
-            let pos = search_from + pos;
-            if pos > 0 && !self.root_open.as_bytes()[pos - 1].is_ascii_whitespace() {
-                search_from = pos + needle.len();
-                continue;
-            }
-            let after_eq = &self.root_open[pos + needle.len()..];
-            let Some(quote) = after_eq.chars().next() else {
-                return;
-            };
-            if quote != '"' && quote != '\'' {
-                return;
-            }
-            let Some(close) = after_eq[1..].find(quote) else {
-                return;
-            };
-            let value_start = pos + needle.len() + 1;
-            let value_end = value_start + close;
-            self.root_open
-                .replace_range(value_start..value_end, &escaped);
+        if let Some((start, end)) = self.root_attr_value_span(name) {
+            self.root_open.replace_range(start..end, &escaped);
             return;
         }
         // Absent: append it to the root open tag.
@@ -623,8 +643,8 @@ impl XmlDoc {
     pub(crate) fn child(&self, name: &str) -> Option<String> {
         self.children
             .iter()
-            .find(|child| element_name(child) == Some(name))
-            .cloned()
+            .find(|child| child.name.as_deref() == Some(name))
+            .map(|child| child.raw.clone())
     }
 
     /// The names of the direct child elements, in document order.
@@ -633,7 +653,7 @@ impl XmlDoc {
     pub(crate) fn child_names(&self) -> Vec<&str> {
         self.children
             .iter()
-            .filter_map(|entry| element_name(entry))
+            .filter_map(|child| child.name.as_deref())
             .collect()
     }
 
@@ -642,11 +662,12 @@ impl XmlDoc {
     /// when no child carries one of the names. Entries before the
     /// first match survive untouched, including the text between them.
     pub(crate) fn truncate_at_element(&mut self, names: &[&str]) -> bool {
-        let Some(at) = self
-            .children
-            .iter()
-            .position(|child| element_name(child).is_some_and(|name| names.contains(&name)))
-        else {
+        let Some(at) = self.children.iter().position(|child| {
+            child
+                .name
+                .as_deref()
+                .is_some_and(|name| names.contains(&name))
+        }) else {
             return false;
         };
         self.children.truncate(at);
@@ -656,9 +677,7 @@ impl XmlDoc {
     /// True when any child is an element (as opposed to text, a
     /// comment, or a processing instruction).
     pub(crate) fn has_elements(&self) -> bool {
-        self.children
-            .iter()
-            .any(|child| element_name(child).is_some())
+        self.children.iter().any(|child| child.name.is_some())
     }
 
     /// True when any child is not whitespace-only text: an element, a
@@ -669,46 +688,51 @@ impl XmlDoc {
     pub(crate) fn has_content(&self) -> bool {
         self.children
             .iter()
-            .any(|child| element_name(child).is_some() || !child.trim().is_empty())
+            .any(|child| child.name.is_some() || !child.raw.trim().is_empty())
     }
 
     /// Remove attribute `name` from the root element, when it is
     /// there. The whitespace before the attribute goes with it, so
     /// the tag stays well-formed.
     pub(crate) fn remove_root_attr(&mut self, name: &str) {
-        let needle = format!("{name}=");
-        let mut search_from = 0;
-        while let Some(found) = self.root_open[search_from..].find(&needle) {
-            let pos = search_from + found;
-            if pos > 0 && !self.root_open.as_bytes()[pos - 1].is_ascii_whitespace() {
-                search_from = pos + needle.len();
-                continue;
-            }
-            let after_eq = &self.root_open[pos + needle.len()..];
-            let Some(quote) = after_eq.chars().next() else {
-                return;
-            };
-            if quote != '"' && quote != '\'' {
-                return;
-            }
-            let Some(close) = after_eq[1..].find(quote) else {
-                return;
-            };
-            let value_end = pos + needle.len() + 1 + close + 1;
-            let mut start = pos;
-            while start > 0 && self.root_open.as_bytes()[start - 1].is_ascii_whitespace() {
-                start -= 1;
-            }
-            self.root_open.replace_range(start..value_end, "");
+        let Some((value_start, value_end)) = self.root_attr_value_span(name) else {
+            return;
+        };
+        // Walk back from the value over its opening quote, the `=`,
+        // and the attribute name; the span is only removed when what
+        // precedes the value is exactly that attribute.
+        let bytes = self.root_open.as_bytes();
+        let mut at = value_start;
+        if at == 0 || !matches!(bytes[at - 1], b'"' | b'\'') {
             return;
         }
+        at -= 1;
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        if at == 0 || bytes[at - 1] != b'=' {
+            return;
+        }
+        at -= 1;
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        if at < name.len() || &self.root_open[at - name.len()..at] != name {
+            return;
+        }
+        let mut start = at - name.len();
+        while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        // The closing quote follows the value.
+        self.root_open.replace_range(start..value_end + 1, "");
     }
 
     /// Remove every child element named `name`. Opaque entries
     /// (comments, text) are never elements, so they survive.
     pub(crate) fn remove_elements(&mut self, name: &str) {
         self.children
-            .retain(|child| element_name(child) != Some(name));
+            .retain(|child| child.name.as_deref() != Some(name));
     }
 
     /// True when a child element named `name` carries attribute `attr`
@@ -716,8 +740,8 @@ impl XmlDoc {
     /// never match.
     pub(crate) fn has_element_with_attr(&self, name: &str, attr: &str, value: &str) -> bool {
         self.children.iter().any(|child| {
-            element_name(child) == Some(name)
-                && child_open_tag_attr(child, attr).as_deref() == Some(value)
+            child.name.as_deref() == Some(name)
+                && child_open_tag_attr(&child.raw, attr).as_deref() == Some(value)
         })
     }
 
@@ -732,8 +756,8 @@ impl XmlDoc {
     ) -> bool {
         let before = self.children.len();
         self.children.retain(|child| {
-            !(element_name(child) == Some(name)
-                && child_open_tag_attr(child, attr).as_deref() == Some(value))
+            !(child.name.as_deref() == Some(name)
+                && child_open_tag_attr(&child.raw, attr).as_deref() == Some(value))
         });
         self.children.len() != before
     }
@@ -752,15 +776,19 @@ impl XmlDoc {
                 format!("not a single element: {xml:?}"),
             ));
         }
-        // Only the validation matters: the raw fragment is appended,
-        // so the document keeps its own formatting.
-        let _parsed = XmlDoc::parse(xml).map_err(|_| {
+        // Only the validation and the name matter: the raw fragment
+        // is appended, so the document keeps its own formatting.
+        let parsed = XmlDoc::parse(xml).map_err(|_| {
             GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("not a single element: {xml:?}"),
             )
         })?;
-        self.children.push(xml.trim().to_string());
+        self.children.push(XmlEntry {
+            name: Some(parsed.root_name),
+            raw: xml.trim().to_string(),
+            text: false,
+        });
         self.self_closing = false;
         Ok(())
     }
@@ -801,11 +829,15 @@ impl XmlDoc {
                 format!("not a single <{name}> element: {xml:?}"),
             ));
         }
-        let replacement = xml.trim().to_string();
+        let replacement = XmlEntry {
+            name: Some(name.to_string()),
+            raw: xml.trim().to_string(),
+            text: false,
+        };
         match self
             .children
             .iter()
-            .position(|child| element_name(child) == Some(name))
+            .position(|child| child.name.as_deref() == Some(name))
         {
             Some(idx) => {
                 self.children[idx] = replacement;
@@ -813,7 +845,7 @@ impl XmlDoc {
                 // element at its original position.
                 let mut i = idx + 1;
                 while i < self.children.len() {
-                    if element_name(&self.children[i]) == Some(name) {
+                    if self.children[i].name.as_deref() == Some(name) {
                         self.children.remove(i);
                     } else {
                         i += 1;
@@ -835,7 +867,7 @@ impl XmlDoc {
         out.push_str(&self.root_open);
         out.push('>');
         for child in &self.children {
-            out.push_str(child);
+            out.push_str(&child.raw);
         }
         out.push_str("</");
         out.push_str(&self.root_name);
@@ -844,36 +876,37 @@ impl XmlDoc {
     }
 }
 
-/// Read the value of attribute `name` in an opening tag's text (the
-/// text between `<tag` and `>`). Either quote style works, and the
-/// attribute name must stand on its own — `valid="..."` must not match
-/// a lookup for `id` — so the character before the name has to be
-/// whitespace. None when the attribute is absent or unquoted. The
-/// value is XML-unescaped: an attribute the server sent as
-/// `details="a &amp; b"` reads as `a & b`.
+/// The value of attribute `attr` on the open tag of the child element
+/// `entry`, or None when the attribute is absent. The open tag ends
+/// at the first `>` outside a quoted value, so a `>` inside a value
+/// cannot end it early.
+fn child_open_tag_attr(entry: &str, attr: &str) -> Option<String> {
+    let (end, _) = scan_tag(entry, 0)?;
+    find_attr(&entry[..end], attr)
+}
+
 /// The index of the first `>` in `s` that is not inside a quoted
 /// attribute value, if any. A `>` inside a value (e.g. in a `details`
 /// attribute) does not end the tag; scanning for it naively would
-/// truncate the tag and drop the attributes after it.
+/// truncate the tag and drop the attributes after it. `s` is the
+/// text after a tag name, or a whole tag's text.
 pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-        } else if b == b'>' {
-            return Some(i);
-        }
-        i += 1;
+    // Scan `s` as the tail of a tag: a dummy name when `s` starts
+    // with attribute text, the text itself when it starts with a
+    // name.
+    let (candidate, prefix) = if s.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>')
+    {
+        (format!("<x{s}"), 2)
+    } else {
+        (format!("<{s}"), 1)
+    };
+    let mut walk = EventWalk::new(&candidate);
+    match walk.next_event()? {
+        Ok((_, end, Event::Start(_) | Event::Empty(_) | Event::End(_))) => Some(end - prefix - 1),
+        _ => None,
     }
-    None
 }
+
 /// Skip a leading XML prolog (`<?xml ...?>`) in `body`, if present.
 /// The input is expected to be already trimmed: a prolog is only
 /// recognised at the very start, and anything after it is trimmed of
@@ -889,20 +922,21 @@ pub(crate) fn skip_xml_prolog(body: &str) -> Result<&str, ()> {
     if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
         return Err(());
     }
-    let Some(end) = after.find("?>") else {
-        return Err(());
-    };
-    Ok(after[end + 2..].trim_start())
+    let mut walk = EventWalk::new(body);
+    match walk.next_event() {
+        Some(Ok((_, end, Event::Decl(_)))) => Ok(body[end..].trim_start()),
+        _ => Err(()),
+    }
 }
 
 /// Each occurrence of element `name` in `body`, as its full text
 /// including the tags. The tag name must end at whitespace, `/`, or
-/// `>` (so `<resultlist>` never matches a search for `<result`).
-/// The search reads through the shared child walk, so an element
-/// hidden in a comment or a CDATA section is never found, and
-/// nested elements of the same name read as one whole element. An
-/// unterminated element is a server error: the scan fails instead
-/// of returning the partial list, so a truncated document never reads
+/// `>` (so `<resultlist>` never matches a search for `<result`). The
+/// search reads through the shared child walk, so an element hidden
+/// in a comment or a CDATA section is never found, and nested
+/// elements of the same name read as one whole element. An
+/// unterminated element is a server error: the scan fails instead of
+/// returning the partial list, so a truncated document never reads
 /// as a smaller matrix.
 pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>, GeectlError> {
     let spans = xml_descendant_spans(body, name).map_err(|err| match err {
@@ -913,6 +947,10 @@ pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>
         XmlScanError::EmptyName { .. } => GeectlError::new(
             ErrorKind::ServerError,
             "unexpected OBS response: empty tag name in element content",
+        ),
+        XmlScanError::InvalidName { .. } => GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected OBS response: invalid tag name in element content",
         ),
     })?;
     Ok(spans
@@ -926,234 +964,45 @@ pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>
 /// None when the element is unterminated. The opening tag must not be
 /// self-closing: the caller checks that first.
 pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<usize> {
-    let after_lt = &inner[start + 1..];
-    let gt = find_tag_end(after_lt)?;
-    let mut depth = 1;
-    let mut scan = start + 1 + gt + 1;
-    while scan < inner.len() {
-        let lt = inner[scan..].find('<')?;
-        let pos = scan + lt;
-        let after = &inner[pos + 1..];
-        if let Some(after_slash) = after.strip_prefix('/') {
-            // Closing tag: which element does it close?
-            let cname_end = after_slash
-                .find(|c: char| c.is_whitespace() || c == '>')
-                .unwrap_or(after_slash.len());
-            if &after_slash[..cname_end] == name {
-                depth -= 1;
-                if depth == 0 {
-                    let cgt = after.find('>')?;
-                    return Some(pos + 1 + cgt + 1);
-                }
-            }
-            scan = pos + 1;
-            continue;
-        }
-        if let Some(content) = after.strip_prefix("!--") {
-            // Comment (`after` is past the `<`, so the marker is
-            // `!--`): skip to `-->`, not to the first `>`: a `>`
-            // inside a comment does not end it. The search starts
-            // past the opener: a `-->` overlapping it (`<!-->`,
-            // `<!--->`) is not a terminator, it is an unterminated
-            // comment.
-            let rel = content.find("-->")?;
-            scan = pos + 1 + 3 + rel + 3;
-            continue;
-        }
-        if after.starts_with('?') {
-            // Processing instruction: skip to `?>`.
-            let end = after.find("?>")?;
-            scan = pos + 1 + end + 2;
-            continue;
-        }
-        if let Some(cdata) = after.strip_prefix("![CDATA[") {
-            // CDATA section: opaque character data, skipped to
-            // `]]>` — a `>` or `<!--` inside it is content, not
-            // markup.
-            let rel = cdata.find("]]>")?;
-            scan = pos + 1 + "![CDATA[".len() + rel + 3;
-            continue;
-        }
-        if after.starts_with('!') {
-            // Other markup (e.g. a doctype): skip to `>`.
-            let end = after.find('>')?;
-            scan = pos + 1 + end + 1;
-            continue;
-        }
-        // Opening tag: the same name, not self-closing, nests.
-        let oname_end = after
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .unwrap_or(after.len());
-        if &after[..oname_end] == name {
-            let ogt = find_tag_end(after)?;
-            if has_bare_lt(&after[..ogt]) {
-                // An unterminated nested tag of the same name is
-                // bare text, like any other `<` whose span holds
-                // a `<` outside quotes: step past it instead of
-                // swallowing the element's own close tag.
-                scan = pos + 1;
-            } else {
-                if !after[..ogt].trim_end().ends_with('/') {
-                    depth += 1;
-                }
-                scan = pos + 1 + ogt + 1;
-            }
-        } else if after.chars().next().is_some_and(is_name_start_char) {
-            // A nested opening tag of another name: skip the whole
-            // tag, not just past its `<`. Its attributes may hold
-            // `<` or `<!--` (e.g. `<b title="<!--">`), which
-            // re-scanning would mistake for a comment opener. The
-            // tag's content is still scanned for the matching close.
-            // But only when the span holds no `<` outside quotes:
-            // a `<` there means the `>` that ended the span belongs
-            // to a later construct (e.g. `<b</a>`), and skipping
-            // whole would swallow the element's own close tag.
-            let ogt = find_tag_end(after)?;
-            if has_bare_lt(&after[..ogt]) {
-                scan = pos + 1;
-            } else {
-                scan = pos + 1 + ogt + 1;
-            }
-        } else {
-            // Bare `<` in element text, not a tag: step past it,
-            // as before — jumping past the next `>` would swallow
-            // the element's own close tag.
-            scan = pos + 1;
+    let mut walk = EventWalk::from_offset(inner, start);
+    let (_, _, event) = match walk.next_event()? {
+        Ok(found) => found,
+        Err(_) => return None,
+    };
+    match event {
+        Event::Start(open) if open.name().as_ref() == name => scan_element_end(&mut walk, name),
+        _ => None,
+    }
+}
+
+/// True when `text` carries a comment (`marker` is `<!--`) or a
+/// processing instruction (`marker` is `<?`) as markup, at any
+/// depth: inside a quoted attribute value or a CDATA section the
+/// marker is literal text, and a quote in element text does not hide
+/// a later comment.
+pub(crate) fn xml_has_markup(text: &str, marker: &str) -> bool {
+    let mut walk = EventWalk::new(text);
+    loop {
+        match walk.next_event() {
+            None => return false,
+            Some(Ok((_, _, Event::Comment(_)))) if marker == "<!--" => return true,
+            Some(Ok((_, _, Event::PI(_) | Event::Decl(_)))) if marker == "<?" => return true,
+            Some(Ok(_)) => {}
+            // An unterminated comment or instruction is still the
+            // markup the caller refuses to drop.
+            Some(Err(at)) => return text[at..].starts_with(marker),
         }
     }
-    None
 }
 
-/// One construct in element content, as scanned from its `<`, and the
-/// offset just past it.
-enum XmlConstruct<'a> {
-    /// A closing tag at this level (`</...>`).
-    CloseTag,
-    /// A comment, up to and past `-->`.
-    Comment,
-    /// A processing instruction, up to and past `?>`.
-    Pi,
-    /// A CDATA section, up to and past `]]>`.
-    Cdata,
-    /// Other markup (`<!...>` that is neither a comment nor CDATA),
-    /// up to and past `>`.
-    Markup,
-    /// An element: its tag name, the offset just past its opening
-    /// tag, the offset just past the whole element, and whether the
-    /// opening tag is self-closing (then the two offsets agree).
-    Child {
-        name: &'a str,
-        tag_end: usize,
-        elem_end: usize,
-        self_closing: bool,
-    },
-}
-
-/// Why `xml_next_construct` could not scan the construct at a `<`:
-/// the construct never terminates, or the tag has no name. `child`
-/// names the element whose end was missing, when the scan got that far.
+/// Why the child walk could not scan the construct at a `<`: the
+/// construct never terminates, or the tag name is empty or invalid.
+/// `child` names the element whose end was missing, when the scan
+/// got that far.
 pub(crate) enum XmlScanError<'a> {
     Unterminated { at: usize, child: Option<&'a str> },
     EmptyName { at: usize },
-}
-
-/// Scan the construct starting at `tag_start` (the `<` of its opening
-/// tag) in `inner`: classify it and return the offset just past it.
-/// The shared child walk yields the fact; each policy renders it in
-/// its own terms, so the scan reports the fact and the offset, not the
-/// message.
-fn xml_next_construct(
-    inner: &str,
-    tag_start: usize,
-) -> Result<(XmlConstruct<'_>, usize), XmlScanError<'_>> {
-    let after_lt = &inner[tag_start + 1..];
-    let unterminated = |child| XmlScanError::Unterminated {
-        at: tag_start,
-        child,
-    };
-    if after_lt.starts_with('/') {
-        return Ok((XmlConstruct::CloseTag, tag_start + 1));
-    }
-    if let Some(content) = after_lt.strip_prefix("!--") {
-        // Comment (`after_lt` is past the `<`, so the marker is
-        // `!--`): skip to `-->`, not to the first `>`. The search
-        // starts past the opener: a `-->` overlapping it (`<!-->`,
-        // `<!--->`) is not a terminator, it is an unterminated
-        // comment.
-        let Some(rel) = content.find("-->") else {
-            return Err(unterminated(None));
-        };
-        return Ok((XmlConstruct::Comment, tag_start + 1 + 3 + rel + 3));
-    }
-    if after_lt.starts_with('?') {
-        // Processing instruction: skip to `?>`.
-        let Some(end) = after_lt.find("?>") else {
-            return Err(unterminated(None));
-        };
-        return Ok((XmlConstruct::Pi, tag_start + 1 + end + 2));
-    }
-    if let Some(cdata) = after_lt.strip_prefix("![CDATA[") {
-        // CDATA section: opaque character data, skipped to `]]>` — a
-        // `>` or `<!--` inside it is content, not markup.
-        let Some(rel) = cdata.find("]]>") else {
-            return Err(unterminated(None));
-        };
-        return Ok((
-            XmlConstruct::Cdata,
-            tag_start + 1 + "![CDATA[".len() + rel + 3,
-        ));
-    }
-    if after_lt.starts_with('!') {
-        // Other markup (e.g. a doctype): skip to `>`.
-        let Some(end) = after_lt.find('>') else {
-            return Err(unterminated(None));
-        };
-        return Ok((XmlConstruct::Markup, tag_start + 1 + end + 1));
-    }
-    let name_end = after_lt
-        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-        .unwrap_or(after_lt.len());
-    let tag_name = &after_lt[..name_end];
-    let Some(gt) = find_tag_end(after_lt) else {
-        // The tag never terminates, but its name is readable: name
-        // the element that failed, so a caller looking for it can
-        // tell its own unterminated element from other content. A
-        // `<` that does not start a name (bare `<` in text, a
-        // comment, a processing instruction) stays anonymous.
-        let child = tag_name
-            .chars()
-            .next()
-            .filter(|c| is_name_start_char(*c))
-            .map(|_| tag_name);
-        return Err(unterminated(child));
-    };
-    if tag_name.is_empty() {
-        return Err(XmlScanError::EmptyName { at: tag_start });
-    }
-    let tag_end = tag_start + 1 + gt + 1;
-    if after_lt[..gt].trim_end().ends_with('/') {
-        return Ok((
-            XmlConstruct::Child {
-                name: tag_name,
-                tag_end,
-                elem_end: tag_end,
-                self_closing: true,
-            },
-            tag_end,
-        ));
-    }
-    let Some(elem_end) = xml_element_end(inner, tag_start, tag_name) else {
-        return Err(unterminated(Some(tag_name)));
-    };
-    Ok((
-        XmlConstruct::Child {
-            name: tag_name,
-            tag_end,
-            elem_end,
-            self_closing: false,
-        },
-        elem_end,
-    ))
+    InvalidName { at: usize },
 }
 
 /// One direct child of element content, as the shared child walk
@@ -1165,7 +1014,8 @@ fn xml_next_construct(
 /// an element.
 pub(crate) enum XmlChild<'a> {
     /// Character data between constructs, with its byte offset in
-    /// the scanned content.
+    /// the scanned content. An entity reference is its own text
+    /// item, as its raw `&name;` source.
     Text { start: usize, text: &'a str },
     /// A comment, as its full text including `<!--` and `-->`.
     Comment { start: usize, text: &'a str },
@@ -1194,24 +1044,39 @@ pub(crate) enum XmlChild<'a> {
     },
 }
 
+/// The element name of the construct at `at` (its `<`), when it
+/// carries a valid one. An unterminated tag still names its
+/// element, so a search for that element fails instead of reading a
+/// truncated document as a smaller list.
+fn construct_name(inner: &str, at: usize) -> Option<&str> {
+    let after_lt = inner.get(at + 1..)?;
+    let name_len = after_lt
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(after_lt.len());
+    let name = &after_lt[..name_len];
+    is_valid_name(name).then_some(name)
+}
+
 /// The shared child walk over element content: each direct child in
 /// document order. Malformed content is yielded once as the scan
 /// fact (what failed, at which offset), and the walk then resumes
-/// past the `<` that failed: a caller that treats the fact as
-/// fatal ends there, while the descendant search skips past
-/// content that is not the element it looks for. Each policy
-/// renders the fact in its own terms, like [`xml_next_construct`]
-/// before it.
+/// past the `<` that failed: a caller that treats the fact as fatal
+/// ends there, while the descendant search skips past content that
+/// is not the element it looks for. Each policy renders the fact in
+/// its own terms.
 pub(crate) struct XmlChildren<'a> {
     inner: &'a str,
-    offset: usize,
+    walk: EventWalk<'a>,
 }
 
 impl<'a> XmlChildren<'a> {
     /// Walk the direct children of `inner`, the content between an
     /// element's open and close tags.
     pub(crate) fn new(inner: &'a str) -> Self {
-        XmlChildren { inner, offset: 0 }
+        XmlChildren {
+            inner,
+            walk: EventWalk::new(inner),
+        }
     }
 }
 
@@ -1219,78 +1084,91 @@ impl<'a> Iterator for XmlChildren<'a> {
     type Item = Result<XmlChild<'a>, XmlScanError<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset >= self.inner.len() {
-            return None;
-        }
-        let start = self.offset;
-        let rest = &self.inner[start..];
-        let Some(lt) = rest.find('<') else {
-            self.offset = self.inner.len();
-            return Some(Ok(XmlChild::Text { start, text: rest }));
+        let (start, end, event) = match self.walk.next_event()? {
+            Ok(found) => found,
+            Err(at) => {
+                // Report the fact once, then resume past the `<`
+                // that failed, so a caller that skips the fact can
+                // never loop.
+                self.walk.resume_at(at + 1);
+                return Some(Err(XmlScanError::Unterminated {
+                    at,
+                    child: construct_name(self.inner, at),
+                }));
+            }
         };
-        if lt > 0 {
-            self.offset = start + lt;
-            return Some(Ok(XmlChild::Text {
+        let inner = self.inner;
+        Some(Ok(match event {
+            Event::Text(_) | Event::GeneralRef(_) => XmlChild::Text {
                 start,
-                text: &rest[..lt],
-            }));
-        }
-        match xml_next_construct(self.inner, start) {
-            Ok((construct, next)) => {
-                self.offset = next;
-                Some(Ok(match construct {
-                    XmlConstruct::CloseTag => {
-                        // The scan stops just past the `<` for a
-                        // closing tag; the walk needs the whole tag,
-                        // so the end is found here. No `>` means the
-                        // tag runs to the end of the content: the
-                        // caller rejects the stray close either way.
-                        let end = find_tag_end(&self.inner[start + 1..])
-                            .map(|gt| start + 1 + gt + 1)
-                            .unwrap_or(self.inner.len());
-                        self.offset = end;
-                        XmlChild::CloseTag { start }
+                text: &inner[start..end],
+            },
+            Event::Comment(_) => XmlChild::Comment {
+                start,
+                text: &inner[start..end],
+            },
+            Event::PI(_) | Event::Decl(_) => XmlChild::Pi {
+                start,
+                text: &inner[start..end],
+            },
+            Event::CData(_) => XmlChild::Cdata { start },
+            Event::DocType(_) => XmlChild::Markup {
+                start,
+                text: &inner[start..end],
+            },
+            Event::End(_) => XmlChild::CloseTag { start },
+            Event::Empty(open) => {
+                let qname = open.name();
+                let name = qname.as_ref();
+                if name.is_empty() {
+                    self.walk.resume_at(start + 1);
+                    return Some(Err(XmlScanError::EmptyName { at: start }));
+                }
+                if !is_valid_name(name) {
+                    self.walk.resume_at(start + 1);
+                    return Some(Err(XmlScanError::InvalidName { at: start }));
+                }
+                // The name borrows from the input, not the event:
+                // it starts just past the `<`.
+                XmlChild::Element {
+                    start,
+                    name: &inner[start + 1..start + 1 + name.len()],
+                    tag_end: end,
+                    elem_end: end,
+                    self_closing: true,
+                }
+            }
+            Event::Start(open) => {
+                let qname = open.name();
+                let name = qname.as_ref();
+                if name.is_empty() {
+                    self.walk.resume_at(start + 1);
+                    return Some(Err(XmlScanError::EmptyName { at: start }));
+                }
+                if !is_valid_name(name) {
+                    self.walk.resume_at(start + 1);
+                    return Some(Err(XmlScanError::InvalidName { at: start }));
+                }
+                let name = &inner[start + 1..start + 1 + name.len()];
+                match scan_element_end(&mut self.walk, name) {
+                    Some(elem_end) => XmlChild::Element {
+                        start,
+                        name,
+                        tag_end: end,
+                        elem_end,
+                        self_closing: false,
+                    },
+                    None => {
+                        self.walk.resume_at(start + 1);
+                        return Some(Err(XmlScanError::Unterminated {
+                            at: start,
+                            child: Some(name),
+                        }));
                     }
-                    XmlConstruct::Comment => XmlChild::Comment {
-                        start,
-                        text: &self.inner[start..next],
-                    },
-                    XmlConstruct::Pi => XmlChild::Pi {
-                        start,
-                        text: &self.inner[start..next],
-                    },
-                    XmlConstruct::Cdata => XmlChild::Cdata { start },
-                    XmlConstruct::Markup => XmlChild::Markup {
-                        start,
-                        text: &self.inner[start..next],
-                    },
-                    XmlConstruct::Child {
-                        name,
-                        tag_end,
-                        elem_end,
-                        self_closing,
-                    } => XmlChild::Element {
-                        start,
-                        name,
-                        tag_end,
-                        elem_end,
-                        self_closing,
-                    },
-                }))
+                }
             }
-            Err(err) => {
-                // Report the fact once, then resume past the
-                // `<` that failed: the next item scans the text
-                // after it. The offset always advances, so a
-                // caller that skips the fact can never loop.
-                let at = match err {
-                    XmlScanError::Unterminated { at, .. } => at,
-                    XmlScanError::EmptyName { at } => at,
-                };
-                self.offset = at + 1;
-                Some(Err(err))
-            }
-        }
+            Event::Eof => return None,
+        }))
     }
 }
 
@@ -1308,78 +1186,61 @@ pub(crate) fn xml_descendant_spans<'a>(
     inner: &'a str,
     name: &str,
 ) -> Result<Vec<(usize, usize, usize, bool)>, XmlScanError<'a>> {
+    // One event walk, not recursion and not a rescan per nesting
+    // level: a hostile deeply-nested document must not exhaust the
+    // call stack or the clock. A match is scanned whole and never
+    // descended into; any other element is descended into by
+    // walking on, and a comment or CDATA section is one opaque
+    // event, never a place a match can hide.
     let mut out = Vec::new();
-    xml_descendant_spans_into(inner, name, 0, &mut out)?;
-    Ok(out)
-}
-
-/// The descendant search over `inner`, with `base` the offset of
-/// `inner` in the document the spans are reported against.
-fn xml_descendant_spans_into<'a>(
-    inner: &'a str,
-    name: &str,
-    base: usize,
-    out: &mut Vec<(usize, usize, usize, bool)>,
-) -> Result<(), XmlScanError<'a>> {
-    // An explicit stack of child walks, not recursion: the walk used
-    // to recurse per nesting level, so a hostile deeply-nested
-    // document exhausted the call stack while the sibling
-    // `xml_element_end` stays iterative. A frame is the walk over
-    // one element's inner, that inner, and its offset in the
-    // document; matches still land in document order, as the top
-    // frame's walk only resumes once the frame pushed above it is
-    // done.
-    let mut stack: Vec<(XmlChildren<'a>, &'a str, usize)> =
-        vec![(XmlChildren::new(inner), inner, base)];
-    while let Some(frame) = stack.last_mut() {
-        let Some(child) = frame.0.next() else {
-            stack.pop();
-            continue;
-        };
-        let frame_inner = frame.1;
-        let frame_base = frame.2;
-        let child = match child {
-            Ok(child) => child,
-            // The searched element itself, unterminated, is a
-            // failure. Anything else malformed is skipped: the
-            // walk already resumed past its `<`.
-            Err(XmlScanError::Unterminated {
-                at,
-                child: Some(failed),
-            }) if failed == name => {
-                return Err(XmlScanError::Unterminated {
-                    at,
-                    child: Some(failed),
-                });
+    let mut walk = EventWalk::new(inner);
+    loop {
+        let (start, end, event) = match walk.next_event() {
+            None => return Ok(out),
+            Some(Ok(found)) => found,
+            Some(Err(at)) => {
+                // Malformed content that is not the searched
+                // element is skipped past its `<`; the searched
+                // element itself, unterminated, is a failure.
+                if let Some(found) = construct_name(inner, at).filter(|found| *found == name) {
+                    return Err(XmlScanError::Unterminated {
+                        at,
+                        child: Some(found),
+                    });
+                }
+                walk.resume_at(at + 1);
+                continue;
             }
-            Err(_) => continue,
         };
-        let XmlChild::Element {
-            start,
-            name: tag_name,
-            tag_end,
-            elem_end,
-            self_closing,
-        } = child
-        else {
-            continue;
-        };
-        if tag_name == name {
-            out.push((
-                frame_base + start,
-                frame_base + tag_end,
-                frame_base + elem_end,
-                self_closing,
-            ));
-        } else if !self_closing {
-            stack.push((
-                XmlChildren::new(&frame_inner[tag_end..elem_end]),
-                &frame_inner[tag_end..elem_end],
-                frame_base + tag_end,
-            ));
+        match event {
+            Event::Empty(open) => {
+                let qname = open.name();
+                if qname.as_ref() == name {
+                    out.push((start, end, end, true));
+                }
+            }
+            Event::Start(open) => {
+                let qname = open.name();
+                let tag_name = qname.as_ref();
+                if !is_valid_name(tag_name) {
+                    walk.resume_at(start + 1);
+                    continue;
+                }
+                if tag_name == name {
+                    match scan_element_end(&mut walk, name) {
+                        Some(elem_end) => out.push((start, end, elem_end, false)),
+                        None => {
+                            return Err(XmlScanError::Unterminated {
+                                at: start,
+                                child: Some(&inner[start + 1..start + 1 + name.len()]),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Ok(())
 }
 
 /// The direct child elements named `name` in `inner` (the content
@@ -1423,6 +1284,12 @@ pub(crate) fn xml_child_elements<'a>(
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
                     "unexpected OBS response: empty tag name in element content",
+                ));
+            }
+            Err(XmlScanError::InvalidName { .. }) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS response: invalid tag name in element content",
                 ));
             }
         }
@@ -1609,6 +1476,14 @@ pub(crate) fn xml_reject_stray_text(
                     ),
                 ));
             }
+            Err(XmlScanError::InvalidName { at }) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected OBS response: invalid tag name in <{element}> at offset {at}"
+                    ),
+                ));
+            }
         };
         match child {
             XmlChild::Text { start, text } => {
@@ -1716,6 +1591,15 @@ pub(crate) fn xml_reject_stray_text(
                                     ),
                                 ));
                             }
+                            Err(XmlScanError::InvalidName { at }) => {
+                                return Err(GeectlError::new(
+                                    ErrorKind::ServerError,
+                                    format!(
+                                        "unexpected OBS response: invalid tag name in <{element}> at offset {}",
+                                        tag_end + at
+                                    ),
+                                ));
+                            }
                         }
                     }
                 } else {
@@ -1740,87 +1624,23 @@ pub(crate) fn xml_reject_stray_text(
 /// children of the scanned text, in file order: the text between
 /// `<!--` and `-->`, verbatim. A comment inside a child element
 /// belongs to that element, not to the enclosing one, so the walk
-/// skips whole child elements (open tag to matching close,
-/// self-closing tags included) and collects only the comments
+/// skips whole child elements and collects only the comments
 /// between them. A comment that never terminates, or an element
 /// that never closes, ends the scan: the callers that need a
 /// well-formed document fail it themselves before collecting.
 pub(crate) fn xml_direct_comments(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let rest = &text[offset..];
-        let Some(lt) = rest.find('<') else {
-            break;
-        };
-        let tag_start = offset + lt;
-        let after_lt = &rest[lt + 1..];
-        if let Some(content) = after_lt.strip_prefix("!--") {
-            // Direct-child comment: collect it, skip to `-->`.
-            // The search starts past the opener: a `-->` overlapping
-            // it (`<!-->`, `<!--->`) is not a terminator, it is an
-            // unterminated comment, and the scan ends here.
-            let Some(rel) = content.find("-->") else {
-                break;
-            };
-            let end = 3 + rel;
-            out.push(&after_lt["!--".len()..end]);
-            offset = tag_start + 1 + end + 3;
-            continue;
+    for child in XmlChildren::new(text) {
+        match child {
+            Ok(XmlChild::Comment { text: comment, .. }) => {
+                out.push(&comment["<!--".len()..comment.len() - "-->".len()]);
+            }
+            Ok(XmlChild::CloseTag { .. }) | Err(_) => break,
+            Ok(_) => {}
         }
-        if after_lt.starts_with('/') {
-            // A closing tag at this level is stray: the caller
-            // fails it before collecting, so the scan ends here.
-            break;
-        }
-        if after_lt.starts_with('?') {
-            let Some(end) = after_lt.find("?>") else {
-                break;
-            };
-            offset = tag_start + 1 + end + 2;
-            continue;
-        }
-        if let Some(cdata) = after_lt.strip_prefix("![CDATA[") {
-            // CDATA section: opaque character data, skipped to
-            // `]]>` — a `>` or `<!--` inside it is content, not
-            // markup, and never a collected comment.
-            let Some(rel) = cdata.find("]]>") else {
-                break;
-            };
-            offset = tag_start + 1 + "![CDATA[".len() + rel + 3;
-            continue;
-        }
-        if after_lt.starts_with('!') {
-            let Some(end) = after_lt.find('>') else {
-                break;
-            };
-            offset = tag_start + 1 + end + 1;
-            continue;
-        }
-        let name_end = after_lt
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .unwrap_or(after_lt.len());
-        let tag_name = &after_lt[..name_end];
-        if tag_name.is_empty() {
-            break;
-        }
-        let Some(gt) = find_tag_end(after_lt) else {
-            break;
-        };
-        let tag_end = tag_start + 1 + gt + 1;
-        if after_lt[..gt].trim_end().ends_with('/') {
-            // Self-closing: no content to skip.
-            offset = tag_end;
-            continue;
-        }
-        let Some(elem_end) = xml_element_end(text, tag_start, tag_name) else {
-            break;
-        };
-        offset = elem_end;
     }
     out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2491,7 +2311,8 @@ mod tests {
         // A bare `<` in element text is not a tag: the element
         // still ends at its own close tag. That holds for `<`
         // followed by a digit, `-`, or `.` too: those can appear
-        // in a name but never start one.
+        // in a name but never start one. A stored `_service`
+        // parameter value carries such text.
         let inner = "<title>1 < 2</title><package name=\"p\"/>";
         let found = xml_child_elements(inner, "package").unwrap();
         assert_eq!(found.len(), 1);
@@ -2516,6 +2337,27 @@ mod tests {
         // The same-name branch has the same guard.
         assert_eq!(xml_element_end("<a>a <a b</a>", 0, "a"), Some(13));
         assert_eq!(xml_element_end("<a>text <a</a>", 0, "a"), Some(14));
+    }
+
+    #[test]
+    fn parse_preserves_unknown_elements_and_attribute_spelling_verbatim() {
+        // The load-bearing editor property: unknown elements,
+        // attribute order, quoting, comments, processing
+        // instructions, CDATA, and entities survive an edit
+        // byte-for-byte; only the edited element changes.
+        let xml = "<package project='p' name=\"n\"  weird = \"a>b\"><unknown a='1' b=\"2\">keep <b>me</b> &amp; <![CDATA[<x>]]></unknown><!-- c <title> --><?pi data?><title>Old</title></package>";
+        let mut doc = XmlDoc::parse(xml).unwrap();
+        assert_eq!(doc.render(), xml);
+        doc.replace_or_insert_element("title", "<title>New</title>")
+            .unwrap();
+        assert_eq!(
+            doc.render(),
+            xml.replace("<title>Old</title>", "<title>New</title>")
+        );
+        doc.set_root_attr("name", "renamed");
+        assert!(doc
+            .render()
+            .contains("project='p' name=\"renamed\"  weird = \"a>b\""));
     }
 
     #[test]
