@@ -408,28 +408,13 @@ jobs:
     needs: [check-version, release, publish-crates-io]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Writes authenticate with the PAT input; the job token only reads.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
-      - name: Compute the next development version
-        id: next
-        env:
-          RELEASED: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ "$RELEASED" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "next=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))" >> "$GITHUB_OUTPUT"
-          else
-            # Unreachable: check-version guarantees a bare X.Y.Z, so a
-            # non-bare value here means the workflow itself is broken.
-            echo "::error::released version $RELEASED is not a bare X.Y.Z" >&2
-            exit 1
-          fi
-      # No stored token: the bump script runs our own code. The push
-      # authenticates through gh's credential helper from GH_TOKEN.
+      # No stored token: the bump script runs our own code. The shared
+      # action authenticates its push through gh from the PAT.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.next.outputs.next
         with:
           ref: main
           # Full history: the bump job creates a branch, commits and
@@ -437,87 +422,23 @@ jobs:
           # truncate history there.
           fetch-depth: 0
           persist-credentials: false
-      - name: Check main still carries the released version
-        id: current
-        if: steps.next.outputs.next
-        env:
-          RELEASED: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          current=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          test -n "$current" || { echo "no [package] version found on main" >&2; exit 1; }
-          if [ "$current" = "$RELEASED" ]; then
-            echo "bump=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "main already carries $current; nothing to bump"
-          fi
-      # Same derivation as the build job, for the same reason: the
-      # lockfile the bump writes must come from the release toolchain.
+      # The lockfile the bump writes must come from the release toolchain.
       - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
-        if: steps.current.outputs.bump
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        if: steps.current.outputs.bump
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - name: Bump every version surface
-        if: steps.current.outputs.bump
-        env:
-          NEXT: ${{ steps.next.outputs.next }}
-        run: bash scripts/bump-version.sh "$NEXT"
-      - name: Open the bump PR with auto-merge
-        if: steps.current.outputs.bump
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEXT: ${{ steps.next.outputs.next }}
-          RELEASED: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh auth setup-git --hostname github.com
-          branch="release/bump-$NEXT"
-          title="chore(release): bump to $NEXT for post-release development"
-          # Stage only the version surfaces: the bump script touches
-          # nothing else, and anything else it touched must fail the
-          # job rather than ride along in a version-bump PR.
-          git add Cargo.toml Cargo.lock man/ packaging/obs/_service
-          # Exactly the version surfaces, staged as modifications —
-          # plus the regenerated man pages, as modifications,
-          # additions, or deletions of `*.1` files — may be present,
-          # nothing else. The OBS `_service` is a version surface too and
-          # is staged as a modification. The old `^[AMD] ` filter let staged
-          # adds/deletes through; renames (`R` lines) fell outside its
-          # vocabulary too (failing closed, noisily). An exact
-          # allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^[MAD]  man/[^/]*\.1$' | grep -v '^M  packaging/obs/_service$' || true)
-          if [ -n "$stray" ]; then
-            echo "::error::the bump changed files outside the version surfaces:" >&2
-            echo "$stray" >&2
-            exit 1
-          fi
-          # A rerun finds the branch already pushed: it is left as is, so a
-          # maintainer's fix on the open bump PR is never overwritten, and
-          # the job only makes sure the PR and its auto-merge exist.
-          # ls-remote --exit-code: 0 = exists, 2 = absent, anything else is
-          # a real failure that must not read as "absent".
-          rc=0
-          git ls-remote --exit-code --heads origin "$branch" >/dev/null || rc=$?
-          case "$rc" in
-            0) echo "$branch already exists; leaving it as is" ;;
-            2)
-              git -c user.name=github-actions -c user.email=github-actions@github.com \
-                checkout -b "$branch"
-              git -c user.name=github-actions -c user.email=github-actions@github.com \
-                commit -m "$title"
-              git push -u origin "$branch"
-              ;;
-            *) echo "::error::git ls-remote failed ($rc)" >&2; exit 1 ;;
-          esac
-          body="v$RELEASED is out; main moves to $NEXT for post-release development. Opened by the release workflow."
-          # --head matches fork PRs by branch name too: only this repo's
-          # own branch may receive auto-merge.
-          pr=$(gh pr list --head "$branch" --json number,isCrossRepository \
-            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
-          if [ -z "$pr" ]; then
-            pr=$(gh pr create --base main --head "$branch" --title "$title" --body "$body")
-          fi
-          gh pr merge "$pr" --auto --rebase
+      - uses: geckonia/shared-ci-actions/post-release-bump@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+        with:
+          token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
+          released: ${{ needs.check-version.outputs.version }}
+          paths: |
+            Cargo.toml
+            Cargo.lock
+            man
+            packaging/obs/_service
+          allowed: |
+            ^Cargo\.toml$
+            ^Cargo\.lock$
+            ^man/[^/]*\.1$
+            ^packaging/obs/_service$
