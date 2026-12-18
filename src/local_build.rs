@@ -64,14 +64,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -80,27 +80,27 @@ use fs2::FileExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::auth::{split_api_url, Credentials};
+use crate::auth::{Credentials, split_api_url};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::{self, Config};
-use crate::debug::{flatten_one_line, strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, flatten_one_line, strip_terminal_controls_marked};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs::payload::shell_quote;
-use crate::obs::services::parse_services;
 use crate::obs::BuildDep;
 use crate::obs::DirectoryListing;
 use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
+use crate::obs::payload::shell_quote;
+use crate::obs::services::parse_services;
 use crate::obs_name::valid_obs_name;
 use crate::spec::TARBALL_SUFFIXES;
 use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
-    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, DirCommitted,
-    EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
+    DirCommitted, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
+    has_pending_url_downloads, partition_findings, refuse_for_missing_podman,
 };
 use crate::working_copy::md5_of_file;
 
@@ -633,7 +633,9 @@ impl ServiceRunMode {
             )),
             _ => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("unknown service run mode {name:?}; expected run, manualrun, precommit, localrun, or disabledrun"),
+                format!(
+                    "unknown service run mode {name:?}; expected run, manualrun, precommit, localrun, or disabledrun"
+                ),
             )),
         }
     }
@@ -12855,7 +12857,7 @@ fn place_output_impl(
                             dest.display(),
                             parent.display()
                         ),
-                    ))
+                    ));
                 }
             }
         } else {
@@ -13306,7 +13308,7 @@ fn collect_root_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials};
 
     /// Pin the variables `effective_config` reads as unset, so
     /// the ambient environment cannot change the resolution.
@@ -14317,9 +14319,11 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(record
-            .root
-            .ends_with(format!("standard-{}-lib", host_arch())));
+        assert!(
+            record
+                .root
+                .ends_with(format!("standard-{}-lib", host_arch()))
+        );
     }
 
     #[test]
@@ -15454,15 +15458,15 @@ exit 0
         /// as `buildinfo_ok`, plus an image covering glibc and pre.
         fn buildinfo_with_image() -> String {
             format!(
-            "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
+                "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
             <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\
             <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\
             <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\
             <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\
             <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"abc123\"><binary>glibc</binary><binary>pre</binary></preinstallimage>\
             </buildinfo>",
-            arch = host_arch()
-        )
+                arch = host_arch()
+            )
         }
 
         /// A fake preinstall image: zstd magic plus zeros. The magic is
@@ -15480,22 +15484,22 @@ exit 0
         /// validation.
         fn buildinfo_with_bad_binary_image() -> String {
             format!(
-            "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
+                "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
             <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\
             <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\
             <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\
             <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\
             <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"abc123\"><binary>glibc</binary><binary>pre</binary><binary>bad name</binary><binary>a&amp;b</binary><binary>a&lt;b</binary></preinstallimage>\
             </buildinfo>",
-            arch = host_arch()
-        )
+                arch = host_arch()
+            )
         }
 
         /// The image buildinfo with a digest that is not a plain
         /// token: the source line falls back to the file name.
         fn buildinfo_with_bad_digest_image() -> String {
             format!(
-            "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\n            <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\n            <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\n            <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\n            <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\n            <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"bad digest\"><binary>glibc</binary><binary>pre</binary></preinstallimage>\n            </buildinfo>",
+                "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\n            <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\" vminstall=\"1\" installonly=\"1\"/>\n            <bdep name=\"ownpkg\" project=\"home:scarabeus_iv\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\n            <bdep name=\"pre\" project=\"testproject\" repository=\"standard\" binary=\"pre-1.0-1.{arch}.rpm\" preinstall=\"1\" runscripts=\"1\"/>\n            <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" package=\"helper\"/>\n            <preinstallimage project=\"testproject\" repository=\"standard\" package=\"_preinstallimage\" filename=\"_preinstallimage.abc123\" hdrmd5=\"bad digest\"><binary>glibc</binary><binary>pre</binary></preinstallimage>\n            </buildinfo>",
                 arch = host_arch()
             )
         }
@@ -15510,17 +15514,17 @@ exit 0
         /// The download URL of the fake image.
         fn image_url() -> String {
             format!(
-            "https://api.opensuse.org/build/testproject/standard/{}/_preinstallimage/_preinstallimage.abc123",
-            host_arch()
-        )
+                "https://api.opensuse.org/build/testproject/standard/{}/_preinstallimage/_preinstallimage.abc123",
+                host_arch()
+            )
         }
 
         /// The download URL of the fake `.info` file.
         fn image_info_url() -> String {
             format!(
-            "https://api.opensuse.org/build/testproject/standard/{}/_preinstallimage/preinstallimage.info",
-            host_arch()
-        )
+                "https://api.opensuse.org/build/testproject/standard/{}/_preinstallimage/preinstallimage.info",
+                host_arch()
+            )
         }
 
         /// Build the full stubbed setup: buildinfo + buildconfig +
@@ -15947,9 +15951,10 @@ exit 0
             req.preinstall_image = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err
-                .to_string()
-                .contains("--no-init and --preinstall-image conflict"));
+            assert!(
+                err.to_string()
+                    .contains("--no-init and --preinstall-image conflict")
+            );
         }
 
         #[test]
@@ -16063,8 +16068,7 @@ exit 0
 
         #[test]
         fn apply_engine_patch_refuses_a_repeated_anchor() {
-            let text =
-                "\tmount -n -tproc none $BUILD_ROOT/proc\n\tmount -n -tproc none $BUILD_ROOT/proc\n";
+            let text = "\tmount -n -tproc none $BUILD_ROOT/proc\n\tmount -n -tproc none $BUILD_ROOT/proc\n";
             let err = apply_engine_patch(
                 "/usr/lib/build/build",
                 text,
@@ -16149,9 +16153,10 @@ exit 0
             req.prefer_packages = Some(prefer);
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err
-                .to_string()
-                .contains("--no-init and --prefer-packages conflict"));
+            assert!(
+                err.to_string()
+                    .contains("--no-init and --prefer-packages conflict")
+            );
         }
 
         #[test]
@@ -16317,9 +16322,10 @@ exit 0
             req.privileged = true;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err
-                .to_string()
-                .contains("--no-init needs an initialized root"));
+            assert!(
+                err.to_string()
+                    .contains("--no-init needs an initialized root")
+            );
             assert!(setup.http.get_calls().is_empty());
             // The refusal fires before the root is created.
             assert!(!root.exists());
@@ -17598,23 +17604,25 @@ exit 0
             let req = BuildRequest::new(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
-            assert!(dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("other-repo")
-                .join(arch)
-                .join(format!("glibc-2.38-1.{arch}.rpm"))
-                .exists());
+            assert!(
+                dir.path()
+                    .join("cache")
+                    .join("pkg")
+                    .join("testproject")
+                    .join("other-repo")
+                    .join(arch)
+                    .join(format!("glibc-2.38-1.{arch}.rpm"))
+                    .exists()
+            );
             // Nothing was cached under the build repo.
-            assert!(!dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .exists());
+            assert!(
+                !dir.path()
+                    .join("cache")
+                    .join("pkg")
+                    .join("testproject")
+                    .join("standard")
+                    .exists()
+            );
             let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
             assert!(rpmlist.contains("other-repo"));
         }
@@ -18736,10 +18744,12 @@ exit 0
                 vertical.roots_for_package("testproject", "bar").unwrap(),
                 vec![other]
             );
-            assert!(vertical
-                .roots_for_package("testproject", "missing")
-                .unwrap()
-                .is_empty());
+            assert!(
+                vertical
+                    .roots_for_package("testproject", "missing")
+                    .unwrap()
+                    .is_empty()
+            );
         }
 
         #[test]
@@ -20244,9 +20254,11 @@ exit 0
             let packages = mount.join(".build.packages");
             assert!(packages.is_dir());
             assert!(!packages.is_symlink());
-            assert!(packages
-                .join(format!("foo-1.0-1.{}.rpm", host_arch()))
-                .is_file());
+            assert!(
+                packages
+                    .join(format!("foo-1.0-1.{}.rpm", host_arch()))
+                    .is_file()
+            );
         }
 
         #[test]
@@ -20895,11 +20907,13 @@ exit 0
             assert_eq!(record.verdict, "green");
             let rpm = format!("foo-1.0-1.{}.rpm", host_arch());
             let root_path = record.root_path.clone();
-            assert!(root_path
-                .join(".mount")
-                .join(".build.packages")
-                .join(&rpm)
-                .is_file());
+            assert!(
+                root_path
+                    .join(".mount")
+                    .join(".build.packages")
+                    .join(&rpm)
+                    .is_file()
+            );
             let (podman, _, _) = stub_podman_opts(
                 dir.path(),
                 PodmanStubOpts {
@@ -21013,10 +21027,12 @@ exit 0
             assert!(mount.join(".buildenv").is_file());
             assert!(packages.is_dir());
             assert!(!packages.is_symlink());
-            assert!(packages
-                .join("RPMS")
-                .join("foo-1.0-1.aarch64.rpm")
-                .is_file());
+            assert!(
+                packages
+                    .join("RPMS")
+                    .join("foo-1.0-1.aarch64.rpm")
+                    .is_file()
+            );
             assert!(!root.join(".mount.bak").exists());
         }
 
@@ -21326,8 +21342,11 @@ exit 0
             assert!(rpmlist.contains("sccache.rpm"));
             assert!(rpmlist.contains("preinstallimage: "));
             assert!(rpmlist.contains("_preinstallimage.abc123"));
-            assert!(rpmlist
-                .contains("preinstallimagesource: testproject/standard/_preinstallimage [abc123]"));
+            assert!(
+                rpmlist.contains(
+                    "preinstallimagesource: testproject/standard/_preinstallimage [abc123]"
+                )
+            );
             assert!(rpmlist.contains("preinstallimageinfo: "));
             assert!(rpmlist.contains("preinstallimage.info"));
             // Covered deps keep their place in the install lists
@@ -23003,15 +23022,16 @@ exit 0
             // No binary-versions stub: sccache is not resolved and
             // the build runs without it.
             assert_eq!(record.sccache, Some(false));
-            assert!(dir
-                .path()
-                .join("cache")
-                .join("pkg")
-                .join("testproject")
-                .join("standard")
-                .join(arch)
-                .join(format!("libz1-1.3.1-1.{arch}.rpm"))
-                .exists());
+            assert!(
+                dir.path()
+                    .join("cache")
+                    .join("pkg")
+                    .join("testproject")
+                    .join("standard")
+                    .join(arch)
+                    .join(format!("libz1-1.3.1-1.{arch}.rpm"))
+                    .exists()
+            );
             let rpmlist = fs::read_to_string(record.root_path.join(RPMLIST)).unwrap();
             assert!(rpmlist.contains("libz1-1.3.1-1."));
         }
@@ -25730,10 +25750,11 @@ exit 0
                 http.mirror_calls().len(),
                 crate::http::MAX_MIRROR_REDIRECTS + 1
             );
-            assert!(http
-                .mirror_calls()
-                .iter()
-                .all(|(url, _)| url == &mirror_url));
+            assert!(
+                http.mirror_calls()
+                    .iter()
+                    .all(|(url, _)| url == &mirror_url)
+            );
             assert_eq!(http.get_bytes_calls(), vec![(api_url, true)]);
         }
 
@@ -25822,10 +25843,12 @@ exit 0
                 assert_eq!(bytes, rpm);
                 assert_eq!(warmed, None);
             }
-            assert!(dead_mirrors
-                .lock()
-                .unwrap()
-                .contains(&("testproject".to_string(), "standard".to_string())));
+            assert!(
+                dead_mirrors
+                    .lock()
+                    .unwrap()
+                    .contains(&("testproject".to_string(), "standard".to_string()))
+            );
             assert_eq!(http.mirror_calls(), vec![(mirror_url, false)]);
             assert_eq!(
                 http.get_bytes_calls(),
@@ -26660,9 +26683,11 @@ exit 0
                 vertical.store_project_package(&store),
                 Some(("home%3Afoo".to_string(), "foo".to_string()))
             );
-            assert!(vertical
-                .locked_root_keys()
-                .contains(&("home%3Afoo".to_string(), "foo".to_string())));
+            assert!(
+                vertical
+                    .locked_root_keys()
+                    .contains(&("home%3Afoo".to_string(), "foo".to_string()))
+            );
         }
 
         #[test]
@@ -27022,12 +27047,14 @@ exit 0
                 vertical.pkg_lock_probe_for_path(&legacy),
                 PkgLockProbe::Failed(None)
             ));
-            assert!(!cache
-                .join("pkg")
-                .join("standard")
-                .join(host_arch())
-                .join("old-1.0-1.x86_64.rpm.lock")
-                .exists());
+            assert!(
+                !cache
+                    .join("pkg")
+                    .join("standard")
+                    .join(host_arch())
+                    .join("old-1.0-1.x86_64.rpm.lock")
+                    .exists()
+            );
             let current = cache
                 .join("pkg")
                 .join("testproject")
@@ -27084,8 +27111,8 @@ exit 0
             // probe must retry briefly instead of reporting the
             // lock as held. Hammered with four spawner threads:
             // the freed lock is taken within the retry budget.
-            use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
             // Stops the spawners and joins them on drop, so a
             // panic mid-loop cannot leak spawners into the sibling
             // tests (their forks would keep opening fork windows).
@@ -27264,10 +27291,12 @@ exit 0
             vertical.apply_eviction_plan(&mut report);
             assert!(report.evicted.is_empty());
             assert_eq!(report.failures.len(), 30);
-            assert!(report
-                .failures
-                .iter()
-                .all(|f| f.contains("held by a download")));
+            assert!(
+                report
+                    .failures
+                    .iter()
+                    .all(|f| f.contains("held by a download"))
+            );
             // One probe for thirty files, not one per file: the
             // manual probe above paid the first, and the apply run
             // paid the second for the first file — the other
@@ -28572,10 +28601,11 @@ exit 0
             // The stale prefixed file is gone, and no outdir or
             // stash is left behind.
             assert!(!src.join("_service:alpha:stale").exists());
-            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| !e
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".geectl-service-")));
+            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".geectl-service-")
+            }));
             // The install ran once, for both services.
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends obs-service-alpha obs-service-beta"));
@@ -28608,10 +28638,11 @@ exit 0
                 "context: {}",
                 err.context
             );
-            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| !e
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".geectl-service-")));
+            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".geectl-service-")
+            }));
         }
 
         #[test]
@@ -28905,9 +28936,11 @@ exit 0
             );
             // No container was started and no file appeared: the
             // call log does not exist when podman never ran.
-            assert!(!fs::read_to_string(&call_log)
-                .unwrap_or_default()
-                .contains("run -d"));
+            assert!(
+                !fs::read_to_string(&call_log)
+                    .unwrap_or_default()
+                    .contains("run -d")
+            );
             assert!(!src.join("_service:alpha:alpha.out").exists());
         }
 
@@ -28923,9 +28956,11 @@ exit 0
             let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert!(record.ran.is_empty());
-            assert!(!fs::read_to_string(&call_log)
-                .unwrap_or_default()
-                .contains("run -d"));
+            assert!(
+                !fs::read_to_string(&call_log)
+                    .unwrap_or_default()
+                    .contains("run -d")
+            );
         }
 
         #[test]
@@ -28947,9 +28982,11 @@ exit 0
             let record = vertical.service_run(&req).unwrap();
             assert!(record.ran.is_empty());
             assert!(!src.join("_service:alpha:old").exists());
-            assert!(!fs::read_to_string(&call_log)
-                .unwrap_or_default()
-                .contains("run -d"));
+            assert!(
+                !fs::read_to_string(&call_log)
+                    .unwrap_or_default()
+                    .contains("run -d")
+            );
         }
 
         #[test]
@@ -30815,8 +30852,8 @@ exit 0
         }
 
         #[test]
-        fn precommit_refuses_an_obscpio_named_by_a_tar_service_obsinfo_param_with_its_obsinfo_beside_a_tarball(
-        ) {
+        fn precommit_refuses_an_obscpio_named_by_a_tar_service_obsinfo_param_with_its_obsinfo_beside_a_tarball()
+         {
             // The canonical `obs_scm` + `tar` shape: the `tar`
             // service names `foo.obsinfo`, and the archive it
             // identifies sits beside the tarball — the pair is
@@ -30850,8 +30887,8 @@ exit 0
         }
 
         #[test]
-        fn precommit_refuses_an_obscpio_named_by_a_tar_service_obsinfo_param_without_suffix_beside_a_tarball(
-        ) {
+        fn precommit_refuses_an_obscpio_named_by_a_tar_service_obsinfo_param_without_suffix_beside_a_tarball()
+         {
             // The `obsinfo` parameter names the `.obsinfo` file, so
             // a value with no suffix is its own stem — placement
             // prefix stripped either way: `_service:tar:foo` names
@@ -30885,8 +30922,8 @@ exit 0
         }
 
         #[test]
-        fn precommit_accepts_an_obscpio_when_a_tar_service_obsinfo_param_has_an_empty_placement_stem(
-        ) {
+        fn precommit_accepts_an_obscpio_when_a_tar_service_obsinfo_param_has_an_empty_placement_stem()
+         {
             // `_service:tar:` names no file: its empty stem would
             // match any `-`-leading archive stem, so the stem is
             // skipped and the unidentified archive beside the
@@ -30909,8 +30946,8 @@ exit 0
         }
 
         #[test]
-        fn precommit_refuses_an_obscpio_named_by_a_manual_tar_service_obsinfo_param_beside_a_tarball(
-        ) {
+        fn precommit_refuses_an_obscpio_named_by_a_manual_tar_service_obsinfo_param_beside_a_tarball()
+         {
             // `manual` still counts: the service runs by hand, so
             // its `obsinfo` parameter names the archive and the
             // pair beside the tarball is refused.
@@ -31341,8 +31378,8 @@ exit 0
         }
 
         #[test]
-        fn precommit_skip_branch_refuses_an_obsinfo_matched_obscpio_despite_a_malformed_service_file(
-        ) {
+        fn precommit_skip_branch_refuses_an_obsinfo_matched_obscpio_despite_a_malformed_service_file()
+         {
             // The `_service` read behind the refusal is best-effort:
             // a `_service` that turns malformed between run and gate
             // names nothing, but the `.obsinfo` signal still
@@ -32053,10 +32090,11 @@ exit 0
             assert!(src.join("_service:alpha:alpha.out").exists());
             assert!(!src.join("_service:beta:beta.out").exists());
             assert!(!src.join("beta.out").exists());
-            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| !e
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".geectl-service-")));
+            assert!(fs::read_dir(&src).unwrap().flatten().all(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".geectl-service-")
+            }));
         }
 
         #[test]
@@ -32117,9 +32155,11 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             // The refused run calls no podman: the call log does
             // not exist when podman never ran.
-            assert!(!fs::read_to_string(&call_log)
-                .unwrap_or_default()
-                .contains("run -d"));
+            assert!(
+                !fs::read_to_string(&call_log)
+                    .unwrap_or_default()
+                    .contains("run -d")
+            );
         }
 
         #[test]
@@ -32647,9 +32687,11 @@ exit 0
             assert_eq!(result.exit_code, 0);
             assert!(!result.dry_run);
             assert!(result.plan.is_none());
-            assert!(fs::read_to_string(src.join("foo.spec"))
-                .unwrap()
-                .contains("# spec-cleaner ran"));
+            assert!(
+                fs::read_to_string(src.join("foo.spec"))
+                    .unwrap()
+                    .contains("# spec-cleaner ran")
+            );
             // A dry run returns the plan and touches nothing.
             fs::write(src.join("foo.spec"), "Name: foo\n").unwrap();
             let result = vertical
@@ -32719,9 +32761,11 @@ exit 0
                 .spec_cleaner(&src, Path::new("foo.spec"), &[], 3600, false)
                 .unwrap();
             assert_eq!(result.exit_code, 0);
-            assert!(fs::read_to_string(src.join("foo.spec"))
-                .unwrap()
-                .contains("# spec-cleaner ran"));
+            assert!(
+                fs::read_to_string(src.join("foo.spec"))
+                    .unwrap()
+                    .contains("# spec-cleaner ran")
+            );
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(
                 calls.contains("zypper --non-interactive removerepo repo-oss"),

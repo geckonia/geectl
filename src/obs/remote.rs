@@ -1,29 +1,3 @@
-use super::build::xml_attr;
-use super::build::{has_blank_element, xml_split_element};
-use super::build_link_meta;
-use super::common::{
-    malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
-    validate_obs_names, validate_project_package,
-};
-use super::element_text;
-use super::elements;
-use super::filter_history;
-use super::maintenance::{
-    refuse_delete_of_devel_package, refuse_devel_project_target, refuse_maintained_product_target,
-    GuardRoute,
-};
-use super::meta_envelope;
-use super::meta_roles;
-use super::parse_search_matches;
-use super::parse_status_invoked;
-use super::parse_status_ok;
-use super::quoted_attr_value;
-use super::request::{xpath_string_literal, RequestState};
-use super::single_element_text;
-use super::tag_attr;
-use super::valid_attribute_name;
-use super::valid_obs_filename;
-use super::valid_obs_filename_for_delete;
 use super::AddChannelsOptions;
 use super::AddContainersOptions;
 use super::AggregateOptions;
@@ -71,6 +45,32 @@ use super::ServiceCode;
 use super::ServiceState;
 use super::SourceFile;
 use super::TokenEntry;
+use super::build::xml_attr;
+use super::build::{has_blank_element, xml_split_element};
+use super::build_link_meta;
+use super::common::{
+    malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
+    validate_obs_names, validate_project_package,
+};
+use super::element_text;
+use super::elements;
+use super::filter_history;
+use super::maintenance::{
+    GuardRoute, refuse_delete_of_devel_package, refuse_devel_project_target,
+    refuse_maintained_product_target,
+};
+use super::meta_envelope;
+use super::meta_roles;
+use super::parse_search_matches;
+use super::parse_status_invoked;
+use super::parse_status_ok;
+use super::quoted_attr_value;
+use super::request::{RequestState, xpath_string_literal};
+use super::single_element_text;
+use super::tag_attr;
+use super::valid_attribute_name;
+use super::valid_obs_filename;
+use super::valid_obs_filename_for_delete;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::strip_terminal_controls;
@@ -82,6 +82,9 @@ use crate::spec::extract_spec_version;
 use crate::text::decode_legacy_text;
 use crate::text::has_suffix_ci;
 use crate::url::build_url;
+use crate::xml::XmlChild;
+use crate::xml::XmlChildren;
+use crate::xml::XmlDoc;
 use crate::xml::find_attr;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
@@ -92,9 +95,6 @@ use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
-use crate::xml::XmlChild;
-use crate::xml::XmlChildren;
-use crate::xml::XmlDoc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -2833,7 +2833,11 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::InvalidInput,
                 format!(
                     "cannot read the Version of {project}/{package}: several spec files and none is named {package}.spec ({})",
-                    specs.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+                    specs
+                        .iter()
+                        .map(|name| format!("{name:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )),
         }
@@ -2920,7 +2924,11 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::ServerError,
                 format!(
                     "multiple spec files in {product}/{package}: {}; no single version to report",
-                    specs.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+                    specs
+                        .iter()
+                        .map(|name| format!("{name:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )),
         }
@@ -3630,7 +3638,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
+                format!(
+                    "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"
+                ),
             ));
         }
         // Resolve the credential variant exhaustively before the
@@ -3660,7 +3670,9 @@ impl<'a> ObsClient<'a> {
             Credentials::None => {
                 return Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
+                    format!(
+                        "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"
+                    ),
                 ));
             }
             Credentials::SshKey { .. } => {
@@ -4251,7 +4263,9 @@ impl<'a> ObsClient<'a> {
             if !self.has_auth() {
                 return Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    format!("cannot list deleted files of package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"),
+                    format!(
+                        "cannot list deleted files of package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
+                    ),
                 ));
             }
             query.push(("deleted", "1"));
@@ -4425,7 +4439,9 @@ impl<'a> ObsClient<'a> {
         if entry.rev == 0 {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
-                format!("the history entry for source md5 {md5} in {project}/{package} carries revision 0"),
+                format!(
+                    "the history entry for source md5 {md5} in {project}/{package} carries revision 0"
+                ),
             ));
         }
         let srcmd5 = entry.srcmd5.clone().ok_or_else(|| {
@@ -5090,7 +5106,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("searching packages by devel project requires OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "searching packages by devel project requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = match term {
@@ -5182,7 +5200,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("searching packages by devel package requires OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "searching packages by devel package requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("devel/@project='{project}' and devel/@package='{package}'");
@@ -5280,7 +5300,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("searching packages by scmsync URL requires OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "searching packages by scmsync URL requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("starts-with(scmsync,'{repo_url}')");
@@ -5549,7 +5571,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("maintenance/maintains/@project='{target_project}'");
@@ -5591,7 +5615,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("attribute/@name='{attribute}'");
@@ -6552,7 +6578,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot delete the link of a package without OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "cannot delete the link of a package without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         self.delete_file_unchecked(project, package, "_link")
@@ -6715,7 +6743,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot restore a deleted package without OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "cannot restore a deleted package without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -6770,7 +6800,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot restore a deleted project without OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "cannot restore a deleted project without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(&self.base, &["source", project], &[("cmd", "undelete")]);
@@ -7749,11 +7781,11 @@ mod tests {
     use super::*;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, search_without_states, ControllableRetryClock,
-        FakeHttp,
-    };
     use crate::obs::TokenOperation;
+    use crate::obs::test_support::{
+        ControllableRetryClock, FakeHttp, basic_credentials, run_test_in_subprocess,
+        search_without_states,
+    };
     const FOO_SPEC_PUT_URL: &str =
         "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository";
     const BLOB_TAR_GZ_PUT_URL: &str =
@@ -8738,20 +8770,26 @@ mod tests {
             url.contains("action%5Bsource%2F%40project%3D%27devel%3Alanguages%3Apython%27"),
             "the hop is scoped to one action: {url}"
         );
-        assert!(client
-            .search_url_for_target("devel:languages:python", "foo'", "openSUSE:Factory", "foo",)
-            .is_err());
-        assert!(client
-            .search_url_for_target("bad name", "foo", "openSUSE:Factory", "foo")
-            .is_err());
-        assert!(client
-            .search_url_for_target(
-                "devel:languages:python",
-                "foo",
-                "openSUSE:Factory",
-                "bad name",
-            )
-            .is_err());
+        assert!(
+            client
+                .search_url_for_target("devel:languages:python", "foo'", "openSUSE:Factory", "foo",)
+                .is_err()
+        );
+        assert!(
+            client
+                .search_url_for_target("bad name", "foo", "openSUSE:Factory", "foo")
+                .is_err()
+        );
+        assert!(
+            client
+                .search_url_for_target(
+                    "devel:languages:python",
+                    "foo",
+                    "openSUSE:Factory",
+                    "bad name",
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -8906,10 +8944,12 @@ mod tests {
         );
         assert!(parse_linkinfo(&format!("{base} baserev=\"aaa\"/></directory>")).is_err());
         assert!(parse_linkinfo(&format!("{base} lastworking=\"aaa\"/></directory>")).is_err());
-        assert!(parse_linkinfo(&format!(
-            "{base} srcmd5=\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"/></directory>"
-        ))
-        .is_err());
+        assert!(
+            parse_linkinfo(&format!(
+                "{base} srcmd5=\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"/></directory>"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -9320,13 +9360,15 @@ mod tests {
                 "<status code=\"ok\"/>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         let deletes = http.delete_calls();
         assert_eq!(deletes.len(), 1);
@@ -9365,9 +9407,11 @@ mod tests {
             force: true,
             comment: Some("cleanup".to_string()),
         };
-        assert!(client
-            .delete_project("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .delete_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         // Recursive skips the package list entirely: no GET.
         assert!(http.get_calls().is_empty());
         assert_eq!(http.delete_calls().len(), 1);
@@ -9400,9 +9444,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project("test:factory", &DeleteProjectOptions::default(), &dry_run,)
-            .is_ok());
+        assert!(
+            client
+                .delete_project("test:factory", &DeleteProjectOptions::default(), &dry_run,)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: delete project test:factory (unverified: dry-run does not check the project is empty)".to_string()]
@@ -9421,9 +9467,11 @@ mod tests {
             force: true,
             comment: None,
         };
-        assert!(client
-            .delete_project("test:factory", &options, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .delete_project("test:factory", &options, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -9525,16 +9573,18 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions {
-                    comment: Some("x".repeat(2048)),
-                    ..Default::default()
-                },
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions {
+                        comment: Some("x".repeat(2048)),
+                        ..Default::default()
+                    },
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -9555,16 +9605,18 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions {
-                    comment: Some("x".repeat(100)),
-                    ..Default::default()
-                },
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions {
+                        comment: Some("x".repeat(100)),
+                        ..Default::default()
+                    },
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -9573,16 +9625,18 @@ mod tests {
             )]
         );
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions {
-                    comment: Some("x".repeat(80)),
-                    ..Default::default()
-                },
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions {
+                        comment: Some("x".repeat(80)),
+                        ..Default::default()
+                    },
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -9593,16 +9647,18 @@ mod tests {
         // One character over the cap truncates: the boundary is
         // exactly 80, not 79 or 81.
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions {
-                    comment: Some("x".repeat(81)),
-                    ..Default::default()
-                },
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions {
+                        comment: Some("x".repeat(81)),
+                        ..Default::default()
+                    },
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -9615,17 +9671,19 @@ mod tests {
         // -m 'cleanup'` shape, shown in the plan before anything is
         // deleted.
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions {
-                    recursive: true,
-                    force: true,
-                    comment: Some("cleanup".to_string()),
-                },
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory",
+                    &DeleteProjectOptions {
+                        recursive: true,
+                        force: true,
+                        comment: Some("cleanup".to_string()),
+                    },
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -9654,13 +9712,15 @@ mod tests {
     fn delete_project_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .delete_project(
-                "test:factory/pkg",
-                &DeleteProjectOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .delete_project(
+                    "test:factory/pkg",
+                    &DeleteProjectOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -9671,15 +9731,17 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "foo.spec",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "foo.spec",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let deletes = http.delete_calls();
         assert_eq!(deletes.len(), 1);
         assert_eq!(
@@ -9713,15 +9775,17 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "foo.spec",
-                &dry_run,
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "foo.spec",
+                    &dry_run,
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: delete file test:factory/pkg/foo.spec (unverified: dry-run does not check the file exists)".to_string()]
@@ -9734,15 +9798,17 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "foo.spec",
-                &dry_run,
-                DevelGuardBypass::Bypass
-            )
-            .is_ok());
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "foo.spec",
+                    &dry_run,
+                    DevelGuardBypass::Bypass
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -9785,51 +9851,61 @@ mod tests {
     fn delete_file_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .delete_file(
-                "test:factory/pkg",
-                "pkg",
-                "foo.spec",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "../foo.spec",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                ".",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "..",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        assert!(
+            client
+                .delete_file(
+                    "test:factory/pkg",
+                    "pkg",
+                    "foo.spec",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "../foo.spec",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    ".",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    "..",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
         assert!(http.delete_calls().is_empty());
     }
 
@@ -9845,15 +9921,17 @@ mod tests {
                 "<status code=\"ok\"/>",
             );
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-            assert!(client
-                .delete_file(
-                    "test:factory",
-                    "pkg",
-                    filename,
-                    &DryRun::new(false),
-                    DevelGuardBypass::Enforce
-                )
-                .is_ok());
+            assert!(
+                client
+                    .delete_file(
+                        "test:factory",
+                        "pkg",
+                        filename,
+                        &DryRun::new(false),
+                        DevelGuardBypass::Enforce
+                    )
+                    .is_ok()
+            );
         }
     }
 
@@ -9883,14 +9961,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .undelete_package(
-                "test:factory",
-                "test-pkgA",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .undelete_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -9920,14 +10000,16 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .undelete_package(
-                "test:factory",
-                "test-pkgA",
-                &dry_run,
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .undelete_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &dry_run,
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: restore deleted package test:factory/test-pkgA".to_string()]
@@ -9952,14 +10034,16 @@ mod tests {
     fn undelete_package_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .undelete_package(
-                "test:factory",
-                "test-pkgA/pkg",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        assert!(
+            client
+                .undelete_package(
+                    "test:factory",
+                    "test-pkgA/pkg",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -9970,9 +10054,11 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .undelete_project("test:factory", &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .undelete_project("test:factory", &DryRun::new(false))
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -10022,9 +10108,11 @@ mod tests {
     fn undelete_project_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .undelete_project("test:factory/pkg", &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .undelete_project("test:factory/pkg", &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -10053,16 +10141,18 @@ mod tests {
                 "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "srcpkg",
-                &AggregateOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "srcpkg",
+                    &AggregateOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 2);
         // The target meta is built from the source meta: the devel,
@@ -10103,16 +10193,18 @@ mod tests {
                 "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "dstpkg",
-                &AggregateOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dstpkg",
+                    &AggregateOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 2);
         assert_eq!(
@@ -10256,16 +10348,18 @@ mod tests {
                 "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "dstpkg",
-                &AggregateOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dstpkg",
+                    &AggregateOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         // Only the _aggregate is PUT: the existing meta is kept.
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -10305,16 +10399,18 @@ mod tests {
             disable_publish: true,
             ..AggregateOptions::default()
         };
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "dstpkg",
-                &options,
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dstpkg",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 2);
         assert_eq!(
@@ -10356,16 +10452,18 @@ mod tests {
             no_sources: true,
             ..AggregateOptions::default()
         };
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "srcpkg",
-                &options,
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "srcpkg",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 2);
         assert_eq!(
@@ -10384,9 +10482,11 @@ mod tests {
             no_sources: true,
             ..AggregateOptions::default()
         };
-        assert!(client
-            .aggregate_package("srcprj", "srcpkg", "dstprj", "srcpkg", &options, &dry_run,)
-            .is_ok());
+        assert!(
+            client
+                .aggregate_package("srcprj", "srcpkg", "dstprj", "srcpkg", &options, &dry_run,)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: aggregate package srcprj/srcpkg into dstprj/srcpkg (no sources, 1 repository mapping) (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)".to_string()]
@@ -10412,30 +10512,34 @@ mod tests {
     fn aggregate_package_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "dst/pkg",
-                &AggregateOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dst/pkg",
+                    &AggregateOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         let options = AggregateOptions {
             repository_map: vec![("bad/name".to_string(), "distro".to_string())],
             ..AggregateOptions::default()
         };
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "dstpkg",
-                &options,
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .aggregate_package(
+                    "srcprj",
+                    "srcpkg",
+                    "dstprj",
+                    "dstpkg",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -10454,9 +10558,11 @@ mod tests {
             set_release: Some("1".to_string()),
             no_delay: true,
         };
-        assert!(client
-            .release_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .release_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -10470,14 +10576,16 @@ mod tests {
             "<status code=\"invoked\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .release_package(
-                "test:factory",
-                "test-pkgA",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .release_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &ReleaseOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
     }
 
     #[test]
@@ -10507,27 +10615,31 @@ mod tests {
             target_repository: Some("distro-1-ga".to_string()),
             ..ReleaseOptions::default()
         };
-        assert!(client
-            .release_package(
-                "test:factory",
-                "test-pkgA",
-                &no_repository,
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .release_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &no_repository,
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         let no_target_repository = ReleaseOptions {
             repository: Some("standard".to_string()),
             target_project: Some("test:release".to_string()),
             ..ReleaseOptions::default()
         };
-        assert!(client
-            .release_package(
-                "test:factory",
-                "test-pkgA",
-                &no_target_repository,
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .release_package(
+                    "test:factory",
+                    "test-pkgA",
+                    &no_target_repository,
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -10540,9 +10652,11 @@ mod tests {
             target_repository: Some("distro-1-ga".to_string()),
             ..ReleaseOptions::default()
         };
-        assert!(client
-            .release_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .release_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -10558,9 +10672,11 @@ mod tests {
             no_delay: true,
             ..ReleaseOptions::default()
         };
-        assert!(client
-            .release_package("test:factory", "test-pkgA", &options, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .release_package("test:factory", "test-pkgA", &options, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: release package test:factory/test-pkgA (repository standard, to test:release/distro-1-ga, no delay) (unverified: dry-run does not check the package exists)".to_string()]
@@ -10585,14 +10701,16 @@ mod tests {
     fn release_package_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .release_package(
-                "test:factory",
-                "test-pkgA/pkg",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .release_package(
+                    "test:factory",
+                    "test-pkgA/pkg",
+                    &ReleaseOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -10890,17 +11008,21 @@ mod tests {
             project: Some("test:factory".to_string()),
             ..CreateTokenOptions::default()
         };
-        assert!(client
-            .create_token(&project_only, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .create_token(&project_only, &DryRun::new(false))
+                .is_err()
+        );
         let package_only = CreateTokenOptions {
             operation: TokenOperation::Rebuild,
             package: Some("test-pkgA".to_string()),
             ..CreateTokenOptions::default()
         };
-        assert!(client
-            .create_token(&package_only, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .create_token(&package_only, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11216,9 +11338,11 @@ mod tests {
             target_repository: Some("distro-1-ga".to_string()),
             ..ReleaseOptions::default()
         };
-        assert!(client
-            .release_project("test:factory", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .release_project("test:factory", &options, &DryRun::new(false))
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -11232,13 +11356,15 @@ mod tests {
             "<status code=\"invoked\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .release_project(
-                "test:factory",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .release_project(
+                    "test:factory",
+                    &ReleaseOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
     }
 
     #[test]
@@ -11246,9 +11372,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .release_project("test:factory", &ReleaseOptions::default(), &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .release_project("test:factory", &ReleaseOptions::default(), &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: release project test:factory (unverified: dry-run does not check the project exists)".to_string()]
@@ -11273,13 +11401,15 @@ mod tests {
     fn release_project_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .release_project(
-                "test:factory/pkg",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .release_project(
+                    "test:factory/pkg",
+                    &ReleaseOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11290,9 +11420,11 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock("test:factory", None, None, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", None, None, &DryRun::new(false))
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -11306,14 +11438,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock(
-                "test:factory",
-                Some("test-pkgA"),
-                Some("freeze for release"),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .lock(
+                    "test:factory",
+                    Some("test-pkgA"),
+                    Some("freeze for release"),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11324,14 +11458,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock(
-                "test:factory",
-                None,
-                Some("freeze for release"),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .lock(
+                    "test:factory",
+                    None,
+                    Some("freeze for release"),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11342,9 +11478,11 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock("test:factory", None, Some(""), &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", None, Some(""), &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11357,9 +11495,11 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock("test:factory", None, Some("   "), &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", None, Some("   "), &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11370,14 +11510,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock(
-                "test:factory",
-                Some("test-pkgA"),
-                Some(""),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .lock(
+                    "test:factory",
+                    Some("test-pkgA"),
+                    Some(""),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11390,14 +11532,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock(
-                "test:factory",
-                Some("test-pkgA"),
-                Some("   "),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .lock(
+                    "test:factory",
+                    Some("test-pkgA"),
+                    Some("   "),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11419,9 +11563,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .lock("test:factory", Some("test-pkgA"), None, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", Some("test-pkgA"), None, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: lock package test:factory/test-pkgA".to_string()]
@@ -11437,9 +11583,11 @@ mod tests {
         // ellipsis marking the cut — the plan is one line.
         let dry_run = DryRun::new(true);
         let long = "x".repeat(81);
-        assert!(client
-            .lock("test:factory", Some("test-pkgA"), Some(&long), &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", Some("test-pkgA"), Some(&long), &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -11450,9 +11598,11 @@ mod tests {
         // A message of exactly 80 characters is shown whole.
         let dry_run = DryRun::new(true);
         let exact = "x".repeat(80);
-        assert!(client
-            .lock("test:factory", None, Some(&exact), &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .lock("test:factory", None, Some(&exact), &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -11480,17 +11630,21 @@ mod tests {
     fn lock_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .lock("test:factory/pkg", None, None, &DryRun::new(false))
-            .is_err());
-        assert!(client
-            .lock(
-                "test:factory",
-                Some("test-pkgA/pkg"),
-                None,
-                &DryRun::new(false)
-            )
-            .is_err());
+        assert!(
+            client
+                .lock("test:factory/pkg", None, None, &DryRun::new(false))
+                .is_err()
+        );
+        assert!(
+            client
+                .lock(
+                    "test:factory",
+                    Some("test-pkgA/pkg"),
+                    None,
+                    &DryRun::new(false)
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11501,14 +11655,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .unlock(
-                "test:factory",
-                Some("test-pkgA"),
-                "release done",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .unlock(
+                    "test:factory",
+                    Some("test-pkgA"),
+                    "release done",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -11522,9 +11678,11 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .unlock("test:factory", None, "release done", &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .unlock("test:factory", None, "release done", &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11546,9 +11704,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .unlock("test:factory", None, "release done", &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .unlock("test:factory", None, "release done", &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: unlock project test:factory (message release done)".to_string()]
@@ -11575,9 +11735,11 @@ mod tests {
         // A message of exactly 80 characters is shown whole.
         let dry_run = DryRun::new(true);
         let exact = "x".repeat(80);
-        assert!(client
-            .unlock("test:factory", None, &exact, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .unlock("test:factory", None, &exact, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![format!(
@@ -11605,12 +11767,16 @@ mod tests {
     fn unlock_rejects_empty_message_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .unlock("test:factory", None, "", &DryRun::new(false))
-            .is_err());
-        assert!(client
-            .unlock("test:factory", None, "   ", &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .unlock("test:factory", None, "", &DryRun::new(false))
+                .is_err()
+        );
+        assert!(
+            client
+                .unlock("test:factory", None, "   ", &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11618,22 +11784,26 @@ mod tests {
     fn unlock_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .unlock(
-                "test:factory/pkg",
-                None,
-                "release done",
-                &DryRun::new(false)
-            )
-            .is_err());
-        assert!(client
-            .unlock(
-                "test:factory",
-                Some("test-pkgA/pkg"),
-                "release done",
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .unlock(
+                    "test:factory/pkg",
+                    None,
+                    "release done",
+                    &DryRun::new(false)
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .unlock(
+                    "test:factory",
+                    Some("test-pkgA/pkg"),
+                    "release done",
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11644,14 +11814,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_channels(
-                "test:factory",
-                None,
-                &AddChannelsOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .add_channels(
+                    "test:factory",
+                    None,
+                    &AddChannelsOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -11669,14 +11841,16 @@ mod tests {
             enable_all: true,
             ..AddChannelsOptions::default()
         };
-        assert!(client
-            .add_channels(
-                "test:factory",
-                Some("test-pkgA"),
-                &options,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .add_channels(
+                    "test:factory",
+                    Some("test-pkgA"),
+                    &options,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11691,9 +11865,11 @@ mod tests {
             skip_disabled: true,
             ..AddChannelsOptions::default()
         };
-        assert!(client
-            .add_channels("test:factory", None, &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .add_channels("test:factory", None, &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11724,9 +11900,11 @@ mod tests {
             enable_all: true,
             ..AddChannelsOptions::default()
         };
-        assert!(client
-            .add_channels("test:factory", None, &options, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .add_channels("test:factory", None, &options, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: add channels to project test:factory (enable all)".to_string()]
@@ -11755,9 +11933,11 @@ mod tests {
             enable_all: true,
             skip_disabled: true,
         };
-        assert!(client
-            .add_channels("test:factory", None, &options, &DryRun::new(false))
-            .is_err());
+        assert!(
+            client
+                .add_channels("test:factory", None, &options, &DryRun::new(false))
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11765,22 +11945,26 @@ mod tests {
     fn add_channels_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_channels(
-                "test:factory/pkg",
-                None,
-                &AddChannelsOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
-        assert!(client
-            .add_channels(
-                "test:factory",
-                Some("test-pkgA/pkg"),
-                &AddChannelsOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .add_channels(
+                    "test:factory/pkg",
+                    None,
+                    &AddChannelsOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .add_channels(
+                    "test:factory",
+                    Some("test-pkgA/pkg"),
+                    &AddChannelsOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11791,14 +11975,16 @@ mod tests {
             "<status code=\"ok\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_containers(
-                "test:factory",
-                "test-pkgA",
-                &AddContainersOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .add_containers(
+                    "test:factory",
+                    "test-pkgA",
+                    &AddContainersOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
@@ -11815,9 +12001,11 @@ mod tests {
         let options = AddContainersOptions {
             extend_package_names: true,
         };
-        assert!(client
-            .add_containers("test:factory", "test-pkgA", &options, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .add_containers("test:factory", "test-pkgA", &options, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11847,9 +12035,11 @@ mod tests {
         let options = AddContainersOptions {
             extend_package_names: true,
         };
-        assert!(client
-            .add_containers("test:factory", "test-pkgA", &options, &dry_run)
-            .is_ok());
+        assert!(
+            client
+                .add_containers("test:factory", "test-pkgA", &options, &dry_run)
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -11877,22 +12067,26 @@ mod tests {
     fn add_containers_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_containers(
-                "test:factory/pkg",
-                "test-pkgA",
-                &AddContainersOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
-        assert!(client
-            .add_containers(
-                "test:factory",
-                "test-pkgA/pkg",
-                &AddContainersOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .add_containers(
+                    "test:factory/pkg",
+                    "test-pkgA",
+                    &AddContainersOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .add_containers(
+                    "test:factory",
+                    "test-pkgA/pkg",
+                    &AddContainersOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -11917,16 +12111,18 @@ mod tests {
             scmsync: Some("https://mygitea1.com#main".to_string()),
             ..CreatePackageOptions::default()
         };
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "test-GitPkgA",
-                "",
-                "",
-                &options,
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-GitPkgA",
+                    "",
+                    "",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -11945,15 +12141,17 @@ mod tests {
             scmsync: Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string()),
             ..CreatePackageOptions::default()
         };
-        assert!(!ObsClient::create_package_with_options_plan(
-            "home:alice",
-            "foo",
-            "title",
-            "description",
-            &options,
-            &dry_run,
-        )
-        .unwrap());
+        assert!(
+            !ObsClient::create_package_with_options_plan(
+                "home:alice",
+                "foo",
+                "title",
+                "description",
+                &options,
+                &dry_run,
+            )
+            .unwrap()
+        );
         let plan = dry_run.plan();
         assert_eq!(plan.len(), 1);
         assert!(
@@ -11984,16 +12182,18 @@ mod tests {
                 "<status code=\"ok\"/>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "test-pkgEmpty",
-                "",
-                "",
-                &CreatePackageOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-pkgEmpty",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -12052,16 +12252,18 @@ mod tests {
             scmsync: Some("https://mygitea2.com#main".to_string()),
             force: true,
         };
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "test-GitPkgA",
-                "",
-                "",
-                &options,
-                &DryRun::new(false),
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-GitPkgA",
+                    "",
+                    "",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .is_ok()
+        );
         // Force skips the existence check: the only GET is the
         // project meta.
         assert_eq!(http.get_calls().len(), 1);
@@ -12164,9 +12366,18 @@ mod tests {
             scmsync: Some("https://mygitea1.com#main".to_string()),
             force: true,
         };
-        assert!(client
-            .create_package_with_options("home:Admin", "test-GitPkgA", "", "", &options, &dry_run,)
-            .is_ok());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-GitPkgA",
+                    "",
+                    "",
+                    &options,
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: create package home:Admin/test-GitPkgA (scmsync https://mygitea1.com#main, force)".to_string()]
@@ -12180,16 +12391,18 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "test-pkgEmpty",
-                "",
-                "",
-                &CreatePackageOptions::default(),
-                &dry_run,
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-pkgEmpty",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &dry_run,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: create package home:Admin/test-pkgEmpty".to_string()]
@@ -12214,26 +12427,30 @@ mod tests {
     fn create_package_with_options_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "",
-                "",
-                "",
-                &CreatePackageOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
-        assert!(client
-            .create_package_with_options(
-                "home:Admin/pkg",
-                "test-pkgEmpty",
-                "",
-                "",
-                &CreatePackageOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin",
+                    "",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .create_package_with_options(
+                    "home:Admin/pkg",
+                    "test-pkgEmpty",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &DryRun::new(false),
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -12471,14 +12688,16 @@ mod tests {
             "<status code=\"ok\" />",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_project(
-                "home:alice",
-                "Alice's branch",
-                "Live test branch",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_project(
+                    "home:alice",
+                    "Alice's branch",
+                    "Live test branch",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -12513,14 +12732,16 @@ mod tests {
         // differently (FakeHttp: "no canned response").
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_project(
-                "home/alice",
-                "Alice's branch",
-                "Live test branch",
-                &DryRun::new(false)
-            )
-            .is_err());
+        assert!(
+            client
+                .create_project(
+                    "home/alice",
+                    "Alice's branch",
+                    "Live test branch",
+                    &DryRun::new(false)
+                )
+                .is_err()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -12553,14 +12774,16 @@ mod tests {
             "<status code=\"ok\" />",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_project(
-                "home:alice",
-                "A <branch> & friends",
-                "x\"y",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_project(
+                    "home:alice",
+                    "A <branch> & friends",
+                    "x\"y",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(
@@ -12587,13 +12810,17 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(client
-            .create_project("home:alice", "Alice's branch", "Live test branch", &dry)
-            .is_ok());
+        assert!(
+            client
+                .create_project("home:alice", "Alice's branch", "Live test branch", &dry)
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create project home:alice (title: Alice's branch) (description: Live test branch)"]
+            vec![
+                "[dry-run] would: create project home:alice (title: Alice's branch) (description: Live test branch)"
+            ]
         );
     }
 
@@ -12604,15 +12831,17 @@ mod tests {
             "<status code=\"ok\" />",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_package(
-                "home:alice",
-                "foo",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package(
+                    "home:alice",
+                    "foo",
+                    "Foo",
+                    "Live test package",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -12643,15 +12872,17 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_package(
-                "home:alice",
-                "foo",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package(
+                    "home:alice",
+                    "foo",
+                    "Foo",
+                    "Live test package",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 2);
     }
 
@@ -12720,8 +12951,8 @@ mod tests {
     }
 
     #[test]
-    fn create_package_registration_retry_waking_past_deadline_returns_original_error_without_reissue(
-    ) {
+    fn create_package_registration_retry_waking_past_deadline_returns_original_error_without_reissue()
+     {
         // An admitted 500 ms delay that wakes at or past the deadline
         // must keep the original not-found, send no second PUT, and
         // emit no probe line: the probe is emitted only after the
@@ -12863,24 +13094,28 @@ mod tests {
     fn create_package_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .create_package(
-                "home/alice",
-                "foo",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_err());
-        assert!(client
-            .create_package(
-                "home:alice",
-                "foo/bar",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_err());
+        assert!(
+            client
+                .create_package(
+                    "home/alice",
+                    "foo",
+                    "Foo",
+                    "Live test package",
+                    &DryRun::new(false)
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .create_package(
+                    "home:alice",
+                    "foo/bar",
+                    "Foo",
+                    "Live test package",
+                    &DryRun::new(false)
+                )
+                .is_err()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -12891,13 +13126,17 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(client
-            .create_package("home:alice", "foo", "Foo", "Live test package", &dry)
-            .is_ok());
+        assert!(
+            client
+                .create_package("home:alice", "foo", "Foo", "Live test package", &dry)
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create package home:alice/foo (title: Foo) (description: Live test package)"]
+            vec![
+                "[dry-run] would: create package home:alice/foo (title: Foo) (description: Live test package)"
+            ]
         );
     }
 
@@ -13753,26 +13992,30 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let live = DryRun::new(false);
-        assert!(client
-            .upload_file(
-                "home/alice",
-                "foo",
-                "foo.spec",
-                "x",
-                &live,
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .upload_file(
-                "home:alice",
-                "foo/bar",
-                "foo.spec",
-                "x",
-                &live,
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        assert!(
+            client
+                .upload_file(
+                    "home/alice",
+                    "foo",
+                    "foo.spec",
+                    "x",
+                    &live,
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .upload_file(
+                    "home:alice",
+                    "foo/bar",
+                    "foo.spec",
+                    "x",
+                    &live,
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
         // The server's filename rule (^[^./][^/]+$): a slash anywhere,
         // a leading dot, and a one-character name are all invalid.
         for bad in ["foo/bar.spec", ".hidden", "x", "", "_meta", "_attribute"] {
@@ -13839,7 +14082,9 @@ mod tests {
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: upload file home:alice/foo/foo.spec (unverified: dry-run does not check the package exists)"]
+            vec![
+                "[dry-run] would: upload file home:alice/foo/foo.spec (unverified: dry-run does not check the package exists)"
+            ]
         );
     }
 
@@ -13946,7 +14191,9 @@ mod tests {
     fn parse_revision_reads_the_rev_attribute() {
         // The backend's revision document, full shape.
         assert_eq!(
-            parse_revision("<revision rev=\"3\" vrev=\"3\" srcmd5=\"abc\" version=\"1\" time=\"123\" user=\"Admin\" />"),
+            parse_revision(
+                "<revision rev=\"3\" vrev=\"3\" srcmd5=\"abc\" version=\"1\" time=\"123\" user=\"Admin\" />"
+            ),
             Some(3)
         );
         // `vrev` comes first: the `rev=` inside `vrev=` is not the
@@ -13989,15 +14236,16 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         // The pre-check search ran first, then the devel search
         // and the index file it unions in, then the DELETE.
         assert_eq!(http.get_calls().len(), 3);
@@ -14017,14 +14265,15 @@ mod tests {
             "<status code=\"ok\" />",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(obs
-            .delete_link(
+        assert!(
+            obs.delete_link(
                 "test:factory",
                 "test-pkgA",
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce,
             )
-            .is_ok());
+            .is_ok()
+        );
         let deleted = http.delete_calls();
         assert_eq!(deleted.len(), 1);
         assert_eq!(
@@ -14088,9 +14337,10 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(obs
-            .delete_link("test:factory", "test-pkgA", &dry, DevelGuardBypass::Enforce)
-            .is_ok());
+        assert!(
+            obs.delete_link("test:factory", "test-pkgA", &dry, DevelGuardBypass::Enforce)
+                .is_ok()
+        );
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -14289,15 +14539,16 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "devel:tools",
                 "test-pkgA",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
                 DevelGuardBypass::Bypass,
             )
-            .is_ok());
+            .is_ok()
+        );
         // The open-requests search and the dependents search are
         // the only reads besides the index file the dependents
         // search unions in: the bypassed guard never looks the
@@ -14353,15 +14604,16 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "devel:tools",
                 "test-pkgA",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
                 DevelGuardBypass::Bypass,
             )
-            .is_ok());
+            .is_ok()
+        );
         // The open-requests search and the dependents search are
         // the only reads besides the index file the dependents
         // search unions in: the bypassed guard never looks the
@@ -14504,8 +14756,8 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14515,7 +14767,8 @@ mod tests {
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         // The GETs are the devel search and the index file it
         // unions in.
         assert_eq!(
@@ -14555,15 +14808,16 @@ mod tests {
             force: true,
             message: Some("cleanup".to_string()),
         };
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &options,
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             http.delete_calls()[0].0,
             "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=cleanup"
@@ -14587,15 +14841,16 @@ mod tests {
             force: true,
             message: Some("a&b=c+d e".to_string()),
         };
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &options,
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             http.delete_calls()[0].0,
             "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=a%26b%3Dc%2Bd%20e"
@@ -14672,8 +14927,8 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14683,7 +14938,8 @@ mod tests {
                 &dry,
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![format!(
@@ -14726,8 +14982,8 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14737,7 +14993,8 @@ mod tests {
                 &dry,
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![format!(
@@ -14746,8 +15003,8 @@ mod tests {
             )]
         );
         let dry = DryRun::default();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14757,7 +15014,8 @@ mod tests {
                 &dry,
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![format!(
@@ -14768,8 +15026,8 @@ mod tests {
         // One character over the cap truncates: the boundary is
         // exactly 80, not 79 or 81.
         let dry = DryRun::default();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14779,7 +15037,8 @@ mod tests {
                 &dry,
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![format!(
@@ -14806,24 +15065,28 @@ mod tests {
     fn delete_package_rejects_invalid_names_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .delete_package(
-                "home:scarabeus_iv",
-                "foo/bar",
-                &DeletePackageOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(client
-            .delete_package(
-                "",
-                "foo",
-                &DeletePackageOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        assert!(
+            client
+                .delete_package(
+                    "home:scarabeus_iv",
+                    "foo/bar",
+                    &DeletePackageOptions::default(),
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .delete_package(
+                    "",
+                    "foo",
+                    &DeletePackageOptions::default(),
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());
     }
@@ -14870,8 +15133,8 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(obs
-            .delete_package(
+        assert!(
+            obs.delete_package(
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions {
@@ -14881,12 +15144,15 @@ mod tests {
                 &dry,
                 DevelGuardBypass::Enforce
             )
-            .is_ok());
+            .is_ok()
+        );
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: delete package home:scarabeus_iv/foo (force, message cleanup) (unverified: dry-run does not check for open requests or a devel-package use)"]
+            vec![
+                "[dry-run] would: delete package home:scarabeus_iv/foo (force, message cleanup) (unverified: dry-run does not check for open requests or a devel-package use)"
+            ]
         );
     }
 
@@ -15033,14 +15299,18 @@ mod tests {
     #[test]
     fn directory_listing_rejects_wrong_length_srcmd5() {
         // 31 and 33 hex digits: the length is part of the shape.
-        assert!(parse_directory(
-            "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></directory>"
-        )
-        .is_err());
-        assert!(parse_directory(
-            "<directory name=\"foo\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"></directory>"
-        )
-        .is_err());
+        assert!(
+            parse_directory(
+                "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></directory>"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_directory(
+                "<directory name=\"foo\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"></directory>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -15136,10 +15406,12 @@ mod tests {
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "foo.spec");
         // Bare prolog, and whitespace/newline between prolog and element.
-        assert!(parse_directory("<?xml?><directory name=\"foo\"/>")
-            .unwrap()
-            .entries
-            .is_empty());
+        assert!(
+            parse_directory("<?xml?><directory name=\"foo\"/>")
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         assert!(
             parse_directory("<?xml version=\"1.0\"?>\n<directory name=\"foo\"/>")
                 .unwrap()
@@ -15190,10 +15462,10 @@ mod tests {
         // serviceinfo code reader: an unknown code is malformed in
         // both, so the commit path never refreshes the base mid-run
         // on a code it does not know.
-        assert!(parse_commitfilelist_response(
-            "<directory><serviceinfo code=\"queued\"/></directory>"
-        )
-        .is_err());
+        assert!(
+            parse_commitfilelist_response("<directory><serviceinfo code=\"queued\"/></directory>")
+                .is_err()
+        );
         assert!(parse_directory("<directory><serviceinfo code=\"queued\"/></directory>").is_err());
     }
 
@@ -15292,10 +15564,12 @@ mod tests {
 
     #[test]
     fn directory_listing_rejects_an_unclosed_serviceinfo_error() {
-        assert!(parse_directory(
-            "<directory><serviceinfo code=\"failed\"><error></serviceinfo></directory>"
-        )
-        .is_err());
+        assert!(
+            parse_directory(
+                "<directory><serviceinfo code=\"failed\"><error></serviceinfo></directory>"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -15556,21 +15830,27 @@ mod tests {
     fn cat_rejects_bad_inputs() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .cat("openSUSE:Factory", "foo/bar", "foo.spec", None)
-            .is_err());
-        assert!(client
-            .cat("openSUSE:Factory", "foo", ".hidden", None)
-            .is_err());
+        assert!(
+            client
+                .cat("openSUSE:Factory", "foo/bar", "foo.spec", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat("openSUSE:Factory", "foo", ".hidden", None)
+                .is_err()
+        );
         assert!(client.cat("openSUSE:Factory", "foo", "a/b", None).is_err());
-        assert!(client
-            .cat(
-                "openSUSE:Factory",
-                "foo",
-                "foo.spec",
-                Some(RevisionSpec::Rev(0))
-            )
-            .is_err());
+        assert!(
+            client
+                .cat(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo.spec",
+                    Some(RevisionSpec::Rev(0))
+                )
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -15640,21 +15920,27 @@ mod tests {
         // any request is made.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .cat_bytes_capped("openSUSE:Factory", "foo/bar", "foo.spec", None, 1024)
-            .is_err());
-        assert!(client
-            .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 0)
-            .is_err());
-        assert!(client
-            .cat_bytes_capped(
-                "openSUSE:Factory",
-                "foo",
-                "foo.spec",
-                None,
-                crate::http::MAX_BODY_BYTES + 1
-            )
-            .is_err());
+        assert!(
+            client
+                .cat_bytes_capped("openSUSE:Factory", "foo/bar", "foo.spec", None, 1024)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 0)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_bytes_capped(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo.spec",
+                    None,
+                    crate::http::MAX_BODY_BYTES + 1
+                )
+                .is_err()
+        );
         assert!(http.get_bytes_with_headers_calls().is_empty());
     }
 
@@ -15664,23 +15950,31 @@ mod tests {
         // inputs fail before any request is made.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .cat_bytes("openSUSE:Factory", "foo/bar", "foo.changes", None)
-            .is_err());
-        assert!(client
-            .cat_bytes("openSUSE:Factory", "foo", ".hidden", None)
-            .is_err());
-        assert!(client
-            .cat_bytes("openSUSE:Factory", "foo", "a/b", None)
-            .is_err());
-        assert!(client
-            .cat_bytes(
-                "openSUSE:Factory",
-                "foo",
-                "foo.changes",
-                Some(RevisionSpec::Rev(0))
-            )
-            .is_err());
+        assert!(
+            client
+                .cat_bytes("openSUSE:Factory", "foo/bar", "foo.changes", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_bytes("openSUSE:Factory", "foo", ".hidden", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_bytes("openSUSE:Factory", "foo", "a/b", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_bytes(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo.changes",
+                    Some(RevisionSpec::Rev(0))
+                )
+                .is_err()
+        );
         assert!(http.get_bytes_calls().is_empty());
     }
 
@@ -15730,12 +16024,16 @@ mod tests {
         // same bad inputs fail before any request is made.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .authed_cat("openSUSE:Factory", "foo/bar", "foo.spec")
-            .is_err());
-        assert!(client
-            .authed_cat("openSUSE:Factory", "foo", ".hidden")
-            .is_err());
+        assert!(
+            client
+                .authed_cat("openSUSE:Factory", "foo/bar", "foo.spec")
+                .is_err()
+        );
+        assert!(
+            client
+                .authed_cat("openSUSE:Factory", "foo", ".hidden")
+                .is_err()
+        );
         assert!(client.authed_cat("openSUSE:Factory", "foo", "a/b").is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -15875,19 +16173,27 @@ mod tests {
     fn cat_expanded_rejects_bad_inputs_and_a_sha_rev() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .cat_expanded("openSUSE:Factory", "foo/bar", "foo.spec", None)
-            .is_err());
-        assert!(client
-            .cat_expanded("openSUSE:Factory", "foo", ".hidden", None)
-            .is_err());
-        assert!(client
-            .cat_expanded("openSUSE:Factory", "foo", "a/b", None)
-            .is_err());
+        assert!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo/bar", "foo.spec", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo", ".hidden", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo", "a/b", None)
+                .is_err()
+        );
         let sha = RevisionSpec::parse(&"a".repeat(40)).unwrap();
-        assert!(client
-            .cat_expanded("openSUSE:Factory", "foo", "foo.spec", Some(sha))
-            .is_err());
+        assert!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo", "foo.spec", Some(sha))
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -16114,24 +16420,38 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("bad-inputs");
-        assert!(client
-            .download_source_to_file("openSUSE:Factory", "foo/bar", "foo-1.0.tar.gz", None, &path)
-            .is_err());
-        assert!(client
-            .download_source_to_file("openSUSE:Factory", "foo", ".hidden", None, &path)
-            .is_err());
-        assert!(client
-            .download_source_to_file("openSUSE:Factory", "foo", "a/b", None, &path)
-            .is_err());
-        assert!(client
-            .download_source_to_file(
-                "openSUSE:Factory",
-                "foo",
-                "foo-1.0.tar.gz",
-                Some(&RevisionSpec::Rev(0)),
-                &path
-            )
-            .is_err());
+        assert!(
+            client
+                .download_source_to_file(
+                    "openSUSE:Factory",
+                    "foo/bar",
+                    "foo-1.0.tar.gz",
+                    None,
+                    &path
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .download_source_to_file("openSUSE:Factory", "foo", ".hidden", None, &path)
+                .is_err()
+        );
+        assert!(
+            client
+                .download_source_to_file("openSUSE:Factory", "foo", "a/b", None, &path)
+                .is_err()
+        );
+        assert!(
+            client
+                .download_source_to_file(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo-1.0.tar.gz",
+                    Some(&RevisionSpec::Rev(0)),
+                    &path
+                )
+                .is_err()
+        );
         assert!(http.get_to_file_calls().is_empty());
     }
 
@@ -16445,9 +16765,11 @@ mod tests {
     fn list_calls_reject_bad_names() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .list_files("openSUSE:Factory", "foo/bar", None, false)
-            .is_err());
+        assert!(
+            client
+                .list_files("openSUSE:Factory", "foo/bar", None, false)
+                .is_err()
+        );
         assert!(client.list_packages("openSUSE:Factory/x").is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -16662,10 +16984,12 @@ mod tests {
         assert!(
             parse_history("<revisionlist><revision vrev=\"1\"></revision></revisionlist>").is_err()
         );
-        assert!(parse_history(
-            "<revisionlist><revision rev=\"x\" vrev=\"1\"></revision></revisionlist>"
-        )
-        .is_err());
+        assert!(
+            parse_history(
+                "<revisionlist><revision rev=\"x\" vrev=\"1\"></revision></revisionlist>"
+            )
+            .is_err()
+        );
         assert!(
             parse_history("<revisionlist><revision rev=\"1\" vrev=\"1\"><time>soon</time></revision></revisionlist>").is_err()
         );
@@ -16804,23 +17128,27 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         // An unknown md5 is an error, never an empty list.
-        assert!(client
-            .package_log(
-                "openSUSE:Factory",
-                "foo",
-                Some(&RevisionRange::parse("dddddddddddddddddddddddddddddddd").unwrap()),
-                None,
-            )
-            .is_err());
+        assert!(
+            client
+                .package_log(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some(&RevisionRange::parse("dddddddddddddddddddddddddddddddd").unwrap()),
+                    None,
+                )
+                .is_err()
+        );
         // A reversed range is an error.
-        assert!(client
-            .package_log(
-                "openSUSE:Factory",
-                "foo",
-                Some(&RevisionRange::parse("2:1").unwrap()),
-                None,
-            )
-            .is_err());
+        assert!(
+            client
+                .package_log(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some(&RevisionRange::parse("2:1").unwrap()),
+                    None,
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -17154,13 +17482,17 @@ mod tests {
         assert!(modified.diff.contains("--- a/foo.spec\n+++ b/foo.spec\n"));
         assert!(modified.diff.contains("-Version: 1.0\n+Version: 1.1\n"));
         // A new file renders with `/dev/null` on the old side.
-        assert!(patch.files[1]
-            .diff
-            .contains("--- /dev/null\n+++ b/new.txt\n"));
+        assert!(
+            patch.files[1]
+                .diff
+                .contains("--- /dev/null\n+++ b/new.txt\n")
+        );
         assert!(patch.files[1].diff.contains("+fresh\n"));
-        assert!(patch.files[2]
-            .diff
-            .contains("--- a/old.txt\n+++ /dev/null\n"));
+        assert!(
+            patch.files[2]
+                .diff
+                .contains("--- a/old.txt\n+++ /dev/null\n")
+        );
         assert!(patch.files[2].diff.contains("-stale\n"));
     }
 
@@ -17599,24 +17931,32 @@ mod tests {
     fn project_meta_distinguishes_an_empty_url_from_a_missing_one() {
         let missing_download = "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><download arch=\"x86_64\" repotype=\"rpmmd\"/></repository></project>";
         let empty_download = "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"\" repotype=\"rpmmd\"/></repository></project>";
-        assert!(parse_project_meta(missing_download)
-            .unwrap_err()
-            .context
-            .contains("<download> without url"));
-        assert!(parse_project_meta(empty_download)
-            .unwrap_err()
-            .context
-            .contains("<download> with empty url"));
+        assert!(
+            parse_project_meta(missing_download)
+                .unwrap_err()
+                .context
+                .contains("<download> without url")
+        );
+        assert!(
+            parse_project_meta(empty_download)
+                .unwrap_err()
+                .context
+                .contains("<download> with empty url")
+        );
         let missing_master = "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\"><master sslfingerprint=\"AB:CD\"/></download></repository></project>";
         let empty_master = "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\"><master url=\"\" sslfingerprint=\"AB:CD\"/></download></repository></project>";
-        assert!(parse_project_meta(missing_master)
-            .unwrap_err()
-            .context
-            .contains("<master> without url"));
-        assert!(parse_project_meta(empty_master)
-            .unwrap_err()
-            .context
-            .contains("<master> with empty url"));
+        assert!(
+            parse_project_meta(missing_master)
+                .unwrap_err()
+                .context
+                .contains("<master> without url")
+        );
+        assert!(
+            parse_project_meta(empty_master)
+                .unwrap_err()
+                .context
+                .contains("<master> with empty url")
+        );
     }
 
     #[test]
@@ -17862,20 +18202,24 @@ mod tests {
             .is_err()
         );
         // Stray text inside <build>.
-        assert!(parse_package_meta(
-            "<package name=\"foo\" project=\"p\"><build>text<disable/></build></package>"
-        )
-        .is_err());
+        assert!(
+            parse_package_meta(
+                "<package name=\"foo\" project=\"p\"><build>text<disable/></build></package>"
+            )
+            .is_err()
+        );
         // Text inside a flag.
         assert!(parse_package_meta(
             "<package name=\"foo\" project=\"p\"><build><disable>text</disable></build></package>"
         )
         .is_err());
         // A modeled flag hidden in a comment inside <build>.
-        assert!(parse_package_meta(
-            "<package name=\"foo\" project=\"p\"><build><!--<disable/>--></build></package>"
-        )
-        .is_err());
+        assert!(
+            parse_package_meta(
+                "<package name=\"foo\" project=\"p\"><build><!--<disable/>--></build></package>"
+            )
+            .is_err()
+        );
         // An unquoted attribute value on a flag.
         assert!(parse_package_meta(
             "<package name=\"foo\" project=\"p\"><build><disable repository=r/></build></package>"
@@ -17887,10 +18231,12 @@ mod tests {
         )
         .is_err());
         // A <build> block hidden in a comment at package level.
-        assert!(parse_package_meta(
-            "<package name=\"foo\" project=\"p\"><!--<build><disable/></build>--></package>"
-        )
-        .is_err());
+        assert!(
+            parse_package_meta(
+                "<package name=\"foo\" project=\"p\"><!--<build><disable/></build>--></package>"
+            )
+            .is_err()
+        );
         // A <build> block nested inside an unmodeled child.
         assert!(parse_package_meta(
             "<package name=\"foo\" project=\"p\"><lock><build><disable/></build></lock></package>"
@@ -17908,10 +18254,12 @@ mod tests {
             "<package name=\"foo\" project=\"p\"><build><disable repository=\"\"/></build></package>"
         )
         .is_err());
-        assert!(parse_package_meta(
-            "<package name=\"foo\" project=\"p\"><build><disable arch=\"\"/></build></package>"
-        )
-        .is_err());
+        assert!(
+            parse_package_meta(
+                "<package name=\"foo\" project=\"p\"><build><disable arch=\"\"/></build></package>"
+            )
+            .is_err()
+        );
         // A whitespace-only value, and an entity-encoded one, are
         // blank the same way.
         assert!(parse_package_meta(
@@ -17934,10 +18282,12 @@ mod tests {
         )
         .is_err());
         // A bare attribute name with no value.
-        assert!(parse_package_meta(
-            "<package name=\"foo\" project=\"p\"><build><disable repository></build></package>"
-        )
-        .is_err());
+        assert!(
+            parse_package_meta(
+                "<package name=\"foo\" project=\"p\"><build><disable repository></build></package>"
+            )
+            .is_err()
+        );
         // A meta without <build> reads as no flags.
         let meta =
             parse_package_meta("<package name=\"foo\" project=\"p\"><title>Foo</title></package>")
@@ -19132,12 +19482,16 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.search_packages_by_devel_project("", None).is_err());
-        assert!(client
-            .search_packages_by_devel_project("foo/bar", None)
-            .is_err());
-        assert!(client
-            .search_packages_by_devel_project("devel:languages:python", Some("x' or '1'='1"))
-            .is_err());
+        assert!(
+            client
+                .search_packages_by_devel_project("foo/bar", None)
+                .is_err()
+        );
+        assert!(
+            client
+                .search_packages_by_devel_project("devel:languages:python", Some("x' or '1'='1"))
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -19145,9 +19499,11 @@ mod tests {
     fn search_packages_by_devel_project_rejects_an_empty_term_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .search_packages_by_devel_project("devel:languages:python", Some(""))
-            .is_err());
+        assert!(
+            client
+                .search_packages_by_devel_project("devel:languages:python", Some(""))
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -19290,9 +19646,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.search_packages_by_devel_package("", "foo").is_err());
-        assert!(client
-            .search_packages_by_devel_package("devel:languages:python", "foo/bar")
-            .is_err());
+        assert!(
+            client
+                .search_packages_by_devel_package("devel:languages:python", "foo/bar")
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -19515,9 +19873,11 @@ mod tests {
             "<collection/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .count_scmsync_projects("https://github.com/openSUSE/")
-            .is_err());
+        assert!(
+            client
+                .count_scmsync_projects("https://github.com/openSUSE/")
+                .is_err()
+        );
     }
 
     #[test]
@@ -19760,9 +20120,11 @@ mod tests {
             "<collection matches=\"1\"><project/></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .list_scmsync_projects("https://github.com/openSUSE/", None, None)
-            .is_err());
+        assert!(
+            client
+                .list_scmsync_projects("https://github.com/openSUSE/", None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -19770,9 +20132,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.list_scmsync_projects("", None, None).is_err());
-        assert!(client
-            .list_scmsync_projects("x' or '1'='1", None, None)
-            .is_err());
+        assert!(
+            client
+                .list_scmsync_projects("x' or '1'='1", None, None)
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -19785,12 +20149,16 @@ mod tests {
         // any request.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .list_scmsync_projects("https://example.com/foo\\", None, None)
-            .is_err());
-        assert!(client
-            .list_scmsync_projects("https://example.com/fo\\o", None, None)
-            .is_err());
+        assert!(
+            client
+                .list_scmsync_projects("https://example.com/foo\\", None, None)
+                .is_err()
+        );
+        assert!(
+            client
+                .list_scmsync_projects("https://example.com/fo\\o", None, None)
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -19814,9 +20182,11 @@ mod tests {
             "<collection/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .list_scmsync_projects("https://github.com/openSUSE/", None, None)
-            .is_err());
+        assert!(
+            client
+                .list_scmsync_projects("https://github.com/openSUSE/", None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -19826,9 +20196,11 @@ mod tests {
             "<collection matches=\"2\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .list_scmsync_projects("https://github.com/openSUSE/", None, None)
-            .is_err());
+        assert!(
+            client
+                .list_scmsync_projects("https://github.com/openSUSE/", None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -20958,9 +21330,11 @@ mod tests {
     fn expand_link_rejects_bad_names() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .expand_link("openSUSE:Factory", "foo/bar", None)
-            .is_err());
+        assert!(
+            client
+                .expand_link("openSUSE:Factory", "foo/bar", None)
+                .is_err()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -21440,12 +21814,16 @@ mod tests {
     fn project_diff_rejects_bad_names_without_requesting() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .project_diff("old", "new", &["bad/name"], &[], false)
-            .is_err());
-        assert!(client
-            .project_diff("old", "new", &[], &["bad/name"], false)
-            .is_err());
+        assert!(
+            client
+                .project_diff("old", "new", &["bad/name"], &[], false)
+                .is_err()
+        );
+        assert!(
+            client
+                .project_diff("old", "new", &[], &["bad/name"], false)
+                .is_err()
+        );
         assert!(client.project_diff("o/l", "new", &[], &[], false).is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -21607,15 +21985,17 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials())
             .unwrap()
             .with_debug(debug);
-        assert!(client
-            .create_package(
-                "home:alice",
-                "foo",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .create_package(
+                    "home:alice",
+                    "foo",
+                    "Foo",
+                    "Live test package",
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 2);
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert_eq!(
@@ -22067,10 +22447,12 @@ mod tests {
             "<directory><entry name=\"foo.spec\"/></directory>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .resolve_link_target("openSUSE:Factory", "foo", None)
-            .unwrap()
-            .is_none());
+        assert!(
+            client
+                .resolve_link_target("openSUSE:Factory", "foo", None)
+                .unwrap()
+                .is_none()
+        );
         // No linkinfo, so no _link read: only the listing.
         assert_eq!(http.get_calls().len(), 1);
     }
@@ -22135,9 +22517,11 @@ mod tests {
                 "<link project=\"home:Admin\" package=\"foo\" rev=\"bogus\"/>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .resolve_link_target("openSUSE:Factory", "foo", None)
-            .is_err());
+        assert!(
+            client
+                .resolve_link_target("openSUSE:Factory", "foo", None)
+                .is_err()
+        );
         let coords = client
             .resolve_link_target_coords("openSUSE:Factory", "foo")
             .unwrap()

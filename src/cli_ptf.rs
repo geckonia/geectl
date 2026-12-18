@@ -1,10 +1,10 @@
 //! PTF command arguments and output.
 
-use crate::debug::{flatten_one_line, Debug};
+use crate::debug::{Debug, flatten_one_line};
 use crate::error::{ErrorKind, GeectlError};
 use crate::{cli_arms, config, plan, ptf, working_copy};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
@@ -132,11 +132,14 @@ pub fn run_ptf(
                 arch: &arch,
             };
             ptf::detect_base_build(client, &released, &pinned).map(|counter| counter.to_string())
-        }).map_err(|err| err.with_remediation("pass --base-build with the original build counter"))?,
-        _ => return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "pass --repository and --arch to detect the original build counter, or pass --base-build",
-        )),
+        })
+        .map_err(|err| err.with_remediation("pass --base-build with the original build counter"))?,
+        _ => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "pass --repository and --arch to detect the original build counter, or pass --base-build",
+            ));
+        }
     };
     let spec = ptf::find_single_spec(&dir)?;
     let mode = plan::dry_run_for(live, debug);

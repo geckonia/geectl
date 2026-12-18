@@ -70,14 +70,14 @@
 //! this layer, before any caller sees the body, so callers never have to
 //! remember to check the status.
 
-use crate::auth::{validate_basic, validate_bearer_token, AuthProvider, Credentials};
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::auth::{AuthProvider, Credentials, validate_basic, validate_bearer_token};
+use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
 use crate::metrics;
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
-use crate::xml::{scan_tag, xml_unescape, XmlDoc};
+use crate::xml::{XmlDoc, scan_tag, xml_unescape};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1023,7 +1023,7 @@ pub trait HttpClient: Sync {
         ))
     }
     fn post(&self, url: &str, body: &str, credentials: &Credentials)
-        -> Result<String, GeectlError>;
+    -> Result<String, GeectlError>;
 
     /// POST a JSON body. The body is sent as-is with
     /// `Content-Type: application/json`; the caller builds the JSON.
@@ -2748,7 +2748,9 @@ fn redirect_error(status: u16, location: Option<&str>) -> GeectlError {
         .unwrap_or_else(|| "(no Location header)".to_string());
     GeectlError::new(
         ErrorKind::Redirect,
-        format!("server returned {status} and redirected to {location}; automatic redirects are disabled"),
+        format!(
+            "server returned {status} and redirected to {location}; automatic redirects are disabled"
+        ),
     )
 }
 
@@ -4152,8 +4154,8 @@ impl HttpClient for UreqClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn retryable_methods_are_idempotent_only() {
@@ -4562,37 +4564,47 @@ mod tests {
 
     #[test]
     fn timeout_new_rejects_invalid() {
-        assert!(Timeout::new(
-            Duration::ZERO,
-            Duration::from_secs(30),
-            Duration::from_secs(60)
-        )
-        .is_err());
-        assert!(Timeout::new(
-            Duration::from_secs(10),
-            Duration::ZERO,
-            Duration::from_secs(60)
-        )
-        .is_err());
-        assert!(Timeout::new(
-            Duration::from_secs(10),
-            Duration::from_secs(30),
-            Duration::ZERO
-        )
-        .is_err());
+        assert!(
+            Timeout::new(
+                Duration::ZERO,
+                Duration::from_secs(30),
+                Duration::from_secs(60)
+            )
+            .is_err()
+        );
+        assert!(
+            Timeout::new(
+                Duration::from_secs(10),
+                Duration::ZERO,
+                Duration::from_secs(60)
+            )
+            .is_err()
+        );
+        assert!(
+            Timeout::new(
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::ZERO
+            )
+            .is_err()
+        );
         // Total must exceed a single read.
-        assert!(Timeout::new(
-            Duration::from_secs(10),
-            Duration::from_secs(30),
-            Duration::from_secs(30)
-        )
-        .is_err());
-        assert!(Timeout::new(
-            Duration::from_secs(10),
-            Duration::from_secs(30),
-            Duration::from_secs(60)
-        )
-        .is_ok());
+        assert!(
+            Timeout::new(
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(30)
+            )
+            .is_err()
+        );
+        assert!(
+            Timeout::new(
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(60)
+            )
+            .is_ok()
+        );
         assert!(Timeout::default().validate().is_ok());
     }
 
@@ -4816,9 +4828,10 @@ mod tests {
             &std::io::Error::from(std::io::ErrorKind::AlreadyExists),
         );
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-        assert!(err
-            .context
-            .contains("cannot create download file /tmp/foo.rpm"));
+        assert!(
+            err.context
+                .contains("cannot create download file /tmp/foo.rpm")
+        );
         let err = download_io_error(
             DownloadIoPhase::Create,
             path,
@@ -4837,27 +4850,30 @@ mod tests {
             &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"),
         );
         assert_eq!(err.kind(), ErrorKind::NetworkError);
-        assert!(err
-            .context
-            .contains("cannot read download body for /tmp/foo.rpm"));
+        assert!(
+            err.context
+                .contains("cannot read download body for /tmp/foo.rpm")
+        );
         let err = download_io_error(
             DownloadIoPhase::Write,
             path,
             &std::io::Error::from(std::io::ErrorKind::StorageFull),
         );
         assert_eq!(err.kind(), ErrorKind::InternalError);
-        assert!(err
-            .context
-            .contains("cannot write download file /tmp/foo.rpm"));
+        assert!(
+            err.context
+                .contains("cannot write download file /tmp/foo.rpm")
+        );
         let err = download_io_error(
             DownloadIoPhase::Sync,
             path,
             &std::io::Error::from(std::io::ErrorKind::Other),
         );
         assert_eq!(err.kind(), ErrorKind::InternalError);
-        assert!(err
-            .context
-            .contains("cannot sync download file /tmp/foo.rpm"));
+        assert!(
+            err.context
+                .contains("cannot sync download file /tmp/foo.rpm")
+        );
     }
 
     #[test]
@@ -6252,7 +6268,7 @@ mod tests {
         // charset refuses. Labels ureq itself resolves to UTF-8 —
         // quoted, unknown, or a non-canonical UTF-8 alias — pass
         // through unchanged and are not refused.
-        use ureq::http::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+        use ureq::http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
         let mut headers = HeaderMap::new();
         assert_eq!(transcoding_charset(&headers), None);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
@@ -8052,25 +8068,26 @@ mod tests {
             require_credentials_transport("http://user:pass@127.0.0.1/x", &Credentials::None)
                 .is_ok()
         );
-        assert!(require_credentials_transport(
-            "https://user:pass@example.com/",
-            &Credentials::None
-        )
-        .is_ok());
+        assert!(
+            require_credentials_transport("https://user:pass@example.com/", &Credentials::None)
+                .is_ok()
+        );
         // An `@` in the path is not userinfo.
         assert!(
             require_credentials_transport("http://example.com/@user", &Credentials::None).is_ok()
         );
         // And with credentials configured, a plain http URL is still
         // refused (the pre-existing rule).
-        assert!(require_credentials_transport(
-            "http://example.com/",
-            &Credentials::Basic {
-                username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
-            }
-        )
-        .is_err());
+        assert!(
+            require_credentials_transport(
+                "http://example.com/",
+                &Credentials::Basic {
+                    username: "alice".to_string(),
+                    password: "s3cr3t".to_string(),
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@
 //! header. That is the point: the auth resolution, the transport guard,
 //! and the status mapping are all exercised against a real server.
 
-use geectl::auth::{resolve_gitea_bearer_for_url, AuthProvider, Credentials, EnvGiteaAuth};
+use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth, resolve_gitea_bearer_for_url};
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::gitea::{
@@ -3248,10 +3248,12 @@ fn gitea_collaborator_round_trip() {
     let other = unique_user_name();
     create_user_raw(&http, &base, &other);
     // The owner is not a collaborator: the list starts empty.
-    assert!(client
-        .collaborator_list(&user, &repo)
-        .expect("typed collaborator_list lists the collaborators")
-        .is_empty());
+    assert!(
+        client
+            .collaborator_list(&user, &repo)
+            .expect("typed collaborator_list lists the collaborators")
+            .is_empty()
+    );
     // Add with write access, and the permission reads back.
     let added = client
         .collaborator_add(
@@ -3272,11 +3274,13 @@ fn gitea_collaborator_round_trip() {
     assert_eq!(permission.permission, GiteaAccessMode::Write);
     // The collaborator now shows in the list; changing the grant
     // to read shows on the next read.
-    assert!(client
-        .collaborator_list(&user, &repo)
-        .expect("typed collaborator_list lists the collaborators")
-        .iter()
-        .any(|u| u.login == other));
+    assert!(
+        client
+            .collaborator_list(&user, &repo)
+            .expect("typed collaborator_list lists the collaborators")
+            .iter()
+            .any(|u| u.login == other)
+    );
     let changed = client
         .collaborator_add(
             &user,
@@ -3296,10 +3300,12 @@ fn gitea_collaborator_round_trip() {
         .expect("typed collaborator_remove removes the collaborator")
         .expect("a non-dry-run remove returns the login");
     assert_eq!(removed, other);
-    assert!(client
-        .collaborator_list(&user, &repo)
-        .expect("typed collaborator_list lists the collaborators")
-        .is_empty());
+    assert!(
+        client
+            .collaborator_list(&user, &repo)
+            .expect("typed collaborator_list lists the collaborators")
+            .is_empty()
+    );
     // The permission read reports the effective access, which is
     // read for anyone on a public repository — so a removed
     // collaborator still reads, but no longer with write access.
@@ -3400,11 +3406,13 @@ fn gitea_team_round_trip() {
         "the created team must grant write on every unit; got {:?}",
         team.units_map
     );
-    assert!(client
-        .team_list(&org)
-        .expect("typed team_list lists the org teams")
-        .iter()
-        .any(|t| t.id == team.id));
+    assert!(
+        client
+            .team_list(&org)
+            .expect("typed team_list lists the org teams")
+            .iter()
+            .any(|t| t.id == team.id)
+    );
     let read = client
         .team_get(team.id)
         .expect("typed team_get reads the team");
@@ -3419,11 +3427,13 @@ fn gitea_team_round_trip() {
         .expect("typed team_add_member adds the member")
         .expect("a non-dry-run add returns the member");
     assert_eq!(member.login, other);
-    assert!(client
-        .team_list_members(team.id)
-        .expect("typed team_list_members lists the team members")
-        .iter()
-        .any(|u| u.login == other));
+    assert!(
+        client
+            .team_list_members(team.id)
+            .expect("typed team_list_members lists the team members")
+            .iter()
+            .any(|u| u.login == other)
+    );
     let repo = unique_repo_name();
     let _guard = LiveRepo::new(&client, &org, &repo);
     create_org_repo_raw(&http, &base, &org, &repo);
@@ -3432,11 +3442,13 @@ fn gitea_team_round_trip() {
         .expect("typed team_add_repo adds the repository")
         .expect("a non-dry-run add returns the repo");
     assert_eq!(added.full_name, format!("{org}/{repo}"));
-    assert!(client
-        .team_list_repos(team.id)
-        .expect("typed team_list_repos lists the team repos")
-        .iter()
-        .any(|r| r.full_name == format!("{org}/{repo}")));
+    assert!(
+        client
+            .team_list_repos(team.id)
+            .expect("typed team_list_repos lists the team repos")
+            .iter()
+            .any(|r| r.full_name == format!("{org}/{repo}"))
+    );
     // Remove the repo, then the member, then the team: each
     // removal reads back empty.
     let removed_repo = client
@@ -3444,19 +3456,23 @@ fn gitea_team_round_trip() {
         .expect("typed team_remove_repo removes the repository")
         .expect("a non-dry-run remove returns the full name");
     assert_eq!(removed_repo, format!("{org}/{repo}"));
-    assert!(client
-        .team_list_repos(team.id)
-        .expect("typed team_list_repos lists the team repos")
-        .is_empty());
+    assert!(
+        client
+            .team_list_repos(team.id)
+            .expect("typed team_list_repos lists the team repos")
+            .is_empty()
+    );
     let removed_member = client
         .team_remove_member(team.id, &other, true, &DryRun::new(false))
         .expect("typed team_remove_member removes the member")
         .expect("a non-dry-run remove returns the login");
     assert_eq!(removed_member, other);
-    assert!(client
-        .team_list_members(team.id)
-        .expect("typed team_list_members lists the team members")
-        .is_empty());
+    assert!(
+        client
+            .team_list_members(team.id)
+            .expect("typed team_list_members lists the team members")
+            .is_empty()
+    );
     let deleted = client
         .team_delete(team.id, true, &DryRun::new(false))
         .expect("typed team_delete deletes the team")
@@ -3464,11 +3480,13 @@ fn gitea_team_round_trip() {
     assert_eq!(deleted, "geectl-live-team");
     // The org keeps its Owners team, so the list is never
     // empty — the check is that the deleted team is gone.
-    assert!(client
-        .team_list(&org)
-        .expect("typed team_list lists the org teams")
-        .iter()
-        .all(|t| t.id != team.id));
+    assert!(
+        client
+            .team_list(&org)
+            .expect("typed team_list lists the org teams")
+            .iter()
+            .all(|t| t.id != team.id)
+    );
 }
 
 #[test]

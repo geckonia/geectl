@@ -1,3 +1,15 @@
+use super::ActionShape;
+use super::ActionTarget;
+use super::CveId;
+use super::DirectoryListing;
+use super::DryRun;
+use super::FACTORY_PROJECT;
+use super::ObsClient;
+use super::Request;
+use super::RequestAction;
+use super::RequestSearch;
+use super::RequestState;
+use super::RevisionSpec;
 use super::action_tag_type;
 use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
@@ -6,33 +18,21 @@ use super::parse_request_ids_with_targets;
 use super::request_block_matches_action;
 use super::valid_attribute_name;
 use super::validate_request_id;
-use super::ActionShape;
-use super::ActionTarget;
-use super::CveId;
-use super::DirectoryListing;
-use super::DryRun;
-use super::ObsClient;
-use super::Request;
-use super::RequestAction;
-use super::RequestSearch;
-use super::RequestState;
-use super::RevisionSpec;
-use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
-use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
+use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::local_build::{local_build_for_check, UrlDownloader};
+use crate::local_build::{UrlDownloader, local_build_for_check};
 use crate::maintainership::Maintainership;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
 use crate::pull_request::{
-    open_obs_submissions, package_repo_scmsync, OpenPrReader, OpenSubmission,
+    OpenPrReader, OpenSubmission, open_obs_submissions, package_repo_scmsync,
 };
-use crate::spec::{parse_spec, SpecInfo};
+use crate::spec::{SpecInfo, parse_spec};
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, target_kind_for,
     EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
+    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, target_kind_for,
 };
 use crate::xml::xml_escape;
 use std::cell::RefCell;
@@ -3811,7 +3811,9 @@ impl<'a> SrFiling<'a> {
         // must not leave a filed-but-unlinked new request behind.
         let old = validate_request_id(old_id)?;
         let supersede_notes = vec![
-            format!("would: supersede submit request {old} with the new request (unverified: dry-run does not check the old request is open for this target)"),
+            format!(
+                "would: supersede submit request {old} with the new request (unverified: dry-run does not check the old request is open for this target)"
+            ),
             format!(
                 "would: supersede all other open submit requests from {}/{} to {}/{} with the new request",
                 payload.source_project,
@@ -3913,7 +3915,9 @@ impl<'a> SrFiling<'a> {
                 Some((source_project, source_package, target_project, target_package)) => {
                     match (target_project, target_package) {
                         (Some(target_project), Some(target_package)) => {
-                            format!("{source_project}/{source_package} to {target_project}/{target_package}")
+                            format!(
+                                "{source_project}/{source_package} to {target_project}/{target_package}"
+                            )
                         }
                         _ => format!("{source_project}/{source_package} with no target"),
                     }
@@ -4523,11 +4527,11 @@ impl<'a> SrFiling<'a> {
             ) {
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {source} to {target}: the OBS side has no _scmsync.obsinfo yet — the git→OBS sync has not landed the source; wait for the sync and retry"
-                    ),
-                ));
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to submit {source} to {target}: the OBS side has no _scmsync.obsinfo yet — the git→OBS sync has not landed the source; wait for the sync and retry"
+                        ),
+                    ));
                 }
                 Err(err) => return Err(err),
                 Ok(body) => body,
@@ -6513,7 +6517,9 @@ impl<'a> SrFiling<'a> {
         let allow_action = if dedup_checked {
             format!("file release request for {sources}")
         } else {
-            format!("file release request for {sources} (unverified: dry-run does not check for an open release targeting the same source)")
+            format!(
+                "file release request for {sources} (unverified: dry-run does not check for an open release targeting the same source)"
+            )
         };
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -6763,7 +6769,9 @@ impl<'a> SrFiling<'a> {
         let allow_action = if dedup_checked {
             format!("file add-role request for {target}")
         } else {
-            format!("file add-role request for {target} (unverified: dry-run does not check for an open add-role request for the same target)")
+            format!(
+                "file add-role request for {target} (unverified: dry-run does not check for an open add-role request for the same target)"
+            )
         };
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -6862,7 +6870,9 @@ impl<'a> SrFiling<'a> {
         let allow_action = if dedup_checked {
             format!("file delete request for {target}")
         } else {
-            format!("file delete request for {target} (unverified: dry-run does not check for an open delete request for the same target)")
+            format!(
+                "file delete request for {target} (unverified: dry-run does not check for an open delete request for the same target)"
+            )
         };
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -7066,9 +7076,9 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
+        FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP, FakeHttp,
         basic_credentials, payload, run_test_in_subprocess, warnings_search_url,
-        with_factory_meta_recording_target, with_filing_spec_versions, FakeHttp,
-        FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
+        with_factory_meta_recording_target, with_filing_spec_versions,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -7849,9 +7859,11 @@ mod tests {
     #[test]
     fn new_payload_defaults_to_cleanup() {
         assert_eq!(payload().source_update, SourceUpdate::Cleanup);
-        assert!(payload()
-            .to_xml()
-            .contains("<options><sourceupdate>cleanup</sourceupdate></options>"));
+        assert!(
+            payload()
+                .to_xml()
+                .contains("<options><sourceupdate>cleanup</sourceupdate></options>")
+        );
         assert!(payload().validate_xml().is_ok());
     }
 
@@ -8018,16 +8030,18 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &"x".repeat(160),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &"x".repeat(160),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8054,16 +8068,18 @@ mod tests {
         );
         let at_cap = format!("- {}", "x".repeat(98));
         assert_eq!(at_cap.chars().count(), 100);
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &format!("Update foo to 2.0\n{at_cap}"),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &format!("Update foo to 2.0\n{at_cap}"),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8090,16 +8106,18 @@ mod tests {
             err.context
         );
         let at_cap = format!(" - {}", "x".repeat(98));
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &format!("Update foo to 2.0\n{at_cap}"),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &format!("Update foo to 2.0\n{at_cap}"),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8128,16 +8146,18 @@ mod tests {
         lines.push_str(&format!("- {}", "x".repeat(71)));
         let text = format!("Update foo to 2.0\n{lines}");
         assert_eq!(text.chars().count(), 1000);
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &text,
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &text,
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8147,16 +8167,18 @@ mod tests {
         // guide's house length — stays fileable, while a forward
         // of a 161-character headline is refused on the headline.
         let headline = "x".repeat(120);
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            &ForwardLine::for_request(42, "alice").with_body(&headline),
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_request(42, "alice").with_body(&headline),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
         let headline = "x".repeat(161);
         let err = SrPayload::new_forward(
             "devel:languages:python",
@@ -8186,16 +8208,18 @@ mod tests {
         // strip left lines[0] empty and the 161-character
         // headline sailed through.
         let headline = "x".repeat(120);
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            &ForwardLine::for_request(42, "alice").with_body(&format!("\n\n{headline}")),
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_request(42, "alice").with_body(&format!("\n\n{headline}")),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
         let headline = "x".repeat(161);
         let err = SrPayload::new_forward(
             "devel:languages:python",
@@ -8222,17 +8246,19 @@ mod tests {
         // guide's house length — stays fileable, while a forward of
         // a 161-character headline is refused on the headline.
         let headline = "x".repeat(120);
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            &ForwardLine::for_gitea_pull_request("pool", "systemd", 7, "scarabeus_iv")
-                .with_body(&headline),
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_gitea_pull_request("pool", "systemd", 7, "scarabeus_iv")
+                    .with_body(&headline),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
         let headline = "x".repeat(161);
         let err = SrPayload::new_forward(
             "devel:languages:python",
@@ -8262,11 +8288,13 @@ mod tests {
         // 161-character second line would be the headline and
         // refused.
         let headline = "x".repeat(161);
-        assert!(validate_forwarded_description_lengths(
-            &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
-            "SR description",
-        )
-        .is_ok());
+        assert!(
+            validate_forwarded_description_lengths(
+                &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
+                "SR description",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8330,17 +8358,19 @@ mod tests {
         // headline. This pins the contract so it cannot silently
         // flip to stripping both lines.
         let headline = "x".repeat(120);
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            &ForwardLine::for_request(42, "alice")
-                .with_body(&format!("Forwarded request #41 from bob\n\n{headline}")),
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                &ForwardLine::for_request(42, "alice")
+                    .with_body(&format!("Forwarded request #41 from bob\n\n{headline}")),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
         let err = SrPayload::new_forward(
             "devel:languages:python",
             "foo",
@@ -8367,26 +8397,30 @@ mod tests {
     fn description_lengths_count_characters_not_bytes() {
         // Lengths count characters: 160 multibyte characters pass,
         // 161 do not.
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &"ü".repeat(160),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &"ü".repeat(161),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &"ü".repeat(160),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &"ü".repeat(161),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8396,16 +8430,18 @@ mod tests {
         // values, so 160 of them pass and 161 do not — counting
         // scalars would refuse the 160.
         let headline = "e\u{301}".repeat(160);
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &headline,
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &headline,
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
         let headline = "e\u{301}".repeat(161);
         let err = SrPayload::new(
             "home:scarabeus_iv",
@@ -8430,26 +8466,30 @@ mod tests {
         // A ZWJ emoji sequence is one grapheme but several scalar
         // values: 160 of them pass the headline cap, 161 do not.
         let headline = "\u{1F469}\u{200D}\u{1F4BB}".repeat(160);
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &headline,
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &"\u{1F469}\u{200D}\u{1F4BB}".repeat(161),
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &headline,
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &"\u{1F469}\u{200D}\u{1F4BB}".repeat(161),
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8459,16 +8499,18 @@ mod tests {
         // stays fileable, even though the two lines together are
         // over 160 characters.
         let text = format!("{}\n\n{}", "x".repeat(120), "y".repeat(50));
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            &text,
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                &text,
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -8491,35 +8533,40 @@ mod tests {
         // The direct constructor accepts the same target at
         // construction too; the filing path verifies the
         // recorded devel live.
-        assert!(SrPayload::new(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            "Forwarded request #42 from alice\n\nUpdate foo to 2.0",
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                "Forwarded request #42 from alice\n\nUpdate foo to 2.0",
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_ok()
+        );
         // A forward payload still validates names and text.
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo/bar",
-            &ForwardLine::for_request(42, "alice").with_body("Update foo to 2.0"),
-            "Update foo to 2.0",
-            &[],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new_forward(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo/bar",
+                &ForwardLine::for_request(42, "alice").with_body("Update foo to 2.0"),
+                "Update foo to 2.0",
+                &[],
+            )
+            .is_err()
+        );
     }
     #[test]
     fn noupdate_renders_and_validates() {
         let mut p = payload();
         p.source_update = SourceUpdate::NoUpdate;
-        assert!(p
-            .to_xml()
-            .contains("<options><sourceupdate>noupdate</sourceupdate></options>"));
+        assert!(
+            p.to_xml()
+                .contains("<options><sourceupdate>noupdate</sourceupdate></options>")
+        );
         assert!(p.validate_xml().is_ok());
     }
 
@@ -8543,36 +8590,42 @@ mod tests {
 
     #[test]
     fn new_rejects_invalid_names_and_empty_text() {
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo/bar",
-            "devel:languages:python",
-            "foo",
-            "Update foo to 2.0",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_err());
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            "   ",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_err());
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            "Update foo to 2.0",
-            "  ",
-            &[],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo/bar",
+                "devel:languages:python",
+                "foo",
+                "Update foo to 2.0",
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                "   ",
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                "Update foo to 2.0",
+                "  ",
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8582,32 +8635,36 @@ mod tests {
         // devel project and package, or when the target records no
         // devel project at all, and that needs a live read of
         // the target package meta, so the filing path checks it.
-        assert!(SrPayload::new(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-            "Update foo to 2.0",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_ok());
+        assert!(
+            SrPayload::new(
+                "devel:languages:python",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+                "Update foo to 2.0",
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn new_rejects_unicode_names() {
         // OBS names are ASCII-only; a unicode package name is rejected
         // at payload build time, not at the API.
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "föö",
-            "devel:languages:python",
-            "foo",
-            "Update foo to 2.0",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "föö",
+                "devel:languages:python",
+                "foo",
+                "Update foo to 2.0",
+                "- Update to version 2.0.\n",
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8619,27 +8676,33 @@ mod tests {
     fn check_well_formed_rejects_mismatched_tags() {
         assert!(check_well_formed("<request><action></request>", SUBMIT_REQUIRED_PATHS).is_err());
         assert!(check_well_formed("<request><action>", SUBMIT_REQUIRED_PATHS).is_err());
-        assert!(check_well_formed(
-            "<request></request><request></request>",
-            SUBMIT_REQUIRED_PATHS
-        )
-        .is_err());
+        assert!(
+            check_well_formed(
+                "<request></request><request></request>",
+                SUBMIT_REQUIRED_PATHS
+            )
+            .is_err()
+        );
         assert!(check_well_formed("", SUBMIT_REQUIRED_PATHS).is_err());
     }
 
     #[test]
     fn check_well_formed_rejects_missing_elements() {
         // Well-formed XML but not an SR: no action/source/target.
-        assert!(check_well_formed(
-            "<request><description>x</description></request>",
-            SUBMIT_REQUIRED_PATHS
-        )
-        .is_err());
-        assert!(check_well_formed(
-            "<request><action><source project=\"a\" package=\"b\" /></action></request>",
-            SUBMIT_REQUIRED_PATHS
-        )
-        .is_err());
+        assert!(
+            check_well_formed(
+                "<request><description>x</description></request>",
+                SUBMIT_REQUIRED_PATHS
+            )
+            .is_err()
+        );
+        assert!(
+            check_well_formed(
+                "<request><action><source project=\"a\" package=\"b\" /></action></request>",
+                SUBMIT_REQUIRED_PATHS
+            )
+            .is_err()
+        );
         // Well-formed SR XML without the options block is
         // accepted now: `Update` renders no `<options>` element
         // from a non-branch source (#738).
@@ -8719,60 +8782,74 @@ mod tests {
     #[test]
     fn maintenance_incident_validation_refuses_bad_input() {
         // No source packages: a project-level incident is out of scope.
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice:branches:OBS_Maintained:foo",
-            &[],
-            "openSUSE:Maintenance",
-            "Maintenance incident",
-        )
-        .is_err());
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice:branches:OBS_Maintained:foo",
+                &[],
+                "openSUSE:Maintenance",
+                "Maintenance incident",
+            )
+            .is_err()
+        );
         // Bad names anywhere.
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice/bad",
-            &["foo"],
-            "openSUSE:Maintenance",
-            "Maintenance incident",
-        )
-        .is_err());
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice:branches:OBS_Maintained:foo",
-            &["foo/bar"],
-            "openSUSE:Maintenance",
-            "Maintenance incident",
-        )
-        .is_err());
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice:branches:OBS_Maintained:foo",
-            &["foo"],
-            "openSUSE:Maintenance?",
-            "Maintenance incident",
-        )
-        .is_err());
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice/bad",
+                &["foo"],
+                "openSUSE:Maintenance",
+                "Maintenance incident",
+            )
+            .is_err()
+        );
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice:branches:OBS_Maintained:foo",
+                &["foo/bar"],
+                "openSUSE:Maintenance",
+                "Maintenance incident",
+            )
+            .is_err()
+        );
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice:branches:OBS_Maintained:foo",
+                &["foo"],
+                "openSUSE:Maintenance?",
+                "Maintenance incident",
+            )
+            .is_err()
+        );
         // Empty description.
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice:branches:OBS_Maintained:foo",
-            &["foo"],
-            "openSUSE:Maintenance",
-            "   ",
-        )
-        .is_err());
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice:branches:OBS_Maintained:foo",
+                &["foo"],
+                "openSUSE:Maintenance",
+                "   ",
+            )
+            .is_err()
+        );
         // Bad release project.
-        assert!(incident_payload()
-            .with_release_project("openSUSE:Leap/15.6")
-            .is_err());
+        assert!(
+            incident_payload()
+                .with_release_project("openSUSE:Leap/15.6")
+                .is_err()
+        );
     }
 
     #[test]
     fn maintenance_incident_validation_refuses_duplicate_source_packages() {
         // Two identical actions would render, which the server refuses
         // (`ConflictingActions` on the incident `uniq_key`).
-        assert!(MaintenanceIncidentPayload::new(
-            "home:alice:branches:OBS_Maintained:foo",
-            &["foo", "foo"],
-            "openSUSE:Maintenance",
-            "Maintenance incident",
-        )
-        .is_err());
+        assert!(
+            MaintenanceIncidentPayload::new(
+                "home:alice:branches:OBS_Maintained:foo",
+                &["foo", "foo"],
+                "openSUSE:Maintenance",
+                "Maintenance incident",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8903,100 +8980,120 @@ mod tests {
             "error names the override: {err}"
         );
         // A suffix for another release project does not count.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo.OBS_Maintained_Update"],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "Maintenance release for foo",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo.OBS_Maintained_Update"],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "Maintenance release for foo",
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn maintenance_release_validation_refuses_bad_input() {
         // No source packages: a project-level release is out of scope.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &[],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &[],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "Maintenance release",
+            )
+            .is_err()
+        );
         // Bad names anywhere.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance/1234",
-            &["foo.openSUSE_Leap_15.6_Update"],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "Maintenance release",
-        )
-        .is_err());
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo?.openSUSE_Leap_15.6_Update"],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "Maintenance release",
-        )
-        .is_err());
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo"],
-            "openSUSE:Leap:15.6:Update?",
-            &["foo"],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance/1234",
+                &["foo.openSUSE_Leap_15.6_Update"],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "Maintenance release",
+            )
+            .is_err()
+        );
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo?.openSUSE_Leap_15.6_Update"],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "Maintenance release",
+            )
+            .is_err()
+        );
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo"],
+                "openSUSE:Leap:15.6:Update?",
+                &["foo"],
+                "Maintenance release",
+            )
+            .is_err()
+        );
         // Empty description.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo.openSUSE_Leap_15.6_Update"],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "   ",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo.openSUSE_Leap_15.6_Update"],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "   ",
+            )
+            .is_err()
+        );
         // A non-empty explicit list must name one target per source.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo", "bar"],
-            "openSUSE:Leap:15.6:Update",
-            &["foo"],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo", "bar"],
+                "openSUSE:Leap:15.6:Update",
+                &["foo"],
+                "Maintenance release",
+            )
+            .is_err()
+        );
         // Bad explicit target name.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo"],
-            "openSUSE:Leap:15.6:Update",
-            &["foo/bar"],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo"],
+                "openSUSE:Leap:15.6:Update",
+                &["foo/bar"],
+                "Maintenance release",
+            )
+            .is_err()
+        );
         // Duplicate explicit targets would collide on accept.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &["foo", "bar"],
-            "openSUSE:Leap:15.6:Update",
-            &["foo", "foo"],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &["foo", "bar"],
+                "openSUSE:Leap:15.6:Update",
+                &["foo", "foo"],
+                "Maintenance release",
+            )
+            .is_err()
+        );
         // Duplicate source packages would render two identical actions.
-        assert!(MaintenanceReleasePayload::new(
-            "openSUSE:Maintenance:1234",
-            &[
-                "foo.openSUSE_Leap_15.6_Update",
-                "foo.openSUSE_Leap_15.6_Update"
-            ],
-            "openSUSE:Leap:15.6:Update",
-            &[],
-            "Maintenance release",
-        )
-        .is_err());
+        assert!(
+            MaintenanceReleasePayload::new(
+                "openSUSE:Maintenance:1234",
+                &[
+                    "foo.openSUSE_Leap_15.6_Update",
+                    "foo.openSUSE_Leap_15.6_Update"
+                ],
+                "openSUSE:Leap:15.6:Update",
+                &[],
+                "Maintenance release",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -9121,22 +9218,26 @@ mod tests {
             "<request>\n  <action type=\"change_devel\">\n    <source project=\"devel:languages:python\" package=\"python-foo\" />\n    <target project=\"openSUSE:Factory\" package=\"python-foo\" />\n  </action>\n  <description>Change the devel project for python-foo</description>\n</request>",
         );
         assert!(payload.validate_xml().is_ok());
-        assert!(ChangeDevelPayload::new(
-            "devel:languages:python",
-            "python-foo",
-            "openSUSE:Factory",
-            "python-foo?",
-            "Change the devel project",
-        )
-        .is_err());
-        assert!(ChangeDevelPayload::new(
-            "devel:languages:python",
-            "python-foo",
-            "openSUSE:Factory",
-            "python-foo",
-            "",
-        )
-        .is_err());
+        assert!(
+            ChangeDevelPayload::new(
+                "devel:languages:python",
+                "python-foo",
+                "openSUSE:Factory",
+                "python-foo?",
+                "Change the devel project",
+            )
+            .is_err()
+        );
+        assert!(
+            ChangeDevelPayload::new(
+                "devel:languages:python",
+                "python-foo",
+                "openSUSE:Factory",
+                "python-foo",
+                "",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -9158,9 +9259,11 @@ mod tests {
             "Drop the standard repository",
         )
         .expect("test delete payload");
-        assert!(repository
-            .to_xml()
-            .contains("<target project=\"openSUSE:Factory\" repository=\"standard\" />"));
+        assert!(
+            repository
+                .to_xml()
+                .contains("<target project=\"openSUSE:Factory\" repository=\"standard\" />")
+        );
         assert!(repository.validate_xml().is_ok());
         let project = DeletePayload::new(
             "home:alice:branches:foo",
@@ -9168,22 +9271,28 @@ mod tests {
             "Drop the branch project",
         )
         .expect("test delete payload");
-        assert!(project
-            .to_xml()
-            .contains("<target project=\"home:alice:branches:foo\" />"));
+        assert!(
+            project
+                .to_xml()
+                .contains("<target project=\"home:alice:branches:foo\" />")
+        );
         assert!(project.validate_xml().is_ok());
-        assert!(DeletePayload::new(
-            "openSUSE:Factory",
-            DeleteTarget::Package("foo/bar".to_string()),
-            "Drop foo",
-        )
-        .is_err());
-        assert!(DeletePayload::new(
-            "openSUSE:Factory",
-            DeleteTarget::Package("foo".to_string()),
-            "   ",
-        )
-        .is_err());
+        assert!(
+            DeletePayload::new(
+                "openSUSE:Factory",
+                DeleteTarget::Package("foo/bar".to_string()),
+                "Drop foo",
+            )
+            .is_err()
+        );
+        assert!(
+            DeletePayload::new(
+                "openSUSE:Factory",
+                DeleteTarget::Package("foo".to_string()),
+                "   ",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -9298,16 +9407,18 @@ mod tests {
         assert!(payload_with_cve().to_xml().contains("CVE-2026-12345"));
         // The entry does not name the CVE: refused.
         let cve = CveId::parse("CVE-2026-12345").unwrap();
-        assert!(SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            "Update foo to 2.0: fix CVE-2026-12345",
-            "- Update to version 2.0.\n",
-            &[cve],
-        )
-        .is_err());
+        assert!(
+            SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                "Update foo to 2.0: fix CVE-2026-12345",
+                "- Update to version 2.0.\n",
+                &[cve],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -20170,14 +20281,16 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(AddRolePayload::new(
-            "openSUSE:Factory",
-            Some("foo"),
-            Some(("alice", "maintainer")),
-            Some(("factory-maintainers", "maintainer")),
-            "Grant roles",
-        )
-        .is_ok());
+        assert!(
+            AddRolePayload::new(
+                "openSUSE:Factory",
+                Some("foo"),
+                Some(("alice", "maintainer")),
+                Some(("factory-maintainers", "maintainer")),
+                "Grant roles",
+            )
+            .is_ok()
+        );
     }
 
     fn delete_package_payload() -> DeletePayload {
@@ -20850,8 +20963,8 @@ mod tests {
     }
 
     #[test]
-    fn file_maintenance_incident_live_sweep_skips_an_already_superseded_target_and_supersedes_the_rest(
-    ) {
+    fn file_maintenance_incident_live_sweep_skips_an_already_superseded_target_and_supersedes_the_rest()
+     {
         // Three concurrent filings: this filing's sweep queues two
         // older own incidents, but another filing superseded the
         // first before this sweep ran. The supersede fails on the
@@ -21089,8 +21202,8 @@ mod tests {
     }
 
     #[test]
-    fn file_maintenance_incident_live_sweep_with_token_credentials_reports_a_foreign_concurrent_filing(
-    ) {
+    fn file_maintenance_incident_live_sweep_with_token_credentials_reports_a_foreign_concurrent_filing()
+     {
         // Token credentials carry no username, so the sweep
         // classifies against the filer the create response named:
         // the filer's own concurrent filing is superseded and the
@@ -21330,8 +21443,8 @@ mod tests {
     }
 
     #[test]
-    fn file_maintenance_incident_live_does_not_supersede_an_open_incident_with_a_stored_release_project(
-    ) {
+    fn file_maintenance_incident_live_does_not_supersede_an_open_incident_with_a_stored_release_project()
+     {
         // The open incident carries a stored release project and the
         // filing names none: the server resolves the filing-time value
         // from the link, so the stored value may name another release
@@ -21639,10 +21752,8 @@ mod tests {
         );
         // The same incident id covers both packages — one action
         // per source package, under one request id.
-        let foo_incident =
-            "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
-        let bar_incident =
-            "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"bar\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let foo_incident = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let bar_incident = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"bar\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
         let http = FakeHttp::new()
             .with_get(&foo_url, foo_incident)
             .with_get(&bar_url, bar_incident)
@@ -22425,10 +22536,11 @@ mod tests {
             dry.plan()[0],
             "[dry-run] would: file release request for home:alice"
         );
-        assert!(dry
-            .plan()
-            .iter()
-            .any(|line| line == "[dry-run] source: home:alice"));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source: home:alice")
+        );
     }
     #[test]
     fn file_release_live_files_with_add_revision() {
@@ -22801,22 +22913,26 @@ mod tests {
             AddRolePayload::new("openSUSE:Factory", Some("foo"), None, None, "Grant nothing",)
                 .is_err()
         );
-        assert!(AddRolePayload::new(
-            "openSUSE:Factory",
-            Some("foo"),
-            Some(("alice", "maintainer")),
-            None,
-            "   ",
-        )
-        .is_err());
-        assert!(AddRolePayload::new(
-            "openSUSE:Factory",
-            Some("foo"),
-            Some(("alice", "")),
-            None,
-            "Grant alice nothing",
-        )
-        .is_err());
+        assert!(
+            AddRolePayload::new(
+                "openSUSE:Factory",
+                Some("foo"),
+                Some(("alice", "maintainer")),
+                None,
+                "   ",
+            )
+            .is_err()
+        );
+        assert!(
+            AddRolePayload::new(
+                "openSUSE:Factory",
+                Some("foo"),
+                Some(("alice", "")),
+                None,
+                "Grant alice nothing",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -23127,21 +23243,31 @@ mod tests {
 
     #[test]
     fn maintenance_branch_options_reject_invalid_values() {
-        assert!(MaintenanceBranchOptions::new()
-            .with_attribute("no-colon")
-            .is_err());
-        assert!(MaintenanceBranchOptions::new()
-            .with_attribute("OBS:")
-            .is_err());
-        assert!(MaintenanceBranchOptions::new()
-            .with_attribute(":Maintained")
-            .is_err());
-        assert!(MaintenanceBranchOptions::new()
-            .with_update_project_attribute("a:b:c")
-            .is_err());
-        assert!(MaintenanceBranchOptions::new()
-            .with_target_project("foo/bar")
-            .is_err());
+        assert!(
+            MaintenanceBranchOptions::new()
+                .with_attribute("no-colon")
+                .is_err()
+        );
+        assert!(
+            MaintenanceBranchOptions::new()
+                .with_attribute("OBS:")
+                .is_err()
+        );
+        assert!(
+            MaintenanceBranchOptions::new()
+                .with_attribute(":Maintained")
+                .is_err()
+        );
+        assert!(
+            MaintenanceBranchOptions::new()
+                .with_update_project_attribute("a:b:c")
+                .is_err()
+        );
+        assert!(
+            MaintenanceBranchOptions::new()
+                .with_target_project("foo/bar")
+                .is_err()
+        );
         // The defaults are the server defaults.
         let options = MaintenanceBranchOptions::new();
         assert_eq!(options.attribute, "OBS:Maintained");

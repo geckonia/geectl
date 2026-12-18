@@ -63,19 +63,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::expanded_files_match;
-use super::parse_link;
 use super::ObsClient;
 use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
 use super::RevisionSpec;
+use super::expanded_files_match;
+use super::parse_link;
 use super::{MaintainershipReadError, MaintainershipReader};
 use crate::branch_marker::validate_git_branch_name;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use crate::obs::remote::LinkFile;
-use crate::obs_name::{spelling_key, valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
+use crate::obs_name::{RoleKind, spelling_key, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::url::percent_decode;
 
 /// The Factory project: every forward targets it.
@@ -1773,8 +1773,8 @@ impl<'a> Checker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maintainership::{parse_maintainership, Maintainership};
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::maintainership::{Maintainership, parse_maintainership};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     use crate::url::build_url;
     use std::cell::RefCell;
 
@@ -3056,9 +3056,11 @@ mod tests {
             )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
-        assert!(result
-            .detail
-            .starts_with("NOT IN openSUSE:Factory as python-authlib, but it has python-Authlib"));
+        assert!(
+            result.detail.starts_with(
+                "NOT IN openSUSE:Factory as python-authlib, but it has python-Authlib"
+            )
+        );
     }
 
     #[test]
@@ -3406,9 +3408,11 @@ mod tests {
         let listing = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
         let client = obs_client(&http);
-        assert!(client
-            .source_revision_carries_current(PROJECT, PACKAGE, Some(DEVEL_SRCMD5))
-            .unwrap());
+        assert!(
+            client
+                .source_revision_carries_current(PROJECT, PACKAGE, Some(DEVEL_SRCMD5))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3423,9 +3427,11 @@ mod tests {
             .with_get(&directory_url(PROJECT, PACKAGE), &current)
             .with_get(&directory_rev_url(PROJECT, PACKAGE, OTHER_MD5), &at_rev);
         let client = obs_client(&http);
-        assert!(!client
-            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
-            .unwrap());
+        assert!(
+            !client
+                .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3463,9 +3469,11 @@ mod tests {
         // happened.
         let http = FakeHttp::new();
         let client = obs_client(&http);
-        assert!(!client
-            .source_revision_carries_current(PROJECT, PACKAGE, None)
-            .unwrap());
+        assert!(
+            !client
+                .source_revision_carries_current(PROJECT, PACKAGE, None)
+                .unwrap()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -3483,9 +3491,11 @@ mod tests {
                 ErrorKind::NotFound,
             );
         let client = obs_client(&http);
-        assert!(!client
-            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
-            .unwrap());
+        assert!(
+            !client
+                .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3739,13 +3749,15 @@ mod tests {
         // The pinned reads happened: the devel `_link` at the
         // forward's revision and the target's `_link` at the pin.
         let calls = http.get_calls();
-        assert!(calls
-            .iter()
-            .any(|(url, _)| url == &link_rev_url(PROJECT, PACKAGE, OTHER_MD5)));
-        assert!(calls
-            .iter()
-            .any(|(url, _)| url
-                == &link_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5)));
+        assert!(
+            calls
+                .iter()
+                .any(|(url, _)| url == &link_rev_url(PROJECT, PACKAGE, OTHER_MD5))
+        );
+        assert!(
+            calls.iter().any(|(url, _)| url
+                == &link_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5))
+        );
     }
 
     #[test]
@@ -4648,9 +4660,11 @@ mod tests {
             )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
-        assert!(result
-            .detail
-            .contains("unexpected _maintainership.json content"));
+        assert!(
+            result
+                .detail
+                .contains("unexpected _maintainership.json content")
+        );
         // A parse failure keeps the parse message, not the read
         // message: the detail names the file as the checker's
         // possessive, with no "cannot read".

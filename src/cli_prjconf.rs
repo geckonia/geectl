@@ -44,12 +44,12 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
-    format_prjconf_report, prjconf_finding_line, prjconf_skipped_line, DryRun, ObsClient,
-    PrjconfCleanResult, PrjconfFinding, PrjconfSeverity, PrjconfSkipped, PrjconfValidation,
+    DryRun, ObsClient, PrjconfCleanResult, PrjconfFinding, PrjconfSeverity, PrjconfSkipped,
+    PrjconfValidation, format_prjconf_report, prjconf_finding_line, prjconf_skipped_line,
 };
 use crate::table::with_header;
 use clap::Subcommand;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `prjconf` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun.

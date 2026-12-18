@@ -1,18 +1,18 @@
+use super::DevelGuardBypass;
+use super::DryRun;
+use super::FACTORY_PROJECT;
+use super::MaintainedInstance;
+use super::MaintenanceBranchOptions;
+use super::MaintenanceBranchResult;
+use super::MaintenanceIncidentResult;
+use super::ObsClient;
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
 use super::tag_attr;
 use super::valid_attribute_name;
 use super::validate_search_term;
-use super::DevelGuardBypass;
-use super::DryRun;
-use super::MaintainedInstance;
-use super::MaintenanceBranchOptions;
-use super::MaintenanceBranchResult;
-use super::MaintenanceIncidentResult;
-use super::ObsClient;
-use super::FACTORY_PROJECT;
-use crate::auth::{snapshot_env, OBS_CREDENTIALS_HINT};
+use crate::auth::{OBS_CREDENTIALS_HINT, snapshot_env};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{
@@ -155,7 +155,9 @@ pub(crate) fn require_patchinfo_project(
     refuse_maintained_product_target(client, project, operation, dry_run, route)?;
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
-        format!("{operation} applies only to a maintenance incident project (openSUSE:Maintenance:<id>) or a PTF project (PTF:<bug>), not {project:?}"),
+        format!(
+            "{operation} applies only to a maintenance incident project (openSUSE:Maintenance:<id>) or a PTF project (PTF:<bug>), not {project:?}"
+        ),
     ))
 }
 
@@ -709,9 +711,9 @@ impl<'a> ObsClient<'a> {
             Some(target) => format!(
                 "branch maintained package {package} to {target}{attribute}{update_project_attribute}"
             ),
-            None => format!(
-                "branch maintained package {package}{attribute}{update_project_attribute}"
-            ),
+            None => {
+                format!("branch maintained package {package}{attribute}{update_project_attribute}")
+            }
         };
         // The plan names the check live performs and dry-run does
         // not: the branch POST fails when the package is not
@@ -1019,7 +1021,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials, run_test_in_subprocess};
 
     fn dry_run_report() -> &'static str {
         "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package><package project=\"openSUSE:Leap:15.5:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.5:Update\" /></package></collection>"
@@ -1329,9 +1331,11 @@ mod tests {
     fn maintained_instances_rejects_invalid_package_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .maintained_instances("foo/bar", &MaintenanceBranchOptions::new())
-            .is_err());
+        assert!(
+            client
+                .maintained_instances("foo/bar", &MaintenanceBranchOptions::new())
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -1480,9 +1484,11 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        assert!(client
-            .maintenance_branch("foo/bar", &MaintenanceBranchOptions::new(), &dry)
-            .is_err());
+        assert!(
+            client
+                .maintenance_branch("foo/bar", &MaintenanceBranchOptions::new(), &dry)
+                .is_err()
+        );
         assert!(http.post_calls().is_empty());
         assert!(dry.plan().is_empty());
     }
@@ -1564,14 +1570,16 @@ mod tests {
 
     #[test]
     fn parse_maintenance_branch_result_rejects_non_ok_and_missing_target() {
-        assert!(parse_maintenance_branch_result(
-            "<status code=\"error\"><summary>nope</summary></status>"
-        )
-        .is_none());
-        assert!(parse_maintenance_branch_result(
-            "<status code=\"ok\"><summary>Ok</summary></status>"
-        )
-        .is_none());
+        assert!(
+            parse_maintenance_branch_result(
+                "<status code=\"error\"><summary>nope</summary></status>"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_maintenance_branch_result("<status code=\"ok\"><summary>Ok</summary></status>")
+                .is_none()
+        );
         assert!(parse_maintenance_branch_result("not xml").is_none());
     }
 
@@ -1608,10 +1616,12 @@ mod tests {
         );
         // A self-closing target project carries no value, so the
         // result is still missing its target.
-        assert!(parse_maintenance_branch_result(
-            "<status code=\"ok\"><data name=\"target_project\"/></status>"
-        )
-        .is_none());
+        assert!(
+            parse_maintenance_branch_result(
+                "<status code=\"ok\"><data name=\"target_project\"/></status>"
+            )
+            .is_none()
+        );
     }
 
     /// The live-shaped create-incident response, as returned by
@@ -1807,15 +1817,17 @@ mod tests {
         // The attribute is validated before the dry-run guard, so a
         // bad attribute fails in dry-run too.
         let dry = DryRun::new(true);
-        assert!(client
-            .create_maintenance_incident(
-                None,
-                Some("no-colon"),
-                Some("maintenance update"),
-                false,
-                &dry,
-            )
-            .is_err());
+        assert!(
+            client
+                .create_maintenance_incident(
+                    None,
+                    Some("no-colon"),
+                    Some("maintenance update"),
+                    false,
+                    &dry,
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1839,7 +1851,9 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create maintenance incident in openSUSE:Maintenance (unverified: dry-run does not check the project exists)"]
+            vec![
+                "[dry-run] would: create maintenance incident in openSUSE:Maintenance (unverified: dry-run does not check the project exists)"
+            ]
         );
         // Unnamed with an attribute override in dry-run: no search
         // runs, and the plan names the attribute it would search by.
@@ -1860,7 +1874,9 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create maintenance incident in the maintenance project (attribute OBS:CustomMaintenance; unverified: dry-run does not search for it)"]
+            vec![
+                "[dry-run] would: create maintenance incident in the maintenance project (attribute OBS:CustomMaintenance; unverified: dry-run does not search for it)"
+            ]
         );
         // Unnamed in dry-run: no search runs, and the plan says the
         // target is unverified.
@@ -1875,7 +1891,9 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"]
+            vec![
+                "[dry-run] would: create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"
+            ]
         );
     }
 
@@ -1952,14 +1970,18 @@ mod tests {
 
     #[test]
     fn parse_create_maintenance_incident_result_rejects_non_ok_and_missing_target() {
-        assert!(parse_create_maintenance_incident_result(
-            "<status code=\"error\"><summary>nope</summary></status>"
-        )
-        .is_none());
-        assert!(parse_create_maintenance_incident_result(
-            "<status code=\"ok\"><summary>Ok</summary></status>"
-        )
-        .is_none());
+        assert!(
+            parse_create_maintenance_incident_result(
+                "<status code=\"error\"><summary>nope</summary></status>"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_create_maintenance_incident_result(
+                "<status code=\"ok\"><summary>Ok</summary></status>"
+            )
+            .is_none()
+        );
         assert!(parse_create_maintenance_incident_result("not xml").is_none());
     }
 
@@ -1998,10 +2020,12 @@ mod tests {
         assert_eq!(parsed.incident_project, "openSUSE:Maintenance:1234");
         // A self-closing target project carries no value, so the
         // result is still missing its target.
-        assert!(parse_create_maintenance_incident_result(
-            "<status code=\"ok\"><data name=\"targetproject\"/></status>"
-        )
-        .is_none());
+        assert!(
+            parse_create_maintenance_incident_result(
+                "<status code=\"ok\"><data name=\"targetproject\"/></status>"
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2053,22 +2077,26 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_maintained_product_target(
-            &client,
-            "home:alice",
-            "commit",
-            &DryRun::new(false),
-            GuardRoute::ServerMediated
-        )
-        .is_ok());
-        assert!(refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "commit",
-            &DryRun::new(false),
-            GuardRoute::ServerMediated
-        )
-        .is_ok());
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "home:alice",
+                "commit",
+                &DryRun::new(false),
+                GuardRoute::ServerMediated
+            )
+            .is_ok()
+        );
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "openSUSE:Factory",
+                "commit",
+                &DryRun::new(false),
+                GuardRoute::ServerMediated
+            )
+            .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -2131,14 +2159,16 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "commit",
-            &dry,
-            GuardRoute::ServerMediated
-        )
-        .is_ok());
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "openSUSE:Factory",
+                "commit",
+                &dry,
+                GuardRoute::ServerMediated
+            )
+            .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec!["[dry-run] unverified: could not check whether openSUSE:Factory is a maintained product (maintenance lookup failed); live may refuse this write".to_string()]
@@ -2234,14 +2264,16 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_maintained_product_target(
-            &client,
-            "home:alice",
-            "commit",
-            &DryRun::new(false),
-            GuardRoute::GitBacked
-        )
-        .is_ok());
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "home:alice",
+                "commit",
+                &DryRun::new(false),
+                GuardRoute::GitBacked
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2270,14 +2302,16 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err.kind(), kind);
-            assert!(refuse_maintained_product_target(
-                &client,
-                "openSUSE:Factory",
-                "commit",
-                &DryRun::new(true),
-                GuardRoute::GitBacked,
-            )
-            .is_ok());
+            assert!(
+                refuse_maintained_product_target(
+                    &client,
+                    "openSUSE:Factory",
+                    "commit",
+                    &DryRun::new(true),
+                    GuardRoute::GitBacked,
+                )
+                .is_ok()
+            );
         }
     }
 
@@ -2288,14 +2322,16 @@ mod tests {
         // live run fails closed.
         let http = FakeHttp::new().with_maintenance_search_empty("openSUSE:Factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "commit",
-            &DryRun::new(true),
-            GuardRoute::GitBacked,
-        )
-        .is_ok());
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "openSUSE:Factory",
+                "commit",
+                &DryRun::new(true),
+                GuardRoute::GitBacked,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2346,14 +2382,16 @@ mod tests {
         // refused, and a later live run re-checks with the lookup.
         let http = FakeHttp::new().with_maintenance_search_empty("openSUSE:Factory");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "commit",
-            &DryRun::new(false),
-            GuardRoute::ServerMediated
-        )
-        .is_ok());
+        assert!(
+            refuse_maintained_product_target(
+                &client,
+                "openSUSE:Factory",
+                "commit",
+                &DryRun::new(false),
+                GuardRoute::ServerMediated
+            )
+            .is_ok()
+        );
         let err = refuse_maintained_product_target(
             &client,
             "openSUSE:Leap:15.6:Update",
@@ -2487,14 +2525,16 @@ mod tests {
         // at all — the lookup never runs.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_devel_project_target(
-            &client,
-            "devel:languages:python",
-            "foo",
-            "commit",
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -2559,14 +2599,16 @@ mod tests {
         }
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_devel_project_target(
-            &client,
-            "devel:languages:python",
-            "foo",
-            "upload-file",
-            DevelGuardBypass::Bypass,
-        )
-        .is_ok());
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                "upload-file",
+                DevelGuardBypass::Bypass,
+            )
+            .is_ok()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -2595,14 +2637,16 @@ mod tests {
         // never runs.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_devel_project_target(
-            &client,
-            "home:alice",
-            "foo",
-            "commit",
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "home:alice",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -2631,14 +2675,16 @@ mod tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_devel_project_target(
-            &client,
-            "devel:tools",
-            "foo",
-            "commit",
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:tools",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2673,14 +2719,16 @@ mod tests {
                 "bar devel:tools\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(refuse_devel_project_target(
-            &client,
-            "devel:languages:python",
-            "foo",
-            "commit",
-            DevelGuardBypass::Enforce,
-        )
-        .is_ok());
+        assert!(
+            refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                "commit",
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok()
+        );
     }
 
     #[test]

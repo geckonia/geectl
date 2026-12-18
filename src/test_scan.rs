@@ -1410,10 +1410,12 @@ mod tests {
         assert!(lines_naming_gitea("let s = \"crate::gitea\";\n").is_empty());
         assert!(lines_naming_gitea("// use crate::gitea::GiteaClient;\n").is_empty());
         assert!(lines_naming_gitea("/* use crate::gitea::GiteaClient; */\n").is_empty());
-        assert!(lines_naming_gitea(
-            "/* use crate::gitea::GiteaClient;\n   still a comment */\nuse crate::foo::Bar;\n"
-        )
-        .is_empty());
+        assert!(
+            lines_naming_gitea(
+                "/* use crate::gitea::GiteaClient;\n   still a comment */\nuse crate::foo::Bar;\n"
+            )
+            .is_empty()
+        );
         assert_eq!(
             lines_naming_gitea(
                 "/* use crate::gitea::GiteaClient; */\nuse crate::gitea::GiteaClient;\n"

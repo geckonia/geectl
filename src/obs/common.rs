@@ -1,17 +1,17 @@
-use super::build::xml_attr;
 use super::ActionShape;
 use super::HistoryEntry;
 use super::NamedRole;
 use super::RevisionRange;
 use super::RevisionSpec;
+use super::build::xml_attr;
 use crate::debug::format_body_preview;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::obs_name::valid_obs_name;
+use crate::url::UrlBuilder;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
-use crate::url::UrlBuilder;
 use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
 use crate::xml::skip_xml_prolog;
@@ -2395,13 +2395,15 @@ mod tests {
         // The count says there are requests but none parsed: the
         // server changed shape, and an empty list would let a filing
         // dedup pass.
-        assert!(parse_request_ids_for_action(
-            "<collection matches=\"1\"><request /></collection>",
-            "submit",
-            ActionShape::Any,
-            None
-        )
-        .is_none());
+        assert!(
+            parse_request_ids_for_action(
+                "<collection matches=\"1\"><request /></collection>",
+                "submit",
+                ActionShape::Any,
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

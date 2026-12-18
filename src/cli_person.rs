@@ -43,7 +43,7 @@
 //! repositories the login owns or reaches through an org team (see
 //! `crate::membership`).
 
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaUser;
 use crate::http::{Timeout, UreqClient};
@@ -54,7 +54,7 @@ use crate::obs::ProjectMatch;
 use crate::person::{PersonBackend, PersonClient, PersonSearch, PersonSearchResult};
 use crate::table::{render_table, with_header};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `person` command group: the unified person search over
 /// both backends, and the memberships list over both backends.
@@ -611,7 +611,7 @@ fn user_detail(user: &GiteaUser) -> String {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
     use crate::obs::{ObsClient, ProjectMatch};
     use clap::Parser;
 

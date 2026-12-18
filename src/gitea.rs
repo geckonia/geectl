@@ -34,22 +34,20 @@
 //! silently authenticate as someone else.
 
 use crate::auth::{
+    Credentials, EnvGiteaAuth, FileReader, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, VarLookup,
     alias_for_url, dispatch_for_call, gitea_alias_vars, resolve_gitea_bearer_for_url, same_api_url,
-    Credentials, EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
 };
+use crate::branch_marker::BranchMarker;
 use crate::branch_marker::format_branch_marker;
 use crate::branch_marker::parse_branch_marker;
 use crate::branch_marker::validate_git_branch_name;
-use crate::branch_marker::BranchMarker;
 use crate::config::{self, DEFAULT_GITEA_URL};
-use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
+use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::http::is_loopback_url;
 use crate::http::HttpClient;
-use crate::maintainership::{parse_maintainership, Maintainership};
-use crate::obs::maintenance::{refuse_maintained_product_target, GuardRoute};
-use crate::obs::request::validate_comment_body;
+use crate::http::is_loopback_url;
+use crate::maintainership::{Maintainership, parse_maintainership};
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
 use crate::obs::CreatePackageOptions;
@@ -59,16 +57,18 @@ use crate::obs::ObsClient;
 use crate::obs::Repository;
 use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
+use crate::obs::maintenance::{GuardRoute, refuse_maintained_product_target};
+use crate::obs::request::validate_comment_body;
 use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
 use crate::plan::{force_suffix, truncate_plan_text};
+use crate::url::UrlBuilder;
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
 use crate::url::normalize_repo_url;
 use crate::url::percent_decode;
 use crate::url::validate_bare_base;
-use crate::url::UrlBuilder;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -1922,7 +1922,9 @@ pub(crate) fn write_permission_denied(
     status: u16,
 ) -> GeectlError {
     let remediation = if org.eq_ignore_ascii_case(POOL_ORG) {
-        format!("ask for the {what} to be created: open an issue with the openSUSE admin team requesting the pool {request}, or ask the Release Team (see 'Adding a new package to Leap from Factory' in openSUSE:Packaging for Leap)")
+        format!(
+            "ask for the {what} to be created: open an issue with the openSUSE admin team requesting the pool {request}, or ask the Release Team (see 'Adding a new package to Leap from Factory' in openSUSE:Packaging for Leap)"
+        )
     } else {
         format!("ask the owner of {org} to create the {what} or grant the permission")
     };
@@ -3978,12 +3980,7 @@ impl<'a> GiteaClient<'a> {
             // mismatch is reported with the outcome either way,
             // never swallowed.
             return Err(match self.branch_get(owner, repo, branch) {
-                Ok(current)
-                    if current
-                        .commit
-                        .id
-                        .eq_ignore_ascii_case(&created.commit.id) =>
-                {
+                Ok(current) if current.commit.id.eq_ignore_ascii_case(&created.commit.id) => {
                     match self.branch_delete(owner, repo, branch) {
                         Ok(()) => GeectlError::new(
                             ErrorKind::ServerError,
@@ -8094,10 +8091,10 @@ mod tests {
     use crate::auth::Credentials;
     use crate::http::Timeout;
     use crate::http::UreqClient;
-    use crate::obs::test_support::basic_credentials;
     use crate::obs::test_support::ControllableRetryClock;
     use crate::obs::test_support::FakeHttp;
     use crate::obs::test_support::RestoreVar;
+    use crate::obs::test_support::basic_credentials;
     use crate::obs::{BuildResult, PackageBuildStatus};
 
     /// Fixture layout: the real openSUSE Gitea instance and the
@@ -8668,9 +8665,10 @@ mod tests {
             Err(err) => {
                 assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("GEECTL_GITEA_TOKEN_MYINSTANCE"));
-                assert!(err
-                    .context
-                    .contains("the plain GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)"));
+                assert!(
+                    err.context
+                        .contains("the plain GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)")
+                );
             }
         }
     }
@@ -14584,14 +14582,18 @@ mod tests {
         // agent reads: code, context, remediation.
         let rendered = err.to_json();
         assert_eq!(rendered["error"]["code"], "auth_failed");
-        assert!(rendered["error"]["context"]
-            .as_str()
-            .unwrap()
-            .contains("pool/systemd"));
-        assert!(rendered["error"]["remediation"]
-            .as_str()
-            .unwrap()
-            .contains("admin team"));
+        assert!(
+            rendered["error"]["context"]
+                .as_str()
+                .unwrap()
+                .contains("pool/systemd")
+        );
+        assert!(
+            rendered["error"]["remediation"]
+                .as_str()
+                .unwrap()
+                .contains("admin team")
+        );
     }
 
     #[test]
@@ -15659,10 +15661,11 @@ mod tests {
             )]
         );
         // An explicit organization means no /api/v1/user read.
-        assert!(http
-            .get_calls()
-            .iter()
-            .all(|(url, _)| !url.ends_with("/api/v1/user")));
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|(url, _)| !url.ends_with("/api/v1/user"))
+        );
     }
 
     #[test]
@@ -16662,18 +16665,18 @@ mod tests {
             Some("https://src.opensuse.org/jengelh/descent3#master"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "games"),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
-            &fork_status(
-                "home:fbui:branches:games",
-                "descent3",
-                "games",
-                "descent3",
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "games"),
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
+                &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
             ),
-        ), "games", "", None);
+            "games",
+            "",
+            None,
+        );
         let err = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16720,18 +16723,18 @@ mod tests {
             Some("https://src.opensuse.org/jengelh/descent3#master"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "games"),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
-            &fork_status(
-                "home:fbui:branches:games",
-                "descent3",
-                "games",
-                "descent3",
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "games"),
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
+                &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
             ),
-        ), "games", "", None);
+            "games",
+            "",
+            None,
+        );
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16874,42 +16877,50 @@ mod tests {
         let gitea_http = FakeHttp::new();
         let obs_http = FakeHttp::new();
         let live = DryRun::new(false);
-        assert!(client(&gitea_http)
-            .maintenance_branch(
-                &obs_client(&obs_http),
-                "foo/bar",
-                "leap-16.0",
-                &GiteaMaintenanceBranchOptions::default(),
-                &live,
-            )
-            .is_err());
-        assert!(client(&gitea_http)
-            .maintenance_branch(
-                &obs_client(&obs_http),
-                "foo",
-                "leap-16.2",
-                &GiteaMaintenanceBranchOptions::default(),
-                &live,
-            )
-            .is_err());
+        assert!(
+            client(&gitea_http)
+                .maintenance_branch(
+                    &obs_client(&obs_http),
+                    "foo/bar",
+                    "leap-16.0",
+                    &GiteaMaintenanceBranchOptions::default(),
+                    &live,
+                )
+                .is_err()
+        );
+        assert!(
+            client(&gitea_http)
+                .maintenance_branch(
+                    &obs_client(&obs_http),
+                    "foo",
+                    "leap-16.2",
+                    &GiteaMaintenanceBranchOptions::default(),
+                    &live,
+                )
+                .is_err()
+        );
         let dry_run = DryRun::new(true);
-        assert!(client(&gitea_http)
-            .maintenance_branch(
-                &obs_client(&obs_http),
-                "foo",
-                "leap-16.2",
-                &GiteaMaintenanceBranchOptions::default(),
-                &dry_run,
-            )
-            .is_err());
+        assert!(
+            client(&gitea_http)
+                .maintenance_branch(
+                    &obs_client(&obs_http),
+                    "foo",
+                    "leap-16.2",
+                    &GiteaMaintenanceBranchOptions::default(),
+                    &dry_run,
+                )
+                .is_err()
+        );
         assert!(dry_run.plan().is_empty());
         let options = GiteaMaintenanceBranchOptions {
             target_project: Some("foo/bar".to_string()),
             scmsync_base: None,
         };
-        assert!(client(&gitea_http)
-            .maintenance_branch(&obs_client(&obs_http), "foo", "leap-16.0", &options, &live)
-            .is_err());
+        assert!(
+            client(&gitea_http)
+                .maintenance_branch(&obs_client(&obs_http), "foo", "leap-16.0", &options, &live)
+                .is_err()
+        );
         assert!(gitea_http.get_calls().is_empty());
         assert!(gitea_http.post_calls().is_empty());
         assert!(obs_http.get_calls().is_empty());
@@ -17432,18 +17443,18 @@ mod tests {
             Some("https://src.opensuse.org/jengelh/descent3#master"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "games"),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
-            &fork_status(
-                "home:fbui:branches:games",
-                "descent3",
-                "games",
-                "descent3",
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "games"),
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
+                &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
             ),
-        ), "games", "", None);
+            "games",
+            "",
+            None,
+        );
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -17512,7 +17523,8 @@ mod tests {
             ),
             "network:messaging:xmpp",
             "",
-        Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"));
+            Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"),
+        );
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -20146,13 +20158,18 @@ mod tests {
             Some("https://src.opensuse.org/jengelh/descent3#master"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            FakeHttp::new(),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
-            &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
-        ), "games", "", None);
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                FakeHttp::new(),
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
+                &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
+            ),
+            "games",
+            "",
+            None,
+        );
         let obs = ObsClient::with_credentials(
             &obs_http,
             Credentials::Bearer {
@@ -20493,8 +20510,8 @@ mod tests {
     }
 
     #[test]
-    fn branch_target_project_registration_wait_refuses_a_retry_when_the_budget_cannot_fit_the_delay(
-    ) {
+    fn branch_target_project_registration_wait_refuses_a_retry_when_the_budget_cannot_fit_the_delay()
+     {
         // The same admission rule as the package-create retry: with
         // a 400 ms budget the full 500 ms delay never fits inside
         // it, so no retry is admitted and the helper returns the
@@ -20517,8 +20534,8 @@ mod tests {
     }
 
     #[test]
-    fn branch_target_project_registration_wait_waking_past_deadline_returns_original_error_without_reissue(
-    ) {
+    fn branch_target_project_registration_wait_waking_past_deadline_returns_original_error_without_reissue()
+     {
         // An admitted 500 ms delay that wakes at or past the deadline
         // must keep the original not-found, send no second read, and
         // emit no probe line: the probe is emitted only after the
@@ -21053,13 +21070,23 @@ mod tests {
             Some("https://src.opensuse.org/adamm/gsl.git#factory"),
             Some("science"),
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "openSUSE:Factory"),
-            "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
-            &named_meta,
-            "https://api.opensuse.org/source/openSUSE:Factory/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23factory",
-            &fork_status("home:fbui:branches:openSUSE:Factory", "gsl", "openSUSE:Factory", "gsl"),
-        ), "openSUSE:Factory", "", None);
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "openSUSE:Factory"),
+                "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
+                &named_meta,
+                "https://api.opensuse.org/source/openSUSE:Factory/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23factory",
+                &fork_status(
+                    "home:fbui:branches:openSUSE:Factory",
+                    "gsl",
+                    "openSUSE:Factory",
+                    "gsl",
+                ),
+            ),
+            "openSUSE:Factory",
+            "",
+            None,
+        );
         let options = ForkOptions {
             no_devel_project: true,
             ..ForkOptions::default()
@@ -21180,13 +21207,18 @@ mod tests {
             Some("https://src.opensuse.org/jengelh/descent3#master"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "games"),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%3A443%2Ffbui%2Fdescent3%23master",
-            &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
-        ), "games", "", None);
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "games"),
+                "https://api.opensuse.org/source/games/descent3/_meta",
+                &meta,
+                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%3A443%2Ffbui%2Fdescent3%23master",
+                &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
+            ),
+            "games",
+            "",
+            None,
+        );
         let client =
             GiteaClient::with_base(&gitea_http, "https://src.opensuse.org:443", bearer()).unwrap();
         let result = client
@@ -21347,13 +21379,23 @@ mod tests {
             Some("https://src.opensuse.org/adamm/git-quick-stats"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "home:adamm"),
-            "https://api.opensuse.org/source/home:adamm/git-quick-stats/_meta",
-            &meta,
-            "https://api.opensuse.org/source/home:adamm/git-quick-stats?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgit-quick-stats%23main",
-            &fork_status("home:fbui:branches:home:adamm", "git-quick-stats", "home:adamm", "git-quick-stats"),
-        ), "home:adamm", "", None);
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "home:adamm"),
+                "https://api.opensuse.org/source/home:adamm/git-quick-stats/_meta",
+                &meta,
+                "https://api.opensuse.org/source/home:adamm/git-quick-stats?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgit-quick-stats%23main",
+                &fork_status(
+                    "home:fbui:branches:home:adamm",
+                    "git-quick-stats",
+                    "home:adamm",
+                    "git-quick-stats",
+                ),
+            ),
+            "home:adamm",
+            "",
+            None,
+        );
         let result = client(&gitea_http)
             .with_debug(debug)
             .branch(
@@ -21397,13 +21439,18 @@ mod tests {
             Some("https://src.opensuse.org/adamm/gsl.git#factory"),
             None,
         );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            branch_target_fixture(FakeHttp::new(), "science"),
-            "https://api.opensuse.org/source/science/gsl/_meta",
-            &meta,
-            "https://api.opensuse.org/source/science/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23slfo-main",
-            &fork_status("home:fbui:branches:science", "gsl", "science", "gsl"),
-        ), "science", "", None);
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "science"),
+                "https://api.opensuse.org/source/science/gsl/_meta",
+                &meta,
+                "https://api.opensuse.org/source/science/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23slfo-main",
+                &fork_status("home:fbui:branches:science", "gsl", "science", "gsl"),
+            ),
+            "science",
+            "",
+            None,
+        );
         let options = ForkOptions {
             fork_branch: Some("slfo-main".to_string()),
             ..ForkOptions::default()
@@ -21618,7 +21665,8 @@ mod tests {
             ),
             "network:messaging:xmpp",
             "",
-        Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"));
+            Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"),
+        );
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -21816,16 +21864,20 @@ mod tests {
             "https://src.opensuse.org/api/v1/repos/pool/systemd/collaborators/fbui",
             "",
         );
-        assert!(client(&http)
-            .collaborator_is_collaborator("pool", "systemd", "fbui")
-            .unwrap());
+        assert!(
+            client(&http)
+                .collaborator_is_collaborator("pool", "systemd", "fbui")
+                .unwrap()
+        );
         let http = FakeHttp::new().with_get_error(
             "https://src.opensuse.org/api/v1/repos/pool/systemd/collaborators/fbui",
             ErrorKind::NotFound,
         );
-        assert!(!client(&http)
-            .collaborator_is_collaborator("pool", "systemd", "fbui")
-            .unwrap());
+        assert!(
+            !client(&http)
+                .collaborator_is_collaborator("pool", "systemd", "fbui")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -22333,10 +22385,12 @@ mod tests {
         // A read team reports `none` on top; the grant is per unit.
         assert_eq!(created.permission, GiteaAccessMode::None);
         assert_eq!(created.units_map.len(), GITEA_TEAM_ALL_UNITS.len());
-        assert!(created
-            .units_map
-            .values()
-            .all(|m| *m == GiteaAccessMode::Read));
+        assert!(
+            created
+                .units_map
+                .values()
+                .all(|m| *m == GiteaAccessMode::Read)
+        );
         assert_eq!(
             http.post_calls(),
             vec![(

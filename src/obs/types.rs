@@ -1,7 +1,7 @@
 use super::find_element_tag;
 use super::prjconf::PrjconfInjectResult;
 use super::tag_attr;
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::text::mentions_standalone_id;
@@ -1406,11 +1406,7 @@ impl DevelGuardBypass {
     /// The single conversion point from the CLI bool to the named
     /// value; library code never converts a bool itself.
     pub fn from_flag(bypass: bool) -> Self {
-        if bypass {
-            Self::Bypass
-        } else {
-            Self::Enforce
-        }
+        if bypass { Self::Bypass } else { Self::Enforce }
     }
 
     /// True when the guard is bypassed.

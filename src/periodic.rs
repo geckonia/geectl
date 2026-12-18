@@ -1559,10 +1559,12 @@ mod tests {
         assert_eq!(status.active, None);
         assert_eq!(
             status.files,
-            vec![home()
-                .join("Library")
-                .join("LaunchAgents")
-                .join(format!("{LAUNCHD_LABEL}.plist"))]
+            vec![
+                home()
+                    .join("Library")
+                    .join("LaunchAgents")
+                    .join(format!("{LAUNCHD_LABEL}.plist"))
+            ]
         );
     }
 
@@ -1607,7 +1609,9 @@ mod tests {
         let service = render_systemd_service(Path::new("/opt/a$b%c/geectl")).unwrap();
         assert!(service.contains("ExecStart=/opt/a$b%%c/geectl local-build prune --apply"));
         let service = render_systemd_service(Path::new("/opt/a\"b\\c/geectl")).unwrap();
-        assert!(service.contains("ExecStart=\"/opt/a\\\"b\\\\c/geectl\" local-build prune --apply"));
+        assert!(
+            service.contains("ExecStart=\"/opt/a\\\"b\\\\c/geectl\" local-build prune --apply")
+        );
     }
 
     #[test]
@@ -1692,9 +1696,11 @@ mod tests {
                 .join("user")
                 .join("geectl-prune.timer")
         );
-        assert!(plan.files[0]
-            .content
-            .contains("ExecStart=/usr/bin/geectl local-build prune --apply"));
+        assert!(
+            plan.files[0]
+                .content
+                .contains("ExecStart=/usr/bin/geectl local-build prune --apply")
+        );
         assert_eq!(plan.enable.len(), 2);
         assert_eq!(
             plan.enable[0].argv,
@@ -1773,9 +1779,11 @@ mod tests {
         assert!(file_name.starts_with("geectl-prune-"));
         assert!(file_name.ends_with(".xml"));
         assert_eq!(plan.files[0].path.parent().unwrap(), std::env::temp_dir());
-        assert!(plan.files[0]
-            .content
-            .contains("<Command>/usr/bin/geectl</Command>"));
+        assert!(
+            plan.files[0]
+                .content
+                .contains("<Command>/usr/bin/geectl</Command>")
+        );
         assert_eq!(plan.enable.len(), 1);
         assert_eq!(plan.enable[0].argv[0], "schtasks");
         assert_eq!(plan.enable[0].argv[1], "/create");
@@ -2054,10 +2062,12 @@ mod tests {
             None
         );
         // No install was attempted: no unit files exist.
-        assert!(!systemd_user_dir(Some(xdg), &home)
-            .unwrap()
-            .join("geectl-prune.timer")
-            .exists());
+        assert!(
+            !systemd_user_dir(Some(xdg), &home)
+                .unwrap()
+                .join("geectl-prune.timer")
+                .exists()
+        );
     }
 
     /// A canned scheduler for tests: the query answers the canned
@@ -2139,9 +2149,11 @@ mod tests {
             ),
             None
         );
-        assert!(auto_install_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
+        assert!(
+            auto_install_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
     }
 
     #[test]
@@ -2180,12 +2192,16 @@ mod tests {
             ),
             None
         );
-        assert!(!auto_install_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
-        assert!(auto_install_failed_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
+        assert!(
+            !auto_install_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
+        assert!(
+            auto_install_failed_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
     }
 
     #[test]
@@ -2207,12 +2223,16 @@ mod tests {
         // failed-attempt marker cannot be written either, because
         // its directory is the same unwritable path: a later build
         // retries.
-        assert!(!auto_install_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
-        assert!(!auto_install_failed_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
+        assert!(
+            !auto_install_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
+        assert!(
+            !auto_install_failed_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
     }
 
     #[test]
@@ -2260,13 +2280,17 @@ mod tests {
             maybe_auto_install(PeriodicOs::Linux, &exe(), &home, Some(xdg)),
             None
         );
-        assert!(!systemd_user_dir(Some(xdg), &home)
-            .unwrap()
-            .join("geectl-prune.timer")
-            .exists());
-        assert!(!auto_install_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
+        assert!(
+            !systemd_user_dir(Some(xdg), &home)
+                .unwrap()
+                .join("geectl-prune.timer")
+                .exists()
+        );
+        assert!(
+            !auto_install_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
     }
 
     #[test]
@@ -2299,9 +2323,11 @@ mod tests {
             maybe_auto_install(PeriodicOs::Linux, &exe(), &home, Some(xdg)),
             None
         );
-        assert!(!auto_install_marker_path(&home, Some(xdg))
-            .unwrap()
-            .is_file());
+        assert!(
+            !auto_install_marker_path(&home, Some(xdg))
+                .unwrap()
+                .is_file()
+        );
         let failed = auto_install_failed_marker_path(&home, Some(xdg)).unwrap();
         assert!(failed.is_file());
         let stored: u64 = std::fs::read_to_string(&failed)
@@ -2334,10 +2360,12 @@ mod tests {
         // No install was attempted: the marker short-circuited the
         // call, so no plist file exists — a failed install would
         // have left one behind.
-        assert!(!home
-            .join("Library")
-            .join("LaunchAgents")
-            .join("io.github.scarabeusiv.geectl.prune.plist")
-            .exists());
+        assert!(
+            !home
+                .join("Library")
+                .join("LaunchAgents")
+                .join("io.github.scarabeusiv.geectl.prune.plist")
+                .exists()
+        );
     }
 }

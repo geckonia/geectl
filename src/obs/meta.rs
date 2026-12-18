@@ -1,3 +1,12 @@
+use super::BuildFlag;
+use super::DevelGuardBypass;
+use super::DryRun;
+use super::NamedRole;
+use super::ObsClient;
+use super::PackageMeta;
+use super::ProjectMeta;
+use super::Repository;
+use super::RoleGrant;
 use super::elements;
 use super::has_url_scheme;
 use super::maintenance::refuse_devel_project_target;
@@ -9,29 +18,20 @@ use super::tag_attr;
 use super::tag_attr_names;
 use super::valid_obs_filename;
 use super::validate_repository_settings;
-use super::BuildFlag;
-use super::DevelGuardBypass;
-use super::DryRun;
-use super::NamedRole;
-use super::ObsClient;
-use super::PackageMeta;
-use super::ProjectMeta;
-use super::Repository;
-use super::RoleGrant;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{valid_obs_name, valid_role_name, RoleKind};
+use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
 use crate::plan::plan_bypass_suffix;
 use crate::spec::spec_tag;
 use crate::text::has_suffix_ci;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
-use crate::xml::skip_xml_prolog;
-use crate::xml::xml_escape;
-use crate::xml::xml_has_markup;
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
+use crate::xml::skip_xml_prolog;
+use crate::xml::xml_escape;
+use crate::xml::xml_has_markup;
 
 /// Set the text element `name` in `doc` to `value`, or remove it
 /// when `value` is None.
@@ -1798,7 +1798,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot add a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                format!(
+                    "cannot add a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
             ));
         }
         // Detection: the grant is computed from the meta just read,
@@ -1878,7 +1880,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot add a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                format!(
+                    "cannot add a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
             ));
         }
         // Detection: the grant is computed from the meta just read,
@@ -1974,7 +1978,9 @@ impl<'a> ObsClient<'a> {
         if !dry_run.enabled() && !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("refusing to remove {role} role for {grantees} from project {project} without force: removing access is destructive; pass force to confirm"),
+                format!(
+                    "refusing to remove {role} role for {grantees} from project {project} without force: removing access is destructive; pass force to confirm"
+                ),
             ));
         }
         // The read needs credentials, like the live path's read:
@@ -1983,7 +1989,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot remove a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                format!(
+                    "cannot remove a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
             ));
         }
         // Detection: the removal is computed from the meta just
@@ -2010,7 +2018,9 @@ impl<'a> ObsClient<'a> {
         {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("refusing to remove the last maintainer of project {project}: the project would have no maintainer left; grant a maintainer role to someone else first"),
+                format!(
+                    "refusing to remove the last maintainer of project {project}: the project would have no maintainer left; grant a maintainer role to someone else first"
+                ),
             ));
         }
         // The dry-run plan needs no force: the plan is recorded and the call succeeds — the
@@ -2070,7 +2080,9 @@ impl<'a> ObsClient<'a> {
         if !dry_run.enabled() && !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("refusing to remove {role} role for {grantees} from package {project}/{package} without force: removing access is destructive; pass force to confirm"),
+                format!(
+                    "refusing to remove {role} role for {grantees} from package {project}/{package} without force: removing access is destructive; pass force to confirm"
+                ),
             ));
         }
         // The read needs credentials, like the live path's read:
@@ -2079,7 +2091,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot remove a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                format!(
+                    "cannot remove a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
             ));
         }
         // Detection: the removal is computed from the meta just
@@ -2260,7 +2274,7 @@ fn enable_build_flag_for(flags: &[BuildFlag], name: &str) -> (Vec<BuildFlag>, bo
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials, run_test_in_subprocess};
     use crate::obs::{BuildFlag, DownloadMaster, ReleaseTarget, RepositoryDownload};
 
     #[test]
@@ -2490,9 +2504,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -2527,9 +2543,16 @@ mod tests {
         let client = project_client(&http);
         let (body, mut meta) = client.read_project_meta("home:scarabeus_iv").unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &DryRun::new(false), &body)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta_from_snapshot(
+                    "home:scarabeus_iv",
+                    &meta,
+                    &DryRun::new(false),
+                    &body
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2547,9 +2570,11 @@ mod tests {
         let client = project_client(&http);
         let (body, meta) = client.read_project_meta("home:scarabeus_iv").unwrap();
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
+                .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![
@@ -2578,9 +2603,11 @@ mod tests {
         assert_eq!(meta.kind.as_deref(), Some("bogus-kind"));
         assert_eq!(meta.devel.as_deref(), Some("not a project"));
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
+                .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![
@@ -2679,16 +2706,18 @@ mod tests {
     #[test]
     fn validate_roles_accepts_the_local_roles() {
         for role in ["maintainer", "bugowner", "reviewer", "downloader", "reader"] {
-            assert!(validate_roles(
-                &[NamedRole {
-                    name: "alice".to_string(),
-                    role: role.to_string(),
-                    email: None,
-                    realname: None,
-                }],
-                &[],
-            )
-            .is_ok());
+            assert!(
+                validate_roles(
+                    &[NamedRole {
+                        name: "alice".to_string(),
+                        role: role.to_string(),
+                        email: None,
+                        realname: None,
+                    }],
+                    &[],
+                )
+                .is_ok()
+            );
         }
     }
 
@@ -2741,9 +2770,11 @@ mod tests {
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.title = Some("New title".to_string());
         meta.description = None;
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -2772,9 +2803,11 @@ mod tests {
             );
         let client = project_client(&http);
         let meta = parse_project_meta(FILE_META).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -2806,9 +2839,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.kind = Some("maintenance".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(
@@ -2847,9 +2882,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.kind = Some("standard".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -2872,9 +2909,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(WITH_MAINTENANCE_KIND).unwrap();
         meta.kind = Some("standard".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(
@@ -2889,9 +2928,11 @@ mod tests {
             &puts[0].1,
         );
         let client = project_client(&http);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -2912,9 +2953,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(WITH_EXPLICIT_STANDARD).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(
@@ -2929,9 +2972,11 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_project_meta(WITH_EXPLICIT_STANDARD).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -2984,9 +3029,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(WITH_LEGACY_ENTRY).unwrap();
         meta.maintenance.reverse();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
     }
 
@@ -3000,9 +3047,11 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_project_meta(WITH_LEGACY_ENTRY).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -3016,9 +3065,11 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_project_meta(WITH_LEGACY_DEVEL).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
     #[test]
@@ -3039,9 +3090,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(WITH_RETAINED_ROLE).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("New title"));
@@ -3082,9 +3135,11 @@ mod tests {
         let mut meta = parse_project_meta(WITH_MAINTENANCE).unwrap();
         assert_eq!(meta.maintenance, vec!["openSUSE:Factory".to_string()]);
         meta.maintenance = Vec::new();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(
@@ -3105,9 +3160,11 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_project_meta(WITH_KIND).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -3172,9 +3229,11 @@ mod tests {
             }],
             hostsystem: vec![("openSUSE:Factory:ARM".to_string(), "standard".to_string())],
         }];
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("rebuild=\"direct\""));
@@ -3189,9 +3248,11 @@ mod tests {
         assert!(puts[0].1.contains(
             "<releasetarget project=\"openSUSE:Leap:15.5\" repository=\"ports\" trigger=\"manual\"/>"
         ));
-        assert!(puts[0]
-            .1
-            .contains("<hostsystem project=\"openSUSE:Factory:ARM\" repository=\"standard\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<hostsystem project=\"openSUSE:Factory:ARM\" repository=\"standard\"/>")
+        );
     }
 
     #[test]
@@ -3208,21 +3269,27 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META_WITH_FULL_REPOSITORY).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("rebuild=\"local\""));
         assert!(puts[0].1.contains("block=\"never\""));
         assert!(puts[0].1.contains("linkedbuild=\"all\""));
-        assert!(puts[0]
-            .1
-            .contains("<download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\">"));
+        assert!(
+            puts[0].1.contains(
+                "<download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\">"
+            )
+        );
         assert!(puts[0].1.contains("<archfilter>x86_64</archfilter>"));
-        assert!(puts[0]
-            .1
-            .contains("<master url=\"https://master.example.com\" sslfingerprint=\"AB:CD\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<master url=\"https://master.example.com\" sslfingerprint=\"AB:CD\"/>")
+        );
         assert!(puts[0].1.contains("<pubkey>key-material</pubkey>"));
         assert!(puts[0].1.contains(
             "<download arch=\"aarch64\" url=\"https://other.example.com\" repotype=\"rpmmd\"/>"
@@ -3230,12 +3297,16 @@ mod tests {
         assert!(puts[0].1.contains(
             "<releasetarget project=\"openSUSE:Leap:15.6\" repository=\"standard\" trigger=\"manual\"/>"
         ));
-        assert!(puts[0]
-            .1
-            .contains("<releasetarget project=\"openSUSE:Leap:15.5\" repository=\"ports\"/>"));
-        assert!(puts[0]
-            .1
-            .contains("<hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<releasetarget project=\"openSUSE:Leap:15.5\" repository=\"ports\"/>")
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/>")
+        );
     }
 
     #[test]
@@ -3336,8 +3407,8 @@ mod tests {
     }
 
     #[test]
-    fn set_project_meta_refuses_a_repository_rewrite_with_a_self_closing_repository_with_an_unknown_attribute(
-    ) {
+    fn set_project_meta_refuses_a_repository_rewrite_with_a_self_closing_repository_with_an_unknown_attribute()
+     {
         const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\" foo=\"bar\"/></project>";
         set_project_meta_replacing_repositories_is_refused(META);
     }
@@ -3558,15 +3629,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(META).unwrap();
         meta.repositories = vec![replacement_repository()];
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
     }
 
     #[test]
-    fn set_project_meta_refuses_a_repository_rewrite_with_a_processing_instruction_inside_a_repository(
-    ) {
+    fn set_project_meta_refuses_a_repository_rewrite_with_a_processing_instruction_inside_a_repository()
+     {
         const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\"><?pi data?><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository></project>";
         set_project_meta_replacing_repositories_is_refused(META);
     }
@@ -3586,9 +3659,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(META).unwrap();
         meta.repositories = vec![replacement_repository()];
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
         assert!(http.put_calls()[0].1.contains("<!-- a note -->"));
     }
@@ -3673,9 +3748,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(META).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
         assert!(http.put_calls()[0].1.contains("repotype=\"banana\""));
     }
@@ -3695,9 +3772,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(META).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
         assert!(http.put_calls()[0].1.contains("rebuild=\"bogus\""));
     }
@@ -3716,9 +3795,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META_WITH_TWO_REPOSITORIES).unwrap();
         meta.repositories[0].arch.push("aarch64".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("<arch>aarch64</arch>"));
@@ -3740,9 +3821,11 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_project_meta(META).unwrap();
         meta.repositories[0].arch.push("aarch64".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
@@ -3851,9 +3934,11 @@ mod tests {
         meta.repositories[0].rebuild = Some(String::new());
         meta.repositories[0].block = Some(String::new());
         meta.repositories[0].linkedbuild = Some(String::new());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
     }
 
@@ -4016,14 +4101,18 @@ mod tests {
             vec![("openSUSE:Factory".to_string(), "snapshot".to_string())]
         );
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert!(puts[0]
-            .1
-            .contains("<hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/>")
+        );
     }
 
     #[test]
@@ -4034,9 +4123,11 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_project_meta(PROJECT_META).unwrap();
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -4076,9 +4167,11 @@ mod tests {
             release_targets: vec![],
             hostsystem: vec![],
         }];
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -4100,9 +4193,11 @@ mod tests {
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.title = Some("New title".to_string());
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &dry)
+                .is_ok()
+        );
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -4126,9 +4221,11 @@ mod tests {
         let client = project_client(&http);
         let meta = parse_project_meta(PROJECT_META).unwrap();
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &dry)
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -4150,9 +4247,11 @@ mod tests {
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.repositories = vec![];
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &dry)
+                .is_ok()
+        );
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -4270,9 +4369,11 @@ mod tests {
         let mut meta = parse_project_meta(META).unwrap();
         meta.title = Some("New title".to_string());
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &dry)
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -4292,9 +4393,11 @@ mod tests {
         let mut meta = parse_project_meta(META).unwrap();
         meta.title = Some("New title".to_string());
         let dry = DryRun::new(true);
-        assert!(client
-            .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
+        assert!(
+            client
+                .set_project_meta("home:scarabeus_iv", &meta, &dry)
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -4337,15 +4440,17 @@ mod tests {
         meta.title = Some("New title".to_string());
         meta.url = None;
         meta.devel = Some(("devel:languages:python".to_string(), "bar".to_string()));
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -4377,16 +4482,18 @@ mod tests {
             .read_package_meta("home:scarabeus_iv", "foo")
             .unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_package_meta_from_snapshot(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-                &body,
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta_from_snapshot(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                    &body,
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -4406,16 +4513,18 @@ mod tests {
             .read_package_meta("home:scarabeus_iv", "foo")
             .unwrap();
         let dry = DryRun::new(true);
-        assert!(client
-            .set_package_meta_from_snapshot(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &dry,
-                DevelGuardBypass::Enforce,
-                &body,
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta_from_snapshot(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                    &body,
+                )
+                .is_ok()
+        );
         assert_eq!(
             dry.plan(),
             vec![
@@ -4452,15 +4561,17 @@ mod tests {
                 arch: Some("x86_64".to_string()),
             },
         ];
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -4487,15 +4598,17 @@ mod tests {
             );
         let client = project_client(&http);
         let meta = parse_package_meta(PACKAGE_META).unwrap();
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(!puts[0].1.contains("<build"));
@@ -4524,15 +4637,17 @@ mod tests {
             repository: Some("openSUSE_Tumbleweed".to_string()),
             arch: None,
         }];
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
@@ -4559,15 +4674,17 @@ mod tests {
             );
         let client = project_client(&http);
         let meta = parse_package_meta(&with_build).unwrap();
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -4721,15 +4838,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_package_meta(&with_build).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("repository=\"bad name\""));
@@ -4754,15 +4873,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_package_meta(&with_role).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("New title"));
@@ -4892,15 +5013,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_package_meta(&with_build).unwrap();
         meta.title = Some("New title".to_string());
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("<foo/>"));
@@ -4934,24 +5057,28 @@ mod tests {
     fn disable_package_repository_puts_the_flag_and_reports_a_change() {
         let http = package_repo_http(PACKAGE_META);
         let client = project_client(&http);
-        assert!(client
-            .disable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .expect("disable a repository for the package"));
+        assert!(
+            client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("disable a repository for the package")
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
             puts[0].0,
             "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta"
         );
-        assert!(puts[0]
-            .1
-            .contains("<build><disable repository=\"openSUSE_Tumbleweed\"/></build>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<build><disable repository=\"openSUSE_Tumbleweed\"/></build>")
+        );
         assert!(puts[0].1.contains("<lock><enable/></lock>"));
     }
 
@@ -4963,15 +5090,17 @@ mod tests {
         );
         let http = package_repo_http(&with_build);
         let client = project_client(&http);
-        assert!(!client
-            .disable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .expect("disabling an already-disabled repository is not an error"));
+        assert!(
+            !client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("disabling an already-disabled repository is not an error")
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -4999,15 +5128,17 @@ mod tests {
         let http = package_repo_http(PACKAGE_META);
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(!client
-            .disable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &dry,
-                DevelGuardBypass::Enforce,
-            )
-            .expect("dry-run disable is not an error"));
+        assert!(
+            !client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("dry-run disable is not an error")
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -5025,15 +5156,17 @@ mod tests {
         let http = package_repo_http(&with_build);
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(!client
-            .disable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &dry,
-                DevelGuardBypass::Enforce,
-            )
-            .expect("dry-run disable is not an error"));
+        assert!(
+            !client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("dry-run disable is not an error")
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -5051,15 +5184,17 @@ mod tests {
         let http = package_repo_http(&with_build);
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(!client
-            .disable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &dry,
-                DevelGuardBypass::Bypass,
-            )
-            .expect("dry-run disable is not an error"));
+        assert!(
+            !client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry,
+                    DevelGuardBypass::Bypass,
+                )
+                .expect("dry-run disable is not an error")
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -5077,15 +5212,17 @@ mod tests {
         let http = package_repo_http(&with_build);
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .enable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &dry,
-                DevelGuardBypass::Enforce,
-            )
-            .is_ok());
+        assert!(
+            client
+                .enable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -5148,15 +5285,17 @@ mod tests {
         );
         let http = package_repo_http(&with_build);
         let client = project_client(&http);
-        assert!(client
-            .enable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .expect("enable a disabled repository for the package"));
+        assert!(
+            client
+                .enable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("enable a disabled repository for the package")
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(!puts[0].1.contains("<build>"));
@@ -5167,15 +5306,17 @@ mod tests {
     fn enable_package_repository_not_disabled_writes_nothing() {
         let http = package_repo_http(PACKAGE_META);
         let client = project_client(&http);
-        assert!(!client
-            .enable_package_repository(
-                "home:scarabeus_iv",
-                "foo",
-                "openSUSE_Tumbleweed",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .expect("enabling a repository that is not disabled is not an error"));
+        assert!(
+            !client
+                .enable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .expect("enabling a repository that is not disabled is not an error")
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -5464,15 +5605,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_package_meta(PACKAGE_META).unwrap();
         meta.devel = Some(("devel:other".to_string(), "foo".to_string()));
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("<devel project=\"devel:other\"/>"));
@@ -5493,15 +5636,17 @@ mod tests {
         let client = project_client(&http);
         let mut meta = parse_package_meta(PACKAGE_META).unwrap();
         meta.devel = Some(("devel:other".to_string(), "foo".to_string()));
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("<devel project=\"devel:other\"/>"));
@@ -5513,15 +5658,17 @@ mod tests {
             &written,
         );
         let client = project_client(&http);
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -5533,15 +5680,17 @@ mod tests {
         );
         let client = project_client(&http);
         let meta = parse_package_meta(PACKAGE_META).unwrap();
-        assert!(client
-            .set_package_meta(
-                "home:scarabeus_iv",
-                "foo",
-                &meta,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .set_package_meta(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &meta,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -5625,22 +5774,26 @@ mod tests {
     fn update_package_meta_from_spec_discovers_the_spec_and_puts_the_spec_fields() {
         let http = update_stubs(FakeHttp::new(), SPEC);
         let client = update_client(&http);
-        assert!(client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "home:scarabeus_iv",
+                    "foo",
+                    None,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         let rendered = &puts[0].1;
         assert!(rendered.contains("<title>A foo package</title>"));
         assert!(rendered.contains("<url>https://example.com/foo</url>"));
-        assert!(rendered
-            .contains("<description>Foo does foo things.\n\nIt does them well.</description>"));
+        assert!(
+            rendered
+                .contains("<description>Foo does foo things.\n\nIt does them well.</description>")
+        );
         assert!(rendered.contains("<releasename>foo</releasename>"));
         assert!(rendered.contains("<devel project=\"devel:languages:python\"/>"));
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
@@ -5672,15 +5825,17 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = update_client(&http);
-        assert!(client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "home:scarabeus_iv",
+                    "foo",
+                    None,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
     }
 
@@ -5700,15 +5855,17 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = update_client(&http);
-        assert!(client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                Some("other.spec"),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "home:scarabeus_iv",
+                    "foo",
+                    Some("other.spec"),
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 1);
     }
@@ -5719,15 +5876,17 @@ mod tests {
             "Summary: Old title\nUrl: https://example.com/old\n%description\nOld description\n";
         let http = update_stubs(FakeHttp::new(), spec);
         let client = update_client(&http);
-        assert!(client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "home:scarabeus_iv",
+                    "foo",
+                    None,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -5772,15 +5931,17 @@ mod tests {
         let http = update_stubs(FakeHttp::new(), SPEC);
         let client = update_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                None,
-                &dry,
-                DevelGuardBypass::Enforce
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "home:scarabeus_iv",
+                    "foo",
+                    None,
+                    &dry,
+                    DevelGuardBypass::Enforce
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -5811,8 +5972,8 @@ mod tests {
     /// be set in-process without changing what other tests in the
     /// shared process read. Run directly it does nothing.
     #[test]
-    fn update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
-    ) {
+    fn update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper()
+     {
         if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
@@ -5885,15 +6046,17 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = update_client(&http);
-        assert!(client
-            .update_package_meta_from_spec(
-                "devel:tools",
-                "foo",
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Bypass
-            )
-            .is_ok());
+        assert!(
+            client
+                .update_package_meta_from_spec(
+                    "devel:tools",
+                    "foo",
+                    None,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Bypass
+                )
+                .is_ok()
+        );
         assert_eq!(http.put_calls().len(), 1);
     }
     #[test]
@@ -5919,23 +6082,29 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::group("editors", "reviewer"),
-                &[],
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::group("editors", "reviewer"),
+                    &[],
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
-        assert!(puts[0]
-            .1
-            .contains("<group groupid=\"editors\" role=\"reviewer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<group groupid=\"editors\" role=\"reviewer\"/>")
+        );
         assert!(puts[0].1.contains("<title>Old title</title>"));
         assert!(puts[0].1.contains("<lock><enable/></lock>"));
     }
@@ -5952,14 +6121,16 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("alice", "maintainer"),
-                &[],
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("alice", "maintainer"),
+                    &[],
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
     }
 
@@ -6039,14 +6210,16 @@ mod tests {
         );
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::group("editors", "reviewer"),
-                &[],
-                &dry
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::group("editors", "reviewer"),
+                    &[],
+                    &dry
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -6066,14 +6239,16 @@ mod tests {
         );
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("alice", "maintainer"),
-                &[],
-                &dry
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("alice", "maintainer"),
+                    &[],
+                    &dry
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -6095,14 +6270,16 @@ mod tests {
         );
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("alice", "maintainer"),
-                &[("alice".to_string(), vec!["maintainer".to_string()])],
-                &dry
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("alice", "maintainer"),
+                    &[("alice".to_string(), vec!["maintainer".to_string()])],
+                    &dry
+                )
+                .is_ok()
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -6125,27 +6302,35 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_add_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::new(Some("bob"), Some("editors"), "reviewer"),
-                &[],
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_add_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::new(Some("bob"), Some("editors"), "reviewer"),
+                    &[],
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"bob\" role=\"reviewer\"/>"));
-        assert!(puts[0]
-            .1
-            .contains("<group groupid=\"editors\" role=\"reviewer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"bob\" role=\"reviewer\"/>")
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<group groupid=\"editors\" role=\"reviewer\"/>")
+        );
         assert!(puts[0].1.contains("<title>Old title</title>"));
         assert!(puts[0].1.contains("<lock><enable/></lock>"));
     }
@@ -6163,24 +6348,30 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_remove_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("bob", "maintainer"),
-                true,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "maintainer"),
+                    true,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
         assert!(!puts[0].1.contains("bob"));
-        assert!(puts[0]
-            .1
-            .contains("<group groupid=\"editors\" role=\"bugowner\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<group groupid=\"editors\" role=\"bugowner\"/>")
+        );
         assert!(puts[0].1.contains("<title>Old title</title>"));
     }
 
@@ -6201,20 +6392,24 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_remove_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("bob", "admin"),
-                true,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "admin"),
+                    true,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(!puts[0].1.contains("bob"));
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
     }
 
     #[test]
@@ -6380,15 +6575,17 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_remove_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::person("alice", "maintainer"),
-                true,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::person("alice", "maintainer"),
+                    true,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
@@ -6415,21 +6612,25 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_remove_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::person("bob", "admin"),
-                true,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::person("bob", "admin"),
+                    true,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert!(!puts[0].1.contains("bob"));
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
     }
 
     #[test]
@@ -6440,15 +6641,17 @@ mod tests {
         );
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        assert!(client
-            .role_remove_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::person("alice", "maintainer"),
-                true,
-                &dry
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::person("alice", "maintainer"),
+                    true,
+                    &dry
+                )
+                .is_ok()
+        );
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
@@ -6623,19 +6826,23 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = project_client(&http);
-        assert!(client
-            .role_remove_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("bob", "bugowner"),
-                true,
-                &DryRun::new(false)
-            )
-            .is_ok());
+        assert!(
+            client
+                .role_remove_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "bugowner"),
+                    true,
+                    &DryRun::new(false)
+                )
+                .is_ok()
+        );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert!(puts[0]
-            .1
-            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>")
+        );
         assert!(!puts[0].1.contains("bob"));
     }
 

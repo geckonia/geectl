@@ -47,20 +47,20 @@
 //! performs them, and the text opens with the coordinate header, then
 //! `dry_run:`, then the result line and the plan.
 
-use crate::auth::{alias_for_url, dispatch_for_call, same_api_url, EnvObsAuth};
+use crate::auth::{EnvObsAuth, alias_for_url, dispatch_for_call, same_api_url};
 use crate::config;
-use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, strip_terminal_controls, strip_terminal_controls_marked};
 use crate::download::{contained_dest, is_safe_download_name};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::default_cache_dir;
 use crate::obs::build::wipe_binaries_scope_suffix;
 use crate::obs::{
-    parse_build_log_url, results_across_instances, summarize_build_log, BinaryFile,
-    BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict, BuildResults,
-    DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry, JobStatus, ObsClient,
-    PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome, VerdictScope,
-    WipeBinariesOptions, WipeCode,
+    BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
+    BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
+    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome,
+    VerdictScope, WipeBinariesOptions, WipeCode, parse_build_log_url, results_across_instances,
+    summarize_build_log,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::mutation_result;
@@ -69,7 +69,7 @@ use crate::table::with_header;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -3670,7 +3670,7 @@ mod tests {
             },
             true,
             Some(vec![
-                "[dry-run] would: wipe binaries in project P (all)".to_string()
+                "[dry-run] would: wipe binaries in project P (all)".to_string(),
             ]),
         );
         assert_eq!(payload["package"], Value::Null);
@@ -4204,33 +4204,37 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         // --all conflicts with the filename.
-        assert!(build_command()
-            .try_get_matches_from([
-                "build",
-                "download-binary",
-                "p",
-                "k",
-                "r",
-                "a",
-                "foo.rpm",
-                "--all",
-                "--output",
-                "/tmp/dir",
-            ])
-            .is_err());
+        assert!(
+            build_command()
+                .try_get_matches_from([
+                    "build",
+                    "download-binary",
+                    "p",
+                    "k",
+                    "r",
+                    "a",
+                    "foo.rpm",
+                    "--all",
+                    "--output",
+                    "/tmp/dir",
+                ])
+                .is_err()
+        );
         // Without --all the filename is required.
-        assert!(build_command()
-            .try_get_matches_from([
-                "build",
-                "download-binary",
-                "p",
-                "k",
-                "r",
-                "a",
-                "--output",
-                "/tmp/dir",
-            ])
-            .is_err());
+        assert!(
+            build_command()
+                .try_get_matches_from([
+                    "build",
+                    "download-binary",
+                    "p",
+                    "k",
+                    "r",
+                    "a",
+                    "--output",
+                    "/tmp/dir",
+                ])
+                .is_err()
+        );
     }
 
     #[test]
@@ -4266,15 +4270,17 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         // --build-root conflicts with explicit RPMs.
-        assert!(build_command()
-            .try_get_matches_from([
-                "build",
-                "check-sonames",
-                "a.rpm",
-                "--build-root",
-                "/tmp/root",
-            ])
-            .is_err());
+        assert!(
+            build_command()
+                .try_get_matches_from([
+                    "build",
+                    "check-sonames",
+                    "a.rpm",
+                    "--build-root",
+                    "/tmp/root",
+                ])
+                .is_err()
+        );
     }
 
     /// Write one fixture RPM: the mupdf shape, a real SONAME file
@@ -6198,19 +6204,21 @@ mod tests {
         }
         // --full names the whole log; --start already names the
         // window, so the two refuse each other.
-        assert!(build_command()
-            .try_get_matches_from(vec![
-                "build",
-                "build-log",
-                "p",
-                "k",
-                "r",
-                "a",
-                "--start",
-                "100",
-                "--full",
-            ])
-            .is_err());
+        assert!(
+            build_command()
+                .try_get_matches_from(vec![
+                    "build",
+                    "build-log",
+                    "p",
+                    "k",
+                    "r",
+                    "a",
+                    "--start",
+                    "100",
+                    "--full",
+                ])
+                .is_err()
+        );
     }
 
     #[test]

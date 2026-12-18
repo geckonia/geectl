@@ -9,8 +9,8 @@
 
 use clap::Parser;
 use geectl::auth::{
-    dispatch_for_call, load_dotenv, obs_alias_vars, same_api_url, AuthProvider, Credentials,
-    EnvGiteaAuth, EnvObsAuth, GiteaSshKey,
+    AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,
+    load_dotenv, obs_alias_vars, same_api_url,
 };
 use geectl::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
 use geectl::config;
@@ -1341,7 +1341,9 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
     if let Some(path) = &osc.config {
         let err = GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("osc -c {path} names another oscrc; geectl never reads oscrc at runtime — bridge once with `geectl config import-oscrc`"),
+            format!(
+                "osc -c {path} names another oscrc; geectl never reads oscrc at runtime — bridge once with `geectl config import-oscrc`"
+            ),
         );
         write_error(&err, Format::Text);
         emit_metrics(&debug);
@@ -1601,31 +1603,37 @@ mod tests {
         // The flag is not in the derive tree outside the search
         // leaf: a group given at the root, or on another leaf,
         // is a parse error, never a silent loss.
-        assert!(geectl::cli::try_parse_cli([
-            "geectl",
-            "--reviewer-group",
-            "factory-maintainers",
-            "pull-request",
-            "search",
-            "--reviewer-group",
-            "python-maintainers",
-        ])
-        .is_err());
-        assert!(geectl::cli::try_parse_cli([
-            "geectl",
-            "--reviewer-group",
-            "factory-maintainers",
-            "request",
-            "search",
-        ])
-        .is_err());
-        assert!(geectl::cli::try_parse_cli([
-            "geectl",
-            "version",
-            "--reviewer-group",
-            "factory-maintainers",
-        ])
-        .is_err());
+        assert!(
+            geectl::cli::try_parse_cli([
+                "geectl",
+                "--reviewer-group",
+                "factory-maintainers",
+                "pull-request",
+                "search",
+                "--reviewer-group",
+                "python-maintainers",
+            ])
+            .is_err()
+        );
+        assert!(
+            geectl::cli::try_parse_cli([
+                "geectl",
+                "--reviewer-group",
+                "factory-maintainers",
+                "request",
+                "search",
+            ])
+            .is_err()
+        );
+        assert!(
+            geectl::cli::try_parse_cli([
+                "geectl",
+                "version",
+                "--reviewer-group",
+                "factory-maintainers",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1707,22 +1715,26 @@ mod tests {
         // The flags are not in the derive tree outside the validate
         // leaf: a flag given at the root, or on another leaf,
         // is a parse error, never a silent loss.
-        assert!(geectl::cli::try_parse_cli([
-            "geectl",
-            "--expect-cve",
-            "CVE-2026-12345",
-            "changelog",
-            "validate",
-        ])
-        .is_err());
-        assert!(geectl::cli::try_parse_cli([
-            "geectl",
-            "changelog",
-            "generate",
-            "--expect-cve",
-            "CVE-2026-12345",
-        ])
-        .is_err());
+        assert!(
+            geectl::cli::try_parse_cli([
+                "geectl",
+                "--expect-cve",
+                "CVE-2026-12345",
+                "changelog",
+                "validate",
+            ])
+            .is_err()
+        );
+        assert!(
+            geectl::cli::try_parse_cli([
+                "geectl",
+                "changelog",
+                "generate",
+                "--expect-cve",
+                "CVE-2026-12345",
+            ])
+            .is_err()
+        );
         assert!(
             geectl::cli::try_parse_cli(["geectl", "version", "--expect-bug", "boo#1234567",])
                 .is_err()
@@ -1760,14 +1772,16 @@ mod tests {
     #[test]
     fn no_subcommand_prints_version_payload() {
         let cli = Cli::parse_from(["geectl"]);
-        assert!(run(
-            cli,
-            &Debug::disabled(),
-            Format::Json,
-            "default",
-            geectl::cli::ParsedFlags::default()
-        )
-        .is_ok());
+        assert!(
+            run(
+                cli,
+                &Debug::disabled(),
+                Format::Json,
+                "default",
+                geectl::cli::ParsedFlags::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]

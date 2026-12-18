@@ -1416,7 +1416,9 @@ fn ensure_factory_project(client: &ObsClient<'_>) -> bool {
         return true;
     }
     if std::env::var_os("GEECTL_FACTORY_EXPECTED").is_some_and(|v| !v.is_empty()) {
-        panic!("the live instance cannot host a literal openSUSE:Factory project, but GEECTL_FACTORY_EXPECTED is set: {FACTORY_SKIP_REASON}");
+        panic!(
+            "the live instance cannot host a literal openSUSE:Factory project, but GEECTL_FACTORY_EXPECTED is set: {FACTORY_SKIP_REASON}"
+        );
     }
     eprintln!("skipping e2e_flow Factory leg: {FACTORY_SKIP_REASON}");
     false

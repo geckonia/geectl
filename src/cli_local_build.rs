@@ -44,16 +44,16 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::{
-    validate_build_request, BuildLog, BuildRecord, BuildRequest, ChrootRecord, EvictionReport,
-    LocalBuild, PrecommitRecord, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
-    SpecCleanerResult, WipeOutcome,
+    BuildLog, BuildRecord, BuildRequest, ChrootRecord, EvictionReport, LocalBuild, PrecommitRecord,
+    ServiceRunMode, ServiceRunRecord, ServiceRunRequest, SpecCleanerResult, WipeOutcome,
+    validate_build_request,
 };
 use crate::obs::{DryRun, ObsClient};
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
 use crate::table::with_header;
 use crate::validators::ValidatorRegistry;
 use clap::Subcommand;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// The `local-build` subcommands. Names are the library operation
@@ -864,16 +864,15 @@ pub fn run_local_build(
             // and the newest-log read takes no coordinates at all.
             match (repo, arch) {
                 (Some(repo), Some(arch)) => {
-                    let log = vertical.build_log_for_source(
-                        &spec, &project, &repo, &arch, &flavor, tail, full,
-                    )?;
+                    let log = vertical
+                        .build_log_for_source(&spec, &project, &repo, &arch, &flavor, tail, full)?;
                     Ok(log_result(
                         &spec, &project, &repo, &arch, &flavor, tail, full, &log,
                     ))
                 }
                 (None, None) => {
-                    let (log, repo, arch) =
-                        vertical.build_log_newest_for_source(&spec, &project, &flavor, tail, full)?;
+                    let (log, repo, arch) = vertical
+                        .build_log_newest_for_source(&spec, &project, &flavor, tail, full)?;
                     Ok(log_result(
                         &spec, &project, &repo, &arch, &flavor, tail, full, &log,
                     ))
@@ -1704,15 +1703,17 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         assert!(Cli::try_parse_from(["geectl", "local-build", "build", "/tmp/pkg"]).is_err());
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "local-build",
-            "build",
-            "/tmp/pkg",
-            "--project",
-            "home:foo",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "local-build",
+                "build",
+                "/tmp/pkg",
+                "--project",
+                "home:foo",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1765,19 +1766,21 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         // --root conflicts with the coordinates.
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "local-build",
-            "wipe",
-            "standard",
-            "x86_64",
-            "/tmp/pkg",
-            "--project",
-            "home:foo",
-            "--root",
-            "/tmp/root",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "local-build",
+                "wipe",
+                "standard",
+                "x86_64",
+                "/tmp/pkg",
+                "--project",
+                "home:foo",
+                "--root",
+                "/tmp/root",
+            ])
+            .is_err()
+        );
         // Without --root the coordinates are required.
         assert!(Cli::try_parse_from(["geectl", "local-build", "wipe"]).is_err());
     }
@@ -1874,15 +1877,17 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         assert!(Cli::try_parse_from(["geectl", "local-build", "chroot", "/tmp/pkg"]).is_err());
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "local-build",
-            "chroot",
-            "/tmp/pkg",
-            "--project",
-            "home:foo",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "local-build",
+                "chroot",
+                "/tmp/pkg",
+                "--project",
+                "home:foo",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -2003,11 +2008,13 @@ mod tests {
         failed.result.as_mut().unwrap().stderr = "rpm: no such package\n".to_string();
         let payload = serde_json::to_value(&failed).expect("record serializes");
         let text = render_chroot(&failed);
-        assert!(text.contains(
-            payload["result"]["stderr"]
-                .as_str()
-                .expect("stderr is a string")
-        ));
+        assert!(
+            text.contains(
+                payload["result"]["stderr"]
+                    .as_str()
+                    .expect("stderr is a string")
+            )
+        );
     }
 
     #[test]
@@ -2350,8 +2357,10 @@ mod tests {
             skipped: vec![],
             dry_run: false,
         };
-        assert!(render_precommit(&record)
-            .contains("services skipped (already ran in the run-mode step): beta"));
+        assert!(
+            render_precommit(&record)
+                .contains("services skipped (already ran in the run-mode step): beta")
+        );
         let record = PrecommitRecord {
             services: ServiceRunRecord {
                 mode: "precommit".to_string(),
@@ -2377,10 +2386,15 @@ mod tests {
             dry_run: false,
         };
         assert!(render_precommit(&record).contains("pre_checkin.sh: not present"));
-        assert!(render_precommit(&record)
-            .contains("warning: copyright-holder-removed: foo.spec: base copyright holder"));
-        assert!(render_precommit(&record)
-            .contains("skipped: entry-author-matches-submitter: no submitter identity resolved"));
+        assert!(
+            render_precommit(&record)
+                .contains("warning: copyright-holder-removed: foo.spec: base copyright holder")
+        );
+        assert!(
+            render_precommit(&record).contains(
+                "skipped: entry-author-matches-submitter: no submitter identity resolved"
+            )
+        );
     }
 
     #[test]
@@ -2662,21 +2676,27 @@ mod tests {
             "{} passed, {} failed of {}",
             checks["passed"], checks["failed"], checks["total"]
         )));
-        assert!(text.contains(
-            payload["image_digest"]
-                .as_str()
-                .expect("digest is a string")
-        ));
-        assert!(text.contains(
-            payload["engine_version"]
-                .as_str()
-                .expect("version is a string")
-        ));
-        assert!(text.contains(
-            payload["preinstall_image"]
-                .as_str()
-                .expect("image is a string")
-        ));
+        assert!(
+            text.contains(
+                payload["image_digest"]
+                    .as_str()
+                    .expect("digest is a string")
+            )
+        );
+        assert!(
+            text.contains(
+                payload["engine_version"]
+                    .as_str()
+                    .expect("version is a string")
+            )
+        );
+        assert!(
+            text.contains(
+                payload["preinstall_image"]
+                    .as_str()
+                    .expect("image is a string")
+            )
+        );
         let eviction = &payload["eviction"];
         assert!(text.contains(&format!("freed {} bytes", eviction["freed_bytes"])));
         assert!(text.contains(&format!(
@@ -2718,16 +2738,20 @@ mod tests {
                 "plan text misses argv {arg}:\n{plan_text}"
             );
         }
-        assert!(plan_text.contains(
-            plan_payload["plan"]["repo"]
-                .as_str()
-                .expect("repo is a string")
-        ));
-        assert!(plan_text.contains(
-            plan_payload["plan"]["arch"]
-                .as_str()
-                .expect("arch is a string")
-        ));
+        assert!(
+            plan_text.contains(
+                plan_payload["plan"]["repo"]
+                    .as_str()
+                    .expect("repo is a string")
+            )
+        );
+        assert!(
+            plan_text.contains(
+                plan_payload["plan"]["arch"]
+                    .as_str()
+                    .expect("arch is a string")
+            )
+        );
     }
 
     #[test]
@@ -2846,29 +2870,33 @@ mod tests {
         assert!(Cli::try_parse_from(["geectl", "local-build", "log", "/tmp/pkg"]).is_err());
         // The old positional shape — `log REPO ARCH SPEC` — is refused:
         // the coordinates moved to --repository/--arch flags.
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "local-build",
-            "log",
-            "standard",
-            "x86_64",
-            "/tmp/pkg",
-            "--project",
-            "home:foo",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "local-build",
+                "log",
+                "standard",
+                "x86_64",
+                "/tmp/pkg",
+                "--project",
+                "home:foo",
+            ])
+            .is_err()
+        );
         // A negative tail is not a line count: usize rejects it at parse.
-        assert!(Cli::try_parse_from([
-            "geectl",
-            "local-build",
-            "log",
-            "/tmp/pkg",
-            "--project",
-            "home:foo",
-            "--tail",
-            "-1",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "local-build",
+                "log",
+                "/tmp/pkg",
+                "--project",
+                "home:foo",
+                "--tail",
+                "-1",
+            ])
+            .is_err()
+        );
     }
 
     fn build_log_fixture() -> BuildLog {

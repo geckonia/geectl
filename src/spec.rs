@@ -352,11 +352,7 @@ fn numbered_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     }
     let rest = rest[digits.len()..].strip_prefix(':')?;
     let value = rest.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    if value.is_empty() { None } else { Some(value) }
 }
 
 /// `Requires:` / `BuildRequires:`, with an optional `(qualifier)`.
@@ -370,11 +366,7 @@ fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     };
     let rest = rest.strip_prefix(':')?;
     let value = rest.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    if value.is_empty() { None } else { Some(value) }
 }
 
 /// The subpackage a `%package` line names: `-n <name>` is the full

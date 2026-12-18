@@ -37,13 +37,13 @@
 //! fails fast here too. The trigger is a mutation like any other:
 //! dry-run is the default, `--live` performs it.
 
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::GeectlError;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DryRun, ObsClient, ServiceDef, ServiceState, ServiceTrigger};
 use crate::table::{render_table, with_header};
 use clap::Subcommand;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `service` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun.
@@ -629,7 +629,9 @@ mod tests {
             "K",
         );
         assert!(text.contains("triggered: yes (queued)"));
-        assert!(text.contains("sync: check the sync with `geectl remote cat P K _scmsync.obsinfo`"));
+        assert!(
+            text.contains("sync: check the sync with `geectl remote cat P K _scmsync.obsinfo`")
+        );
         assert!(text.contains("the commit: line must match the pushed head"));
         assert!(!text.contains("service state P K"));
     }

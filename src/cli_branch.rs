@@ -28,7 +28,7 @@
 //! they need credentials. How the other groups handle a half-configured
 //! pair is stated in `docs/cli.md`.
 
-use crate::auth::{same_api_url, EnvObsAuth};
+use crate::auth::{EnvObsAuth, same_api_url};
 use crate::cli_build::{render_results_text, results_payload};
 use crate::cli_gitea::gitea_client;
 use crate::config;
@@ -43,7 +43,7 @@ use crate::obs::{
 use crate::plan::dry_run_for;
 use crate::table::render_table_array;
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `branch` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun; the git-backed

@@ -2,7 +2,7 @@ use super::{detect_base_build, format_release, manifest, release_value_range};
 use crate::changelog::changes::{parse_header, separator_line};
 use crate::changelog::generate::{message_bullets, now_header, prepend_entry};
 use crate::config::Config;
-use crate::debug::{flatten_one_line, Debug};
+use crate::debug::{Debug, flatten_one_line};
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::LocalBuild;
 use crate::obs::{
@@ -274,7 +274,9 @@ pub fn create(
                 || existing_spec != prepared_spec.as_bytes()
                 || existing_patch != patch.as_slice()
             {
-                return Err(invalid("existing PTF sources differ from the requested patch; refusing to overwrite them"));
+                return Err(invalid(
+                    "existing PTF sources differ from the requested patch; refusing to overwrite them",
+                ));
             }
         }
         let verdict = client
@@ -355,7 +357,7 @@ fn ensure_link(
                 Ok(_) => {
                     return Err(invalid(
                         "existing PTF package contains files without the requested link",
-                    ))
+                    ));
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -476,7 +478,7 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
             "%include" | "%patchlist" => {
                 return Err(invalid(
                     "cannot place a PTF patch in a spec with %include or %patchlist",
-                ))
+                ));
             }
             _ => {}
         }
@@ -602,7 +604,7 @@ fn at_step(err: GeectlError, step: &str) -> GeectlError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     const SPEC: &str = "Name: example\nVersion: 1.0\nRelease: 0\nPatch4: existing.patch\n%description\nExample.\n%prep\n%autosetup -p1\n%build\n%ifarch x86_64\nmake\n%endif\n";
 

@@ -8,20 +8,20 @@
 
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::{
-    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+    Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir, validate_gitea_base,
-    validate_scmsync_base, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod,
-    GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState, GiteaRepository, GiteaReview,
-    GiteaReviewEvent, PrCreateOptions, ScmsyncRef, ScmsyncUrl,
+    GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
+    GiteaPullRequestState, GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions,
+    ScmsyncRef, ScmsyncUrl, parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir,
+    validate_gitea_base, validate_scmsync_base,
 };
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::request::{
-    validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
-    ForwardActionResult, ForwardResult, Request, RequestAction, RequestSearch, RequestState,
-    ReviewState, ReviewTarget,
+    AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult, Request,
+    RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
+    validate_comment_body_and_parent, validate_request_id,
 };
 use crate::obs::{
     BuildResults, CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults,
@@ -34,12 +34,12 @@ pub use crate::pull_request_handle::{
 };
 use crate::text::has_visible_content;
 use crate::validators::{
-    partition_findings, target_kind_for, CommittedFiles, Finding, ValidationCtx, ValidatorRegistry,
-    ValidatorReport,
+    CommittedFiles, Finding, ValidationCtx, ValidatorRegistry, ValidatorReport, partition_findings,
+    target_kind_for,
 };
 use crate::working_copy::{
-    current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
-    GitTargetVerification, GiteaAuth, WorkingCopy,
+    Backend, GitTargetVerification, GiteaAuth, WorkingCopy, current_branch, origin_repo,
+    refuse_not_submittable_git, refuse_not_submittable_obs,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -2426,8 +2426,7 @@ impl<'a> PullRequestClient<'a> {
                 match pr {
                     Some(pr) => {
                         let reviews = gitea.pr_reviews(owner, repo, *number)?;
-                        let pull_request =
-                            PullRequest::from_gitea(owner, repo, &pr, &reviews)?;
+                        let pull_request = PullRequest::from_gitea(owner, repo, &pr, &reviews)?;
                         Ok(Some(pull_request))
                     }
                     None => Ok(None),
@@ -2771,9 +2770,8 @@ impl<'a> PullRequestClient<'a> {
                                         .iter()
                                         .zip(subdirs.iter())
                                         .map(|((project, package, _), subdir)| match subdir {
-                                            Some(dir) => format!(
-                                                "{project}/{package} (subdir {dir})"
-                                            ),
+                                            Some(dir) =>
+                                                format!("{project}/{package} (subdir {dir})"),
                                             None => format!("{project}/{package} (repo root)"),
                                         })
                                         .collect::<Vec<_>>()
@@ -3165,9 +3163,8 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 let reviews = gitea.pr_reviews(owner, repo, *number)?;
-                let (users, teams) = resolve_cancel(
-                    reviewers, all, exclude, &reviews, owner, repo, *number,
-                )?;
+                let (users, teams) =
+                    resolve_cancel(reviewers, all, exclude, &reviews, owner, repo, *number)?;
                 if users.is_empty() && teams.is_empty() {
                     return Ok(Some(Vec::new()));
                 }
@@ -3393,7 +3390,9 @@ impl<'a> PullRequestClient<'a> {
                             } else {
                                 return Err(GeectlError::new(
                                     ErrorKind::MissingCredentials,
-                                    format!("cannot merge a Gitea pull request without OBS credentials {OBS_CREDENTIALS_HINT}: the forward cannot be validated before the merge")
+                                    format!(
+                                        "cannot merge a Gitea pull request without OBS credentials {OBS_CREDENTIALS_HINT}: the forward cannot be validated before the merge"
+                                    ),
                                 ));
                             }
                         }
@@ -3580,7 +3579,9 @@ impl<'a> PullRequestClient<'a> {
             self.debug.emit("decision: skipping the merge-time branch cleanup: no OBS credentials in dry-run, so the home package cannot be resolved");
             return not_run(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!("cannot clean up the branch home without OBS credentials {OBS_CREDENTIALS_HINT}")
+                format!(
+                    "cannot clean up the branch home without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let (owner, repo, number) = match reference {
@@ -5925,7 +5926,7 @@ mod tests {
     use crate::auth::Credentials;
     use crate::http::{HttpClient, Timeout, UreqClient};
     use crate::obs::request::CleanupStep;
-    use crate::obs::test_support::{basic_credentials, with_filing_spec_versions, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials, with_filing_spec_versions};
     use crate::obs::{BuildResult, BuildResults, PackageBuildStatus};
 
     fn endpoint(repository: &str) -> PullRequestEndpoint {
@@ -8374,9 +8375,10 @@ mod tests {
             .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
             .expect_err("a re-read with no matching comment must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err
-            .to_string()
-            .contains("found no new comment by scarabeus_iv with the posted text"));
+        assert!(
+            err.to_string()
+                .contains("found no new comment by scarabeus_iv with the posted text")
+        );
     }
 
     #[test]
@@ -8464,9 +8466,10 @@ mod tests {
             .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
             .expect_err("a re-read with no matching comment must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err
-            .to_string()
-            .contains("found no new comment with the posted text"));
+        assert!(
+            err.to_string()
+                .contains("found no new comment with the posted text")
+        );
     }
 
     #[test]
@@ -8492,9 +8495,10 @@ mod tests {
             .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
             .expect_err("a re-read with only an older match must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err
-            .to_string()
-            .contains("found no new comment by scarabeus_iv with the posted text"));
+        assert!(
+            err.to_string()
+                .contains("found no new comment by scarabeus_iv with the posted text")
+        );
     }
 
     #[test]
@@ -8617,9 +8621,10 @@ mod tests {
             .comment(&obs_ref(), "Looks good.", Some("1"), &DryRun::new(false))
             .expect_err("a re-read with no comment under the parent must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err
-            .to_string()
-            .contains("found no new comment by scarabeus_iv with the posted text"));
+        assert!(
+            err.to_string()
+                .contains("found no new comment by scarabeus_iv with the posted text")
+        );
     }
 
     #[test]
@@ -11159,9 +11164,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             )
             .expect_err("a reviewer with no pending request must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("nobody has no pending review request"));
+        assert!(
+            err.to_string()
+                .contains("nobody has no pending review request")
+        );
         assert!(http.delete_json_calls().is_empty());
     }
 
@@ -14498,9 +14504,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
             .expect_err("a Gitea merge with a forward and no OBS arm must fail");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err
-            .to_string()
-            .contains("cannot merge a Gitea pull request without OBS credentials"));
+        assert!(
+            err.to_string()
+                .contains("cannot merge a Gitea pull request without OBS credentials")
+        );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
     }
@@ -14673,9 +14680,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                     ..Default::default()
                 };
                 assert!(query.validate().is_ok());
-                assert!(query
-                    .validate_states(&[PullRequestBackend::Obs, PullRequestBackend::Gitea])
-                    .is_ok());
+                assert!(
+                    query
+                        .validate_states(&[PullRequestBackend::Obs, PullRequestBackend::Gitea])
+                        .is_ok()
+                );
             }
         }
     }
@@ -14843,9 +14852,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .validate_with_reviewer_groups(&[String::new()])
             .expect_err("an empty group value must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("an XPath reviewer group value must not be empty"));
+        assert!(
+            err.to_string()
+                .contains("an XPath reviewer group value must not be empty")
+        );
     }
 
     #[test]
@@ -15005,9 +15015,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .unwrap()
         };
         assert!(git(&["init", "--quiet"]).status.success());
-        assert!(git(&["config", "--local", "user.name", "geectl"])
-            .status
-            .success());
+        assert!(
+            git(&["config", "--local", "user.name", "geectl"])
+                .status
+                .success()
+        );
         assert!(
             git(&["config", "--local", "user.email", "geectl@localhost"])
                 .status
@@ -15015,15 +15027,17 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         );
         std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
         assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&[
-            "commit",
-            "--quiet",
-            "--no-verify",
-            "-m",
-            "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ])
-        .status
-        .success());
+        assert!(
+            git(&[
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "-m",
+                "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ])
+            .status
+            .success()
+        );
         for (key, value) in [
             ("geectl.apiurl", "https://api.opensuse.org"),
             ("geectl.project", "home:alice"),
@@ -15110,9 +15124,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .unwrap()
         };
         assert!(git(&["init", "--quiet", "-b", "main"]).status.success());
-        assert!(git(&["config", "--local", "user.name", "geectl"])
-            .status
-            .success());
+        assert!(
+            git(&["config", "--local", "user.name", "geectl"])
+                .status
+                .success()
+        );
         assert!(
             git(&["config", "--local", "user.email", "geectl@localhost"])
                 .status
@@ -15120,19 +15136,23 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         );
         std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
         assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&["commit", "--quiet", "--no-verify", "-m", "initial"])
-            .status
-            .success());
+        assert!(
+            git(&["commit", "--quiet", "--no-verify", "-m", "initial"])
+                .status
+                .success()
+        );
         let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
         let head = head.trim().to_string();
-        assert!(git(&[
-            "config",
-            "--local",
-            "remote.origin.url",
-            "https://src.opensuse.org/scarabeus_iv/foo",
-        ])
-        .status
-        .success());
+        assert!(
+            git(&[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/scarabeus_iv/foo",
+            ])
+            .status
+            .success()
+        );
         for (key, value) in [
             ("geectl.apiurl", "https://api.opensuse.org"),
             ("geectl.project", "home:alice"),
@@ -15337,13 +15357,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // checkout filing, so the checkout table never refuses
         // them; on a maintenance filing the OBS incident takes
         // --description, so --title belongs to Gitea there.
-        assert!(refuse_other_arm_flags(
-            SubmitKind::Checkout,
-            &["--title", "--body"],
-            PullRequestBackend::Obs,
-            "an OBS-native checkout",
-        )
-        .is_ok());
+        assert!(
+            refuse_other_arm_flags(
+                SubmitKind::Checkout,
+                &["--title", "--body"],
+                PullRequestBackend::Obs,
+                "an OBS-native checkout",
+            )
+            .is_ok()
+        );
         let err = refuse_other_arm_flags(
             SubmitKind::Maintenance,
             &["--title"],
@@ -15501,9 +15523,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_from_checkout(&wc, &gitea_submit_filing(), None, None, &DryRun::new(false))
             .expect_err("a live git-backed filing without a token must fail closed");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err
-            .to_string()
-            .contains("a git-backed submit needs a Gitea token"));
+        assert!(
+            err.to_string()
+                .contains("a git-backed submit needs a Gitea token")
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -15531,17 +15554,21 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .status
                 .success()
         );
-        assert!(git(&["push", "--quiet", bare.to_str().unwrap(), "main"])
+        assert!(
+            git(&["push", "--quiet", bare.to_str().unwrap(), "main"])
+                .status
+                .success()
+        );
+        assert!(
+            git(&[
+                "config",
+                "--local",
+                &format!("url.{}.insteadOf", bare.to_str().unwrap()),
+                "https://src.opensuse.org/scarabeus_iv/foo",
+            ])
             .status
-            .success());
-        assert!(git(&[
-            "config",
-            "--local",
-            &format!("url.{}.insteadOf", bare.to_str().unwrap()),
-            "https://src.opensuse.org/scarabeus_iv/foo",
-        ])
-        .status
-        .success());
+            .success()
+        );
         let created = PR_JSON
             .replace("\"number\": 122", "\"number\": 123")
             .replace("\"ref\": \"change-review-state\"", "\"ref\": \"main\"")
@@ -15848,9 +15875,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
             .expect_err("a head from a fork of another repo must fail closed");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("it is not the parent of the head repo"));
+        assert!(
+            err.to_string()
+                .contains("it is not the parent of the head repo")
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -15877,9 +15905,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
             .expect_err("a base the target does not carry must fail closed");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("does not exist on openSUSE/geectl"));
+        assert!(
+            err.to_string()
+                .contains("does not exist on openSUSE/geectl")
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -15899,9 +15928,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
             .expect_err("a head branch the fork does not carry must fail closed");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("the head branch main does not exist on scarabeus_iv/geectl"));
+        assert!(
+            err.to_string()
+                .contains("the head branch main does not exist on scarabeus_iv/geectl")
+        );
         assert!(err.to_string().contains("push the head to the fork first"));
         assert!(http.post_calls().is_empty());
     }

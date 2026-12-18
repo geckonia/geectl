@@ -38,8 +38,8 @@ use geectl::auth::Credentials;
 use geectl::error::ErrorKind;
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
-    results_across_instances, CopyOptions, DevelGuardBypass, DryRun, LinkOptions, ObsClient,
-    ResultsQuery, SourceFile,
+    CopyOptions, DevelGuardBypass, DryRun, LinkOptions, ObsClient, ResultsQuery, SourceFile,
+    results_across_instances,
 };
 
 /// Whether `url` points at a loopback host.
@@ -316,11 +316,7 @@ fn xml_text(body: &str, tag: &str) -> Option<String> {
     let start = body.find(&open)? + open.len();
     let end = body[start..].find(&close)? + start;
     let text = body[start..end].trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 /// A unique stamp per run (process id plus a nanosecond timestamp):

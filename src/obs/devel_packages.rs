@@ -12,11 +12,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::is_production_obs_base;
 use super::ObsClient;
+use super::is_production_obs_base;
 use crate::auth::{
-    alias_for_url, resolve_gitea_bearer_for_url, resolve_gitea_for_instance_optional, Credentials,
-    EnvGiteaAuth, FileReader, VarLookup,
+    Credentials, EnvGiteaAuth, FileReader, VarLookup, alias_for_url, resolve_gitea_bearer_for_url,
+    resolve_gitea_for_instance_optional,
 };
 use crate::config;
 use crate::error::ErrorKind;
@@ -286,7 +286,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{FakeHttp, basic_credentials};
 
     #[test]
     fn parse_devel_packages_maps_two_field_lines() {

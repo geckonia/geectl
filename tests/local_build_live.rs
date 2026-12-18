@@ -32,15 +32,15 @@ use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{Timeout, UreqClient};
 use geectl::local_build::{BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRequest};
-use geectl::obs::{ObsClient, OBS_API_BASE};
+use geectl::obs::{OBS_API_BASE, ObsClient};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Whether the live tests run: `GEECTL_LOCAL_BUILD_LIVE=1`.

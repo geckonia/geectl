@@ -43,15 +43,15 @@
 //! title (long free text) and no review detail — those are a
 //! `show` call away.
 
-use crate::auth::{dispatch_for_call, Credentials, EnvGiteaAuth};
+use crate::auth::{Credentials, EnvGiteaAuth, dispatch_for_call};
 use crate::cli::CommandOutput;
 use crate::config;
 use crate::debug::{
-    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+    Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, parse_scmsync_url, validate_gitea_base, GiteaClient, GiteaMergeMethod,
+    GiteaClient, GiteaMergeMethod, parse_gitea_repo, parse_scmsync_url, validate_gitea_base,
 };
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::LocalBuild;
@@ -72,7 +72,7 @@ use crate::validators::{Severity, ValidatorRegistry};
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `pull-request` subcommands. Names are the library operation
 /// names in kebab-case, grouped under the top-level noun.
@@ -3654,15 +3654,15 @@ mod tests {
     use crate::http::HttpClient;
     use crate::local_build::RootMarker;
     use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
+        FakeHttp, RestoreVar, TestTempDir, basic_credentials, run_test_in_subprocess,
     };
     use crate::obs::{
-        parse_request, BuildResult, BuildResults, BuildVerdict, FreshnessOutcome,
-        PackageBuildStatus, SrPayload, VerdictOutcome,
+        BuildResult, BuildResults, BuildVerdict, FreshnessOutcome, PackageBuildStatus, SrPayload,
+        VerdictOutcome, parse_request,
     };
     use crate::pull_request::{
-        git_submit_parts, resolve_git_submit_target, PullRequestAction, ReviewRequestOutcome,
-        StagingCoordinates, SubmittedProvenance,
+        PullRequestAction, ReviewRequestOutcome, StagingCoordinates, SubmittedProvenance,
+        git_submit_parts, resolve_git_submit_target,
     };
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -4006,7 +4006,9 @@ mod tests {
         }];
         assert_eq!(
             skipped_lines(&skipped),
-            vec!["skipped: gitea:openSUSE/geectl#123: not_found: the requested resource does not exist"]
+            vec![
+                "skipped: gitea:openSUSE/geectl#123: not_found: the requested resource does not exist"
+            ]
         );
         assert!(skipped_lines(&[]).is_empty());
     }
@@ -5551,13 +5553,15 @@ mod tests {
     fn gitea_parts_checkout(url: &str) -> (tempfile::TempDir, working_copy::WorkingCopy) {
         let (dir, _wc) = git_parts_checkout(None);
         let root = dir.path();
-        assert!(crate::env::command("git")
-            .current_dir(root)
-            .args(["config", "--local", "geectl.scmsync-url", url])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            crate::env::command("git")
+                .current_dir(root)
+                .args(["config", "--local", "geectl.scmsync-url", url])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         let wc = working_copy::open(root).unwrap();
         (dir, wc)
     }
@@ -6381,9 +6385,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("carries no submit-time provenance"));
+        assert!(
+            err.to_string()
+                .contains("carries no submit-time provenance")
+        );
         assert!(root.join("stale-output").exists());
         assert_eq!(
             working_copy::submitted_pull_request(&wc.root).unwrap(),
@@ -6426,9 +6431,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("carries no submit-time provenance"));
+        assert!(
+            err.to_string()
+                .contains("carries no submit-time provenance")
+        );
         assert!(http.get_calls().is_empty());
         assert!(root.join("stale-output").exists());
     }
@@ -6653,9 +6659,11 @@ mod tests {
                 .unwrap()
         };
         assert!(git(&["init", "--quiet", "-b", "main"]).status.success());
-        assert!(git(&["config", "--local", "user.name", "geectl"])
-            .status
-            .success());
+        assert!(
+            git(&["config", "--local", "user.name", "geectl"])
+                .status
+                .success()
+        );
         assert!(
             git(&["config", "--local", "user.email", "geectl@localhost"])
                 .status
@@ -6663,9 +6671,11 @@ mod tests {
         );
         std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
         assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&["commit", "--quiet", "--no-verify", "-m", "initial"])
-            .status
-            .success());
+        assert!(
+            git(&["commit", "--quiet", "--no-verify", "-m", "initial"])
+                .status
+                .success()
+        );
         let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
         let head = head.trim().to_string();
         for (key, value) in [
@@ -6683,9 +6693,11 @@ mod tests {
             assert!(git(&["config", "--local", key, value]).status.success());
         }
         if let Some(branch) = scmsync_branch {
-            assert!(git(&["config", "--local", "geectl.scmsync-branch", branch])
-                .status
-                .success());
+            assert!(
+                git(&["config", "--local", "geectl.scmsync-branch", branch])
+                    .status
+                    .success()
+            );
         }
         let wc = working_copy::open(root).unwrap();
         (dir, wc)
@@ -6787,9 +6799,10 @@ mod tests {
         let err =
             git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("the factory branch does not take pull requests"));
+        assert!(
+            err.to_string()
+                .contains("the factory branch does not take pull requests")
+        );
     }
 
     #[test]
@@ -6890,13 +6903,15 @@ mod tests {
 
     /// Set one local git config key in a parts checkout.
     fn git_parts_config(dir: &tempfile::TempDir, key: &str, value: &str) {
-        assert!(crate::env::command("git")
-            .current_dir(dir.path())
-            .args(["config", "--local", key, value])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            crate::env::command("git")
+                .current_dir(dir.path())
+                .args(["config", "--local", key, value])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
 
     #[test]

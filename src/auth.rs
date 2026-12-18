@@ -654,15 +654,15 @@ fn resolve_obs_basic_with(
             // password must not be attributed to the username
             // variable (or to the file variable when it came from
             // the environment, and vice versa).
-            let username = validate_basic_username(&username)
-                .map_err(|e| config_error(username_var, e))?;
+            let username =
+                validate_basic_username(&username).map_err(|e| config_error(username_var, e))?;
             let password_source = if password_from_file {
                 password_file_var
             } else {
                 password_var
             };
-            let password = validate_basic_password(&password)
-                .map_err(|e| config_error(password_source, e))?;
+            let password =
+                validate_basic_password(&password).map_err(|e| config_error(password_source, e))?;
             Ok(Credentials::Basic { username, password })
         }
         (Some(_), None) => Err(GeectlError::new(

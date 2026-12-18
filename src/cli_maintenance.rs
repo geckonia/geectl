@@ -28,10 +28,10 @@
 //! when they need credentials. How the other groups handle a
 //! half-configured pair is stated in `docs/cli.md`.
 
-use crate::debug::{flatten_one_line, Debug};
+use crate::debug::{Debug, flatten_one_line};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions,
+    GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions, parse_gitea_repo,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
@@ -40,12 +40,12 @@ use crate::obs::{
 };
 use crate::plan::dry_run_for;
 use crate::pull_request::{
-    refuse_other_arm_flags, MaintenanceTarget, PullRequestBackend, PullRequestClient, SubmitFlags,
-    SubmitKind, Submitted,
+    MaintenanceTarget, PullRequestBackend, PullRequestClient, SubmitFlags, SubmitKind, Submitted,
+    refuse_other_arm_flags,
 };
 use crate::table::render_table_array;
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `maintenance` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun.

@@ -21,14 +21,14 @@
 //! line. `generate` never files anything; `--write` prepends the
 //! draft into the `.changes` file, and refuses an incomplete draft.
 
-use super::version::{is_version_token, normalize_version_token, VersionKey};
+use super::version::{VersionKey, is_version_token, normalize_version_token};
 use crate::changelog::changes::{
-    normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr, Header,
-    SEPARATOR_LEN,
+    Header, SEPARATOR_LEN, normalize_changes_content_checked, parse_changes, separator_line,
+    weekday_abbr,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
-    archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling, PackageSnapshot,
+    PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling,
 };
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
@@ -730,7 +730,7 @@ mod tests {
     use super::*;
     use crate::changelog::changes::parse_changes;
     use crate::changelog::news::NewsSection;
-    use crate::changelog::validate::{validate, ValidateOptions};
+    use crate::changelog::validate::{ValidateOptions, validate};
 
     fn snapshot(files: &[(&str, &str)]) -> PackageSnapshot {
         PackageSnapshot {
@@ -801,10 +801,16 @@ mod tests {
         assert!(generated.entry.contains("  * Add new.patch"));
         assert!(generated.entry.contains("  * Drop old.patch"));
         assert!(generated.entry.contains("  * Add BuildRequires: pkgconfig"));
-        assert!(generated
-            .entry
-            .contains("  * Change License: MIT -> GPL-3.0-only"));
-        assert!(generated.entry.contains("Upstream highlights (TODO: distill"));
+        assert!(
+            generated
+                .entry
+                .contains("  * Change License: MIT -> GPL-3.0-only")
+        );
+        assert!(
+            generated
+                .entry
+                .contains("Upstream highlights (TODO: distill")
+        );
         assert!(generated.entry.contains("Fix a crash"));
         assert!(!generated.entry.contains("tar.gz"));
         assert!(generated.news_found);
@@ -836,7 +842,11 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(!generated.entry.contains("FOO.SPEC"), "entry: {}", generated.entry);
+        assert!(
+            !generated.entry.contains("FOO.SPEC"),
+            "entry: {}",
+            generated.entry
+        );
         let target = snapshot(&[
             ("FOO.SPEC", SPEC_V1),
             ("FOO.CHANGES", "old changes"),
@@ -851,8 +861,16 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(!generated.entry.contains("FOO.SPEC"), "entry: {}", generated.entry);
-        assert!(!generated.entry.contains("FOO.CHANGES"), "entry: {}", generated.entry);
+        assert!(
+            !generated.entry.contains("FOO.SPEC"),
+            "entry: {}",
+            generated.entry
+        );
+        assert!(
+            !generated.entry.contains("FOO.CHANGES"),
+            "entry: {}",
+            generated.entry
+        );
     }
 
     #[test]
@@ -861,7 +879,11 @@ mod tests {
         let generated = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
             .expect("generation runs");
         assert!(generated.entry.contains("- Update to version 2.0:"));
-        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(
+            generated
+                .entry
+                .contains("TODO: summarize the upstream changes")
+        );
         assert!(!generated.news_found);
         assert!(!generated.needs_detail);
     }
@@ -905,7 +927,11 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(generated.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert!(
+            generated
+                .entry
+                .contains("- Change License: MIT -> GPL-3.0-only")
+        );
         assert_eq!(generated.slots, 0);
         assert!(!generated.needs_detail);
     }
@@ -1103,15 +1129,21 @@ mod tests {
             &messages(&["First line\nsecond line here"]),
         )
         .expect("generation runs");
-        assert!(generated.entry.contains("  * First line\n    second line here\n"));
+        assert!(
+            generated
+                .entry
+                .contains("  * First line\n    second line here\n")
+        );
         // One bullet in the parser's model: the continuation joins
         // it, it does not start a second bullet.
         let file = parse_changes(&generated.entry);
         assert_eq!(file.entries.len(), 1);
         assert_eq!(file.entries[0].bullets().len(), 2);
-        assert!(file.entries[0].bullets()[1]
-            .1
-            .contains("First line second line here"));
+        assert!(
+            file.entries[0].bullets()[1]
+                .1
+                .contains("First line second line here")
+        );
     }
 
     #[test]
@@ -1127,10 +1159,17 @@ mod tests {
             ]),
         )
         .expect("generation runs");
-        assert!(generated.entry.lines().all(|line| line.chars().count() <= 67));
-        assert!(generated
-            .entry
-            .contains("  * Fix a very long crash in the parser that runs past"));
+        assert!(
+            generated
+                .entry
+                .lines()
+                .all(|line| line.chars().count() <= 67)
+        );
+        assert!(
+            generated
+                .entry
+                .contains("  * Fix a very long crash in the parser that runs past")
+        );
     }
 
     #[test]
@@ -1144,7 +1183,11 @@ mod tests {
             &messages(&["First bullet", "Second bullet"]),
         )
         .expect("generation runs");
-        assert!(generated.entry.contains("  * First bullet\n  * Second bullet\n"));
+        assert!(
+            generated
+                .entry
+                .contains("  * First bullet\n  * Second bullet\n")
+        );
     }
 
     #[test]
@@ -1221,9 +1264,11 @@ mod tests {
         // The parser joins over the blank line: still one bullet.
         let file = parse_changes(&generated.entry);
         assert_eq!(file.entries[0].bullets().len(), 2);
-        assert!(file.entries[0].bullets()[1]
-            .1
-            .contains("Para one. Para two."));
+        assert!(
+            file.entries[0].bullets()[1]
+                .1
+                .contains("Para one. Para two.")
+        );
     }
 
     #[test]
@@ -1319,18 +1364,26 @@ mod tests {
     fn message_bullets_of_empty_text_has_no_bullet_lines() {
         // The CLI refuses these; the renderer itself never
         // invents a bullet from blank lines or a bare marker.
-        assert!(message_bullets("")
-            .iter()
-            .all(|line| line.trim().is_empty()));
-        assert!(message_bullets("   ")
-            .iter()
-            .all(|line| line.trim().is_empty()));
-        assert!(message_bullets("* ")
-            .iter()
-            .all(|line| line.trim().is_empty()));
-        assert!(message_bullets("\n\n")
-            .iter()
-            .all(|line| line.trim().is_empty()));
+        assert!(
+            message_bullets("")
+                .iter()
+                .all(|line| line.trim().is_empty())
+        );
+        assert!(
+            message_bullets("   ")
+                .iter()
+                .all(|line| line.trim().is_empty())
+        );
+        assert!(
+            message_bullets("* ")
+                .iter()
+                .all(|line| line.trim().is_empty())
+        );
+        assert!(
+            message_bullets("\n\n")
+                .iter()
+                .all(|line| line.trim().is_empty())
+        );
     }
 
     /// One `.changes` entry documenting `version`: the newest
@@ -1718,7 +1771,11 @@ mod tests {
         .expect("generation runs");
         assert!(generated.news_found);
         assert!(generated.entry.contains("- Update to version 2.0:"));
-        assert!(generated.entry.contains("Upstream highlights (TODO: distill"));
+        assert!(
+            generated
+                .entry
+                .contains("Upstream highlights (TODO: distill")
+        );
         assert!(generated.entry.contains("Fix a crash"));
         assert!(generated.needs_detail);
         assert!(generated.slots >= 1);
@@ -1751,9 +1808,11 @@ mod tests {
         assert!(generated.entry.contains("  * Add new.patch"));
         assert!(generated.entry.contains("  * Drop old.patch"));
         assert!(generated.entry.contains("  * Add BuildRequires: pkgconfig"));
-        assert!(generated
-            .entry
-            .contains("  * Change License: MIT -> GPL-3.0-only"));
+        assert!(
+            generated
+                .entry
+                .contains("  * Change License: MIT -> GPL-3.0-only")
+        );
         assert!(generated.entry.contains("  * Fix the parser crash"));
         assert!(!generated.entry.contains("tar.gz"));
         // The draft, written the way `--write` writes it, passes
@@ -1793,7 +1852,11 @@ mod tests {
         .expect("generation runs");
         assert!(generated.entry.contains("- Update to version 2.0:"));
         assert!(!generated.entry.contains("tar.zst"));
-        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(
+            generated
+                .entry
+                .contains("TODO: summarize the upstream changes")
+        );
         assert_eq!(generated.slots, 1);
     }
 
@@ -1910,7 +1973,11 @@ mod tests {
         assert!(generated.entry.contains("- Update to version 3:"));
         assert!(!generated.entry.contains("foo2-2.tar.gz"));
         assert!(!generated.entry.contains("foo2-3.tar.gz"));
-        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(
+            generated
+                .entry
+                .contains("TODO: summarize the upstream changes")
+        );
         assert_eq!(generated.slots, 1);
     }
 
@@ -1948,7 +2015,11 @@ mod tests {
         assert!(generated.entry.contains("- Update to version 2.0:"));
         assert!(!generated.entry.contains("tar.gz"));
         assert!(!generated.entry.contains("tar.xz"));
-        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(
+            generated
+                .entry
+                .contains("TODO: summarize the upstream changes")
+        );
         assert_eq!(generated.slots, 1);
     }
 
@@ -1972,7 +2043,11 @@ mod tests {
         .expect("generation runs");
         assert!(generated.entry.contains("- Update to version 3.0:"));
         assert!(!generated.entry.contains("tar.gz"));
-        assert!(generated.entry.contains("TODO: summarize the upstream changes"));
+        assert!(
+            generated
+                .entry
+                .contains("TODO: summarize the upstream changes")
+        );
         assert_eq!(generated.slots, 1);
     }
 
@@ -1991,7 +2066,11 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(generated.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert!(
+            generated
+                .entry
+                .contains("- Change License: MIT -> GPL-3.0-only")
+        );
         assert!(!generated.entry.contains("Update to"));
         assert!(!generated.entry.contains("\n  * "));
     }

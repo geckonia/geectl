@@ -88,9 +88,7 @@ pub fn resolve_target(
         }
     }
     match (target_project, target_package, target_git_ref, target_dir) {
-        (Some(project), Some(package), None, None) => {
-            Ok(Some(Target::Obs((project, package))))
-        }
+        (Some(project), Some(package), None, None) => Ok(Some(Target::Obs((project, package)))),
         (None, None, Some(git_ref), None) => Ok(Some(Target::GitRef(git_ref))),
         (None, None, None, Some(dir)) => Ok(Some(Target::Dir(dir))),
         (None, None, None, None) => Ok(None),
@@ -508,11 +506,7 @@ fn osc_target(
 fn read_first_line(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let line = text.lines().next()?.trim().to_string();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line)
-    }
+    if line.is_empty() { None } else { Some(line) }
 }
 
 /// The target for a geectl working copy: its upstream ref when
@@ -553,9 +547,7 @@ fn working_copy_target(
         // checkout commits to stands in (a package the target does
         // not have yet is a new package, and validate skips it).
         return match obs_target {
-            Some((project, package)) => {
-                Ok(Target::Obs((project.clone(), package.clone())))
-            }
+            Some((project, package)) => Ok(Target::Obs((project.clone(), package.clone()))),
             None => Err(no_target(
                 "no target to compare the .changes against - the SR target could not be resolved, pass --target-project/--target-package",
             )),
@@ -599,7 +591,7 @@ fn has_commits(dir: &Path) -> Result<bool, GeectlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, TestTempDir};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, TestTempDir, basic_credentials};
 
     const DIRECTORY_FIXTURE: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\">\
         <entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/>\
