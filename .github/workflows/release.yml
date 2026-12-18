@@ -387,14 +387,24 @@ jobs:
           # Registry versions are immutable: a re-run over an already
           # published version skips instead of failing the release.
           # crates.io rejects curl's default User-Agent at the edge, so
-          # the lookup carries a descriptive one; only a 404 reads as
-          # "not published yet" and any other unexpected status fails
-          # loudly instead of publishing over an unknown state.
-          code=$(curl -sS -A "geectl-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/geectl/$version")
+          # the lookup carries a descriptive one. Only a confirmed 404
+          # reads as "not published yet": a transient failure (timeout,
+          # 429, 5xx) retries, and any other status fails loudly
+          # instead of publishing over an unknown state.
+          code=""
+          for attempt in 1 2 3; do
+            code=$(curl -sS --connect-timeout 10 --max-time 30 -A "geectl-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/geectl/$version" || true)
+            case "$code" in
+              200|404) break ;;
+              000|429|5??)
+                if [ "$attempt" -lt 3 ]; then echo "crates.io lookup attempt $attempt got HTTP $code; retrying..." >&2; sleep 10; fi ;;
+              *) echo "::error::crates.io lookup for geectl $version returned HTTP $code" >&2; exit 1 ;;
+            esac
+          done
           case "$code" in
             200) echo "geectl $version is already on crates.io; skipping"; exit 0 ;;
             404) ;;
-            *) echo "::error::crates.io lookup for geectl $version returned HTTP $code" >&2; exit 1 ;;
+            *) echo "::error::crates.io lookup for geectl $version returned HTTP $code after 3 attempts" >&2; exit 1 ;;
           esac
           cargo publish --locked
 
