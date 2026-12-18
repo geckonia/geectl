@@ -23,6 +23,8 @@ jobs:
           persist-credentials: false
       - uses: geckonia/shared-ci-actions/dependency-review@f1bc1ef5c0e536af74336112baba7d852abb0298 # v1.2.0
         with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
           # Mirrors deny.toml.
           allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
           # rust-cache is CI-only; r-efi is OR-licensed with a
