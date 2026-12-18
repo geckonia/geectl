@@ -8,5 +8,5 @@
 # `rust-version` and exports RUSTUP_TOOLCHAIN so this pin does not
 # shadow it.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
