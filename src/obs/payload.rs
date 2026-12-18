@@ -5247,6 +5247,7 @@ impl<'a> SrFiling<'a> {
             target_kind: Some(target_kind_for(&payload.target_project)),
             downloader,
             committed: Some(&committed),
+            ..ValidationCtx::default()
         };
         let (mut errors, warnings) =
             partition_findings(registry.run(&source_view, target_view.as_ref(), ctx));

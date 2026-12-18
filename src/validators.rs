@@ -157,6 +157,49 @@ pub trait CommittedFiles {
     fn contains(&self, name: &str) -> bool;
 }
 
+/// The changelog validation inputs a call site supplies beyond the
+/// file sets: the validate options (submitter identity, upstream
+/// release list, entry count, downgrade handling) and the expected
+/// CVE/bug references the new entries must mention. A caller that
+/// knows them — the daemon, which files under a resolved identity
+/// and knows the CVEs a plan claims — passes them here so the
+/// scoped changelog validation judges those rules itself and
+/// returns complete findings; a caller that does not (the
+/// precommit gate, the SR filing check) passes none and the
+/// lookup rules report themselves skipped, never passed silently.
+/// The downgrade handling composes with the context's target
+/// kind: either one allowing or deferring a downgrade skips the
+/// upstream-releases OLDER finding, so inconsistent inputs
+/// resolve permissively — options refusing a downgrade on a
+/// Tumbleweed target still allow it, and options refusing one on
+/// a known release target still defer it to the version
+/// validator. A caller that wants the changelog itself to refuse
+/// a downgrade names no target kind. Shared references only,
+/// like the rest of the context; `Debug` reports presence and
+/// counts, never the identity itself.
+#[derive(Clone, Copy)]
+pub struct ChangelogInputs<'a> {
+    /// The validate options for the scoped changelog validation.
+    pub options: &'a ValidateOptions<'a>,
+    /// The expected references the new entries must mention.
+    pub expected: &'a ExpectedRefs<'a>,
+}
+
+impl fmt::Debug for ChangelogInputs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangelogInputs")
+            .field("entries", &self.options.entries)
+            .field("releases", &self.options.releases.is_some())
+            .field("expected_author", &self.options.expected_author.is_some())
+            .field("news_section", &self.options.news_section.is_some())
+            .field("downgrade_allowed", &self.options.downgrade_allowed)
+            .field("downgrade_deferred", &self.options.downgrade_deferred)
+            .field("expected_cves", &self.expected.cves.map(|set| set.len()))
+            .field("expected_bugs", &self.expected.bugs.map(|set| set.len()))
+            .finish()
+    }
+}
+
 /// What a validator run knows about the submission beyond the file
 /// sets: the target the submission goes to, when the call site
 /// knows it, and the fetch inputs the source-URL validator needs.
@@ -181,6 +224,10 @@ pub struct ValidationCtx<'a> {
     /// The committed files the source-URL validator compares
     /// downloads against, or `None` when the call site passes none.
     pub committed: Option<&'a (dyn CommittedFiles + Send + Sync)>,
+    /// The changelog inputs the changelog validator judges with,
+    /// or `None` when the call site passes none — the validator
+    /// then runs the default options and the lookup rules skip.
+    pub changelog: Option<ChangelogInputs<'a>>,
 }
 
 impl fmt::Debug for ValidationCtx<'_> {
@@ -189,6 +236,7 @@ impl fmt::Debug for ValidationCtx<'_> {
             .field("target_kind", &self.target_kind)
             .field("downloader", &self.downloader.is_some())
             .field("committed", &self.committed.is_some())
+            .field("changelog", &self.changelog)
             .finish()
     }
 }
@@ -476,19 +524,24 @@ impl SourceValidator for CopyrightHolderValidator {
 
 /// Validate the `.changes` files against the base: the whole
 /// changelog validation as one registry validator — the entry
-/// shape, the target-relative rules, the file references — run
-/// with the default options and scoped to the submission, so a
-/// legacy quirk in the target's history never refuses a filing.
-/// The rules that need a lookup the registry does not do —
-/// upstream releases, the submitter identity, NEWS — are skipped
-/// inside the validation, like `changelog validate` without them;
-/// the `changelog validate` leaf is where they run. Skipped
+/// shape, the target-relative rules, the file references — scoped
+/// to the submission, so a legacy quirk in the target's history
+/// never refuses a filing. The options and expected references
+/// ride in through the run context ([`ChangelogInputs`]): a call
+/// site that supplies them gets those rules judged here, complete;
+/// one that does not gets the default options, and the rules that
+/// need a lookup the registry does not do — upstream releases,
+/// the submitter identity, NEWS — are skipped inside the
+/// validation, like `changelog validate` without them. Skipped
 /// rules are surfaced, never passed silently: see
 /// [`SourceValidator::skipped`].
-/// `files-referenced-in-spec` is excluded here: the source-files
-/// validator owns the file-reference check, so a stray file is
-/// reported once, not twice. Every finding is an error: a
-/// changelog finding refuses the gate and the filing alike.
+/// `files-referenced-in-spec` is excluded from the registry
+/// findings here: the source-files validator owns the
+/// file-reference check, so a stray file is reported once, not
+/// twice — [`ChangelogValidator::report`] carries it for a caller
+/// that runs no source-files validator. Every finding is an
+/// error: a changelog finding refuses the gate and the filing
+/// alike.
 pub struct ChangelogValidator;
 
 impl SourceValidator for ChangelogValidator {
@@ -530,6 +583,32 @@ impl SourceValidator for ChangelogValidator {
 }
 
 impl ChangelogValidator {
+    /// The complete scoped changelog report for the file sets:
+    /// the whole changelog validation, scoped to the submission,
+    /// judged with the context's changelog inputs when the call
+    /// site supplies them — identity, release list, entry count,
+    /// downgrade handling and expected references all judged
+    /// here, so the findings and the skipped rules are the whole
+    /// verdict and no caller merges a second run into it. Unlike
+    /// the registry findings, the report keeps
+    /// `files-referenced-in-spec`: a caller running this validator
+    /// alone (no source-files validator beside it) still gets the
+    /// file-reference verdict. One caveat to the completeness: on
+    /// a known release target the downgrade verdict defers to the
+    /// version validator (see [`ChangelogInputs`]), so a caller
+    /// running this report alone on such a target reads the
+    /// downgrade as a recorded skip, not a finding — the skipped
+    /// rules are part of the verdict, and a caller that reads
+    /// only `findings` must name no target kind.
+    pub fn report(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> ValidationReport {
+        Self::run_changelog(new_files, base_files, ctx)
+    }
+
     /// The scoped changelog report for the file sets: the whole
     /// changelog validation, scoped to the submission. The target
     /// kind rides in from the call: on Tumbleweed the upstream-releases
@@ -538,9 +617,14 @@ impl ChangelogValidator {
     /// validator refuses the downgrade there — the one place a
     /// downgrade refuses. With no target kind named (the precommit
     /// gate) the OLDER finding stands: there the changelog is the
-    /// only voice. `validate` reads its findings and `skipped` its
-    /// skipped rules, so the validation runs once per call — pure
-    /// in-memory work over the snapshots, no server reads.
+    /// only voice. A call site's own downgrade handling in its
+    /// changelog inputs stands beside the target kind's: either
+    /// one allowing or deferring the downgrade skips the OLDER
+    /// finding, so a caller that already judged the downgrade is
+    /// never refused it a second time here. `validate` reads its
+    /// findings and `skipped` its skipped rules, so the validation
+    /// runs once per call — pure in-memory work over the
+    /// snapshots, no server reads.
     fn run_changelog(
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
@@ -548,23 +632,45 @@ impl ChangelogValidator {
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
-        let options = ValidateOptions {
-            downgrade_allowed: ctx.target_kind == Some(TargetKind::Tumbleweed),
-            // A known release target defers the OLDER finding to
-            // the version validator: it is the one place a
-            // downgrade refuses there, so the changelog records a
-            // skip with a reason instead of a second refusal of
-            // the same downgrade. An unknown target keeps the
-            // OLDER finding — the gate runs with no target kind,
-            // and there the changelog is the only voice.
-            downgrade_deferred: ctx.target_kind.is_some()
-                && ctx.target_kind != Some(TargetKind::Tumbleweed),
-            ..ValidateOptions::default()
+        let downgrade_allowed = ctx.target_kind == Some(TargetKind::Tumbleweed);
+        // A known release target defers the OLDER finding to
+        // the version validator: it is the one place a
+        // downgrade refuses there, so the changelog records a
+        // skip with a reason instead of a second refusal of
+        // the same downgrade. An unknown target keeps the
+        // OLDER finding — the gate runs with no target kind,
+        // and there the changelog is the only voice.
+        let downgrade_deferred =
+            ctx.target_kind.is_some() && ctx.target_kind != Some(TargetKind::Tumbleweed);
+        let default_expected = ExpectedRefs::default();
+        let (options, expected) = match ctx.changelog {
+            Some(inputs) => {
+                #[allow(deprecated)]
+                let options = ValidateOptions {
+                    entries: inputs.options.entries,
+                    news_section: inputs.options.news_section,
+                    releases: inputs.options.releases.clone(),
+                    expected_author: inputs.options.expected_author,
+                    downgrade_allowed: inputs.options.downgrade_allowed || downgrade_allowed,
+                    downgrade_deferred: inputs.options.downgrade_deferred || downgrade_deferred,
+                    tarball_present: inputs.options.tarball_present,
+                    news_lookup_failed: inputs.options.news_lookup_failed,
+                };
+                (options, inputs.expected)
+            }
+            None => (
+                ValidateOptions {
+                    downgrade_allowed,
+                    downgrade_deferred,
+                    ..ValidateOptions::default()
+                },
+                &default_expected,
+            ),
         };
         validate_prepared(
             PreparedValidation::new(&local, target.as_ref()),
             &options,
-            &ExpectedRefs::default(),
+            expected,
             true,
         )
     }
@@ -2917,6 +3023,388 @@ mod tests {
             "findings: {findings:?}"
         );
         assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    /// A run context carrying the given changelog inputs.
+    fn changelog_ctx<'a>(
+        options: &'a ValidateOptions<'a>,
+        expected: &'a ExpectedRefs<'a>,
+    ) -> ValidationCtx<'a> {
+        ValidationCtx {
+            changelog: Some(ChangelogInputs { options, expected }),
+            ..ValidationCtx::default()
+        }
+    }
+
+    #[test]
+    fn changelog_inputs_judge_the_entry_author() {
+        // With the submitter identity supplied, the author rule
+        // runs here: the matching identity passes with no skip,
+        // a different one refuses — the caller never merges an
+        // unscoped run in to learn either.
+        let (new, base) = changelog_pair();
+        let options = ValidateOptions {
+            expected_author: Some("Jane Packager <jane@example.com>"),
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            report.findings.is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .all(|skip| skip.rule != Rule::EntryAuthorMatchesSubmitter),
+            "skipped: {:?}",
+            report.skipped
+        );
+        let options = ValidateOptions {
+            expected_author: Some("Other Packager <other@example.com>"),
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == Rule::EntryAuthorMatchesSubmitter),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changelog_inputs_judge_expected_references() {
+        // The completeness half of bug-references runs here with
+        // the expected set supplied: a claimed CVE the new entry
+        // never mentions refuses, a cited bug reference passes.
+        let (new, base) = changelog_pair();
+        let cves: std::collections::BTreeSet<String> =
+            ["CVE-2026-12345".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: None,
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            Some(&base),
+            changelog_ctx(&ValidateOptions::default(), &expected),
+        );
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule == Rule::BugReferences && finding.message.contains("CVE-2026-12345")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+        let bugs: std::collections::BTreeSet<String> =
+            ["boo#123456".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: None,
+            bugs: Some(&bugs),
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            Some(&base),
+            changelog_ctx(&ValidateOptions::default(), &expected),
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule != Rule::BugReferences),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changelog_inputs_expected_refs_stay_newest_only_without_a_base() {
+        // No base to demonstrate added entries against: the
+        // searched set is the newest `entries` entries, so a
+        // claimed CVE mentioned only in older history refuses —
+        // the same verdict the unscoped run gives.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash.\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345.\n"
+        );
+        let new = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            ("foo.changes".to_string(), changes),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let cves: std::collections::BTreeSet<String> =
+            ["CVE-2026-12345".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: None,
+        };
+        let options = ValidateOptions {
+            expected_author: Some("Jane Packager <jane@example.com>"),
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(&new, None, changelog_ctx(&options, &expected));
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule == Rule::BugReferences && finding.message.contains("CVE-2026-12345")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changelog_inputs_judge_the_release_list() {
+        // A 1.0 -> 1.2 bump crossing 1.1 the entry never names:
+        // with the fetched release list supplied the scoped run
+        // itself reports the crossed release; without inputs the
+        // rule skips and no finding names it.
+        let spec = |version: &str| {
+            format!(
+                "Name: foo\nVersion: {version}\nLicense: GPL-3.0-only\nSource0: foo-{version}.tar.gz\n%changelog\n"
+            )
+        };
+        let sep = "-".repeat(67);
+        let new_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.2\n  * Fix a crash.\n\n{CHANGES_BASE}"
+        );
+        let new = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), spec("1.2")),
+            ("foo.changes".to_string(), new_changes),
+            ("foo-1.2.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let base = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), spec("1.0")),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let release = |version: &str| crate::changelog::Release {
+            version: version.to_string(),
+            tag: version.to_string(),
+            date: None,
+            flagged: false,
+            object: true,
+        };
+        let options = ValidateOptions {
+            expected_author: Some("Jane Packager <jane@example.com>"),
+            releases: Some(crate::changelog::UpstreamReleases::Fetched {
+                releases: vec![release("1.0"), release("1.1"), release("1.2")],
+                tag_prefix: None,
+            }),
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule == Rule::UpstreamReleases && finding.message.contains("1.1")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+        let report = ChangelogValidator.report(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule != Rule::UpstreamReleases),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.rule == Rule::UpstreamReleases),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn changelog_inputs_carry_entries_and_downgrade_handling() {
+        // entries=2 lints the second submitted entry here, and a
+        // caller-allowed downgrade skips the OLDER finding here —
+        // neither needs an unscoped fallback run.
+        let sep = "-".repeat(67);
+        let broken = "-".repeat(60);
+        let changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n  * Fix a crash.\n\n{broken}\nMon Jun  1 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n  * Fix another crash.\n\n{CHANGES_BASE}"
+        );
+        let new = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                CHANGELOG_SPEC.replace("Version: 1.0", "Version: 1.1"),
+            ),
+            ("foo.changes".to_string(), changes),
+            ("foo-1.1.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let options = ValidateOptions {
+            entries: 2,
+            expected_author: Some("Jane Packager <jane@example.com>"),
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(
+            &new,
+            None,
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule == Rule::ChangesFileFormat
+                    && finding.message.contains("separator is 60 dashes")
+            }),
+            "findings: {:?}",
+            report.findings
+        );
+
+        let (new, base) = changelog_pair();
+        let mut files = new.files().to_vec();
+        for (name, content) in &mut files {
+            if name == "foo.spec" {
+                *content = CHANGELOG_SPEC
+                    .replace("Version: 1.0", "Version: 0.9")
+                    .replace("foo-1.0.tar.gz", "foo-0.9.tar.gz");
+            }
+            if name == "foo-1.0.tar.gz" {
+                *name = "foo-0.9.tar.gz".to_string();
+            }
+        }
+        let downgraded = EffectivePackage::new(files);
+        let options = ValidateOptions {
+            expected_author: Some("Jane Packager <jane@example.com>"),
+            downgrade_allowed: true,
+            ..ValidateOptions::default()
+        };
+        let report = ChangelogValidator.report(
+            &downgraded,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule != Rule::UpstreamReleases),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.rule == Rule::UpstreamReleases),
+            "the allowed downgrade records its skip: {:?}",
+            report.skipped
+        );
+        let report = ChangelogValidator.report(&downgraded, Some(&base), ValidationCtx::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == Rule::UpstreamReleases),
+            "findings: {:?}",
+            report.findings
+        );
+        // A known release target defers the downgrade verdict to
+        // the version validator even through report() alone: no
+        // finding, the deferral recorded as a skip. A caller
+        // reading only findings must name no target kind.
+        let report = ChangelogValidator.report(
+            &downgraded,
+            Some(&base),
+            ValidationCtx {
+                target_kind: Some(TargetKind::Release),
+                ..ValidationCtx::default()
+            },
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule != Rule::UpstreamReleases),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.rule == Rule::UpstreamReleases),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn changelog_inputs_reach_the_registry_findings_and_skips() {
+        // The registry surface judges with the inputs too, not
+        // only report(): a wrong identity refuses through
+        // validate(), and skipped() no longer names the author
+        // rule once an identity is supplied.
+        let (new, base) = changelog_pair();
+        let options = ValidateOptions {
+            expected_author: Some("Other Packager <other@example.com>"),
+            ..ValidateOptions::default()
+        };
+        let expected = ExpectedRefs::default();
+        let ctx = changelog_ctx(&options, &expected);
+        let findings = ChangelogValidator.validate(&new, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "entry-author-matches-submitter"),
+            "findings: {findings:?}"
+        );
+        let skipped = ChangelogValidator.skipped(&new, Some(&base), ctx);
+        assert!(
+            skipped
+                .iter()
+                .all(|line| !line.starts_with("skipped: entry-author-matches-submitter: ")),
+            "skipped: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn changelog_report_keeps_file_references_the_registry_drops() {
+        // The complete report carries files-referenced-in-spec
+        // for a caller with no source-files validator beside it;
+        // the registry findings still drop it, so the gate never
+        // names the same file twice.
+        let (new, base) = changelog_pair();
+        let mut files = new.files().to_vec();
+        files.push(("stray.txt".to_string(), String::new()));
+        let new = EffectivePackage::new(files);
+        let report = ChangelogValidator.report(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == Rule::FilesReferencedInSpec),
+            "findings: {:?}",
+            report.findings
+        );
+        let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "files-referenced-in-spec"),
+            "findings: {findings:?}"
+        );
     }
 
     /// A spec carrying the given `Source:`/`Patch:` lines, plus a
