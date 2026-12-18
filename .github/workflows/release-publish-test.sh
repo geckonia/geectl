@@ -93,7 +93,10 @@ run_case "timeout exhausts without publishing" \
 # Nothing may dispatch on an HTTP status printed by a failed curl
 # transfer: no `|| true`/`|| :` after an http_code capture, and no
 # status compare/dispatch inside a [ ]/test/case (the capture must
-# come first so its exit status can be checked).
+# come first so its exit status can be checked). Comment
+# stripping is quote-aware: a `#` inside a quoted header value
+# is data, not a comment, and must not delete the rest of the
+# line before matching.
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 for guard_root in .github tests scripts; do
   [ -d "${REPO_ROOT}/${guard_root}" ] || {
@@ -102,30 +105,81 @@ for guard_root in .github tests scripts; do
   }
 done
 # shellcheck disable=SC2016 # awk program, not shell expansion
-guard_hits="$(
-  find "${REPO_ROOT}/.github" "${REPO_ROOT}/tests" \
-      "${REPO_ROOT}/scripts" \
-      \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \) \
-      ! -path "${SCRIPT_DIR}/release-publish-test.sh" -print0 \
-    | xargs -0 awk '
-        FILENAME != file {
-          if (line != "") print file ":" start ":" line
-          file = FILENAME; line = ""
+curl_guard_scan() {
+  awk '
+    function strip_comment(line,   out, i, c, n, prev, single, double, depth) {
+      out = ""; single = 0; double = 0; depth = 0
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1); n = substr(line, i + 1, 1)
+        if (single) {
+          out = out c
+          if (c == "\047") single = 0
+          continue
         }
-        {
-          if (line == "") start = FNR
-          sub(/^[[:space:]]*#.*$/, "")
-          sub(/[[:space:]]#.*$/, "")
-          if ($0 ~ /^[[:space:]]*$/) next
-          cont = ($0 ~ /(\\|\|\||&&|[^|]\|)[[:space:]]*$/)
-          sub(/\\[[:space:]]*$/, "")
-          line = line $0
-          if (cont) next
-          print FILENAME ":" start ":" line
-          line = ""
+        if (double) {
+          if (c == "\\" && (n == "\"" || n == "\\" || n == "$" || n == "`")) {
+            out = out c n; i++; continue
+          }
+          if (c == "$" && n == "(") {
+            depth++; parens[depth] = 0; braces[depth] = 0; saved[depth] = 1
+            double = 0; out = out c n; i++; continue
+          }
+          out = out c
+          if (c == "\"") double = 0
+          continue
         }
-        END { if (line != "") print file ":" start ":" line }
-      ' \
+        if (c == "\\") { out = out c n; i++; continue }
+        if (c == "\047") { single = 1; out = out c; continue }
+        if (c == "\"") { double = 1; out = out c; continue }
+        if (c == "$" && n == "(") {
+          depth++; parens[depth] = 0; braces[depth] = 0; saved[depth] = 0
+          out = out c n; i++; continue
+        }
+        if (c == "$" && n == "{") {
+          depth++; parens[depth] = 0; braces[depth] = 1; saved[depth] = 0
+          out = out c n; i++; continue
+        }
+        if (depth > 0 && braces[depth] > 0) {
+          if (c == "{") braces[depth]++
+          else if (c == "}") {
+            braces[depth]--
+            if (braces[depth] == 0) { double = saved[depth]; depth-- }
+          }
+          out = out c; continue
+        }
+        if (depth > 0) {
+          if (c == "(") parens[depth]++
+          else if (c == ")") {
+            if (parens[depth] > 0) parens[depth]--
+            else { double = saved[depth]; depth-- }
+          }
+          out = out c; continue
+        }
+        if (c == "#") {
+          prev = (i == 1) ? "" : substr(line, i - 1, 1)
+          if (prev == "" || prev ~ /[ \t;|&()<>]/) break
+        }
+        out = out c
+      }
+      return out
+    }
+    FILENAME != file {
+      if (line != "") print file ":" start ":" line
+      file = FILENAME; line = ""
+    }
+    {
+      if (line == "") start = FNR
+      $0 = strip_comment($0)
+      if ($0 ~ /^[[:space:]]*$/) next
+      cont = ($0 ~ /(\\|\|\||&&|[^|]\|)[[:space:]]*$/)
+      sub(/\\[[:space:]]*$/, "")
+      line = line $0
+      if (cont) next
+      print FILENAME ":" start ":" line
+      line = ""
+    }
+    END { if (line != "") print file ":" start ":" line }
+  ' "$@" \
     | grep -vE ':[0-9]+:[[:space:]]*#' \
     | grep -E \
         -e '(http_code|response_code).*\|\|[[:space:]]*(true|:)([[:space:]);&]|$)' \
@@ -134,7 +188,60 @@ guard_hits="$(
         -e '\$\((curl|status)[^)]*\|\|[[:space:]]*(true|:)([[:space:]);&]|$)' \
         -e '\$\((curl|status).*)"?[[:space:]]*\|\|[[:space:]]*(true|:)' \
     || true
-)"
+}
+
+# The guard itself: planted shapes it must catch and shapes it
+# must leave alone, including a `#` inside a quoted header
+# value on both sides of the dispatch.
+guard_case() {
+  local name="$1" expected="$2" content="$3"
+  printf '%s\n' "${content}" > "${TMP}/guard-case.sh"
+  local hits
+  hits="$(curl_guard_scan "${TMP}/guard-case.sh")"
+  if { [ "${expected}" = hit ] && [ -n "${hits}" ]; } ||
+     { [ "${expected}" = miss ] && [ -z "${hits}" ]; }; then
+    echo "ok: guard ${name}"
+  else
+    echo "FAIL: guard ${name} (expected ${expected}, hits: ${hits})" >&2
+    failures=1
+  fi
+}
+# shellcheck disable=SC2016 # planted shapes, not shell expansion
+guard_case "catches plain || true" hit \
+  'code=$(curl -w "%{http_code}" https://x || true)'
+# shellcheck disable=SC2016
+guard_case "catches || true after a quoted hash header" hit \
+  'code=$(curl -H "X: #y" -w "%{http_code}" https://x || true)'
+# shellcheck disable=SC2016
+guard_case "catches || true after a single-quoted hash header" hit \
+  "code=\$(curl -H 'X: #y' -w '%{http_code}' https://x || true)"
+# shellcheck disable=SC2016
+guard_case "catches || true in a quoted capture with a hash header" hit \
+  'code="$(curl -H "X: #y" -w "%{http_code}" https://x || true)"'
+# shellcheck disable=SC2016
+guard_case "leaves || code=000 with a hash header" miss \
+  'code=$(curl -H "X: #y" -w "%{http_code}" https://x) || code=000'
+# shellcheck disable=SC2016
+guard_case "leaves a trailing comment naming the bad shape" miss \
+  'code=$(curl -w "%{http_code}" https://x) || code=000 # never || true'
+# shellcheck disable=SC2016
+guard_case "leaves a full-line comment naming the bad shape" miss \
+  '# code=$(curl -w "%{http_code}" https://x || true)'
+
+guard_files=()
+while IFS= read -r -d '' guard_file; do
+  guard_files+=("${guard_file}")
+done < <(
+  find "${REPO_ROOT}/.github" "${REPO_ROOT}/tests" \
+      "${REPO_ROOT}/scripts" \
+      \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \) \
+      ! -path "${SCRIPT_DIR}/release-publish-test.sh" -print0
+)
+[ "${#guard_files[@]}" -gt 0 ] || {
+  echo "FAIL: guard found no files to scan" >&2
+  exit 1
+}
+guard_hits="$(curl_guard_scan "${guard_files[@]}")"
 if [ -n "${guard_hits}" ]; then
   printf '%s\n' "${guard_hits}" >&2
   echo "FAIL: a script discards curl's exit status (see above)" >&2
