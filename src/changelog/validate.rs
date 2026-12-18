@@ -10712,9 +10712,8 @@ mod tests {
     fn spec_change_coverage_treats_a_v_prefixed_version_as_unchanged() {
         // `Version: v2.0` and `Version: 2.0` name the same
         // release, so a spec-only change on top of it is still a
-        // same-version change needing coverage — the string
-        // comparison used to read it as a bump and skip the check
-        // entirely.
+        // same-version change needing coverage — a plain string
+        // comparison reads it as a bump and skips the check entirely.
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (

@@ -4,9 +4,9 @@
 //! The filing downgrade guard, the changelog validation, the
 //! changelog generator, and the upstream-release checks all ask the
 //! same three questions about a version — is it newer, is it a
-//! version at all, is it a pre-release — and each used to answer
-//! them with its own rule. The answers disagreed: the script's
-//! ordering said `1.0 == 1.0.0` and `1.0.1-rc.1 < 1.0.1`, while RPM
+//! version at all, is it a pre-release — and all share this one
+//! rule set. Per-caller rules disagree: one ordering reads
+//! `1.0 == 1.0.0` and `1.0.1-rc.1 < 1.0.1`, while RPM
 //! says `1.0 < 1.0.0` and `1.0.1-rc.1 > 1.0.1` (a further segment
 //! is newer to rpm; only `~` sorts before the release). RPM wins:
 //! it is what OBS itself uses, so the guard must match it, and the
@@ -127,9 +127,9 @@ pub(crate) fn normalize_version_token(token: &str) -> String {
 /// marker at a segment boundary (the start, or after `.`/`-`/`_`/`~`)
 /// or immediately after a digit (the PEP 440 spelling, `1.2rc1`,
 /// `2.0a1`). One predicate for the script's boundary rule, the PEP
-/// 440 no-separator rule, and the validator's rest rule: the three
-/// used to disagree on `1.2rc1` (boundary: no, PEP 440: yes,
-/// rest: yes) and on a bare marker with no digits.
+/// 440 no-separator rule, and the validator's rest rule: the
+/// three readings of `1.2rc1` differ (boundary: no, PEP 440:
+/// yes, rest: yes), as do their bare-marker readings.
 ///
 /// The boundary rule has no tail requirement: `1.0-beta-1`,
 /// `1.0-rc-2`, `1.0_beta_1` and `1.0-beta2x` are pre-releases, as

@@ -11028,7 +11028,7 @@ mod tests {
 
     #[test]
     fn socks5_proxy_is_used_for_requests() {
-        // A SOCKS5 proxy used to be silently ignored: without the
+        // A SOCKS5 proxy is never silently ignored: without the
         // `socks-proxy` feature ureq falls back to a direct
         // connection (and panics for a manually configured one).
         // The request must tunnel through the SOCKS handshake and

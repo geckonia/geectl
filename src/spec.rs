@@ -58,8 +58,8 @@ pub struct SpecInfo {
 /// The line after a case-insensitive tag prefix, with leading
 /// whitespace skipped: RPM tag names are case-insensitive and an
 /// indented tag still counts — a lowercase or indented `Name:`
-/// tag used to parse as no name at all, and the rename fallback
-/// silently degraded to file-name matching.
+/// tag parses as the name; parsing it as no name degrades the
+/// rename fallback silently to file-name matching.
 fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     let rest = line.trim_start();
     let head = rest.get(..tag.len())?;
@@ -1059,9 +1059,9 @@ mod tests {
     #[test]
     fn parse_spec_reads_lowercase_and_indented_tags() {
         // RPM tag names are case-insensitive and an indented tag
-        // still counts: a lowercase `name:` used to parse as no
-        // name at all, and the rename fallback silently degraded
-        // to file-name matching.
+        // still counts: a lowercase `name:` parses as the name;
+        // parsing it as no name degrades the rename fallback
+        // silently to file-name matching.
         let info = parse_spec(
             "name: foo\n  Version: 2.0\nlicense: GPL-3.0-only\nsource0: foo-2.0.tar.gz\npatch0: fix.patch\nrequires: bar\nbuildrequires: pkgconfig\n%changelog\n",
         );
@@ -1190,8 +1190,8 @@ mod tests {
             version
         ));
         // `%%`: both match only the file literally called
-        // `foo-%{version}.tar.gz` — never `foo-%2.0.tar.gz`, where
-        // the plain glob used to over-match (`foo-%*.tar.gz`).
+        // `foo-%{version}.tar.gz` — never `foo-%2.0.tar.gz`, which
+        // the plain glob over-matches (`foo-%*.tar.gz`).
         assert!(source_value_matches(
             "foo-%%{version}.tar.gz",
             "foo-%{version}.tar.gz"

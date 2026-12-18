@@ -428,8 +428,7 @@ const ALIAS_TOKEN: &str = "alias-token-foo";
 /// borrowed; without it the alias token is the only Gitea
 /// credential in the environment. The setup also pins the live
 /// checkout-pr payload (`reference`, `dry_run`, `pr_head_repo`,
-/// `pr_head_branch`), the fields the checkout-pr test used to
-/// parse from the invocation's stdout. Returns the checkout path,
+/// `pr_head_branch`). Returns the checkout path,
 /// the server, and the number of auth records the setup itself
 /// made, so the caller skips them with `skip(seen)`.
 fn checkout_pr_as_alias(

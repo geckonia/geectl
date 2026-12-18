@@ -17,9 +17,8 @@
 //!
 //! Credential types covered:
 //! - OBS: API token (Bearer) or username/password (Basic auth).
-//!   The server accepts Basic today; token support is upstream
-//!   work, so a configured token is sent as `Authorization: Bearer <token>`;
-//!   the server rejects it until that lands.
+//!   The server accepts Basic; a configured token is sent as
+//!   `Authorization: Bearer <token>` and the server rejects it.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
 //!
 //! Bearer-token contract: within one scope a configured token takes

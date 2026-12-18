@@ -1,7 +1,6 @@
 //! Reading built RPMs: the RPM header format, and the soname audit.
 //!
-//! The soname check the skill used to run as a shell script
-//! (`scripts/soname-check.sh`): a versioned symlink whose name is
+//! The soname check: a versioned symlink whose name is
 //! not the SONAME is a cross-version file conflict — its path does
 //! not change between releases, so two consecutive library packages
 //! both own it and conflict on install. The build log's rpmlint and
@@ -786,8 +785,8 @@ fn main_name_is_valid_utf8(bytes: &[u8]) -> Option<bool> {
 /// The payload is never read.
 pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     // A directory is never an RPM: opening one succeeds on unix
-    // and the lead read then fails, which used to misreport it as
-    // a truncated RPM.
+    // and the lead read then fails, misreporting it as a
+    // truncated RPM.
     if path.is_dir() {
         return Err(invalid(format!(
             "{}: is a directory, not an RPM file",

@@ -1,9 +1,8 @@
 //! The shared `git` runner: the fixed flags, scrubbed environment,
 //! spawn-error mapping, pipe draining, timeout, and failure
 //! classification every local `git` call runs through. `working_copy`
-//! and `checkout_record` both use it: the record reader used to carry
-//! a hand-synced copy, and a working-copy-only review could silently
-//! half-harden it.
+//! and `checkout_record` both use it, so no hand-synced copy can
+//! drift or be half-hardened by a working-copy-only review.
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::url::redact_credentials_in_text;

@@ -18115,12 +18115,13 @@ exit 0
 
         #[test]
         fn clean_build_under_contention_announces_the_fresh_root() {
-            // `--clean` under contention used to silently skip the
-            // clean: the fresh root was wiped instead of the
-            // derived root the caller asked to clean, and nothing
-            // said so. The build still runs from a clean state —
-            // the fresh root is wiped — but the announcement names
-            // which root the clean applies to, and the derived
+            // `--clean` under contention never silently skips the
+            // clean: the fresh root is wiped instead of the
+            // derived root the caller asked to clean, and the
+            // announcement says so. The build still runs from a
+            // clean state — the fresh root is wiped — and the
+            // announcement names which root the clean applies to;
+            // the derived
             // root's files survive.
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
@@ -18165,9 +18166,9 @@ exit 0
 
         #[test]
         fn failed_build_under_contention_leaves_a_marked_invocation_root() {
-            // A build dying between allocation and the marker used
-            // to leave a marker-less root that eviction,
-            // `roots_for_package`, and `build-wipe` all skip —
+            // A build dying between allocation and the marker must
+            // not leave a marker-less root that eviction,
+            // `roots_for_package`, and `build-wipe` all skip,
             // lingering forever. The fresh root is marked at
             // allocation, so even a build that dies installing
             // the engine leaves a root the cleanup paths see.
@@ -24881,8 +24882,8 @@ exit 0
         #[test]
         fn download_dep_warms_after_an_auth_failed_download() {
             // OBS answers an unfetched download-on-demand binary
-            // with 401 as well as 404 (proven on SUSE:SLFO:1.2
-            // under Leap 16.0, 2026-12-18): the buildinfo read
+            // with 401 as well as 404 (SUSE:SLFO:1.2 under
+            // Leap 16.0): the buildinfo read
             // already authenticated with the same credentials, so
             // a 401 here is the not-fetched signal, not bad
             // credentials. The warm listing runs once and the
@@ -26422,7 +26423,7 @@ exit 0
         #[test]
         fn prune_keeps_the_canonical_root_over_a_newer_invocation_root() {
             // A per-invocation root carries its package's
-            // coordinates with last build now, so it used to take
+            // coordinates with last build now; it must not take
             // the newest-root protection slot and expose the warm
             // canonical store to eviction. Invocation roots never
             // hold that slot: the canonical root keeps it, and the

@@ -278,8 +278,7 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
     // authority (one the URL parser rejects outright) still
     // reports the credential, not a generic parse failure - and
     // a query-bearing endpoint reports the nested refusal
-    // instead of the query error it used to report first
-    // (OCR on the libraries redo).
+    // instead of the query error.
     if url_has_nested_credential_url(text) {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -2097,12 +2096,10 @@ mod tests {
 
     #[test]
     fn endpoint_url_refuses_nested_credential_url_on_http_loopback() {
-        // OCR on the libraries redo: the nested-credential refusal
-        // now runs before the loopback and query checks, so a
-        // nested credential in an http-loopback endpoint reports
-        // the nested refusal - the http-loopback twins of the
-        // https cases. (Previously the query-bearing shape
-        // reported the query error first.)
+        // The nested-credential refusal runs before the loopback
+        // and query checks, so a nested credential in an
+        // http-loopback endpoint reports the nested refusal - the
+        // http-loopback twins of the https cases.
         for bad in [
             "http://127.0.0.1/r/https%3A%2F%2Fuser%3Apass%40evil.example%2Fx",
             "http://127.0.0.1/r/https://user:pass@evil.example/x",

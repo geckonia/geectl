@@ -216,9 +216,10 @@ fn copy_dir_contents(src: &Path, dst: &Path) {
 /// The engine's `copy_sources` takes the git branch whenever the
 /// source dir, its parent, or its grandparent holds `.git` — and
 /// then requires `git` on PATH in the container ("need git to check
-/// file status"). The build test used to point at the checked-in
-/// fixture dir directly, whose `.git` sits two parents up on the
-/// host — but only the source dir itself is bind-mounted into the
+/// file status"). Pointing the build test at the checked-in
+/// fixture dir directly fails: its `.git` sits two parents up
+/// on the host — but only the source dir itself is bind-mounted
+/// into the
 /// container, so inside the container the parent and grandparent
 /// checks see the container's own empty parents and the git branch
 /// never runs: the build succeeds whether or not the container

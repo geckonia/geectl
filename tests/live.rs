@@ -163,8 +163,8 @@ fn validate_live_base(raw: &str) -> Result<String, String> {
 /// under CI, but with no live instance, so the tests must skip
 /// there. A present but invalid value panics in both cases: the
 /// instance is plain HTTP, so pointing the harness at a non-localhost
-/// server would send requests (and, once auth lands, credentials) in
-/// cleartext over a real network. That must fail fast, not silently.
+/// server would send requests and credentials in cleartext
+/// over a real network. That must fail fast, not silently.
 fn live_url() -> Option<String> {
     let raw = match std::env::var("GEECTL_LIVE_URL") {
         Ok(v) if !v.trim().is_empty() => v,

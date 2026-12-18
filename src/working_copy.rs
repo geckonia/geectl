@@ -398,10 +398,10 @@ fn url_host(url: &str) -> Option<String> {
     // The rest routes through the shared parser (`remote_url`):
     // its scheme match is the shared alias reading
     // (`git+ssh://`, `ssh+git://`), and its scp-like branch is the
-    // one place that classifies scp-like remotes — the separate
-    // scheme match here used to refuse both aliases before
-    // repository parsing (plusky CR on #1264). The
-    // transport-prefix handling above stays: the shared parser
+    // one place that classifies scp-like remotes — a separate
+    // scheme match here refuses both aliases before repository
+    // parsing. The transport-prefix handling above stays: the
+    // shared parser
     // does not strip `<transport>::` prefixes.
     let remote = crate::remote_url::parse_remote_url(&url)?;
     let (scheme, default_port) = match remote.scheme {
@@ -7291,8 +7291,8 @@ fn is_unmerged(x: char, y: char) -> bool {
 /// The second return value is the skipped-link note: when the
 /// link-target read fails, the plain halves still stand and the
 /// note names the failure (the caller prints it to stderr) —
-/// the diff used to be purely local git, and a failed target
-/// read must not discard it.
+/// the plain local-git halves stand, and a failed target read
+/// must not discard them.
 pub fn diff(
     wc: &WorkingCopy,
     client: Option<&ObsClient>,
@@ -7321,8 +7321,7 @@ pub fn diff(
     )?);
     // A link-target read failure degrades instead of failing the
     // whole diff: the plain halves are already computed and stand
-    // on their own, and `diff` on a linked checkout used to be
-    // purely local git. The note carries the failure for the
+    // on their own. The note carries the failure for the
     // caller's stderr. A local git failure inside the section is a
     // working-copy problem, not a skipped optional section, so it
     // carries its own wording. A linked checkout with no client is a
@@ -10924,8 +10923,8 @@ fn commit_git(
         ));
     }
     // One gate pipeline for both backends (see run_commit_gates):
-    // the post-gate refusal now precedes the changelog gate here
-    // too, where it used to follow it. Staged changes become one
+    // the post-gate refusal precedes the changelog gate on both
+    // paths. Staged changes become one
     // synthesized commit. Unstaged worktree changes are not sent:
     // the commit sends the index state plus the local commits,
     // never the worktree.
@@ -16445,9 +16444,10 @@ mod tests {
         let (_dir, wc) = link_diff_checkout(&http);
         let target = wc.base_commit().unwrap();
         let expected = build_staged_link_tree(&wc, &target).unwrap();
-        // Concurrent `diff`s used to share one fixed temp index, so
-        // interleaved builds could `write-tree` a mixed index; each
-        // build now has its own, so every thread sees the same tree.
+        // Concurrent `diff`s never share one fixed temp index:
+        // interleaved builds could `write-tree` a mixed index.
+        // Each build has its own, so every thread sees the same
+        // tree.
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..8 {
@@ -18653,8 +18653,7 @@ mod tests {
         // falling back to a live read.
         let err = snapshot_content(&wc, &snapshot, "no-such-file").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
-        // Restoring the index brings verification back to green:
-        // the restage was temporary, as in the issue.
+        // Restoring the index brings verification back to green.
         write_file(&wc.root, "foo.spec", "Name: bar\n");
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
@@ -19513,11 +19512,10 @@ mod tests {
 
     #[test]
     fn update_obs_refuses_unmerged_files_before_any_server_read() {
-        // The fix half of the shared unmerged refusal: an OBS
-        // update on a conflicted tree used to fetch the listing,
-        // download the files and build the new base tree before
-        // failing inside the rebase's stash push with a raw git
-        // error. It now refuses before any server read — no
+        // The shared unmerged refusal: an OBS update on a
+        // conflicted tree refuses before any server read — no
+        // listing fetch, file download, or base-tree build, and
+        // no raw git error from the rebase's stash push. No
         // listing mock is registered, so a fetch would fail the
         // test on an unmatched request.
         let http = checkout_http();
@@ -22170,10 +22168,9 @@ mod tests {
     fn commit_gates_refuse_a_swept_edit_before_the_changelog_gate() {
         // The shared pipeline order, pinned: a commit that both
         // sweeps an unstaged edit and violates the changelog gate
-        // fails with the post-gate refusal on either backend. The
-        // git path used to run the changelog gate first, so this
-        // tree failed with ValidationFailed there and InvalidInput
-        // on the OBS path; one pipeline, one error.
+        // fails with the post-gate refusal on either backend:
+        // one pipeline, one error — never ValidationFailed on one
+        // path and InvalidInput on the other.
         let dir = TempDirGuard::new("gate-order-refusal-first");
         init_repo(&dir.path);
         base_commit_with(&dir.path, REV1, SRCMD5_1);
@@ -24128,11 +24125,11 @@ mod tests {
 
     #[test]
     fn push_refuses_a_private_https_fetch_with_an_ssh_push_url_and_only_a_key() {
-        // The push gate used to judge only the push destinations,
-        // but the live push fetches origin first: a private HTTPS
-        // fetch URL with an SSH push URL and only a key passed
-        // dry-run, then reached the fetch without a token. The
-        // fetch URL is judged too, so both legs refuse in dry-run
+        // The push gate judges the fetch URL too, not only the
+        // push destinations: the live push fetches origin first,
+        // so a private HTTPS fetch URL with an SSH push URL and
+        // only a key must refuse in dry-run, never reach the fetch
+        // without a token. Both legs refuse in dry-run
         // and live before any plan is recorded.
         let dir = TempDirGuard::new("git-push-https-fetch-ssh-push-key-only");
         let origin = git_origin(&dir.path);
@@ -24452,9 +24449,9 @@ mod tests {
                 "{url}"
             );
         }
-        // A bracketed IPv6 host survives whole: the scp-like
-        // branch used to split on the first `:` and truncate it
-        // to `[`, and two distinct literals collided there.
+        // A bracketed IPv6 host survives whole: splitting on the
+        // first `:` truncates it to `[`, and two distinct literals
+        // collide there.
         assert_ne!(
             host_and_port(&url_host("git@[::1]:adamm/gsl.git").unwrap()),
             host_and_port(&url_host("git@[::2]:adamm/gsl.git").unwrap())
@@ -25355,7 +25352,7 @@ mod tests {
         let marker = "MARKER7Q";
         let first = format!("https://{marker}-user:{marker}-pass@forge-a.example.org/bob/foo.git");
         let second = format!("https://{marker}-user:{marker}-pass@forge-b.example.org/bob/foo.git");
-        // Different transports: both URLs used to be embedded.
+        // Different transports: neither URL is embedded.
         let err =
             refuse_unsupported_push_destinations(&[first.clone(), second.clone()], None, "commit")
                 .unwrap_err();
@@ -25371,7 +25368,7 @@ mod tests {
             "{}",
             err.to_json()
         );
-        // First destination unreadable: it used to be embedded.
+        // First destination unreadable: it is not embedded.
         let err = refuse_unsupported_push_destinations(
             &[
                 format!("ftp://{marker}-user:{marker}-pass@forge-a.example.org/bob/foo.git"),
@@ -25385,7 +25382,7 @@ mod tests {
         assert!(!err.context.contains(marker), "{}", err.context);
         assert!(err.context.contains("destination 1"), "{}", err.context);
         assert!(!err.to_json().to_string().contains(marker));
-        // Second destination unreadable: it used to be embedded.
+        // Second destination unreadable: it is not embedded.
         let err = refuse_unsupported_push_destinations(
             &[
                 first,
@@ -26454,7 +26451,7 @@ mod tests {
     /// `X-Scope-Check` header of the first request it sees, then
     /// answers with an empty refs advertisement, so `git ls-remote`
     /// exits 0. The recorded value arrives on the channel after the
-    /// request is handled. Used to measure what header Git actually
+    /// request is handled. It measures what header Git actually
     /// sends for a scope, rather than what `git config
     /// --get-urlmatch` reports for a URL: the two disagree on a
     /// bare destination without a trailing slash.
@@ -29762,9 +29759,9 @@ mod tests {
 
     #[test]
     fn update_git_refuses_a_credential_less_update_before_fetching_origin() {
-        // The anonymous fetch Tom flagged: with no credential,
-        // `update_git` used to fetch the origin with an empty
-        // environment and no SSH key. The shared preflight inside
+        // No anonymous fetch: with no credential, `update_git`
+        // never fetches the origin with an empty environment and
+        // no SSH key. The shared preflight inside
         // `update_git` refuses first — before either fetch site,
         // the pinned-SHA arm and the resolved-target arm — so no
         // caller, direct or through `update`, can reach an
@@ -37222,9 +37219,8 @@ mod tests {
         // only. On Unix git invokes SSH for `x:/repo`, so the
         // same spelling is an SSH destination there. The relative
         // path (`c:repo`) is a drive-relative Windows path too:
-        // `scp_like_host` used to read it as host `c` while
-        // `split_scp_like` refused it, so the URL classified as
-        // SSH (mimi1vx CR 6398596579, B4).
+        // `scp_like_host` and `split_scp_like` agree it is not
+        // host `c`, so the URL never classifies as SSH.
         if cfg!(windows) {
             for url in ["C:/repo", "C:\\repo", "c:repo"] {
                 assert!(!is_ssh_remote_url(url), "{url} is not SSH");
@@ -41876,9 +41872,9 @@ esac
         // update in both modes before the dry-run plan records
         // anything or the live path fetches, and the refusal
         // leaves the pending state, the tracking ref and HEAD
-        // exactly as they were. The preflight used to strip the
-        // scope's trailing slashes and accept it, so the plan
-        // promised a fetch git would not authenticate.
+        // exactly as they were. The preflight never strips the
+        // scope's trailing slashes and accepts it: the plan must
+        // not promise a fetch git would not authenticate.
         let dir = TempDirGuard::new("git-update-double-slash-scope");
         let origin = git_origin(&dir.path);
         let first_head = origin.head.clone();
