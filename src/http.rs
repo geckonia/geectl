@@ -82,6 +82,11 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout, RustlsConnector,
+    SocksConnector, TcpConnector, Transport,
+};
 
 /// Default connect timeout: 10 seconds.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -298,6 +303,25 @@ fn ureq_other_error(error: &ureq::Error) -> (ErrorKind, &'static str) {
     }
 }
 
+/// True when an io error kind proves the connect never
+/// completed: refused, denied, unreachable, down, or no local
+/// address. A refused or firewall-denied connection arrives as
+/// an io error, not `ConnectionFailed`. Kinds a sent attempt
+/// can also produce (reset, broken pipe, unexpected EOF,
+/// invalid data) are not in this list: without phase evidence
+/// they count as sent.
+fn io_error_is_pre_send(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
 /// True when a ureq error proves the HTTP request was never sent:
 /// the URI or headers were refused, DNS or the connection (direct
 /// or via proxy) failed, the TLS handshake failed, or the
@@ -306,22 +330,17 @@ fn ureq_other_error(error: &ureq::Error) -> (ErrorKind, &'static str) {
 /// read a DNS outage as sent requests and retries. Every other
 /// outcome — a response, an io error after connect, a timeout in
 /// a later phase, a protocol error — means the attempt reached
-/// the wire or may have, so it counts as sent.
-/// True when an io error kind proves the connect never
-/// completed: refused, unreachable, or no local address. A
-/// refused connection arrives as an io error, not
-/// `ConnectionFailed`.
-fn io_error_is_pre_send(kind: std::io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::HostUnreachable
-            | std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::AddrNotAvailable
-    )
-}
-
+/// the wire or may have, so it counts as sent. An error marked
+/// by [`PhaseConnector`] or [`PhaseResolver`] carries its phase
+/// with it: it escaped connection setup, so it is pre-send
+/// whatever shape it has — a TLS handshake failure arrives as
+/// an io error (`InvalidData`, `UnexpectedEof`), not as a TLS
+/// variant, and a global deadline firing during resolve or
+/// connect is still a pre-send timeout.
 fn ureq_error_is_pre_send(error: &ureq::Error) -> bool {
+    if pre_send_marker(error).is_some() {
+        return true;
+    }
     if let ureq::Error::Io(io_error) = error {
         return io_error_is_pre_send(io_error.kind());
     }
@@ -348,6 +367,9 @@ fn ureq_error_is_pre_send(error: &ureq::Error) -> bool {
 /// connection, and proxy-connect failures are transient and keep
 /// retrying.
 fn ureq_error_is_deterministic_pre_send(error: &ureq::Error) -> bool {
+    if let Some(marker) = pre_send_marker(error) {
+        return ureq_error_is_deterministic_pre_send(&marker.inner);
+    }
     matches!(
         error,
         ureq::Error::BadUri(_)
@@ -356,6 +378,336 @@ fn ureq_error_is_deterministic_pre_send(error: &ureq::Error) -> bool {
             | ureq::Error::RequireHttpsOnly(_)
             | ureq::Error::TlsRequired
     )
+}
+
+/// A send failure that escaped connection setup — resolving or
+/// connecting, including proxy negotiation and the TLS
+/// handshake — so the HTTP request was never sent. The phase
+/// travels inside the error (see [`PhaseConnector`] and
+/// [`PhaseResolver`]): no shared state correlates an attempt
+/// with its outcome, so concurrent calls cannot cross-mark
+/// each other, and a pooled connection that fails after reuse
+/// carries no marker and counts as sent. `tls_handshake` marks
+/// the failure as a TLS handshake failure, which maps to
+/// `TlsError` and never retries, like the TLS error variants.
+#[derive(Debug)]
+struct PreSendError {
+    inner: ureq::Error,
+    tls_handshake: bool,
+}
+
+impl std::fmt::Display for PreSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+impl std::error::Error for PreSendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+/// The pre-send marker on `error`, when connection setup
+/// produced it.
+fn pre_send_marker(error: &ureq::Error) -> Option<&PreSendError> {
+    match error {
+        ureq::Error::Other(inner) => inner.downcast_ref::<PreSendError>(),
+        _ => None,
+    }
+}
+
+/// Mark `error` as a pre-send failure from connection setup.
+fn mark_pre_send(error: ureq::Error, tls_handshake: bool) -> ureq::Error {
+    ureq::Error::Other(Box::new(PreSendError {
+        inner: error,
+        tls_handshake,
+    }))
+}
+
+/// Mark an error that escaped the connect phase — TCP and
+/// proxy negotiation run inside it — as pre-send. An
+/// already-marked error keeps its first marking: a CONNECT
+/// proxy connection re-enters the connector for the proxy
+/// itself, and that inner phase (a failed proxy connection, a
+/// TLS failure to an `https://` proxy) is the one that failed,
+/// not the outer target phase; the TLS handshake marks itself
+/// in [`TlsPhaseConnector`], inside this phase. TLS variants
+/// already classify as pre-send TLS failures and pass through.
+fn connect_phase_error(error: ureq::Error) -> ureq::Error {
+    if pre_send_marker(&error).is_some() {
+        return error;
+    }
+    match error {
+        ureq::Error::Tls(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::TlsRequired => error,
+        ureq::Error::Io(io_error) if io_error.kind() == std::io::ErrorKind::TimedOut => {
+            mark_pre_send(
+                ureq::Error::Timeout(io_timeout_phase(&io_error, ureq::Timeout::Connect)),
+                false,
+            )
+        }
+        error => mark_pre_send(error, false),
+    }
+}
+
+/// The timeout phase an io `TimedOut` carries, when it wraps a
+/// ureq timeout (the TLS handshake surfaces its connect timeout
+/// that way); `fallback` is the phase the caller was in.
+fn io_timeout_phase(io_error: &std::io::Error, fallback: ureq::Timeout) -> ureq::Timeout {
+    io_error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        .and_then(|error| match error {
+            ureq::Error::Timeout(phase) => Some(*phase),
+            _ => None,
+        })
+        .unwrap_or(fallback)
+}
+
+/// Mark an error that escaped the TLS connector as a TLS
+/// handshake failure. The handshake runs inside that connector
+/// and nowhere else, so its io failures — corrupt or alert
+/// bytes, the peer closing mid-handshake, writing the
+/// ClientHello to a closed socket — are TLS failures by phase,
+/// whatever io kind they carry; proxy negotiation and plain
+/// connect failures never reach it and stay network errors.
+/// TLS variants already classify as TLS failures and pass
+/// through.
+fn tls_phase_error(error: ureq::Error) -> ureq::Error {
+    if pre_send_marker(&error).is_some() {
+        return error;
+    }
+    match error {
+        ureq::Error::Tls(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::TlsRequired => error,
+        // A handshake that stalls is a connect timeout, not a
+        // TLS failure: it follows the timeout policy.
+        ureq::Error::Timeout(_) => mark_pre_send(error, false),
+        ureq::Error::Io(io_error) if io_error.kind() == std::io::ErrorKind::TimedOut => {
+            mark_pre_send(
+                ureq::Error::Timeout(io_timeout_phase(&io_error, ureq::Timeout::Connect)),
+                false,
+            )
+        }
+        error => mark_pre_send(error, true),
+    }
+}
+
+/// Mark an error that escaped hostname resolution as pre-send:
+/// DNS failures and resolve timeouts — including a global
+/// deadline firing while resolving — never sent the request.
+fn resolve_phase_error(error: ureq::Error) -> ureq::Error {
+    if pre_send_marker(&error).is_some() {
+        return error;
+    }
+    match error {
+        ureq::Error::Io(io_error) if io_error.kind() == std::io::ErrorKind::TimedOut => {
+            mark_pre_send(
+                ureq::Error::Timeout(io_timeout_phase(&io_error, ureq::Timeout::Resolve)),
+                false,
+            )
+        }
+        error => mark_pre_send(error, false),
+    }
+}
+
+/// A connector wrapper that marks every connect-phase failure
+/// pre-send (see [`connect_phase_error`]). Every agent this
+/// client builds runs through it, so every executor — retry,
+/// single-attempt, mirror, event stream, capped read —
+/// classifies handshake and connect failures by phase, not by
+/// error shape alone.
+#[derive(Debug)]
+struct PhaseConnector<C> {
+    inner: C,
+}
+
+impl<C: Connector> Connector for PhaseConnector<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        self.inner
+            .connect(details, chained)
+            .map_err(connect_phase_error)
+    }
+}
+
+/// A resolver wrapper that marks every resolve-phase failure
+/// pre-send (see [`resolve_phase_error`]).
+#[derive(Debug)]
+struct PhaseResolver<R> {
+    inner: R,
+}
+
+impl<R: Resolver> Resolver for PhaseResolver<R> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.inner
+            .resolve(uri, config, timeout)
+            .map_err(resolve_phase_error)
+    }
+}
+
+/// A connector wrapper around the TLS connector that marks
+/// its failures as TLS handshake failures (see
+/// [`tls_phase_error`]).
+#[derive(Debug)]
+struct TlsPhaseConnector<C> {
+    inner: C,
+}
+
+impl<In: Transport, C: Connector<In>> Connector<In> for TlsPhaseConnector<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        self.inner
+            .connect(details, chained)
+            .map_err(tls_phase_error)
+    }
+}
+
+/// The connector chain every agent connects through: SOCKS,
+/// CONNECT proxy, TCP, then TLS — the chain ureq's default
+/// connector builds for the features this crate enables
+/// (`socks-proxy`, `rustls` in `Cargo.toml`), spelled out so
+/// the TLS connector can carry its phase marker. A feature
+/// change removes a connector type and fails compilation here,
+/// rather than silently changing what connects.
+fn connector_chain() -> impl Connector {
+    ().chain(SocksConnector::default())
+        .chain(ConnectProxyConnector::default())
+        .chain(TcpConnector::default())
+        .chain(TlsPhaseConnector {
+            inner: RustlsConnector::default(),
+        })
+}
+
+/// Whether a classified send failure may retry in the retry
+/// loop: never, within the retry budget, or only where the
+/// caller retries timeouts (a download, a PUT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendRetry {
+    Immediate,
+    Retry,
+    TimeoutPolicy,
+}
+
+/// One send failure, classified once for every executor: the
+/// error kind and message the caller sees, the debug attempt
+/// label, whether a mutation may have applied, and whether
+/// the retry loop may re-issue it. Whether the attempt was
+/// sent is [`ureq_error_is_pre_send`], which the counters use.
+/// `io_error_kind` is the kind a lost response carries (a
+/// network error for a read, a server error for a PUT).
+struct ClassifiedSendError {
+    kind: ErrorKind,
+    label: &'static str,
+    message: String,
+    ambiguous: bool,
+    retry: SendRetry,
+}
+
+/// Classify a ureq send failure (see [`ClassifiedSendError`]).
+/// TLS failures and deterministic pre-send refusals return at
+/// once; a timeout follows the caller's timeout policy; every
+/// other failure retries within the budget. Only a failure
+/// that reached the wire can have applied a mutation.
+fn classify_send_error(
+    error: &ureq::Error,
+    io_error_kind: ErrorKind,
+    url: &str,
+) -> ClassifiedSendError {
+    classify_send_error_in_phase(error, io_error_kind, url, false)
+}
+
+fn classify_send_error_in_phase(
+    error: &ureq::Error,
+    io_error_kind: ErrorKind,
+    url: &str,
+    phase_pre_send: bool,
+) -> ClassifiedSendError {
+    if let Some(marker) = pre_send_marker(error) {
+        if marker.tls_handshake {
+            let message = match &marker.inner {
+                ureq::Error::Io(io_error) => io_error.to_string(),
+                inner => inner.to_string(),
+            };
+            return ClassifiedSendError {
+                kind: ErrorKind::TlsError,
+                label: "TLS error",
+                message: format!("TLS error: {message}"),
+                ambiguous: false,
+                retry: SendRetry::Immediate,
+            };
+        }
+        return classify_send_error_in_phase(&marker.inner, io_error_kind, url, true);
+    }
+    let tls = |message: String| ClassifiedSendError {
+        kind: ErrorKind::TlsError,
+        label: "TLS error",
+        message,
+        ambiguous: false,
+        retry: SendRetry::Immediate,
+    };
+    match error {
+        ureq::Error::Tls(msg) => tls(format!("TLS error: {msg}")),
+        ureq::Error::Rustls(e) => tls(format!("TLS error: {e}")),
+        ureq::Error::Pem(e) => tls(format!("TLS error: {e}")),
+        ureq::Error::Timeout(phase) => {
+            let pre_send =
+                phase_pre_send || matches!(phase, ureq::Timeout::Resolve | ureq::Timeout::Connect);
+            ClassifiedSendError {
+                kind: ErrorKind::Timeout,
+                label: "timeout",
+                message: format!("request to {} timed out", sanitize_url_for_error(url)),
+                ambiguous: !pre_send,
+                retry: SendRetry::TimeoutPolicy,
+            }
+        }
+        ureq::Error::Io(io_error) => {
+            let pre_send = phase_pre_send || io_error_is_pre_send(io_error.kind());
+            ClassifiedSendError {
+                kind: io_error_kind,
+                label: "network error",
+                message: io_error.to_string(),
+                ambiguous: !pre_send
+                    && matches!(io_error_kind, ErrorKind::Timeout | ErrorKind::ServerError),
+                retry: SendRetry::Retry,
+            }
+        }
+        other => {
+            let (kind, label) = ureq_other_error(other);
+            let pre_send = phase_pre_send || ureq_error_is_pre_send(other);
+            ClassifiedSendError {
+                kind,
+                label,
+                message: other.to_string(),
+                ambiguous: !pre_send && matches!(kind, ErrorKind::Timeout | ErrorKind::ServerError),
+                retry: if ureq_error_is_deterministic_pre_send(other) {
+                    SendRetry::Immediate
+                } else {
+                    SendRetry::Retry
+                },
+            }
+        }
+    }
 }
 
 /// True when a send outcome counts as a sent attempt (see
@@ -812,11 +1164,13 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
 /// from the environment. The event stream passes no global
 /// deadline and a 90 s per-read timeout: a server-sent event feed
 /// idles between events, so the 30 s read / 60 s total defaults
-/// would cut it mid-wait. Without a global deadline, the stream
-/// agent also bounds its open with `resolve` (hostname lookup) and
-/// `recv_response` (response headers): a stalled DNS lookup or a
-/// slow drip of header bytes must not leave a detached open thread
-/// waiting forever. `no_pooling` disables connection pooling:
+/// would cut it mid-wait. Every agent bounds hostname lookup
+/// with `resolve` (the connect timeout, reused): a DNS stall
+/// surfaces as a resolve timeout, not only when the global
+/// deadline fires. Without a global deadline, the stream agent
+/// also bounds its open with `recv_response` (response
+/// headers): a slow drip of header bytes must not leave a
+/// detached open thread waiting forever. `no_pooling` disables connection pooling:
 /// the capped read's recording agent builds one transport per
 /// response, so a pooled connection must never be reused — a
 /// reused transport would record another response's coding.
@@ -883,7 +1237,9 @@ fn agent_config(
 }
 
 /// Build an agent from explicit timeouts: the shared config (see
-/// [`agent_config`]).
+/// [`agent_config`]), on the phase-marking connector and
+/// resolver, so connect and resolve failures classify as
+/// pre-send by phase (see [`PhaseConnector`]).
 fn build_agent(
     connect: Duration,
     read: Duration,
@@ -892,7 +1248,15 @@ fn build_agent(
     resolve: Option<Duration>,
     recv_response: Option<Duration>,
 ) -> ureq::Agent {
-    agent_config(connect, read, total, proxy, resolve, recv_response, false).into()
+    ureq::Agent::with_parts(
+        agent_config(connect, read, total, proxy, resolve, recv_response, false),
+        PhaseConnector {
+            inner: connector_chain(),
+        },
+        PhaseResolver {
+            inner: DefaultResolver::default(),
+        },
+    )
 }
 
 /// Build the agent for the capped read (`get_bytes_with_headers`):
@@ -920,8 +1284,12 @@ fn build_recording_agent(
     let output_size = config.output_buffer_size();
     ureq::Agent::with_parts(
         config,
-        RecordingConnector::new(slot, input_size, output_size),
-        ureq::unversioned::resolver::DefaultResolver::default(),
+        PhaseConnector {
+            inner: RecordingConnector::new(connector_chain(), slot, input_size, output_size),
+        },
+        PhaseResolver {
+            inner: DefaultResolver::default(),
+        },
     )
 }
 
@@ -963,7 +1331,7 @@ impl UreqClient {
             timeout.read,
             Some(timeout.total),
             proxy.clone(),
-            None,
+            Some(timeout.connect),
             None,
         );
         Ok(UreqClient {
@@ -1017,7 +1385,7 @@ impl UreqClient {
             self.timeout.read,
             Some(self.timeout.total),
             self.proxy.clone(),
-            None,
+            Some(self.timeout.connect),
             None,
             Arc::clone(&slot),
         );
@@ -1378,161 +1746,61 @@ impl UreqClient {
                         }
                     }
                 }
-                Err(ureq::Error::Tls(msg)) => {
-                    // TLS failures are never retried: retrying a failed
-                    // handshake or an untrusted certificate cannot
-                    // succeed, and it would hammer a server that
-                    // already refused us.
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            method,
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(flag_mutation_uncertainty(
-                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}")),
-                        earlier_ambiguous,
-                        method,
-                    ));
-                }
-                Err(ureq::Error::Rustls(e)) => {
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            method,
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(flag_mutation_uncertainty(
-                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-                        earlier_ambiguous,
-                        method,
-                    ));
-                }
-                Err(ureq::Error::Pem(e)) => {
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            method,
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(flag_mutation_uncertainty(
-                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-                        earlier_ambiguous,
-                        method,
-                    ));
-                }
-                Err(ureq::Error::Timeout(_)) => {
-                    earlier_ambiguous = true;
-                    // A timeout is terminal for a GET read into
-                    // memory: the attempt already consumed the
-                    // timeout budget, and retrying it multiplies the
-                    // documented total into a multi-minute stall.
-                    // A download retries it instead (a stalled
-                    // transfer restarts from scratch), and so does
-                    // a PUT, which repeats safely because it is
-                    // idempotent (see `retry_timeouts`).
-                    let err = GeectlError::new(
-                        ErrorKind::Timeout,
-                        format!("request to {} timed out", sanitize_url_for_error(url)),
-                    );
-                    if emit_debug_attempts {
-                        let backoff = RETRY_POLICY.backoff_for(attempt);
-                        self.debug_attempt(
-                            method,
-                            url,
-                            "timeout",
-                            started.elapsed(),
-                            attempt + 1,
-                            if retry_timeouts {
-                                Some((backoff, "timeout"))
-                            } else {
-                                None
-                            },
-                        );
-                    }
-                    if !retry_timeouts {
-                        return Err(flag_mutation_uncertainty(err, earlier_ambiguous, method));
-                    }
-                    last_desc = "timeout".to_string();
-                    last_error = Some(err);
-                }
-                Err(ureq::Error::Io(e)) => {
-                    if emit_debug_attempts {
-                        let backoff = RETRY_POLICY.backoff_for(attempt);
-                        self.debug_attempt(
-                            method,
-                            url,
-                            "network error",
-                            started.elapsed(),
-                            attempt + 1,
-                            Some((backoff, "network error")),
-                        );
-                    }
-                    last_desc = "network error".to_string();
-                    // A connect-phase io error never sent the
-                    // request, so it cannot have applied a
-                    // mutation: only a post-connect io error is
-                    // ambiguous.
-                    if !io_error_is_pre_send(e.kind())
-                        && matches!(io_error_kind, ErrorKind::Timeout | ErrorKind::ServerError)
-                    {
-                        earlier_ambiguous = true;
-                    }
-                    last_error = Some(GeectlError::new(io_error_kind, e.to_string()));
-                }
                 Err(e) => {
-                    let (kind, label) = ureq_other_error(&e);
-                    if matches!(kind, ErrorKind::Timeout | ErrorKind::ServerError) {
+                    // One classification for every send failure
+                    // (see `classify_send_error`): TLS failures
+                    // and deterministic pre-send refusals return
+                    // at once — retrying a failed handshake, an
+                    // untrusted certificate, or a request that
+                    // cannot be sent cannot succeed, and would
+                    // hammer a server that already refused us. A
+                    // timeout is terminal where the caller does
+                    // not retry timeouts: the attempt already
+                    // consumed the timeout budget, and retrying
+                    // it multiplies the documented total into a
+                    // multi-minute stall. A download retries it
+                    // instead (a stalled transfer restarts from
+                    // scratch), and so does a PUT, which repeats
+                    // safely because it is idempotent (see
+                    // `retry_timeouts`). Only a failure that
+                    // reached the wire flags a mutation as
+                    // possibly applied.
+                    let classified = classify_send_error(&e, io_error_kind, url);
+                    if classified.ambiguous {
                         earlier_ambiguous = true;
                     }
-                    // A deterministic pre-send refusal (a bad URI,
-                    // an invalid proxy URL) fails identically on
-                    // every attempt: return at once, like a TLS
-                    // failure, instead of spending the retry
-                    // budget re-issuing a request that cannot be
-                    // sent.
-                    if ureq_error_is_deterministic_pre_send(&e) {
+                    let err = GeectlError::new(classified.kind, classified.message);
+                    let immediate = match classified.retry {
+                        SendRetry::Immediate => true,
+                        SendRetry::TimeoutPolicy => !retry_timeouts,
+                        SendRetry::Retry => false,
+                    };
+                    if immediate {
                         if emit_debug_attempts {
                             self.debug_attempt(
                                 method,
                                 url,
-                                label,
+                                classified.label,
                                 started.elapsed(),
                                 attempt + 1,
                                 None,
                             );
                         }
-                        return Err(flag_mutation_uncertainty(
-                            GeectlError::new(kind, e.to_string()),
-                            earlier_ambiguous,
-                            method,
-                        ));
+                        return Err(flag_mutation_uncertainty(err, earlier_ambiguous, method));
                     }
                     if emit_debug_attempts {
                         let backoff = RETRY_POLICY.backoff_for(attempt);
                         self.debug_attempt(
                             method,
                             url,
-                            label,
+                            classified.label,
                             started.elapsed(),
                             attempt + 1,
-                            Some((backoff, label)),
+                            Some((backoff, classified.label)),
                         );
                     }
-                    last_desc = label.to_string();
-                    last_error = Some(GeectlError::new(kind, e.to_string()));
+                    last_desc = classified.label.to_string();
+                    last_error = Some(err);
                 }
             }
             // Only idempotent methods retry. This function only ever
@@ -1647,42 +1915,10 @@ impl UreqClient {
                 self.debug_body("response", method, url, &body);
                 Ok(body)
             }
-            Err(ureq::Error::Tls(msg)) => {
-                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {msg}"),
-                ))
-            }
-            Err(ureq::Error::Rustls(e)) => {
-                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Pem(e)) => {
-                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Timeout(_)) => {
-                self.debug_single_attempt(method, url, "timeout", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    format!("request to {} timed out", sanitize_url_for_error(url)),
-                ))
-            }
-            Err(ureq::Error::Io(e)) => {
-                self.debug_single_attempt(method, url, "network error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
-            }
             Err(e) => {
-                let (kind, label) = ureq_other_error(&e);
-                self.debug_single_attempt(method, url, label, started.elapsed());
-                Err(GeectlError::new(kind, e.to_string()))
+                let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
+                self.debug_single_attempt(method, url, classified.label, started.elapsed());
+                Err(GeectlError::new(classified.kind, classified.message))
             }
         }
     }
@@ -1915,28 +2151,9 @@ impl UreqClient {
                     .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
                 Ok(MirrorHop::Downloaded(bytes))
             }
-            Err(ureq::Error::Tls(msg)) => Err(GeectlError::new(
-                ErrorKind::TlsError,
-                format!("TLS error: {msg}"),
-            )),
-            Err(ureq::Error::Rustls(e)) => Err(GeectlError::new(
-                ErrorKind::TlsError,
-                format!("TLS error: {e}"),
-            )),
-            Err(ureq::Error::Pem(e)) => Err(GeectlError::new(
-                ErrorKind::TlsError,
-                format!("TLS error: {e}"),
-            )),
-            Err(ureq::Error::Timeout(_)) => Err(GeectlError::new(
-                ErrorKind::Timeout,
-                format!("request to {} timed out", sanitize_url_for_error(url)),
-            )),
-            Err(ureq::Error::Io(e)) => {
-                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
-            }
             Err(e) => {
-                let (kind, _) = ureq_other_error(&e);
-                Err(GeectlError::new(kind, e.to_string()))
+                let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
+                Err(GeectlError::new(classified.kind, classified.message))
             }
         }
     }
@@ -3440,19 +3657,9 @@ fn open_event_stream(
 ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
     let result = agent.get(url).header("Accept", "text/event-stream").call();
     record_attempt_if_sent(&result, false);
-    let response = result.map_err(|e| match e {
-        ureq::Error::Timeout(_) => GeectlError::new(
-            ErrorKind::Timeout,
-            format!("request to {} timed out", sanitize_url_for_error(url)),
-        ),
-        ureq::Error::Io(e) => GeectlError::new(ErrorKind::NetworkError, e.to_string()),
-        ureq::Error::Tls(msg) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}")),
-        ureq::Error::Rustls(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-        ureq::Error::Pem(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-        e => {
-            let (kind, _) = ureq_other_error(&e);
-            GeectlError::new(kind, e.to_string())
-        }
+    let response = result.map_err(|e| {
+        let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
+        GeectlError::new(classified.kind, classified.message)
     })?;
     let status = response.status();
     if !(200..300).contains(&status.as_u16()) {
@@ -4084,6 +4291,20 @@ mod tests {
                 std::io::ErrorKind::HostUnreachable,
                 "unreachable",
             )),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::NetworkDown, "down")),
+            // Phase-marked shapes: a handshake io error and a
+            // global deadline inside connect are pre-send by
+            // phase, whatever their shape.
+            tls_phase_error(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt",
+            ))),
+            connect_phase_error(ureq::Error::Timeout(ureq::Timeout::Global)),
+            resolve_phase_error(ureq::Error::Timeout(ureq::Timeout::Global)),
         ] {
             assert!(!sent(&Err(error)), "pre-send must not count as sent");
         }
@@ -4092,6 +4313,18 @@ mod tests {
                 std::io::ErrorKind::ConnectionReset,
                 "reset",
             )),
+            // The handshake io kinds without phase evidence are
+            // post-send shapes and count as sent: kind alone
+            // never proves pre-send.
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt",
+            )),
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            )),
+            ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe")),
             ureq::Error::Timeout(ureq::Timeout::PerRead),
             ureq::Error::Timeout(ureq::Timeout::Global),
             ureq::Error::RedirectFailed,
@@ -4110,6 +4343,173 @@ mod tests {
         assert!(!ureq_error_is_deterministic_pre_send(
             &ureq::Error::ConnectionFailed
         ));
+    }
+
+    #[test]
+    fn send_failures_classify_by_phase_not_shape_alone() {
+        // The shared classifier every executor uses, with a
+        // PUT's io kind: (pre_send, kind, retry, ambiguous).
+        let classify = |error: &ureq::Error| {
+            let c = classify_send_error(error, ErrorKind::ServerError, "https://example.com/x");
+            (ureq_error_is_pre_send(error), c.kind, c.retry, c.ambiguous)
+        };
+        let io =
+            |kind: std::io::ErrorKind| ureq::Error::Io(std::io::Error::new(kind, "io failure"));
+        use std::io::ErrorKind as IoKind;
+
+        // A handshake-phase io failure is a TLS failure:
+        // pre-send, never retried, never ambiguous — in every
+        // shape the handshake produces.
+        for kind in [
+            IoKind::InvalidData,
+            IoKind::UnexpectedEof,
+            IoKind::ConnectionReset,
+            IoKind::ConnectionAborted,
+            IoKind::BrokenPipe,
+        ] {
+            assert_eq!(
+                classify(&tls_phase_error(io(kind))),
+                (true, ErrorKind::TlsError, SendRetry::Immediate, false),
+                "handshake {kind:?}"
+            );
+        }
+        // The same kinds after connect, or in the connect phase
+        // of a plain connection (a proxy closing mid-negotiation),
+        // are network failures that retry; only the post-send
+        // shape is ambiguous.
+        assert_eq!(
+            classify(&io(IoKind::InvalidData)),
+            (false, ErrorKind::ServerError, SendRetry::Retry, true)
+        );
+        assert_eq!(
+            classify(&connect_phase_error(io(IoKind::UnexpectedEof))),
+            (true, ErrorKind::ServerError, SendRetry::Retry, false)
+        );
+        // Plain connect kinds stay network failures: they fail
+        // before TLS starts. A firewall-denied connect is
+        // pre-send by kind alone too.
+        for kind in [
+            IoKind::ConnectionRefused,
+            IoKind::PermissionDenied,
+            IoKind::HostUnreachable,
+            IoKind::NetworkUnreachable,
+            IoKind::NetworkDown,
+            IoKind::AddrNotAvailable,
+        ] {
+            assert_eq!(
+                classify(&connect_phase_error(io(kind))),
+                (true, ErrorKind::ServerError, SendRetry::Retry, false),
+                "connect {kind:?}"
+            );
+            assert_eq!(
+                classify(&io(kind)),
+                (true, ErrorKind::ServerError, SendRetry::Retry, false),
+                "unmarked connect {kind:?}"
+            );
+        }
+        // Proxy-negotiation shapes never reach the TLS
+        // connector and are not TLS failures.
+        for kind in [IoKind::Other, IoKind::InvalidInput] {
+            assert_eq!(
+                classify(&connect_phase_error(io(kind))),
+                (true, ErrorKind::ServerError, SendRetry::Retry, false),
+                "proxy {kind:?}"
+            );
+        }
+        // Timeouts: resolve/connect phases and phase-marked
+        // global deadlines are pre-send and never ambiguous;
+        // later phases and unmarked global deadlines are sent.
+        for error in [
+            ureq::Error::Timeout(ureq::Timeout::Resolve),
+            ureq::Error::Timeout(ureq::Timeout::Connect),
+            connect_phase_error(ureq::Error::Timeout(ureq::Timeout::Global)),
+            resolve_phase_error(ureq::Error::Timeout(ureq::Timeout::Global)),
+            // A stalled handshake surfaces as io TimedOut: still
+            // a pre-send timeout, not a TLS failure.
+            tls_phase_error(io(IoKind::TimedOut)),
+            tls_phase_error(ureq::Error::Timeout(ureq::Timeout::Connect)),
+            connect_phase_error(io(IoKind::TimedOut)),
+        ] {
+            assert_eq!(
+                classify(&error),
+                (true, ErrorKind::Timeout, SendRetry::TimeoutPolicy, false)
+            );
+        }
+        for error in [
+            ureq::Error::Timeout(ureq::Timeout::PerRead),
+            ureq::Error::Timeout(ureq::Timeout::Global),
+            ureq::Error::Timeout(ureq::Timeout::RecvResponse),
+        ] {
+            assert_eq!(
+                classify(&error),
+                (false, ErrorKind::Timeout, SendRetry::TimeoutPolicy, true)
+            );
+        }
+        // Deterministic refusals return at once, marked or not;
+        // transient pre-send failures keep the retry budget.
+        assert_eq!(
+            classify(&ureq::Error::BadUri("bad".to_string())),
+            (true, ErrorKind::InvalidInput, SendRetry::Immediate, false)
+        );
+        assert_eq!(
+            classify(&resolve_phase_error(ureq::Error::BadUri("bad".to_string()))),
+            (true, ErrorKind::InvalidInput, SendRetry::Immediate, false)
+        );
+        assert_eq!(
+            classify(&ureq::Error::TlsRequired),
+            (true, ErrorKind::TlsError, SendRetry::Immediate, false)
+        );
+        assert_eq!(
+            classify(&ureq::Error::HostNotFound),
+            (true, ErrorKind::NetworkError, SendRetry::Retry, false)
+        );
+        assert_eq!(
+            classify(&connect_phase_error(ureq::Error::ConnectProxyFailed(
+                "no".to_string(),
+            ))),
+            (true, ErrorKind::NetworkError, SendRetry::Retry, false)
+        );
+        // A protocol error inside connect (a CONNECT proxy
+        // speaking garbage) is pre-send and not ambiguous; the
+        // same shape after sending is ambiguous.
+        assert_eq!(
+            classify(&ureq::Error::LargeResponseHeader(1, 2)),
+            (false, ErrorKind::ServerError, SendRetry::Retry, true)
+        );
+        // Messages survive classification: the handshake io
+        // message under the TLS prefix, the io message as-is,
+        // and the timeout naming the sanitized URL.
+        let handshake = classify_send_error(
+            &tls_phase_error(ureq::Error::Io(std::io::Error::new(
+                IoKind::InvalidData,
+                "received corrupt message",
+            ))),
+            ErrorKind::NetworkError,
+            "https://example.com/x",
+        );
+        assert_eq!(handshake.message, "TLS error: received corrupt message");
+        assert_eq!(handshake.label, "TLS error");
+        let denied = classify_send_error(
+            &io(IoKind::PermissionDenied),
+            ErrorKind::NetworkError,
+            "https://example.com/x",
+        );
+        assert_eq!(denied.message, "io failure");
+        let timeout = classify_send_error(
+            &ureq::Error::Timeout(ureq::Timeout::Connect),
+            ErrorKind::NetworkError,
+            "https://example.com/x?token=secret",
+        );
+        assert!(
+            timeout.message.contains("example.com"),
+            "timeout names the URL: {}",
+            timeout.message
+        );
+        assert!(
+            !timeout.message.contains("secret"),
+            "timeout URL is sanitized: {}",
+            timeout.message
+        );
     }
 
     #[test]
