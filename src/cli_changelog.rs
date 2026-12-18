@@ -1304,7 +1304,7 @@ fn obs_client<'a>(
 /// alias's absence is a misconfiguration, and the strict resolve
 /// below fails closed naming the alias variables. A half-set or
 /// malformed credential is still a configuration error: it fails
-/// in the resolver below, never silently papered over by the git
+/// in the resolver below, never silently masked by the git
 /// author.
 fn obs_identity(
     client: Option<&ObsClient>,
@@ -2086,7 +2086,7 @@ mod tests {
         // A bad base or a bad login in the OBS lookup is a
         // misconfiguration, not a missing identity: it is reported
         // instead of falling through to git, so a broken
-        // credential is never silently papered over by the git
+        // credential is never silently masked by the git
         // author.
         let dir = tempfile::tempdir().unwrap();
         std::process::Command::new("git")
@@ -2146,7 +2146,7 @@ mod tests {
         // A configuration error in the OBS lookup is not a
         // missing identity: it is reported instead of falling
         // through to git, so a broken credential is never
-        // silently papered over by the git author.
+        // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
         std::process::Command::new("git")
             .args(["init", "--quiet"])
@@ -2179,7 +2179,7 @@ mod tests {
         // A missing credential in the OBS lookup is not a
         // missing identity: it is reported instead of falling
         // through to git, so a missing credential is never
-        // silently papered over by the git author.
+        // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
         std::process::Command::new("git")
             .args(["init", "--quiet"])
@@ -2247,7 +2247,7 @@ mod tests {
         // An authentication failure in the OBS lookup is not a
         // missing identity: it is reported instead of falling
         // through to git, so a broken credential is never
-        // silently papered over by the git author.
+        // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
         std::process::Command::new("git")
             .args(["init", "--quiet"])

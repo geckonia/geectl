@@ -2504,7 +2504,7 @@ impl<'a> LocalBuild<'a> {
     /// silently resetting it would drop `created_unix` and
     /// `last_success_digest` — the root's most-recent and image
     /// protections — and a root whose marker is corrupt is a cache
-    /// problem to fix (build-wipe), not to paper over.
+    /// problem to fix (build-wipe), not to hide.
     fn ensure_marker(
         &self,
         root: &Path,

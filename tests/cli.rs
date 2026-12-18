@@ -18528,7 +18528,7 @@ fn changelog_identity_instance_without_credentials_falls_through_to_git() {
 fn changelog_identity_instance_half_set_credential_still_errors() {
     // a half-set credential for the named instance is still
     // a configuration error — it is reported, never silently
-    // papered over by the git author. Git identity is present, so
+    // masked by the git author. Git identity is present, so
     // falling through would succeed; the failure proves the
     // half-set credential was reported instead.
     let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
