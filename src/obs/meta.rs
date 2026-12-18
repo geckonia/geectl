@@ -28,6 +28,7 @@ use crate::url::build_url;
 use crate::url::normalize_repo_url;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_escape;
+use crate::xml::xml_has_markup;
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
@@ -618,61 +619,12 @@ fn unmodeled_repository_content(open_tag: &str, inner: &str) -> Result<Vec<Strin
     Ok(found)
 }
 
-/// True when `text` carries `marker` outside a quoted attribute
-/// value: inside quotes the marker is literal text, outside it the
-/// marker starts a comment or a processing instruction. Quotes only
-/// count inside a tag — a quote in element text is literal — and a
-/// CDATA section is opaque, like the XML layer treats it.
+/// True when `text` carries `marker` (`<!--` or `<?`) as markup:
+/// inside a quoted attribute value or a CDATA section the marker is
+/// literal text, and a quote in element text does not hide a later
+/// comment. The shared XML walk judges it.
 fn text_has_unquoted(text: &str, marker: &str) -> bool {
-    let bytes = text.as_bytes();
-    let marker = marker.as_bytes();
-    let mut in_tag = false;
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"<![CDATA[") {
-            match find_subslice(&bytes[i + 9..], b"]]>") {
-                Some(end) => {
-                    i += 9 + end + 3;
-                    continue;
-                }
-                None => return false,
-            }
-        }
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if (b == b'"' || b == b'\'') && in_tag {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'<' {
-            if bytes[i..].starts_with(marker) {
-                return true;
-            }
-            in_tag = true;
-            i += 1;
-            continue;
-        }
-        if b == b'>' && in_tag {
-            in_tag = false;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// The byte offset of the first `needle` in `haystack`, if any.
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    xml_has_markup(text, marker)
 }
 
 /// Record a refusal reason once: the same dropped piece named twice

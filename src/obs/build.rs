@@ -20,7 +20,9 @@ use crate::obs_name::valid_obs_name;
 use crate::text::decode_mixed_utf8;
 use crate::url::build_url;
 use crate::url::validate_bare_base;
+use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
+use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_child_elements;
@@ -2827,61 +2829,10 @@ pub(crate) fn parse_directory_entry_names(body: &str) -> Result<Vec<String>, Gee
 }
 
 fn xml_attr_raw(element: &str, name: &str) -> Option<String> {
-    // Quote-aware: a `name=` inside an earlier attribute's value
-    // (e.g. `details="x dirty=y"`) must not match. The scan tracks
-    // whether it is inside a quoted value and only matches outside
-    // one. The match position is always an ASCII byte (the first byte
-    // of the ASCII needle), so the slicing below stays on UTF-8
-    // boundaries. Whitespace around `=` is allowed: `name = "value"`
-    // is the same attribute. A malformed occurrence (an unquoted
-    // value) is skipped, not fatal — the attribute may still follow.
-    if name.is_empty() {
-        return None;
-    }
-    let bytes = element.as_bytes();
-    let first = name.as_bytes()[0];
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == first
-            && element[i..].starts_with(name)
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        {
-            // The name must be followed by `=`, with optional
-            // whitespace around it.
-            let mut j = i + name.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let after = &element[j + 1..];
-                    let close = after.find(quote as char)?;
-                    return Some(xml_unescape(&after[..close]));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+    // The shared attribute scan: quote-aware, whitespace around `=`
+    // allowed, a malformed occurrence skipped, the value unescaped
+    // once. An empty value stays present here; see `xml_attr`.
+    find_attr_raw(element, name).map(xml_unescape)
 }
 
 /// The attribute value, or None when the attribute is absent. An
@@ -2908,39 +2859,24 @@ fn xml_attr_non_blank(element: &str, name: &str) -> Option<String> {
 /// attributes (`<name lang="en">`); a `<namex>` prefix name is
 /// skipped, not read as `<name>`. None when the element is absent, unterminated, or blank. A self-closing `<name/>` carries no text, so it reads as None. Blank is the element-content rule, checked on the unescaped value, and the trim keeps the same four characters.
 fn xml_element_text(body: &str, name: &str) -> Option<String> {
-    let open_marker = format!("<{name}");
-    let close_marker = format!("</{name}>");
-    let mut offset = 0;
-    while offset < body.len() {
-        let rest = &body[offset..];
-        let pos = rest.find(&open_marker)?;
-        let after_tag = &rest[pos + open_marker.len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            offset += pos + open_marker.len();
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let tag = &after_tag[..end];
-        if tag.trim_end().ends_with('/') {
-            // Self-closing: no text.
-            return None;
-        }
-        let start = offset + pos + open_marker.len() + end + 1;
-        let end = body[start..].find(&close_marker)?;
-        let end = end + start;
-        let text = &body[start..end];
-        let unescaped = xml_unescape(text);
-        if xml_content_blank(&unescaped) {
-            return None;
-        }
-        return Some(
-            unescaped
-                .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
-                .to_string(),
-        );
+    // The first occurrence, read through the shared element scan:
+    // a `<namex>` prefix name is skipped, an element hidden in a
+    // comment is not found, and a self-closing element carries no
+    // text.
+    let element = xml_elements(body, name).ok()?.into_iter().next()?;
+    let (tag, inner) = xml_split_element(element, name);
+    if tag.trim_end().ends_with('/') {
+        return None;
     }
-    None
+    let unescaped = xml_unescape(inner);
+    if xml_content_blank(&unescaped) {
+        return None;
+    }
+    Some(
+        unescaped
+            .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            .to_string(),
+    )
 }
 
 /// Split a full element text (`<name ...>...</name>` or `<name .../>`,
@@ -2949,14 +2885,14 @@ fn xml_element_text(body: &str, name: &str) -> Option<String> {
 /// self-closing element.
 pub(crate) fn xml_split_element<'a>(element: &'a str, name: &str) -> (&'a str, &'a str) {
     let after_lt = element.strip_prefix('<').unwrap_or(element);
-    let Some(end) = find_tag_end(after_lt) else {
+    let Some((end, self_closing)) = scan_tag(element, 0) else {
         return (after_lt, "");
     };
-    let tag = &after_lt[..end];
-    if tag.trim_end().ends_with('/') {
+    let tag = &element[1..end - 1];
+    if self_closing {
         return (tag, "");
     }
-    let inner = &after_lt[end + 1..];
+    let inner = &element[end..];
     let close_marker = format!("</{name}>");
     let inner = inner.strip_suffix(&close_marker).unwrap_or(inner);
     (tag, inner)

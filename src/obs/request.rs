@@ -39,8 +39,14 @@ use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
 use crate::validators::{Finding, ValidatorRegistry};
+use crate::xml::find_attr_raw;
+use crate::xml::scan_tag;
+use crate::xml::skip_xml_prolog;
+use crate::xml::xml_element_end;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
+use crate::xml::XmlChild;
+use crate::xml::XmlChildren;
 use std::fmt;
 
 /// Validate an OBS request id: a non-empty run of ASCII digits that
@@ -157,89 +163,52 @@ struct Element<'a> {
 /// top-level child elements, in document order. Text between elements
 /// must be whitespace only: a request document never carries bare text
 /// under a parent, so anything else is a shape change and the split
-/// fails. A child is found by its opening tag and its matching close
-/// tag (plain search, the same discipline as
-/// [`parse_submit_request_ids`]): these documents never nest an
-/// element inside another of the same name, so no depth counting is
-/// needed, and a missing close tag fails the whole document rather
-/// than yielding a partial element list.
+/// fails. The shared child walk scans each element whole (a `>`
+/// inside a quoted attribute value does not end its tag, a nested
+/// element of the same name does not end it early), and a missing
+/// close tag fails the whole document rather than yielding a partial
+/// element list. Comments and processing instructions are not
+/// elements a request carries, so they fail the split too.
 fn child_elements(xml: &str) -> Option<Vec<Element<'_>>> {
     let mut elements = Vec::new();
-    let mut rest = xml;
-    loop {
-        let text_end = rest.find('<').unwrap_or(rest.len());
-        if !rest[..text_end].trim().is_empty() {
-            return None;
-        }
-        rest = &rest[text_end..];
-        if rest.is_empty() {
-            return Some(elements);
-        }
-        let after_lt = &rest[1..];
-        if after_lt.starts_with('/') || after_lt.starts_with('!') || after_lt.starts_with('?') {
-            return None;
-        }
-        let name_end = after_lt
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .unwrap_or(after_lt.len());
-        let name = &after_lt[..name_end];
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-        {
-            return None;
-        }
-        let after_name = &after_lt[name_end..];
-        let tag_end = after_name.find('>')?;
-        let tag = &after_name[..tag_end];
-        if let Some(attrs) = tag.trim_end().strip_suffix('/') {
-            elements.push(Element {
+    for child in XmlChildren::new(xml) {
+        match child {
+            Ok(XmlChild::Text { text, .. }) if text.trim().is_empty() => {}
+            Ok(XmlChild::Element {
+                start,
                 name,
-                attrs: attrs.trim_end(),
-                inner: "",
-            });
-            rest = &after_name[tag_end + 1..];
-            continue;
+                tag_end,
+                elem_end,
+                self_closing,
+            }) => {
+                let attrs = &xml[start + 1 + name.len()..tag_end - 1];
+                let (attrs, inner) = if self_closing {
+                    (attrs.trim_end().strip_suffix('/').unwrap_or(attrs), "")
+                } else {
+                    let close = xml[tag_end..elem_end].rfind('<')? + tag_end;
+                    (attrs, &xml[tag_end..close])
+                };
+                elements.push(Element {
+                    name,
+                    attrs: attrs.trim_end(),
+                    inner,
+                });
+            }
+            _ => return None,
         }
-        let inner_start = &after_name[tag_end + 1..];
-        let close_tag = format!("</{name}>");
-        let close = inner_start.find(&close_tag)?;
-        elements.push(Element {
-            name,
-            attrs: tag,
-            inner: &inner_start[..close],
-        });
-        rest = &inner_start[close + close_tag.len()..];
     }
+    Some(elements)
 }
 
 /// The value of the `name` attribute in an opening tag's attribute
-/// text, in either quote style, order-tolerant. The attribute name
-/// must stand on its own — `subtype="..."` must not match a lookup
-/// for `type` — so the character before `name=` has to be whitespace
-/// or the start of the text. The value is returned raw: the attribute
+/// text, in either quote style, order-tolerant, read through the
+/// shared attribute scan. The value is returned raw: the attribute
 /// values this parser reads (ids, logins, project and package names,
 /// timestamps, state and role names) cannot carry XML entities, so
 /// there is nothing to unescape in them. None when the attribute is
 /// absent or unterminated.
 fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=");
-    let mut rest = attrs;
-    while let Some(pos) = rest.find(&needle) {
-        if pos > 0 && !rest.as_bytes()[pos - 1].is_ascii_whitespace() {
-            rest = &rest[pos + needle.len()..];
-            continue;
-        }
-        let after_eq = &rest[pos + needle.len()..];
-        let quote = after_eq.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
-        }
-        let close = after_eq[1..].find(quote)?;
-        return Some(&after_eq[1..1 + close]);
-    }
-    None
+    find_attr_raw(attrs, name)
 }
 
 /// The text of a leaf element's inner XML, unescaped. The inner XML
@@ -1227,20 +1196,17 @@ pub fn parse_request(xml: &str) -> Option<Request> {
 /// carries one is the same document.
 fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
     let xml = xml.trim();
-    let xml = match xml.strip_prefix("<?xml") {
-        Some(rest) => {
-            // The prolog must start here: `<?xmlfoo` is not a
-            // prolog, so it is not stripped — the `<` handling below
-            // rejects `<?...` as not an element.
-            let first = rest.chars().next();
-            if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-                xml
-            } else {
-                let end = rest.find("?>")?;
-                rest[end + 2..].trim_start()
-            }
+    // A leading XML declaration is skipped; `<?xmlfoo` is not a
+    // prolog, so it is not stripped — the `<` handling below rejects
+    // it as not an element.
+    let xml = match skip_xml_prolog(xml) {
+        Ok(rest) => rest,
+        Err(())
+            if xml.starts_with("<?xml") && !xml[5..].starts_with([' ', '\t', '\r', '\n', '?']) =>
+        {
+            xml
         }
-        None => xml,
+        Err(()) => return None,
     };
     let after_lt = xml.strip_prefix('<')?;
     if after_lt.starts_with('/') || after_lt.starts_with('!') || after_lt.starts_with('?') {
@@ -1251,34 +1217,38 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
     }
     let after_name = &after_lt[name.len()..];
     match after_name.chars().next() {
-        Some(c) if c.is_whitespace() || c == '>' => {}
+        Some(c) if c.is_whitespace() || c == '/' || c == '>' => {}
         _ => return None,
     }
-    let tag_end = after_name.find('>')?;
-    let tag = &after_name[..tag_end];
-    if let Some(attrs) = tag.trim_end().strip_suffix('/') {
+    let (tag_end, self_closing) = scan_tag(xml, 0)?;
+    let attrs = &xml[1 + name.len()..tag_end - 1];
+    if self_closing {
         // A self-closing root has no children: it is an empty
         // document of this shape (an empty `<comments />` reads as an
         // empty list; an empty `<request />` fails later, on its
         // missing actions and state).
+        if !xml[tag_end..].trim().is_empty() {
+            return None;
+        }
         return Some(Element {
             name,
-            attrs: attrs.trim_end(),
+            attrs: attrs
+                .trim_end()
+                .strip_suffix('/')
+                .unwrap_or(attrs)
+                .trim_end(),
             inner: "",
         });
     }
-    let inner_start = &after_name[tag_end + 1..];
-    let close_tag = format!("</{name}>");
-    let close = inner_start.rfind(&close_tag)?;
-    let inner = &inner_start[..close];
-    let after_close = &inner_start[close + close_tag.len()..];
-    if !after_close.trim().is_empty() {
+    let elem_end = xml_element_end(xml, 0, name)?;
+    if !xml[elem_end..].trim().is_empty() {
         return None;
     }
+    let close = xml[tag_end..elem_end].rfind('<')? + tag_end;
     Some(Element {
         name,
-        attrs: tag,
-        inner,
+        attrs,
+        inner: &xml[tag_end..close],
     })
 }
 
