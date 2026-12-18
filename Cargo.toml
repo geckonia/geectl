@@ -95,3 +95,11 @@ gen = ["dep:clap_complete", "dep:clap_mangen"]
 # behind the unstable windows_by_handle feature, and the crate
 # forbids unsafe, so the safe wrapper is the route.
 winapi-util = "0.1"
+
+# Single-package workspace, declared only to select resolver 3:
+# dependency resolution prefers versions compatible with the
+# declared rust-version. The edition stays 2021: edition 2024
+# makes env::set_var/remove_var unsafe, and this crate forbids
+# unsafe_code (the test env guards mutate the process env).
+[workspace]
+resolver = "3"
