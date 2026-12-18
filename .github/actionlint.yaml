@@ -1,6 +1,5 @@
 # actionlint 1.7.12 predates the ubuntu-26.04 runner images (GA 2026-09-17)
-# and flags the labels unknown. Drop this file once actionlint ships
-# a release whose bundled label list includes them.
+# and flags the labels unknown, so they are declared here.
 # Upstream tracking: https://github.com/rhysd/actionlint/issues/682
 self-hosted-runner:
   labels:

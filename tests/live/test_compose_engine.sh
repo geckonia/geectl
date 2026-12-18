@@ -1013,10 +1013,9 @@ if compose_service_running "podman-compose" "$LIVE_DIR/docker-compose.yml"; then
 fi
 
 scenario "A15 standalone podman-compose probe fails when its engine is dead"
-# The standalone stub's `ps` used to always exit 0, so no scenario
-# proved the probe (and provision's fail-fast) fails when that
-# provider's engine is dead; B10 covers that path only for
-# `podman compose`.
+# The standalone stub's `ps` exits 1 here, proving the probe
+# (and provision's fail-fast) fails when that provider's engine
+# is dead; B10 covers that path only for `podman compose`.
 reset_scenario_env
 make_standalone_podman_compose
 export STUB_PODMANCOMPOSE_PS_EXIT=1

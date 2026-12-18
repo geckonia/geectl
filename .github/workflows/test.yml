@@ -153,7 +153,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           workspaces: . -> target
-          # This leg is expected to fail sometimes; with main the only
+          # This leg can fail on a beta break; with main the only
           # cache writer, a beta break would otherwise freeze the cache.
           cache-on-failure: true
       - name: Assert beta toolchain

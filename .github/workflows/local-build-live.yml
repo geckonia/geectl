@@ -3,7 +3,7 @@
 # https://github.com/scarabeusiv/geectl/pull/620.
 #
 # A minimal hello spec builds green against Leap 16.0, and build_chroot
-# enters the actual preserved root; a deliberately failing hello spec
+# enters the actual preserved root; a failing hello spec
 # against Leap 15.6 still preserves its root for chroot (15.6 is used
 # so its root does not collide with the green test's Leap 16.0 root).
 # Only the chroot tests run here: three of the file's service tests
@@ -86,10 +86,9 @@ jobs:
           sudo apt-get install -y podman
           podman --version
       - name: Assert the chroot tests exist
-        # The `live_chroot` filter matches zero tests until
-        # https://github.com/scarabeusiv/geectl/pull/620 lands, and
-        # would match zero again if the chroot tests were renamed or
-        # removed — cargo test exits 0 with 0 passed either way. Fail
+        # The `live_chroot` filter matches zero tests if the chroot
+        # tests are renamed or removed — cargo test exits 0 with
+        # 0 passed either way. Fail
         # the job unless exactly the two chroot tests are listed;
         # update the count when a chroot test is added or removed.
         run: |

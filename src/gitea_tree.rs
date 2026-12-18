@@ -107,8 +107,7 @@ fn carries_content(name: &str) -> bool {
 /// spec/changes files that are symlinks, and the regular
 /// spec/changes blobs to fetch. A directory or submodule entry
 /// carries no file, and a nested path is not a package file, so
-/// neither reaches the classification — like the build below,
-/// which used to walk the listing inline.
+/// neither reaches the classification.
 struct ListedTree {
     /// Every package-root file name, in listing order, symlinks included.
     names: Vec<String>,

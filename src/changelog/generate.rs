@@ -1568,11 +1568,10 @@ mod tests {
 
     #[test]
     fn uppercase_version_hotfix_is_not_new() {
-        // The P2: a `.changes` entry documenting `2.0-RC1` used
-        // to read as new (lowercased to `2.0-rc1`), generating a
-        // spurious `- Update to` line and demanding NEWS for a
-        // hotfix. The version stays verbatim, so the hotfix just
-        // carries its message.
+        // A `.changes` entry documenting `2.0-RC1` is a hotfix, not
+        // a new release: the version stays verbatim (never lowercased
+        // to `2.0-rc1`), so no spurious `- Update to` line or NEWS
+        // demand follows; the hotfix just carries its message.
         let spec_rc = SPEC_V2.replace("Version:        2.0", "Version:        2.0-RC1");
         let local = snapshot(&[
             ("foo.spec", &spec_rc),

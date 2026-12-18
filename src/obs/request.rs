@@ -14058,9 +14058,8 @@ description</description>
         let page1 = format!(
             "https://api.opensuse.org/search/request?match={match_expr}&limit=500&offset=1000"
         );
-        // The overshooting second page the bug used to request, so a
-        // pre-fix run returns 2000 rows instead of failing on a
-        // missing stub.
+        // The overshooting second page: requesting it returns
+        // 2000 rows instead of failing on a missing stub.
         let page1_overshoot = format!(
             "https://api.opensuse.org/search/request?match={match_expr}&limit=1000&offset=1000"
         );

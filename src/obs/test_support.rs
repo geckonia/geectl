@@ -448,8 +448,8 @@ impl FakeHttp {
     /// a body or an error per read; once the queue is empty the
     /// plain canned response (if any) answers. Lets a test model
     /// one URL answering differently at different points in a
-    /// check, where the public and authenticated routes used to
-    /// be separate URLs and now share one.
+    /// check, where the public and authenticated routes share
+    /// one URL.
     pub(crate) fn with_get_result_sequence(
         self,
         url: &str,

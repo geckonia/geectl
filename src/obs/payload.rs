@@ -2148,7 +2148,7 @@ impl DeletePayload {
     /// that overflow the clock or would land past year 9999 are
     /// refused — a four-digit year is the most the format carries.
     /// Zero hours is allowed, matching osc: the CLI passes
-    /// `--accept-in-hours 0` through as a timer for now (the value
+    /// `--accept-in-hours 0` through as a timer value (the value
     /// arrives as the string `"0"`, which is truthy in Python), so
     /// the method and the CLI agree on 0.
     pub fn with_accept_at_in_hours(mut self, hours: u64) -> Result<Self, GeectlError> {
@@ -18171,11 +18171,10 @@ mod tests {
 
     #[test]
     fn file_dry_run_factory_record_without_credentials_fails_at_construction() {
-        // No OBS credentials in dry-run: the Factory-record arm
-        // used to be skipped silently — but no unauthenticated
-        // client exists anymore, so the construction itself
-        // refuses with MissingCredentials before any backend is
-        // contacted.
+        // No OBS credentials in dry-run: the Factory-record arm is
+        // never skipped silently — no unauthenticated client
+        // exists, so the construction itself refuses with
+        // MissingCredentials before any backend is contacted.
         let http = FakeHttp::new();
         let err = ObsClient::with_credentials(&http, Credentials::None)
             .err()

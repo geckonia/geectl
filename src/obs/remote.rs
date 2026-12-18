@@ -13407,7 +13407,7 @@ mod tests {
 
     #[test]
     fn commitfilelist_response_with_a_multibyte_char_after_entry_does_not_panic() {
-        // `<entryé` used to slice one byte into the two-byte `é`
+        // `<entryé` must not slice one byte into the two-byte `é`
         // and panic; the parser skips the whole character and
         // reads the well-formed entry that follows.
         let body = "<directory error=\"missing\" name=\"foo\"><entryé <entry name=\"bar.txt\" md5=\"d41d8cd98f00b204e9800998ecf8427e\" /></directory>";

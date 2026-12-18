@@ -7067,8 +7067,8 @@ mod tests {
     #[test]
     fn search_closed_is_refused_when_obs_in_scope() {
         // OBS has no closed state: a closed filter with the OBS arm
-        // in scope used to read OBS declined requests, which report
-        // as `declined` — the filter never round-tripped. The search
+        // in scope must not read OBS declined requests, which report
+        // as `declined` — the filter never round-trips. The search
         // fails as invalid input instead, and names the backend to
         // scope to. No HTTP call runs: the fake has no canned
         // responses, so any arm running would fail with a network
@@ -11707,8 +11707,8 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // reviews read fails — no canned reviews response: the
         // merge still succeeds, with the re-read failure folded
         // into the outcome instead of reported as the merge
-        // failing. The post-merge reviews failure the Gitea
-        // merge used to surface as a failed merge.
+        // failing. A post-merge reviews failure never surfaces
+        // as a failed merge.
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",

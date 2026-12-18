@@ -39,9 +39,10 @@ fi
 # the script creates and, on any nonzero exit, restores the two
 # version surfaces. EXIT (not ERR) is what makes explicit `exit 1`
 # validation failures restore too — ERR never fires for an explicit
-# exit, so a post-edit drift/mismatch/stale failure used to leave a
-# dirty tree behind. Installed after the clean-tree precondition: a
-# failure before this point has edited nothing, so there is nothing
+# exit, so a post-edit drift/mismatch/stale failure restores the
+# tree instead of leaving it dirty. Installed after the clean-tree
+# precondition: a failure before this point has edited nothing, so
+# there is nothing
 # to restore.
 subst_tmp=""
 stale_tmp=""

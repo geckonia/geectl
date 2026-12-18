@@ -970,7 +970,8 @@ mod tests {
 
     #[test]
     fn normalize_keeps_unicode_whitespace_and_lone_carriage_returns() {
-        // `trim_end` used to strip these: NBSP/U+3000 are content, a lone `\r` is not a line ending.
+        // NBSP/U+3000 are content, a lone `\r` is not a line ending:
+        // neither is stripped.
         assert_eq!(
             normalize_changes_content("a\u{00A0}\n".as_bytes()),
             "a\u{00A0}\n"

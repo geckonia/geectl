@@ -408,9 +408,9 @@ impl<'a> MembershipClient<'a> {
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
         // A lookup from lowercased repository name to its row,
-        // built once: the merge below used to scan the rows and
-        // lowercase each name on every repository, which was
-        // O(n^2) on the combined list. Rows already present seed
+        // built once: scanning the rows and lowercasing each name
+        // on every repository is O(n^2) on the combined list.
+        // Rows already present seed
         // it, so a repository listed before this arm still merges.
         let mut seen: HashMap<String, usize> = rows
             .iter()

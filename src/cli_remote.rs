@@ -6771,8 +6771,8 @@ fn convert_to_gitea_push_and_wire(
     // at the top of the conversion is tens of seconds old by now,
     // and a concurrent edit merged over it would silently revert,
     // while a concurrent scmsync wire would bypass the git-backed
-    // re-check. A package that became git-backed in the meantime
-    // is refused here, not wired over.
+    // re-check. A package that became git-backed since the first
+    // read is refused here, not wired over.
     let (snapshot, fresh) = client.read_package_meta(project, package)?;
     if let Some((url, _)) =
         client.package_scmsync_with_obsinfo(fresh.scmsync.clone(), project, package)?
@@ -9055,8 +9055,7 @@ mod tests {
     #[test]
     fn resolve_whois_login_fails_closed_without_any_credentials() {
         // No usable credential at all: the refusal is
-        // MissingCredentials - the same kind a Bearer token used to
-        // return before the two failures were separated.
+        // MissingCredentials, distinct from a Bearer-token refusal.
         for credentials in [
             Credentials::None,
             Credentials::SshKey {

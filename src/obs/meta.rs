@@ -107,9 +107,9 @@ fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), Gee
 
 /// Validate only the roles a meta write actually changes: a role the
 /// server already holds is never re-validated, like every other
-/// retained value — the set-meta entry points used to validate the
-/// whole merged list up front, so a retained role outside the local
-/// five refused a write that left the role alone. A changed role is
+/// retained value — validating the whole merged list up front
+/// refuses a write over a retained role outside the local five
+/// even when the write leaves the role alone. A changed role is
 /// judged by (name, role) pair within its own kind, so a person role
 /// is never excused by a same-named group role.
 fn validate_changed_roles(

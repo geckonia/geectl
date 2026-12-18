@@ -2600,9 +2600,9 @@ fn request_supersede_live_shape_carries_ids_and_dry_run_false() {
 /// request lines are recorded so the test can prove the accept
 /// landed before the forward was filed.
 /// What a real OBS returns for a project-meta read: a `<project>`
-/// document. The stubs used to answer package meta for every `/_meta`
-/// URL, which made the accept-time cleanup read a package document
-/// as a project and report a failure; the project carries no branch
+/// document. Answering package meta for every `/_meta` URL
+/// makes the accept-time cleanup read a package document as a
+/// project and report a failure; the project carries no branch
 /// marker, so the cleanup skips it.
 const PROJECT_META_XML: &str = "<project name=\"home:scarabeus_iv\"><description>Test project for the master branch of home:scarabeus_iv/foo</description></project>";
 
