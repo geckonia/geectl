@@ -9093,7 +9093,7 @@ fn service_trigger_dry_run_with_credentials_reports_plan() {
     let addr = serve_routes(&[
         (
             "/source/P/K/_service",
-            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service></services>",
+            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service><service name=\"format_spec_file\"/></services>",
         ),
         (
             "/source/P/K",
@@ -9121,11 +9121,18 @@ fn service_trigger_dry_run_with_credentials_reports_plan() {
     assert_eq!(value["code"], serde_json::Value::Null);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K"])
+        serde_json::json!(["[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"])
     );
     // The named form plans the service it is for.
     let out = geectl_isolated(&dir)
-        .args(["service", "trigger", "P", "K", "--service", "download_url"])
+        .args([
+            "service",
+            "trigger",
+            "P",
+            "K",
+            "--service",
+            "format_spec_file",
+        ])
         .env("GEECTL_OBS_USERNAME", "test")
         .env("GEECTL_OBS_PASSWORD", "test")
         .env("GEECTL_OBS_URL", format!("http://{addr}"))
@@ -9141,11 +9148,11 @@ fn service_trigger_dry_run_with_credentials_reports_plan() {
     assert_eq!(value["triggered"], false);
     assert_eq!(value["queued"], false);
     assert_eq!(value["dry_run"], true);
-    assert_eq!(value["service"], "download_url");
+    assert_eq!(value["service"], "format_spec_file");
     assert_eq!(value["code"], serde_json::Value::Null);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K (service download_url)"])
+        serde_json::json!(["[dry-run] would: trigger services for P/K (service format_spec_file); skipped (never run on the server): download_url (manual)"])
     );
 }
 
@@ -9159,7 +9166,7 @@ fn service_trigger_dry_run_with_absent_instance_alias_plans() {
     let addr = serve_routes(&[
         (
             "/source/P/K/_service",
-            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service></services>",
+            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service><service name=\"format_spec_file\"/></services>",
         ),
         (
             "/source/P/K",
@@ -9186,7 +9193,7 @@ fn service_trigger_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"],
-        serde_json::json!(["[dry-run] would: trigger services for P/K"])
+        serde_json::json!(["[dry-run] would: trigger services for P/K; skipped (never run on the server): download_url (manual)"])
     );
 }
 
