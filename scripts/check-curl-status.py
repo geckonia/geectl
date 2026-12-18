@@ -11,28 +11,36 @@ lines with capture spans located by a small shell tokenizer:
 
 - a `$( )` or backquote capture running `curl` (or a `status`
   helper) whose status is replaced inside the capture by a
-  following `||`, `&&`, `;`, newline, or background command,
-  or, for a write-out (`-w` in any attached or combined-flag
-  spelling, `--write-out`, or `http_code`) capture, by a
-  pipeline;
+  following `||`, `&&`, `;`, newline, or a background `&`
+  (with or without a following command), or, for a
+  write-out capture (`-w` in any attached or
+  combined-flag spelling, `--write-out`, or
+  `http_code`), by a pipeline;
 - a dispatch construct (`[ ]`, `[[ ]]`, `test`, `case`,
   `expr`, `(( ))`, `$(( ))`) whose segment contains such a
   capture, whatever negation, flag, or value prefix precedes
   it; `&&`/`||` inside `[[ ]]`/`(( ))` do not split the
-  segment, and parenthesised arithmetic before the capture
-  still counts;
+  segment, parenthesised arithmetic before the capture
+  still counts, and a dispatch after a `case` pattern
+  (`404|200) test ...`) counts in its split segment;
 - an `http_code`/`response_code` line, or a curl write-out
   line, masked outside the capture by `|| true`/`:`/`echo`/
-  `printf`/`exit 0`, by a pipeline, or by a following
+  `printf`/`exit 0`, by a lookup of one of those words
+  (`command -v true`, `type true`, `which true`), by a
+  pipeline, by a background `&`, or by a following
   `; true`.
 
-Command words are decoded (quotes, escapes, ANSI-C, path
-spellings) and resolved through assignment, redirect, and
-keyword (`do`, `then`, ...) command position and through
+Command words are decoded (quotes, escapes, ANSI-C
+including octal and `\\U` escapes, path spellings) and
+resolved through assignment, redirect, and keyword
+(`do`, `then`, ...) command position and through
 `command`/`builtin`/`exec`/`env` prefixes with their flags
 (`-p`, `--`, `-i`, `-u VAR`, ...), for the capture command,
-the dispatch head, and the masking command alike; a brace
-group masks when its last command does. Heredoc bodies are
+the dispatch head, and the masking command alike; an
+`env -S`/`--split-string` argument is argv, so the command
+inside the split string resolves the same way, with the
+remaining `env` arguments appended. A brace group
+masks when its last command does. Heredoc bodies are
 not shell code: a quoted-delimiter body is literal text, and
 an unquoted body contributes only its expansions.
 
@@ -40,7 +48,8 @@ The scan is bounded: it sees direct `curl`/`status` command
 words in captures. An alias, `eval`, a variable holding the
 command, a renamed status helper, dispatch on a captured
 variable whose status was never checked, `timeout`/`nice`
-wrappers, `|| ((1))`/`|| test` masking, process
+wrappers, `|| ((1))`/`|| test` masking, a lookup of a
+non-masking word (`command -v curl`), process
 substitution, and a heredoc nested inside a capture are
 outside it; review owns those. A clean scan means no listed
 shape matched.
@@ -55,6 +64,7 @@ finding is reported, 0 when clean, 2 on a usage or read error.
 
 import argparse
 import re
+import shlex
 import sys
 
 _STATUS_WORD_RE = re.compile(r"http_code|response_code")
@@ -62,6 +72,8 @@ _STATUS_WORD_RE = re.compile(r"http_code|response_code")
 # helper named `status` (path spellings decode to these).
 _STATUS_COMMANDS = {"curl", "status"}
 _DISPATCH_WORDS = {"[[", "[", "test", "case", "expr"}
+# Words whose lookup (`command -v true`) exits 0 and masks.
+_MASKING_WORDS = {"true", ":", "echo", "printf", "exit", "return"}
 # Keywords after which a command word follows.
 _COMMAND_KEYWORDS = {
     "if",
@@ -721,16 +733,64 @@ def _skip_redirect(tokens, i):
     return i + 1
 
 
+class _Resolved:
+    """The command a command position resolves to.
+
+    `word` is the decoded command word (None for a
+    `command -v`/`-V` lookup, whose named word is
+    `lookup`), `raw` its raw spelling, `end` the offset
+    just past it, `args` the tokens after it, and
+    `negated` whether a `!` prefix inverts it.
+    """
+
+    __slots__ = ("word", "raw", "end", "args", "lookup", "negated")
+
+    def __init__(self, word, raw, end, args, lookup=None, negated=False):
+        self.word = word
+        self.raw = raw
+        self.end = end
+        self.args = args
+        self.lookup = lookup
+        self.negated = negated
+
+    @property
+    def rest(self):
+        return "".join(" " + token.raw for token in self.args)
+
+
+def _split_string_tokens(text, end):
+    """Synthetic word tokens for an `env -S` split string.
+
+    The split string is argv, not shell: it word-splits
+    with quote and escape handling, and the words that
+    follow it on the `env` line are appended by the
+    caller. Synthetic tokens end where the split-string
+    argument ends, so offsets after it stay true.
+    """
+    try:
+        words = shlex.split(text, posix=True)
+    except ValueError:
+        words = text.split()
+    return [_Token("word", word, end, end) for word in words]
+
+
 def _resolve_command(tokens, i):
-    """Index of the command word at command position `i`.
+    """The command at command position `i`, as a _Resolved.
 
     Assignment, redirect, and keyword prefixes keep command
     position; `command`/`builtin`/`exec`/`env`/`xargs`/`time`
     prefixes are consumed with their flags, so the word that
-    actually runs is returned. A `((` arithmetic head returns
-    its first paren token. None when no command runs there
-    (`command -v curl` only prints a path).
+    actually runs is returned. `env -S`/`--split-string`
+    splices its split argv in place of the flag, so the
+    command inside the split string resolves the same way,
+    with the remaining `env` arguments appended. A `((`
+    arithmetic head returns its first paren token. None
+    when no command runs there; a `command -v curl` lookup
+    returns a _Resolved with `lookup` set and no word,
+    since it only prints a path.
     """
+    tokens = list(tokens)
+    negated = False
     while i < len(tokens):
         token = tokens[i]
         if token.kind == "redirect":
@@ -739,12 +799,14 @@ def _resolve_command(tokens, i):
         if token.kind == "op":
             if token.raw == "(":
                 if i + 1 < len(tokens) and tokens[i + 1].raw == "(":
-                    return i
+                    return _Resolved("(", "(", token.end, tokens[i + 1 :], negated=negated)
                 i += 1
                 continue
             return None
         word = token.word
         if word in _COMMAND_KEYWORDS or word == "{":
+            if word == "!":
+                negated = not negated
             i += 1
             continue
         if _ASSIGNMENT_RE.match(token.raw):
@@ -760,7 +822,17 @@ def _resolve_command(tokens, i):
                 if not flag.startswith("-") or flag == "-":
                     break
                 if word == "command" and any(mark in flag for mark in "vV"):
-                    return None
+                    lookup = None
+                    for following in tokens[i + 1 :]:
+                        if following.kind == "word" and following.word != "--":
+                            lookup = following.word
+                            break
+                        if following.kind != "word":
+                            break
+                    return _Resolved(
+                        None, token.raw, token.end, tokens[i + 1 :],
+                        lookup=lookup, negated=negated,
+                    )
                 i += 1
             continue
         if word == "exec":
@@ -784,8 +856,36 @@ def _resolve_command(tokens, i):
                 if _ASSIGNMENT_RE.match(tokens[i].raw):
                     i += 1
                     continue
-                if flag in ("-u", "--unset"):
+                if flag in ("-u", "--unset", "-C", "--chdir"):
                     i += 2
+                    continue
+                # -S/--split-string: the argument is argv.
+                # Separate, attached (`-S'...'`, `-iS...`),
+                # and `--split-string=...` spellings splice
+                # the split words in place of the flag, and
+                # env-option parsing continues over them.
+                split = None
+                consumed = 1
+                if flag in ("-S", "--split-string"):
+                    if i + 1 < len(tokens) and tokens[i + 1].kind == "word":
+                        split = tokens[i + 1].word
+                        consumed = 2
+                elif flag.startswith("--split-string="):
+                    split = flag[len("--split-string=") :]
+                else:
+                    cluster = re.match(r"^-[i0v]*S(.*)$", flag, re.DOTALL)
+                    if cluster and cluster.group(1):
+                        split = cluster.group(1)
+                    elif (
+                        cluster
+                        and i + 1 < len(tokens)
+                        and tokens[i + 1].kind == "word"
+                    ):
+                        split = tokens[i + 1].word
+                        consumed = 2
+                if split is not None:
+                    end = tokens[i + consumed - 1].end
+                    tokens[i : i + consumed] = _split_string_tokens(split, end)
                     continue
                 if flag.startswith("-") and flag != "-":
                     i += 1
@@ -814,7 +914,7 @@ def _resolve_command(tokens, i):
                     break
                 i += 2 if flag in ("-I", "-n", "-P", "-L", "-s", "-E", "-a", "-d") else 1
             continue
-        return i
+        return _Resolved(word, token.raw, token.end, tokens[i + 1 :], negated=negated)
     return None
 
 
@@ -840,14 +940,14 @@ def _command_positions(tokens):
     return positions
 
 
-def _write_out(tokens, command_at):
+def _write_out(args):
     """True when the command's arguments carry a write-out.
 
     `-w` in any spelling: separate, attached (`-w$fmt`), or
     in a combined short-flag cluster (`-sw`), plus
     `--write-out` separate or attached.
     """
-    for token in tokens[command_at + 1 :]:
+    for token in args:
         if token.kind == "op":
             break
         if token.kind != "word":
@@ -871,11 +971,11 @@ def _status_command(text):
     """
     tokens = _tokens(text)
     for position in _command_positions(tokens):
-        at = _resolve_command(tokens, position)
-        if at is None or tokens[at].kind != "word":
+        resolved = _resolve_command(tokens, position)
+        if resolved is None or not resolved.word:
             continue
-        if tokens[at].word.rsplit("/", 1)[-1] in _STATUS_COMMANDS:
-            return tokens[at].end, _write_out(tokens, at)
+        if resolved.word.rsplit("/", 1)[-1] in _STATUS_COMMANDS:
+            return resolved.end, _write_out(resolved.args)
     return None
 
 
@@ -903,6 +1003,10 @@ def _masked_inside(span_text):
     rest = blanked[end:]
     original_rest = span_text[end:]
     for op in re.finditer(r"\|\||&&|;|\n|(?<![<>&])&(?![&>])", rest):
+        # A backgrounded curl loses its status to the
+        # capture even with no following command.
+        if op.group(0) == "&":
+            return True
         # A quoted masking word blanks out, so the following
         # content check reads the original text at the same
         # offset.
@@ -912,6 +1016,53 @@ def _masked_inside(span_text):
     if write_out and re.search(r"(?<!\|)\|(?!\|)", rest):
         return True
     return False
+
+
+_ANSI_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
+def _ansi_c_decode(body):
+    r"""Decode an ANSI-C quote body: the bash $'...' escapes.
+
+    Hex (\xHH), unicode (\uHHHH, \UHHHHHHHH), octal
+    (\NNN), control (\cX), and the single-letter escapes;
+    an unknown escape keeps its backslash, as bash leaves it.
+    """
+
+    def replace(match):
+        hex_digits = match.group(1) or match.group(2) or match.group(3)
+        if hex_digits:
+            try:
+                return chr(int(hex_digits, 16))
+            except ValueError:
+                return match.group(0)
+        if match.group(4):
+            return chr(int(match.group(4), 8) & 0xFF)
+        if match.group(5):
+            return chr(ord(match.group(5).upper()) ^ 0x40)
+        return _ANSI_C_ESCAPES.get(match.group(6), "\\" + match.group(6))
+
+    return re.sub(
+        r"\\x([0-9a-fA-F]{1,2})|\\u([0-9a-fA-F]{1,4})"
+        r"|\\U([0-9a-fA-F]{1,8})|\\([0-7]{1,3})|\\c(.)|\\(.)",
+        replace,
+        body,
+        flags=re.DOTALL,
+    )
 
 
 def _decode_word(text):
@@ -925,15 +1076,7 @@ def _decode_word(text):
             if end == -1:
                 break
             body = text[i + 2 : end]
-            out.append(
-                re.sub(
-                    r"\\x([0-9a-fA-F]{1,2})|\\u([0-9a-fA-F]{1,4})|\\(.)",
-                    lambda m: chr(int(m.group(1) or m.group(2), 16))
-                    if m.group(1) or m.group(2)
-                    else m.group(3),
-                    body,
-                )
-            )
+            out.append(_ansi_c_decode(body))
             i = end + 1
             continue
         if c in "'\"":
@@ -975,14 +1118,30 @@ def _masking_rhs(rhs, semicolon):
                     inner = rhs[first.end : token.start]
                     return _masking_group(inner, semicolon)
         return False
-    at = _resolve_command(tokens, 0)
-    if at is None or tokens[at].kind != "word":
+    resolved = _resolve_command(tokens, 0)
+    if resolved is None:
         return False
-    negated = any(
-        token.kind == "word" and token.word == "!" for token in tokens[:at]
-    )
-    word = tokens[at].word.rsplit("/", 1)[-1]
-    rest = rhs[tokens[at].end :]
+    negated = resolved.negated
+    # A lookup of a masking word (`command -v true`,
+    # `type true`, `which true`) exits 0 and masks the
+    # same way the word itself does.
+    lookup = resolved.lookup
+    if lookup is None and resolved.word in ("type", "which", "hash"):
+        for token in resolved.args:
+            if token.kind == "word" and not token.word.startswith("-"):
+                lookup = token.word
+                break
+            if token.kind != "word":
+                break
+    if lookup is not None:
+        return (
+            not negated
+            and lookup.rsplit("/", 1)[-1] in _MASKING_WORDS
+        )
+    if not resolved.word:
+        return False
+    word = resolved.word.rsplit("/", 1)[-1]
+    rest = resolved.rest
     if word == "true":
         return not negated
     if word == "false":
@@ -1157,33 +1316,40 @@ def line_is_hit(text):
                     "\x01" if (start, end) in span_hit else "\x02"
                 )
         tokens = _tokens("".join(segment))
-        at = _resolve_command(tokens, 0)
-        if at is None:
-            continue
-        head = tokens[at]
-        if head.raw == "(":  # `(( ))` arithmetic dispatch
-            return True
-        if head.kind != "word":
-            continue
-        word = head.word.rsplit("/", 1)[-1]
-        # `[`/`[[` may touch the capture directly.
-        if word in _DISPATCH_WORDS or word.startswith("["):
-            return True
+        # Every command position in the segment counts, not
+        # only its head: a dispatch after a case pattern
+        # (`404|200) test "$(curl ...)" = 404`) sits in the
+        # segment the pattern's `|` split off, behind the
+        # pattern label and its `)`.
+        for position in _command_positions(tokens):
+            resolved = _resolve_command(tokens, position)
+            if resolved is None or not resolved.word:
+                continue
+            if resolved.raw == "(":  # `(( ))` arithmetic dispatch
+                return True
+            word = resolved.word.rsplit("/", 1)[-1]
+            # `[`/`[[` may touch the capture directly.
+            if word in _DISPATCH_WORDS or word.startswith("["):
+                return True
     # Masking outside the capture: a status word, a write-out
     # capture, or a write-out curl command on the line, whose
-    # status a following `||`, `;`, newline, or pipeline
-    # replaces.
+    # status a following `||`, `;`, newline, pipeline, or
+    # background `&` replaces.
     line_command = _status_command(text)
     if (
         _STATUS_WORD_RE.search(text)
         or any(span_hit.values())
         or (line_command and line_command[1])
     ):
-        for op in re.finditer(r"\|\||;|\n|(?<!\|)\|(?!\|)", masked):
-            if op.group(0) == "|":
+        for op in re.finditer(
+            r"\|\||;|\n|(?<!\|)\|(?!\|)|(?<![<>&])&(?![&>])", masked
+        ):
+            if op.group(0) in ("|", "&"):
                 # A pipeline replaces the status with the next
-                # command's, whatever it is, when the pipeline
-                # is in the trigger's own command segment.
+                # command's, and a background `&` drops it,
+                # when either is in the trigger's own command
+                # segment. A pipeline needs a following
+                # command; a background `&` does not.
                 seg_start = max(
                     masked.rfind(sep, 0, op.start()) for sep in (";", "\n", "&&", "||")
                 )
@@ -1199,7 +1365,9 @@ def line_is_hit(text):
                         and found[1]
                     )
                 )
-                if trigger_here and masked[op.end() :].strip(" \t\n)"):
+                if trigger_here and (
+                    op.group(0) == "&" or masked[op.end() :].strip(" \t\n)")
+                ):
                     return True
                 continue
             if _masking_rhs(text[op.end() :], semicolon=op.group(0) != "||"):
@@ -1349,6 +1517,35 @@ _HIT_CASES = [
     'code=$(curl -w "$fmt" https://x) || { echo 404; }',
     # An unquoted heredoc expansion runs.
     'cat <<EOF\n$(curl -w "$fmt" https://x || true)\nEOF',
+    # ANSI-C octal and \U escapes in command words.
+    "code=$($'\\143url' -w \"$fmt\" https://x || true)",
+    "code=$($'\\U00000063url' -w \"$fmt\" https://x || true)",
+    "$'\\164est' \"$(curl -w \"%{http_code}\" https://x)\" = 404",
+    "code=$(curl -w \"$fmt\" https://x) || $'\\164rue'",
+    # env -S/--split-string: the split string is the argv.
+    'code=$(env -S "curl -w $fmt https://x" || true)',
+    "code=$(env -S'curl -w $fmt https://x' || true)",
+    'code=$(env --split-string="curl -w $fmt https://x" || true)',
+    'code=$(env --split-string "curl -w $fmt https://x" || true)',
+    'code=$(env -iS "curl -w $fmt https://x" || true)',
+    'env -S test "$(curl -w "%{http_code}" https://x)" = 404',
+    "env -S 'test -n' \"$(curl -w \"%{http_code}\" https://x)\"",
+    'code=$(curl -w "$fmt" https://x) || env -S true',
+    "code=$(curl -w \"$fmt\" https://x) || env -S'true'",
+    # A command lookup of a masking word exits 0 and masks.
+    'code=$(curl -w "$fmt" https://x) || command -v true',
+    'code=$(curl -w "$fmt" https://x) || command -V true',
+    'code=$(curl -w "$fmt" https://x) || command -pv true',
+    # Dispatch after a case pattern with alternation.
+    'case 200 in 404|200) test "$(curl -w "%{http_code}" https://x)" = 404;; esac',
+    # A backgrounded curl inside a capture loses its status
+    # even with no following command.
+    'code=$(curl -w "$fmt" https://x &)',
+    # Lookup masking and backgrounding outside the capture.
+    'code=$(curl -w "$fmt" https://x) || type true',
+    'code=$(curl -w "$fmt" https://x) || which true',
+    'code=$(curl -w "$fmt" https://x) &',
+    'curl -w "%{http_code}" https://x &',
 ]
 
 _MISS_CASES = [
@@ -1379,6 +1576,9 @@ _MISS_CASES = [
     'command -v curl || true',
     'x=$(( (0) + 1 )); code=$(curl -w "%{http_code}" https://x) || code=000',
     'code=$(curl -w "%{http_code}" https://x) || { echo "lookup failed" >&2; code=000; }',
+    'code=$(env -S "curl -w $fmt https://x") || code=000',
+    'case 200 in 404|200) echo "$(curl -w "%{http_code}" https://x)";; esac',
+    'curl -fsSL https://x &',
 ]
 
 
