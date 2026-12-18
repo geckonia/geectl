@@ -31,7 +31,7 @@ PATTERNS = [
     (
         "pending-state",
         r"\b(?:keep|stays?|remain|red|failing|drop|remove|pin|zero|reject\w*|"
-        r"not yet|temporary|interim|workaround|stopgap)\b(?:(?!\.\s|;)[^\n]){0,40}?"
+        r"not yet|temporary|interim|work[\s-]?around|stop[\s-]?gap)\b(?:(?!\.\s|;)[^\n]){0,40}?"
         r"\b(?:until|(?<!at )once)\b(?:(?!\.\s|;)[^\n]){0,60}?"
         r"\b(?:published|released|merged|lands|landed)\b",
     ),
@@ -52,26 +52,28 @@ PATTERNS = [
     ),
     (
         "pending-state",
-        r"(?:^|[.;:]\s*)(?:remove|drop|revert|delete)(?:\s+this)?\s+(?:once|after)\b",
+        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?"
+        r"(?:remove|drop|revert|delete)(?:\s+this)?\s+(?:once|after)\b",
     ),
     (
         "pending-state",
-        r"(?:^|[.;:]\s*)(?:remove|drop|revert|delete)(?:\s+this)?\s+when\s+"
+        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?"
+        r"(?:remove|drop|revert|delete)(?:\s+this)?\s+when\s+"
         r"(?:fixed|merged|published|released|upstream)\b",
     ),
     ("pending-state", r"\bfor[\s-]+now\b"),
     ("pending-state", r"\bfor\s+the\s+time\s+being\b"),
     ("pending-state", r"\bin\s+the\s+meantime\b"),
-    # HTTP 1xx heads are a protocol term, not narration.
-    ("interim", r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)"),
-    ("interim", r"\bwork-?around\b"),
-    ("interim", r"\bstopgap\b"),
-    ("interim", r"\bband-?aid\b"),
+    # HTTP 1xx heads and interim responses are protocol terms.
+    ("interim", r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)(?!\s+responses?\b)"),
+    ("interim", r"\bwork[\s-]?around\b"),
+    ("interim", r"\bstop[\s-]?gap\b"),
+    ("interim", r"\bband[\s-]?aid\b"),
     ("interim", r"\b(?:just|simply|keep|keeps|keeping)\s+paper(?:s|ing)?\s+over\b"),
     (
         "interim",
         # Program Temporary Fix is a product term, not narration.
-        r"(?<!program )\btemporary\s+(?:fix|hack|patch|solution|workaround|measure|shim|code|pin|exception|override|entry|allowlist|branch|check|flag|gate|rule)\b",
+        r"(?<!program )\btemporary\s+(?:fix|hack|patch|solution|work[\s-]?around|measure|shim|code|pin|exception|override|entry|allowlist|branch|check|flag|gate|rule)\b",
     ),
     ("interim", r"\b(?:is|are|was|were)\s+temporary\b"),
     ("interim", r"\btemporary\s+until\b"),
@@ -84,10 +86,21 @@ PATTERNS = [
     ("interim", r"\bshort[-\s]term\s+(?:fix|hack|patch|solution)\b"),
     (
         "process-story",
-        r"(?:^|[/!]\s*|[.;:]\s*|\(\s*)previously\b"
+        r"(?:^|[/!]\s*|[.;:]\s*|\(\s*)(?:[-*>!+][ \t]*){0,2}(?:\[[xX ]\][ \t]*)?previously\b"
         r"|\bpreviously\s+(?:this|it|we|the)\b",
     ),
-    ("process-story", r"(?<!\bis )(?<!\bare )(?<!\bbe )(?<!\bbeen )\bused to\b"),
+    # A pronoun subject is past habit; a noun subject with a later
+    # copula is the purpose form ("a key used to sign tokens is ...").
+    (
+        "process-story",
+        r"(?:^|[.;:]\s*)(?:[-*>!+][ \t]*){0,2}used to\b"
+        r"|\b(?:this|it|we|they|he|she|you|i)\s+used to\b",
+    ),
+    (
+        "process-story",
+        r"(?<!\bis )(?<!\bare )(?<!\bbe )(?<!\bbeen )\bused to\b"
+        r"(?!(?:\s+(?!be\b|have\b)\w+){1,7}?\s+(?:is|are|was|were)\b)",
+    ),
     ("process-story", r"\bin\s+the\s+past\b"),
     ("process-story", r"\b(?:historically|formerly)\b"),
     ("process-story", r"\bat\s+the\s+time(?:\s+of\s+writing)?[.,;]|\bat\s+the\s+time\s+this\b"),
@@ -108,7 +121,7 @@ PATTERNS = [
         "process-story",
         r"\bper\s+(?:the\s+)?review\s+(?:comment|feedback|request)s?\b",
     ),
-    ("process-story", r"\bfollow-?up\s+to\b"),
+    ("process-story", r"\bfollow[\s-]?up\s+to\b"),
     ("process-story", r"\bintroduced\s+in\s+(?:pr|#)"),
     ("process-story", r"\bsee\s+(?:pr|pull\s+request)\s+#\d+"),
 ]
@@ -260,11 +273,12 @@ def _copy_frame(frame):
 
 
 def _copy_state(state):
-    return {
-        "stack": [_copy_frame(frame) for frame in state.get("stack", [])],
-        "heredocs": [_copy_frame(item) for item in state.get("heredocs", [])],
-        "prev": state.get("prev"),
-    }
+    copied = dict(state)
+    copied["stack"] = [_copy_frame(frame) for frame in state.get("stack", [])]
+    copied["heredocs"] = [
+        _copy_frame(item) for item in state.get("heredocs", [])
+    ]
+    return copied
 
 
 def _string_frame(
@@ -459,6 +473,10 @@ def _double_frame(lang, family, line, i, prev):
         return _string_frame('"'), 1
     if lang == "cmake":
         return _string_frame('"', multi=True), 1
+    if lang == "mk" and not line.startswith("\t"):
+        # A # in a make variable value starts a comment even inside
+        # quotes; only recipe lines lex as shell.
+        return None
     # Shell-shaped and fish double quotes span lines.
     return _string_frame('"', multi=True), 1
 
@@ -538,6 +556,8 @@ def _single_frame(lang, family, line, i, prev):
             if i + 1 < len(line) and (line[i + 1].isalpha() or line[i + 1] == "_"):
                 return None
         return _string_frame("'", multi=True), 1
+    if lang == "mk" and not line.startswith("\t"):
+        return None
     # Shell-shaped single quotes span lines and take no escapes.
     return _string_frame("'", esc=False, multi=True), 1
 
@@ -662,6 +682,9 @@ def _hash_comment_at(lang, line, i):
         return False
     if lang in HASH_ANY_LANGS:
         return True
+    if lang == "ignore":
+        # A leading-space line is a pattern, not a comment.
+        return i == 0
     if lang in HASH_LINE_LANGS:
         if not line[:i].strip():
             return True
@@ -678,6 +701,9 @@ def _hash_comment_at(lang, line, i):
     return i == 0 or line[i - 1] in " \t;|&()<>"
 
 
+PHP_OPEN = re.compile(r"<\?(?:php(?=[ \t\r]|$)|=)")
+
+
 def _lex_line(line, family, lang, state):
     """Comment segments on one line; state carries spans across lines.
 
@@ -689,8 +715,26 @@ def _lex_line(line, family, lang, state):
     stack = state.setdefault("stack", [])
     heredocs = state.setdefault("heredocs", [])
     segments = []
+    if lang == "mk" and not stack and not heredocs:
+        # A define body is literal text, not comments.
+        if state.get("mk_define"):
+            if line.strip() == "endef" or line.strip().startswith("endef #"):
+                state["mk_define"] = False
+                if "#" in line:
+                    segments.append(line.split("#", 1)[1])
+            return segments, state
+        if re.match(r" *define[ \t]+\S", line):
+            state["mk_define"] = True
+            if "#" in line:
+                segments.append(line.split("#", 1)[1])
+            return segments, state
     if heredocs and (not stack or stack[-1]["t"] in ("interp", "jsx_expr")):
         stack.append(heredocs.pop(0))
+    if not line:
+        # A blank line inside a block comment is a blank comment line.
+        if stack and stack[-1]["t"] in ("block", "block_end", "block_line"):
+            return [""], state
+        return segments, state
     i = 0
     while i < len(line):
         top = stack[-1] if stack else None
@@ -951,6 +995,15 @@ def _lex_line(line, family, lang, state):
                 continue
             i += 1
             continue
+        if lang == "php" and not stack and state.get("php_html", True):
+            # Inline HTML outside <?php ?> is output text.
+            opener = PHP_OPEN.search(line, i)
+            if not opener:
+                return segments, state
+            state["php_html"] = False
+            state["prev"] = "operator"
+            i = opener.end()
+            continue
         # Code scanning: the stack is empty, or an interpolation or
         # JSX expression frame is on top.
         ch = line[i]
@@ -976,9 +1029,21 @@ def _lex_line(line, family, lang, state):
                 state["prev"] = "operator"
                 continue
         if family == "slash":
+            if lang == "php" and not stack and line.startswith("?>", i):
+                state["php_html"] = True
+                i += 2
+                continue
             if lang != "css" and line.startswith("//", i):
+                rest = line[i + 2 :]
+                if lang == "php" and "?>" in rest:
+                    # A one-line comment ends at the closing tag.
+                    before = rest.split("?>", 1)[0]
+                    segments.append(re.sub(r"^[/!] ?", "", before))
+                    state["php_html"] = True
+                    i += 2 + len(before) + 2
+                    continue
                 # /// and //! doc markers leave one residue character.
-                segments.append(re.sub(r"^[/!] ?", "", line[i + 2 :]))
+                segments.append(re.sub(r"^[/!] ?", "", rest))
                 return segments, state
             if lang != "zig" and line.startswith("/*", i):
                 stack.append(
@@ -1001,7 +1066,14 @@ def _lex_line(line, family, lang, state):
                     and (line[i + 2].isalpha() or line[i + 2] in "_\\")
                 )
                 if not attribute:
-                    segments.append(line[i + 1 :])
+                    rest = line[i + 1 :]
+                    if lang == "php" and "?>" in rest:
+                        before = rest.split("?>", 1)[0]
+                        segments.append(before)
+                        state["php_html"] = True
+                        i += 1 + len(before) + 2
+                        continue
+                    segments.append(rest)
                     return segments, state
             if lang == "zig" and line.startswith("\\\\", i):
                 # A Zig multiline string literal line.
@@ -1055,7 +1127,9 @@ def _lex_line(line, family, lang, state):
                 stack.append({"t": "eof"})
                 return segments, state
             if lang == "yaml" and ch in "|>":
-                opener = re.match(r"[|>][+-]?[0-9]*[ \t]*(#.*)?$", line[i:])
+                opener = re.match(
+                    r"[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(#.*)?$", line[i:]
+                )
                 before = line[:i].rstrip()
                 if opener and before and before[-1] in ":-":
                     indent = len(line) - len(line.lstrip(" "))
@@ -1263,8 +1337,18 @@ def comment_text(line, kind, state):
     """
     family, _, lang = kind.partition(":")
     segments, state = _lex_line(line, family, lang, state)
-    text = " ".join(segment.strip() for segment in segments if segment.strip())
-    return text or None, state
+    cleaned = []
+    for segment in segments:
+        text = segment.strip()
+        if text == "*" or text.startswith("* "):
+            # A block continuation marker is not comment text.
+            text = text[1:].strip()
+        cleaned.append(text)
+    text = " ".join(part for part in cleaned if part)
+    if text:
+        return text, state
+    # A blank comment line joins a wrapped phrase; no comment does not.
+    return ("" if segments else None), state
 
 
 
@@ -1307,6 +1391,24 @@ def _prefix(path, kind, contents, cache):
     return cache[path]
 
 
+def _search_joined(joined):
+    """First pattern match in joined comment text, or None.
+
+    A word wrapped with a hyphen joins both ways: "inter- im" is
+    "interim" and "red- on-purpose" is "red-on-purpose".
+    """
+    variants = [joined]
+    if "- " in joined:
+        variants.append(joined.replace("- ", ""))
+        variants.append(joined.replace("- ", "-"))
+    for variant in variants:
+        for label, pattern in COMPILED:
+            match = pattern.search(variant)
+            if match:
+                return label, match, variant
+    return None
+
+
 def _scan_added(path, kind, added, contents, cache):
     """Findings for added (line_no, line) pairs of one file.
 
@@ -1320,6 +1422,7 @@ def _scan_added(path, kind, added, contents, cache):
     if not kind:
         return findings
     states, texts = _prefix(path, kind, contents, cache)
+    added_nos = {line_no for line_no, _ in added}
     pending = None  # (joined comment text, already reported)
     stream_state = {}
     previous_no = None
@@ -1333,43 +1436,75 @@ def _scan_added(path, kind, added, contents, cache):
                 # directly above, unless they already match alone.
                 seed = []
                 index = line_no - 2
-                while index >= 0 and texts[index]:
-                    seed.append(texts[index])
+                while index >= 0 and texts[index] is not None:
+                    if texts[index]:
+                        seed.append(texts[index])
                     index -= 1
                 if seed:
                     joined = " ".join(reversed(seed))[-240:]
-                    if not any(pattern.search(joined) for _, pattern in COMPILED):
+                    if not _search_joined(joined):
                         pending = (joined, False)
         if states is not None and 1 <= line_no <= len(states):
             text, _ = comment_text(line, kind, _copy_state(states[line_no - 1]))
         else:
             text, stream_state = comment_text(line, kind, stream_state)
         previous_no = line_no
-        if not text:
+        if text is None:
             pending = None
             continue
         reported = False
-        for label, pattern in COMPILED:
-            if pattern.search(text):
-                findings.append((path, line_no, label, text))
-                reported = True
-                break
-        if pending is None:
-            pending = (text, reported)
-        else:
-            joined, was_reported = pending
-            joined = f"{joined} {text}"[-240:]
-            if not was_reported and not reported:
-                # A phrase wrapped across comment lines is one
-                # comment; scan the joined text.
-                for label, pattern in COMPILED:
-                    match = pattern.search(joined)
-                    if match:
-                        window = joined[max(0, match.start() - 40) : match.end() + 40]
+        if text:
+            for label, pattern in COMPILED:
+                if pattern.search(text):
+                    findings.append((path, line_no, label, text))
+                    reported = True
+                    break
+            if pending is None:
+                pending = (text, reported)
+            else:
+                joined, was_reported = pending
+                joined = f"{joined} {text}"[-240:]
+                if not was_reported and not reported:
+                    # A phrase wrapped across comment lines is one
+                    # comment; scan the joined text.
+                    found = _search_joined(joined)
+                    if found:
+                        label, match, variant = found
+                        window = variant[
+                            max(0, match.start() - 40) : match.end() + 40
+                        ]
                         findings.append((path, line_no, label, window))
                         reported = True
-                        break
-            pending = (joined, was_reported or reported)
+                pending = (joined, was_reported or reported)
+        # An existing comment line below can complete the phrase.
+        if (
+            pending is not None
+            and not pending[1]
+            and texts is not None
+            and line_no + 1 not in added_nos
+        ):
+            below = []
+            index = line_no
+            while (
+                index < len(texts)
+                and texts[index] is not None
+                and index + 1 not in added_nos
+            ):
+                if texts[index]:
+                    below.append(texts[index])
+                index += 1
+            if below:
+                below_joined = " ".join(below)
+                combined = f"{pending[0]} {below_joined}"[-240:]
+                if not _search_joined(below_joined):
+                    found = _search_joined(combined)
+                    if found:
+                        label, match, variant = found
+                        window = variant[
+                            max(0, match.start() - 40) : match.end() + 40
+                        ]
+                        findings.append((path, line_no, label, window))
+                        pending = (combined, True)
     return findings
 
 
@@ -1432,13 +1567,17 @@ def scan_diff(diff, contents=None):
 
 
 def _read_lines(path):
-    """Target-file lines for a regular UTF-8 file, or None."""
+    """Target-file lines for a regular file, or None.
+
+    Invalid UTF-8 scans with replacement characters; skipping the
+    file would report clean on text never checked.
+    """
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        with open(path, encoding="utf-8", errors="strict") as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             return handle.read().splitlines()
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return None
 
 
@@ -1461,6 +1600,7 @@ def _ls_files(args):
         ["git", "ls-files", "-z", *args],
         capture_output=True,
         text=True,
+        errors="replace",
     )
     if result.returncode != 0:
         print(result.stderr.strip(), file=sys.stderr)
@@ -1474,6 +1614,7 @@ def git_diff(args):
         ["git", "diff", "--unified=0", "--no-color", *args],
         capture_output=True,
         text=True,
+        errors="replace",
     )
     if result.returncode != 0:
         print(result.stderr.strip(), file=sys.stderr)
@@ -1549,11 +1690,34 @@ def collect_all():
     return "\n".join(parts), contents
 
 
+def _diff_header_path(prefix, path):
+    """A diff header path, C-quoted as git quotes special names."""
+    if all(32 <= ord(ch) < 127 and ch not in '"\\' for ch in path):
+        return f"{prefix}/{path}"
+    escaped = []
+    for byte in f"{prefix}/{path}".encode("utf-8", errors="replace"):
+        if byte in (0x22, 0x5C):
+            escaped.append("\\" + chr(byte))
+        elif byte == 0x09:
+            escaped.append("\\t")
+        elif byte == 0x0A:
+            escaped.append("\\n")
+        elif byte == 0x0D:
+            escaped.append("\\r")
+        elif 32 <= byte < 127:
+            escaped.append(chr(byte))
+        else:
+            escaped.append(f"\\{byte:03o}")
+    return '"' + "".join(escaped) + '"'
+
+
 def sample_diff(path, lines):
     body = "\n".join("+" + line for line in lines)
+    old = _diff_header_path("a", path)
+    new = _diff_header_path("b", path)
     return (
-        f"diff --git a/{path} b/{path}\n"
-        f"--- a/{path}\n+++ b/{path}\n"
+        f"diff --git {old} {new}\n"
+        f"--- {old}\n+++ {new}\n"
         f"@@ -0,0 +1,{len(lines)} @@\n{body}\n"
     )
 
@@ -1593,8 +1757,8 @@ def self_test():
         ("src/app.js", ["let q = a / b; // for now"]),
         ("src/app.jsx", ["const el = <p>don't</p>; // for now"]),
         ("src/app.dart", ["var s = 'x'; // for now"]),
-        ("src/app.php", ["$x = 1; # for now"]),
-        ("src/app.php", ["#[Route('/x')] // for now"]),
+        ("src/app.php", ["<?php $x = 1; # for now"]),
+        ("src/app.php", ["<?php #[Route('/x')] // for now"]),
         ("src/app.tf", ["x = 1 # for now"]),
         ("src/style.css", ["a { color: red; } /* for now */"]),
         ("src/Main.java", ['String s = """x"""; // for now']),
@@ -1603,7 +1767,7 @@ def self_test():
         ("src/app.groovy", ["def s = /x/; // for now"]),
         ("src/app.kt", ['val s = """x"""; // for now']),
         ("src/app.swift", ['let s = #"x"#; // for now']),
-        ("src/app.php", ["$s = <<<EOT", "body", "EOT; // for now"]),
+        ("src/app.php", ["<?php $s = <<<EOT", "body", "EOT; // for now"]),
         ("src/lib.rs", ["fn f<'a>(x: &'a str) {} // for now"]),
         ("src/lib.rs", ["let c = '/'; // for now"]),
         ("config.yml", ["key: 'x' # for now"]),
@@ -1620,6 +1784,35 @@ def self_test():
         (".github/workflows/x.yml", ["steps:", "  - run: |", "    # for now"]),
         ("Dockerfile", ["RUN <<EOF", "# for now", "EOF"]),
         ("src/style.scss", ["a { background: url(x.png); } // for now"]),
+        ("src/lib.rs", ["// - Remove once upstream merges."]),
+        ("src/lib.rs", ["// * Remove once upstream merges."]),
+        ("src/lib.rs", ["// > Remove once upstream merges."]),
+        ("src/lib.rs", ["// ! Remove once upstream merges."]),
+        ("scripts/tool.sh", ["# - Remove once upstream merges."]),
+        ("src/lib.rs", ["/* Cache shape.", " * - Remove once upstream merges.", " */"]),
+        ("src/lib.rs", ["/* Cache shape.", " * - Previously retries happened.", " */"]),
+        ("src/lib.rs", ["// - Previously retries happened."]),
+        ("src/lib.rs", ["// * Previously retries happened."]),
+        ("src/lib.rs", ["// stop-gap measure"]),
+        ("src/lib.rs", ["// stop gap measure"]),
+        ("src/lib.rs", ["// a work around for the bug"]),
+        ("src/lib.rs", ["// band aid fix"]),
+        ("src/lib.rs", ["// follow up to the earlier change"]),
+        ("src/lib.rs", ["// For", "//", "// now, keep both."]),
+        ("scripts/tool.sh", ["# For", "#", "# now, keep both."]),
+        ("src/lib.rs", ["/* For", "", "now */"]),
+        ("src/lib.rs", ["/* For", " *", " * now */"]),
+        ("src/lib.rs", ["// inter-", "// im shim"]),
+        ("src/lib.rs", ["// tempor-", "// ary fix"]),
+        ("src/lib.rs", ["// previ-", "// ously this retried"]),
+        ("src/lib.rs", ["// hist-", "// orically this retried"]),
+        ("src/lib.rs", ["// work-", "// around for the bug"]),
+        (".gitignore", ["# for now"]),
+        ("src/lib.rs", ["// It used to retry three times."]),
+        ("src/lib.rs", ["// The cache used to hold tokens."]),
+        ("Makefile", ["x := 'a # for now'"]),
+        ("Makefile", ['x := "a # for now"']),
+        ("src/app.php", ["<?php $x = 1; // for now ?>"]),
     ]
     flagged_diffs = [
         # An added line that looks like a file header is content.
@@ -1629,6 +1822,9 @@ def self_test():
         'diff --git "a/my dir/x.rs" "b/my dir/x.rs"\n'
         '--- "a/my dir/x.rs"\n+++ "b/my dir/x.rs"\n'
         "@@ -0,0 +1 @@\n+// interim shim\n",
+        # Tab and newline in a synthesized header stay one path.
+        sample_diff("my\tfile.rs", ["// for now"]),
+        sample_diff("my\nfile.rs", ["// for now"]),
     ]
     clean = [
         ("src/lib.rs", ["// Retry until the server responds."]),
@@ -1670,9 +1866,12 @@ def self_test():
         ("src/app.dart", ["var s = '''// for now''';"]),
         ("src/app.dart", ["var s = r'// for now';"]),
         ("src/app.dart", ["var s = 'a ${'// for now'} b';"]),
-        ("src/app.php", ["$s = '// for now';"]),
-        ("src/app.php", ["$s = <<<EOT", "// for now", "EOT;"]),
-        ("src/app.php", [r"$s = `echo // for now`;"]),
+        ("src/app.php", ["<?php $s = '// for now';"]),
+        ("src/app.php", ["<?php $s = <<<EOT", "// for now", "EOT;"]),
+        ("src/app.php", [r"<?php $s = `echo // for now`;"]),
+        ("src/app.php", ["<p>// for now</p>"]),
+        ("src/app.php", ["<?php $x = 1; ?>", "<p># for now</p>"]),
+        ("src/app.php", ["<?php // note ?> <p>// for now</p>"]),
         ("src/style.css", ["a { content: '// for now'; }"]),
         ("src/style.css", ["a { background: url(//cdn.example.invalid/for-now); }"]),
         ("src/style.scss", ["a { content: '// for now'; }"]),
@@ -1716,6 +1915,16 @@ def self_test():
         ("Dockerfile", ["COPY <<EOF /app/x", "# for now", "EOF"]),
         ("src/style.css", ["a { background: url(data:image/svg+xml,/*for-now*/); }"]),
         ("src/style.scss", ["a { background: url(//cdn.example.invalid/for-now); }"]),
+        ("config.yml", ["key: |2-", "  # for now"]),
+        ("config.yml", ["key: >2+", "  # for now"]),
+        (".gitignore", [" # for now"]),
+        (".gitattributes", [" # for now"]),
+        (".dockerignore", [" # for now"]),
+        ("src/lib.rs", ["// A key used to sign tokens is loaded here."]),
+        ("src/lib.rs", ["// Tools used to build the package are listed."]),
+        ("src/lib.rs", ["// The interim response is skipped."]),
+        ("Makefile", ["define FOO", "# for now", "endef"]),
+        ("Makefile", ["\techo 'a # for now'"]),
     ]
     clean_diffs = [
         # Block state does not leak into the next hunk.
@@ -1740,6 +1949,17 @@ def self_test():
         ),
     ]
     flagged_diffs_with_contents = [
+        # An existing line below completes a wrapped phrase.
+        (
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n@@ -1,0 +2 @@\n+// For\n",
+            {"src/lib.rs": ["// Cache shape.", "// For", "// now, keep both."]},
+        ),
+        (
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n@@ -1,0 +2 @@\n+// For\n",
+            {"src/lib.rs": ["// Cache shape.", "// For", "//", "// now, keep both."]},
+        ),
         # An edit inside an existing block comment is a comment.
         (
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n"
@@ -1748,6 +1968,22 @@ def self_test():
         ),
     ]
     failures = []
+    # Invalid UTF-8 scans with replacement, never skipped.
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        "wb", suffix=".rs", delete=False
+    ) as handle:
+        handle.write(b"// caf\xe9 for now\n")
+        probe_path = handle.name
+    try:
+        probe_lines = _read_lines(probe_path)
+        if not probe_lines or not scan_diff(
+            sample_diff("probe.rs", probe_lines), {"probe.rs": probe_lines}
+        ):
+            failures.append("invalid UTF-8 file not flagged")
+    finally:
+        os.unlink(probe_path)
     for path, lines in flagged:
         if not scan_diff(sample_diff(path, lines), {path: lines}):
             failures.append(f"not flagged: {path}: {lines[0]}")
