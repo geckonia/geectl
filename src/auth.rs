@@ -315,8 +315,8 @@ pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::Fil
 /// device at the path never runs its open handler and a FIFO never
 /// blocks the open — the type is settled by the open, not by a
 /// metadata check afterwards. Unix-only: the only caller opens the
-/// snapshot root under `#[cfg(unix)]`, and a directory cannot be
-/// opened on Windows.
+/// snapshot root under `#[cfg(unix)]`; the Windows directory
+/// identity goes through `windows_path_information` instead.
 #[cfg(unix)]
 pub(crate) fn open_dir_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -324,6 +324,32 @@ pub(crate) fn open_dir_nonblocking(path: &Path) -> std::io::Result<std::fs::File
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_DIRECTORY)
         .open(path)
+}
+
+/// The identity of the file or directory at `path` on Windows:
+/// volume serial number, file index, and link count from
+/// `GetFileInformationByHandle`. std exposes those only behind
+/// the unstable `windows_by_handle` feature and the crate forbids
+/// `unsafe`, so the safe `winapi-util` wrapper is the route — a
+/// real identity, where the stable std metadata offers only
+/// timestamps. `FILE_FLAG_BACKUP_SEMANTICS` is what lets the open
+/// name a directory at all; it is harmless for a regular file.
+/// The open asks for `FILE_READ_ATTRIBUTES` only, so a write-only
+/// destination or a directory without list permission still
+/// identifies. The open follows symlinks, like the metadata
+/// checks the callers pair it with.
+#[cfg(windows)]
+pub(crate) fn windows_path_information(
+    path: &Path,
+) -> std::io::Result<winapi_util::file::Information> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES (0x80), FILE_FLAG_BACKUP_SEMANTICS
+    // (0x02000000).
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .custom_flags(0x0200_0000)
+        .open(path)?;
+    winapi_util::file::information(&file)
 }
 
 /// Open `path` for the guarded bounded read: non-blocking on unix

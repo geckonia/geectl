@@ -12502,27 +12502,34 @@ fn place_outputs(
 /// mid-copy leaves a truncated destination where a rename would
 /// have kept the old file whole — accepted, because the rename
 /// is what the container cannot read.
-/// Byte-for-byte file comparison, streamed.
-#[cfg(windows)]
-fn files_identical(a: &Path, b: &Path) -> std::io::Result<bool> {
-    use std::io::Read;
-    let mut a = File::open(a)?;
-    let mut b = File::open(b)?;
-    let mut buf_a = [0u8; 8192];
-    let mut buf_b = [0u8; 8192];
-    loop {
-        let read_a = a.read(&mut buf_a)?;
-        let read_b = b.read(&mut buf_b)?;
-        if read_a != read_b || buf_a[..read_a] != buf_b[..read_b] {
-            return Ok(false);
-        }
-        if read_a == 0 {
-            return Ok(true);
-        }
-    }
+fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
+    place_output_impl(output, dest, None)
 }
 
-fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
+/// Test-only entry: the same placement, but `hook` runs once
+/// after the destination was made writable and before the
+/// in-place write. A hook failure is the deterministic
+/// post-chmod failure the rollback test needs: an unreadable
+/// output fails before the chmod (the source opens first), and
+/// root reads a 0000 output anyway, so no permission fixture
+/// reaches the rollback on every runner.
+#[cfg(all(test, unix))]
+fn place_output_with_post_chmod_hook(
+    output: &Path,
+    dest: &Path,
+    hook: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<(), GeectlError> {
+    place_output_impl(output, dest, Some(hook))
+}
+
+/// The placement itself; `hook` is the test seam above and is
+/// `None` on the normal path, so the call below never runs
+/// there.
+fn place_output_impl(
+    output: &Path,
+    dest: &Path,
+    hook: Option<&mut dyn FnMut() -> std::io::Result<()>>,
+) -> Result<(), GeectlError> {
     let dest_is_file = fs::symlink_metadata(dest)
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false);
@@ -12567,47 +12574,50 @@ fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
             ));
         }
     }
-    // std exposes no stable file index on Windows, so a
-    // hardlinked output cannot be told from a distinct file
-    // there. Equal size and mtime is what a hardlink always
-    // shows; when both match, stage a copy in the outdir first,
-    // so truncating the destination cannot empty the output
-    // before it is read. A distinct file that happens to match
-    // takes the same safe route.
-    #[cfg(not(unix))]
+    // The same two checks on Windows, from the handle
+    // information std keeps unstable (see
+    // `crate::auth::windows_path_information`): a hardlinked
+    // output is already placed, and a destination hardlinked
+    // to a third file refuses untouched. A zero file index —
+    // a filesystem without one, such as FAT, which has no
+    // hardlinks either — never reads as the same file, and
+    // the creation time joins the identity so a colliding
+    // index alone cannot.
+    #[cfg(windows)]
+    {
+        let output_info = crate::auth::windows_path_information(output).map_err(place_err)?;
+        let dest_info = crate::auth::windows_path_information(dest).map_err(place_err)?;
+        if dest_info.file_index() != 0
+            && output_info.volume_serial_number() == dest_info.volume_serial_number()
+            && output_info.file_index() == dest_info.file_index()
+            && output_info.creation_time() == dest_info.creation_time()
+        {
+            return fs::remove_file(output).map_err(place_err);
+        }
+        if dest_info.number_of_links() > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "cannot place service output {}: destination is hardlinked to another file; break the link and rerun",
+                    dest.display()
+                ),
+            ));
+        }
+    }
+    // Platforms with neither unix metadata nor the Windows
+    // handle information cannot tell a hardlinked output from a
+    // distinct file. Equal size and mtime is what a hardlink
+    // always shows; when both match, stage a copy in the outdir
+    // first, so truncating the destination cannot empty the
+    // output before it is read. A distinct file that happens to
+    // match takes the same safe route.
+    #[cfg(not(any(unix, windows)))]
     let staged = {
         let output_meta = fs::metadata(output).map_err(place_err)?;
         let dest_meta = fs::metadata(dest).map_err(place_err)?;
         let same_size_and_mtime = output_meta.len() == dest_meta.len()
             && output_meta.modified().is_ok()
             && output_meta.modified().ok() == dest_meta.modified().ok();
-        // A destination hardlinked to a third file must not be
-        // written in place (every shared name would change).
-        // With no stable file index, size/mtime cannot prove
-        // the output is that link — a distinct reproducible
-        // output can match both. Identical bytes and readonly
-        // state mean the destination already carries the
-        // output (the hardlinked-output case), so placement is
-        // a no-op; anything else refuses untouched.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if dest_meta.number_of_links() > 1 {
-                let identical = same_size_and_mtime
-                    && output_meta.permissions().readonly() == dest_meta.permissions().readonly()
-                    && files_identical(output, dest).map_err(place_err)?;
-                if identical {
-                    return fs::remove_file(output).map_err(place_err);
-                }
-                return Err(GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!(
-                        "cannot place service output {}: destination is hardlinked to another file; break the link and rerun",
-                        dest.display()
-                    ),
-                ));
-            }
-        }
         if same_size_and_mtime {
             // The outdir contents are service-controlled: stage
             // under a short name proven unused with create_new,
@@ -12655,7 +12665,7 @@ fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
             None
         }
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let staged: Option<PathBuf> = None;
     // Every exit past staging removes the staged copy.
     struct StagedGuard(Option<PathBuf>);
@@ -12693,6 +12703,11 @@ fn place_output(output: &Path, dest: &Path) -> Result<(), GeectlError> {
         fs::set_permissions(dest, writable).map_err(place_err)?;
     }
     let placed = (|| -> Result<(), GeectlError> {
+        // The test seam (see `place_output_with_post_chmod_hook`):
+        // `None` in production.
+        if let Some(hook) = hook {
+            hook().map_err(place_err)?;
+        }
         let mut to = fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -14798,9 +14813,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn place_outputs_refuses_same_size_mtime_output_over_hardlinked_destination() {
-        // Size and mtime cannot prove the output is the
-        // destination's link: a distinct reproducible output
-        // matching both must still refuse, sibling untouched.
+        // A distinct reproducible output matching the
+        // destination's size and mtime is still not its link:
+        // the file index proves it distinct, so placement
+        // refuses and the sibling stays untouched.
         let dir = TempDir::new();
         let src = dir.path().join("source");
         fs::create_dir_all(&src).unwrap();
@@ -14831,8 +14847,12 @@ mod tests {
     #[test]
     fn place_outputs_failure_restores_readonly_destination_mode() {
         // A 0444 destination is made writable for the in-place
-        // write; when placement then fails (unreadable output),
-        // the original mode must be restored, not left 0644.
+        // write; when placement then fails, the original mode
+        // must be restored, not left 0644. The failure is
+        // injected after the chmod through the test seam: an
+        // unreadable output fails before the chmod (the source
+        // opens first), so it never reaches the rollback, and
+        // root reads a 0000 output anyway.
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
         let src = dir.path().join("source");
@@ -14842,24 +14862,41 @@ mod tests {
         let outdir = src.join("out");
         fs::create_dir_all(&outdir).unwrap();
         fs::write(outdir.join("alpha.tar.zst"), "new").unwrap();
+        // The hook also proves the chmod already happened: the
+        // destination is writable when it runs.
+        let dest = src.join("alpha.tar.zst");
+        let mut hook = || {
+            assert_ne!(
+                fs::metadata(&dest).unwrap().permissions().mode() & 0o200,
+                0,
+                "the hook runs after the destination was made writable"
+            );
+            Err(std::io::Error::other("injected placement failure"))
+        };
+        place_output_with_post_chmod_hook(&outdir.join("alpha.tar.zst"), &dest, &mut hook)
+            .unwrap_err();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        // An unreadable output fails before the chmod, so the
+        // destination is never touched — but only rely on the
+        // 0000 fixture when it is actually unreadable: root
+        // bypasses the mode and would place the output.
         fs::set_permissions(
             outdir.join("alpha.tar.zst"),
             fs::Permissions::from_mode(0o000),
         )
         .unwrap();
-        place_outputs(&outdir, &src, "alpha", true).unwrap_err();
-        assert_eq!(
-            fs::read_to_string(src.join("alpha.tar.zst")).unwrap(),
-            "old"
-        );
-        assert_eq!(
-            fs::metadata(src.join("alpha.tar.zst"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o444
-        );
+        if File::open(outdir.join("alpha.tar.zst")).is_err() {
+            place_outputs(&outdir, &src, "alpha", true).unwrap_err();
+            assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+            assert_eq!(
+                fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+        }
         // Leave the tree removable.
         fs::set_permissions(
             outdir.join("alpha.tar.zst"),
@@ -17787,9 +17824,13 @@ exit 0
             assert!(root_holds_stale_files(&root));
             fs::remove_file(root.join("stale-output")).unwrap();
             assert!(!root_holds_stale_files(&root));
-            // An unreadable directory lists as stale.
+            // An unreadable directory lists as stale — when it
+            // is actually unreadable: root bypasses the mode and
+            // lists the empty directory.
             fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
-            assert!(root_holds_stale_files(&root));
+            if fs::read_dir(&root).is_err() {
+                assert!(root_holds_stale_files(&root));
+            }
             fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -30994,7 +31035,12 @@ exit 0
             // missing file proves the controller is not delegated.
             let denied = sysfs.join("user.slice");
             fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
-            assert!(memory_max_present("0::/user.slice\n", &sysfs));
+            // Only when the fixture is actually denied: root
+            // bypasses the mode and reads the file, which keeps
+            // the limit for the wrong reason.
+            if fs::read(denied.join("memory.max")).is_err() {
+                assert!(memory_max_present("0::/user.slice\n", &sysfs));
+            }
             fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
             // No v2 line, or an empty cgroup file, keeps the limit:
             // the probe only drops a limit it proves unusable.
