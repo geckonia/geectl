@@ -5077,8 +5077,8 @@ impl<'a> ObsClient<'a> {
     /// still succeed if the network recovered inside the 60 s budget;
     /// the fail-fast trades that recovery window for a loud failure
     /// instead. The retry sleeps 500 ms between attempts
-    /// (floored by any named `Retry-After` wait),
-    /// attempts, so a request that never changes state still fails
+    /// (floored by any named `Retry-After` wait), so a request
+    /// that never changes state still fails
     /// loudly once the budget runs out instead of hanging.
     ///
     /// The state check is what makes this retry safe where the
@@ -5094,7 +5094,8 @@ impl<'a> ObsClient<'a> {
     /// followed by read-back confirming the target state returns
     /// success without another POST, and an inconclusive
     /// read-back can lead to another POST only if the budget
-    /// check passes. The 500 ms delay must fit strictly inside the
+    /// check passes. The delay (500 ms, floored by any named
+    /// `Retry-After` wait) must fit strictly inside the
     /// remaining budget, and the deadline is checked again on wake.
     /// The delay is admitted by the shared [`super::client::admit_retry_delay`]
     /// decision, which reads and sleeps on the client's retry clock
@@ -5221,7 +5222,7 @@ impl<'a> ObsClient<'a> {
                             // never a duplicate (this path never
                             // re-issues) and never a false success.
                             // Any other read failure keeps the retry:
-                            // a 500, a 429, or a timeout means the backend is
+                            // a 500 or a timeout means the backend is
                             // up but struggling (the request may already be
                             // in the target state), and a 404 means the request
                             // is not registered yet (the just-filed race
@@ -5382,7 +5383,8 @@ impl<'a> ObsClient<'a> {
     ///   timeout followed by read-back confirming the target state
     ///   returns success without another POST, and an inconclusive
     ///   read-back can lead to another POST only if the budget
-    ///   check passes before and after the 500 ms retry delay.
+    ///   check passes before and after the retry delay (500 ms,
+    ///   floored by any named `Retry-After` wait).
     ///   No retry is admitted at or after the deadline. The budget
     ///   does not interrupt an in-flight POST or its read-back.
     ///   Only transient

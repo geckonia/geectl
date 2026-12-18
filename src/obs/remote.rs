@@ -3168,13 +3168,15 @@ impl<'a> ObsClient<'a> {
     /// registered a just-created parent, so a PUT that follows a
     /// creation can 404 on a parent that is about to exist. Only a
     /// not-found retries — a 410 maps to the same kind — and the
-    /// retry sleeps 500 ms between attempts, so a genuinely missing
+    /// retry sleeps 500 ms between attempts (floored by any named
+    /// `Retry-After` wait; an unusable or past-cap header refuses
+    /// the retry), so a genuinely missing
     /// parent still fails loudly once the budget runs out instead of
     /// hanging. The PUT is idempotent, so a retry cannot duplicate
     /// anything. Callers pass the budget; [`ObsClient::create_package`]
     /// passes 30 s. The budget governs retry admission, not
     /// cancellation of an in-flight request: a retry is admitted
-    /// only when the full 500 ms delay still fits inside the
+    /// only when the full delay still fits inside the
     /// budget, and the deadline is re-checked on wake, so no PUT
     /// starts past the deadline. Either way the original
     /// not-found is returned. The decision is the shared
