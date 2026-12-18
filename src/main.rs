@@ -1244,10 +1244,22 @@ fn real_main() -> ExitCode {
             ExitCode::from(err.exit_code() as u8)
         }
     };
+    // The counters summary closes the debug stream: one line with
+    // the run's HTTP and cache totals, on stderr only.
+    emit_metrics(&debug);
     // The ssh masters a command's git operations shared are closed
     // here, after the command ran and before the process exits.
     geectl::working_copy::close_ssh_control_masters();
     code
+}
+
+/// Emit the observability counters as one debug line. A no-op when
+/// the channel is off, like every debug line; stdout never carries
+/// the summary.
+fn emit_metrics(debug: &Debug) {
+    if debug.enabled() {
+        debug.emit(&geectl::metrics::snapshot().debug_line());
+    }
 }
 
 /// The osc entry: parse the shim tree, translate to geectl steps,
@@ -1400,10 +1412,12 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
             }
         };
         if code != ExitCode::from(0) {
+            emit_metrics(&debug);
             geectl::working_copy::close_ssh_control_masters();
             return code;
         }
     }
+    emit_metrics(&debug);
     geectl::working_copy::close_ssh_control_masters();
     ExitCode::from(0)
 }

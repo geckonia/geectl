@@ -73,6 +73,7 @@ use crate::auth::{validate_basic, validate_bearer_token, AuthProvider, Credentia
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
+use crate::metrics;
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
 use crate::xml::{scan_tag, xml_unescape, XmlDoc};
@@ -999,6 +1000,47 @@ impl UreqClient {
         }
     }
 
+    /// The retry executor, counted: one `http_errors` increment
+    /// when the call returns an error (see [`crate::metrics`]).
+    /// Attempts and retries record inside the loop, where the send
+    /// actually happens.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_retries<T>(
+        &self,
+        method: &str,
+        url: &str,
+        credentials: &Credentials,
+        emit_debug_attempts: bool,
+        retry_timeouts: bool,
+        io_error_kind: ErrorKind,
+        retry_body_error: impl Fn(&GeectlError) -> bool,
+        make_request: impl FnMut() -> Result<
+            Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+            GeectlError,
+        >,
+        read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
+        empty_on_status: EmptyOnStatus<'_, T>,
+        error_body_cap: usize,
+    ) -> Result<T, GeectlError> {
+        let result = self.execute_with_retries_inner(
+            method,
+            url,
+            credentials,
+            emit_debug_attempts,
+            retry_timeouts,
+            io_error_kind,
+            retry_body_error,
+            make_request,
+            read_body,
+            empty_on_status,
+            error_body_cap,
+        );
+        if result.is_err() {
+            metrics::global().record_http_error();
+        }
+        result
+    }
+
     /// One attempt executor for retryable methods (GET, PUT):
     /// the retry loop both methods share, parameterized by what
     /// differs between them. `make_request` builds and sends one
@@ -1028,7 +1070,7 @@ impl UreqClient {
     /// small body cap does not buffer the shared transport limit
     /// to learn a status.
     #[allow(clippy::too_many_arguments)]
-    fn execute_with_retries<T>(
+    fn execute_with_retries_inner<T>(
         &self,
         method: &str,
         url: &str,
@@ -1064,6 +1106,10 @@ impl UreqClient {
             let mut pending_delay: Option<Duration> = None;
             let started = std::time::Instant::now();
             let result = make_request()?;
+            // The attempt was sent: count it (and the retry, past
+            // the first attempt). A setup failure above returns
+            // before this point and counts no request.
+            metrics::global().record_http_request(attempt > 0);
             match result {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -1393,6 +1439,26 @@ impl UreqClient {
         ))
     }
 
+    /// The single-attempt executor, counted: one `http_errors`
+    /// increment when the call returns an error (see
+    /// [`crate::metrics`]).
+    fn single_attempt(
+        &self,
+        method: &str,
+        non_retryable_reason: &str,
+        url: &str,
+        credentials: &Credentials,
+        send: impl FnOnce()
+            -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, GeectlError>,
+    ) -> Result<String, GeectlError> {
+        let result =
+            self.single_attempt_inner(method, non_retryable_reason, url, credentials, send);
+        if result.is_err() {
+            metrics::global().record_http_error();
+        }
+        result
+    }
+
     /// One attempt of a non-retryable mutation (POST, PATCH,
     /// DELETE): the single-attempt executor the three mutations
     /// share. `send` builds and sends the one attempt — the
@@ -1403,7 +1469,7 @@ impl UreqClient {
     /// error immediately, not retried: a Retry action is returned
     /// as the error. A redirect is refused, like GET: automatic
     /// redirects are disabled, so a 3xx is an error, not a body.
-    fn single_attempt(
+    fn single_attempt_inner(
         &self,
         method: &str,
         non_retryable_reason: &str,
@@ -1420,6 +1486,9 @@ impl UreqClient {
         // A single attempt: the method is never retried.
         let started = std::time::Instant::now();
         let result = send()?;
+        // The attempt was sent: count it. A setup failure above
+        // returns before this point and counts no request.
+        metrics::global().record_http_request(false);
         match result {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -1600,6 +1669,24 @@ impl UreqClient {
         )
     }
 
+    /// One mirror download attempt, counted: one `http_errors`
+    /// increment when the attempt returns an error (see
+    /// [`crate::metrics`]). A redirect hop is a success here; the
+    /// chain it belongs to counts each hop's request inside.
+    fn mirror_attempt(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<MirrorHop, GeectlError> {
+        let result = self.mirror_attempt_inner(url, credentials, path, max_bytes);
+        if result.is_err() {
+            metrics::global().record_http_error();
+        }
+        result
+    }
+
     /// One mirror download attempt: a single GET with no retries,
     /// no backoff. A 3xx reports its `Location` for the caller to
     /// follow (see `get_to_file_mirror`); a 2xx streams the body to
@@ -1611,7 +1698,7 @@ impl UreqClient {
     /// created; a body that grows past the cap fails mid-stream.
     /// No `Accept` header: the bytes are a file, not an XML
     /// document.
-    fn mirror_attempt(
+    fn mirror_attempt_inner(
         &self,
         url: &str,
         credentials: &Credentials,
@@ -1625,6 +1712,10 @@ impl UreqClient {
         // first hop over plain http fails here instead of leaking.
         require_credentials_transport(url, credentials)?;
         let request = self.apply_auth(self.agent.get(url), credentials)?;
+        // The attempt is sent by the call below: count it. The
+        // guard and authentication above already passed, so no
+        // setup failure is counted as a request.
+        metrics::global().record_http_request(false);
         match request.call() {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -3220,14 +3311,33 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
 }
 
-/// Open one event stream on a ready agent: one attempt, the
-/// response must be 2xx with a `text/event-stream` content type.
-/// The agent's own timeouts bound the open; the caller bounds
-/// the wait for it (see [`HttpClient::get_event_stream`]).
+/// Open one event stream, counted: one `http_errors` increment
+/// when the open returns an error (see [`crate::metrics`]). The
+/// open runs on its own thread (see
+/// [`HttpClient::get_event_stream`]), so the count lands when the
+/// open itself finishes, which can be after the caller stopped
+/// waiting for it.
 fn open_event_stream(
     agent: ureq::Agent,
     url: &str,
 ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+    let result = open_event_stream_inner(agent, url);
+    if result.is_err() {
+        metrics::global().record_http_error();
+    }
+    result
+}
+
+/// Open one event stream on a ready agent: one attempt, the
+/// response must be 2xx with a `text/event-stream` content type.
+/// The agent's own timeouts bound the open; the caller bounds
+/// the wait for it (see [`HttpClient::get_event_stream`]).
+fn open_event_stream_inner(
+    agent: ureq::Agent,
+    url: &str,
+) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+    // The attempt is sent by the call below: count it.
+    metrics::global().record_http_request(false);
     let response = agent
         .get(url)
         .header("Accept", "text/event-stream")
@@ -3755,6 +3865,40 @@ mod tests {
         assert_eq!(
             RETRY_POLICY.backoff_for(3),
             std::time::Duration::from_secs(8)
+        );
+    }
+
+    #[test]
+    fn http_calls_record_requests_and_errors_in_the_global_counters() {
+        // The wiring pin: a sent attempt counts as a request, a
+        // call returning an error counts as an error. The counters
+        // are process-wide and other tests record into them in
+        // parallel, so the assertions are deltas of at least the
+        // calls made here, never exact totals.
+        let before = metrics::snapshot();
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let body = client.get_with(&server.url(), &Credentials::None).unwrap();
+        assert_eq!(body, "hello");
+        let _ = server.request();
+        let server = LoopbackServer::serve_status("boom", 500);
+        let err = client
+            .post(&server.url(), "<request/>", &Credentials::None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = server.request();
+        let after = metrics::snapshot();
+        assert!(
+            after.http_requests >= before.http_requests + 2,
+            "requests {} -> {}",
+            before.http_requests,
+            after.http_requests
+        );
+        assert!(
+            after.http_errors > before.http_errors,
+            "errors {} -> {}",
+            before.http_errors,
+            after.http_errors
         );
     }
 

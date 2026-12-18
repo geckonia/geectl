@@ -46,6 +46,7 @@ The library modules:
 | `local_build` | The local-build vertical: one podman build for quick debug. |
 | `membership` | Memberships by person: the OBS projects and packages and the Gitea repositories naming a login, each with the login's roles. |
 | `meta` | `meta` — the unified meta write: one operation for both backends. |
+| `metrics` | The observability counters (process-wide atomic HTTP/cache totals, one snapshot). |
 | `obs` | The OBS operations (devel lookup, open-SR check, SR filing, superseding, branch cleanup, request read/act — see below). |
 | `obs_name` | The OBS project/package name rule. |
 | `osc_shim` | The `osc` compatibility shim: a compact translation of the daily-driver osc surface into geectl calls. |

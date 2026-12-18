@@ -25,6 +25,10 @@
 //! - [`debug`]: the debug channel — one coherent `--debug` stream of
 //!   human-readable lines on stderr (HTTP attempts, retries, library
 //!   decision points), with bodies only behind `--debug-body`.
+//! - [`metrics`]: the observability counters — process-wide atomic
+//!   totals (HTTP requests, retries, and errors; package-cache hits
+//!   and misses) readable as one snapshot, printed as one summary
+//!   line on the debug channel when a command finishes.
 //! - [`obs`]: the OBS operations (one module per cluster, `src/obs/`) a tool uses to move a package update
 //!   through the distribution — devel-project lookup, devel version,
 //!   open-submit-request check, submit-request filing, superseding,
@@ -96,6 +100,7 @@ pub mod local_build;
 pub mod maintainership;
 pub mod membership;
 pub mod meta;
+pub mod metrics;
 pub mod obs;
 pub mod obs_name;
 pub mod osc_shim;
