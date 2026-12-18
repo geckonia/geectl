@@ -216,12 +216,11 @@ trap 'rm -f "$body_file"' EXIT
 attempt=0
 while true; do
     attempt=$((attempt + 1))
-    # A 404 means the scheduler has not registered the package yet:
-    # keep waiting. Auth and server errors fail fast instead of
-    # burning the whole timeout.
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' "${auth[@]}" "$buildinfo_url" || true)"
+    # 404: the scheduler has not registered the package yet.
+    # 000/429/5xx are transient. Other statuses fail fast.
+    http_code="$(curl -sS --connect-timeout 5 --max-time 30 -o "$body_file" -w '%{http_code}' "${auth[@]}" "$buildinfo_url")" || http_code=000
     case "$http_code" in
-        200|404) ;;
+        200|404|000|429|5??) ;;
         *)
             echo "buildinfo request failed with HTTP $http_code:" >&2
             cat "$body_file" >&2
@@ -229,8 +228,9 @@ while true; do
             ;;
     esac
     last_body="$(cat "$body_file")"
-    if [ -n "$last_body" ] && ! printf '%s' "$last_body" | grep -q '<error>' \
-        && printf '%s' "$last_body" | grep -q '<bdep'; then
+    if [ "$http_code" = "200" ] && [ -n "$last_body" ] \
+        && ! grep -q '<error>' <<<"$last_body" \
+        && grep -q '<bdep' <<<"$last_body"; then
         echo "Buildinfo resolved after $attempt poll(s): $(printf '%s' "$last_body" | grep -o '<bdep' | wc -l) deps."
         break
     fi
