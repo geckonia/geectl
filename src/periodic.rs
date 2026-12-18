@@ -39,7 +39,7 @@ use serde::Serialize;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -358,8 +358,8 @@ pub fn resolve_home() -> Result<PathBuf, GeectlError> {
     // Trim before `home_dir` selects: on Windows its absolute
     // filter sees the raw `HOME`, so a leading-space `HOME` would
     // fall back to `USERPROFILE` instead of being accepted.
-    let home_var = std::env::var("HOME").ok().map(|v| v.trim().to_owned());
-    let userprofile_var = std::env::var("USERPROFILE")
+    let home_var = crate::env::var("HOME").ok().map(|v| v.trim().to_owned());
+    let userprofile_var = crate::env::var("USERPROFILE")
         .ok()
         .map(|v| v.trim().to_owned());
     let no_home = if cfg!(windows) {
@@ -551,7 +551,7 @@ pub fn uninstall_plan(
 /// command and reports it; a non-zero exit is returned, not raised —
 /// the caller decides whether it is an error or an unknown state.
 fn run_bounded(argv: &[String]) -> Result<std::process::Output, GeectlError> {
-    let mut child = Command::new(&argv[0])
+    let mut child = crate::env::command(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -635,18 +635,17 @@ fn run_bounded(argv: &[String]) -> Result<std::process::Output, GeectlError> {
 fn spawn_drain<T: std::io::Read + Send + 'static>(
     mut pipe: T,
 ) -> Result<std::thread::JoinHandle<Vec<u8>>, GeectlError> {
-    std::thread::Builder::new()
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-        .map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot spawn output reader: {e}"),
-            )
-        })
+    crate::env::spawn_with_builder(std::thread::Builder::new(), move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+    .map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot spawn output reader: {e}"),
+        )
+    })
 }
 
 /// The stderr phrases that mean "already gone" for one platform's

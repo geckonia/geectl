@@ -89,6 +89,7 @@ fn run(
                     alias.as_deref(),
                     force,
                     cli.live,
+                    None,
                 )?;
                 let text = render_config_import_oscrc_text(&payload);
                 CommandOutput::from((payload, text))
@@ -766,6 +767,7 @@ fn config_import_oscrc_payload(
     alias: Option<&str>,
     force: bool,
     live: bool,
+    config_path: Option<&Path>,
 ) -> Result<serde_json::Value, GeectlError> {
     let oscrc_path = match oscrc {
         Some(path) => path.to_path_buf(),
@@ -834,7 +836,13 @@ fn config_import_oscrc_payload(
     }
     // The selection guarantees a username: every path above returns
     // importable sections or errors.
-    let config_path = config::config_path()?;
+    // The config path is resolved here, after the selection
+    // checks, so a selection refusal surfaces before a config
+    // lookup failure. Tests pass their scratch path explicitly.
+    let config_path = match config_path {
+        Some(path) => path.to_path_buf(),
+        None => config::config_path()?,
+    };
     let mut planned: Vec<(String, String, String, config::AddInstance)> = Vec::new();
     for section in &selected {
         let username = section.username.clone().unwrap_or_default();
@@ -1962,15 +1970,9 @@ remediation: record the devel project first: geectl request file-change-devel"
         assert!(argv[1].contains('\u{FFFD}'), "argv[1]: {:?}", argv[1]);
     }
 
-    /// Serializes the import tests that point `HOME` /
-    /// `XDG_CONFIG_HOME` at fake homes: the variables are
-    /// process-global, so a guard drop in one test would change
-    /// what another test's config lookup reads mid-call.
-    static IMPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A scratch directory under the system temp dir, removed on
-    /// drop unless kept. The counter keeps parallel tests in one process apart.
-    struct ImportTempDir(std::path::PathBuf, std::sync::atomic::AtomicBool);
+    /// drop. The counter keeps parallel tests in one process apart.
+    struct ImportTempDir(std::path::PathBuf);
 
     impl ImportTempDir {
         fn new(tag: &str) -> Self {
@@ -1982,60 +1984,21 @@ remediation: record the devel project first: geectl request file-change-devel"
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            ImportTempDir(dir, std::sync::atomic::AtomicBool::new(false))
-        }
-
-        /// Keep the directory: the guard drops without deleting
-        /// it. A fake home published through `HOME` must be
-        /// retained: a git child may still hold the path after
-        /// the test ends.
-        fn keep(&self) {
-            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            ImportTempDir(dir)
         }
     }
 
     impl Drop for ImportTempDir {
         fn drop(&mut self) {
-            if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    /// An environment variable restored (or removed) on drop:
-    /// process-wide variables must not leak into later tests. The
-    /// library's helper is `pub(crate)` to the library, so the
-    /// binary carries its own copy.
-    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
-
-    impl RestoreVar {
-        fn set(name: &'static str, value: &str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            RestoreVar(name, old)
-        }
-    }
-
-    impl Drop for RestoreVar {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(old) => std::env::set_var(self.0, old),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
-
-    /// Point the config lookup at a fake home: `XDG_CONFIG_HOME`
-    /// at the temp dir, `HOME` at a temp home with no config, so
-    /// the import reads and writes only the scratch config.
-    fn guard_import_config(dir: &ImportTempDir) -> (RestoreVar, RestoreVar) {
-        dir.keep();
-        let home = dir.0.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        (
-            RestoreVar::set("XDG_CONFIG_HOME", dir.0.to_str().unwrap()),
-            RestoreVar::set("HOME", home.to_str().unwrap()),
-        )
+    /// The scratch config path inside an import test's temp dir:
+    /// the import reads and writes only this file, passed
+    /// explicitly instead of through `HOME` / `XDG_CONFIG_HOME`.
+    fn import_config_path(dir: &ImportTempDir) -> std::path::PathBuf {
+        dir.0.join("geectl").join("config.toml")
     }
 
     const IMPORT_TWO_SECTIONS: &str = "\
@@ -2060,11 +2023,12 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_imports_every_section() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("multi");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
-        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap();
+        let payload =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, false, Some(&config_path))
+                .unwrap();
         let imports = payload["imports"].as_array().unwrap();
         assert_eq!(imports.len(), 2);
         assert_eq!(imports[0]["alias"], "opensuse");
@@ -2107,14 +2071,15 @@ pass = fake-password-9ZQ4
         // OCR 2c39c43 nit: a credentialed apiurl never reaches the
         // payload — check_add_instance refuses userinfo first — so
         // the refusal itself must name no credential.
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("credentialed-refused");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
             &dir,
             "[https://user:MARKER@api.example.org]\nuser = fakeuser@example.com\npass = fake-password-7XQ2\n",
         );
-        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        let err =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, false, Some(&config_path))
+                .unwrap_err();
         assert!(!err.context.contains("MARKER"), "{}", err.context);
         assert!(
             err.context.contains("must not contain userinfo"),
@@ -2128,6 +2093,7 @@ pass = fake-password-9ZQ4
             None,
             false,
             false,
+            Some(&config_path),
         )
         .unwrap_err();
         assert!(!err.context.contains("MARKER"), "{}", err.context);
@@ -2139,14 +2105,15 @@ pass = fake-password-9ZQ4
         // duplicate-alias refusal must name the sanitized apiurls,
         // never the credentials. The clean section plans first; the
         // credentialed one collides with it.
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("credentialed-dup");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
             &dir,
             "[https://api.example.org]\nuser = a@example.com\npass = fake-password-7XQ2\n\n[https://user:MARKER@api.example.org]\nuser = b@example.com\npass = fake-password-9ZQ4\n",
         );
-        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        let err =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, false, Some(&config_path))
+                .unwrap_err();
         assert!(!err.context.contains("MARKER"), "{}", err.context);
         assert!(
             err.context.contains("both derive the alias"),
@@ -2168,14 +2135,15 @@ pass = fake-password-9ZQ4
         // that refusal names no credential either. The
         // same-instance error's sanitization is defence in depth
         // for a path this function cannot reach with a credential.
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("credentialed-same");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
             &dir,
             "[https://api.example.org]\nuser = a@example.com\npass = fake-password-7XQ2\n\n[https://user:MARKER@api.example.org]\nuser = b@example.com\npass = fake-password-9ZQ4\naliases = other-name\n",
         );
-        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        let err =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, false, Some(&config_path))
+                .unwrap_err();
         assert!(!err.context.contains("MARKER"), "{}", err.context);
         assert!(
             err.context.contains("must not contain userinfo"),
@@ -2186,14 +2154,15 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_single_import_keeps_scalar_fields() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("single");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
             &dir,
             "[https://api.opensuse.org]\nuser = fakeuser@example.com\npass = fake-password-7XQ2\n",
         );
-        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap();
+        let payload =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, false, Some(&config_path))
+                .unwrap();
         assert_eq!(payload["imports"].as_array().unwrap().len(), 1);
         assert_eq!(payload["alias"], "api_opensuse_org");
         assert_eq!(payload["apiurl"], "https://api.opensuse.org");
@@ -2205,9 +2174,8 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_apiurl_picks_one() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("apiurl");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
         let payload = config_import_oscrc_payload(
             Some(&oscrc),
@@ -2215,6 +2183,7 @@ pass = fake-password-9ZQ4
             None,
             false,
             false,
+            Some(&config_path),
         )
         .unwrap();
         let imports = payload["imports"].as_array().unwrap();
@@ -2225,12 +2194,18 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_alias_with_many_sections_is_an_error() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("alias-many");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
-        let err = config_import_oscrc_payload(Some(&oscrc), None, Some("both"), false, false)
-            .unwrap_err();
+        let err = config_import_oscrc_payload(
+            Some(&oscrc),
+            None,
+            Some("both"),
+            false,
+            false,
+            Some(&config_path),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("--alias"), "{}", err.context);
         assert!(err.context.contains("--apiurl"), "{}", err.context);
@@ -2238,11 +2213,12 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_live_writes_every_instance() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("live");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
-        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap();
+        let payload =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, true, Some(&config_path))
+                .unwrap();
         assert!(payload["written"].as_bool().unwrap());
         assert_eq!(payload["imports"][0]["outcome"], "added");
         assert_eq!(payload["imports"][1]["outcome"], "added");
@@ -2257,7 +2233,9 @@ pass = fake-password-9ZQ4
             "{config_text}"
         );
         // A second live run finds both already present.
-        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap();
+        let payload =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, true, Some(&config_path))
+                .unwrap();
         assert!(!payload["written"].as_bool().unwrap());
         assert_eq!(payload["imports"][0]["outcome"], "already_present");
         assert_eq!(payload["imports"][1]["outcome"], "already_present");
@@ -2266,9 +2244,8 @@ pass = fake-password-9ZQ4
     #[test]
     fn config_import_oscrc_payload_force_replace_colliding_with_another_alias_fails_before_writing()
     {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("force-collide");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         std::fs::create_dir_all(dir.0.join("geectl")).unwrap();
         std::fs::write(
             dir.0.join("geectl").join("config.toml"),
@@ -2282,7 +2259,9 @@ pass = fake-password-9ZQ4
         // The second import is a forced replace of `a` onto `b`'s
         // URL: the plan must fail before the first import (`c`)
         // writes anything.
-        let err = config_import_oscrc_payload(Some(&oscrc), None, None, true, true).unwrap_err();
+        let err =
+            config_import_oscrc_payload(Some(&oscrc), None, None, true, true, Some(&config_path))
+                .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("\"b\""), "{}", err.context);
         let config_text =
@@ -2296,14 +2275,15 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn config_import_oscrc_payload_duplicate_derived_alias_fails_before_writing() {
-        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("dup-alias");
-        let _config = guard_import_config(&dir);
+        let config_path = import_config_path(&dir);
         let oscrc = write_import_oscrc(
             &dir,
             "[https://api.opensuse.org]\nuser = fakeuser\n\n[https://api.opensuse.org:443]\nuser = otheruser\n",
         );
-        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap_err();
+        let err =
+            config_import_oscrc_payload(Some(&oscrc), None, None, false, true, Some(&config_path))
+                .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
             err.context.contains("both derive the alias"),

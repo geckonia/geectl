@@ -3655,7 +3655,6 @@ mod tests {
     use crate::local_build::RootMarker;
     use crate::obs::test_support::{
         basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
-        HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
     use crate::obs::{
         parse_request, BuildResult, BuildResults, BuildVerdict, FreshnessOutcome,
@@ -5552,7 +5551,7 @@ mod tests {
     fn gitea_parts_checkout(url: &str) -> (tempfile::TempDir, working_copy::WorkingCopy) {
         let (dir, _wc) = git_parts_checkout(None);
         let root = dir.path();
-        assert!(std::process::Command::new("git")
+        assert!(crate::env::command("git")
             .current_dir(root)
             .args(["config", "--local", "geectl.scmsync-url", url])
             .output()
@@ -5813,7 +5812,7 @@ mod tests {
             ..Default::default()
         };
         // The commit lock lives in the common git directory.
-        let common = std::process::Command::new("git")
+        let common = crate::env::command("git")
             .current_dir(&wc.root)
             .args(["rev-parse", "--git-common-dir"])
             .output()
@@ -6009,7 +6008,7 @@ mod tests {
     /// first `git` (or `git.exe`) found wins.
     #[cfg(unix)]
     fn find_real_git() -> std::path::PathBuf {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = crate::env::var_os("PATH").unwrap_or_default();
         for dir in std::env::split_paths(&path) {
             for name in ["git", "git.exe"] {
                 let candidate = dir.join(name);
@@ -6025,15 +6024,20 @@ mod tests {
     /// its argv to `log` and then delegates to the real git. The real
     /// git reaches the shim through the `REAL_GIT` environment
     /// variable (quoted in the shim, never interpolated into it), and
-    /// the log through `GIT_CALL_LOG`. Unix-only: a shell script is
-    /// not an executable the Windows runner resolves —
-    /// `Command::new("git")` looks up `git.exe` on PATH and bypasses
-    /// a `git.bat` shim, so the counter would see zero calls.
+    /// the log through `GIT_CALL_LOG`. The variables are pinned on
+    /// this thread and ride into the git children; the returned
+    /// guards keep them pinned. Unix-only: a shell script is not an
+    /// executable the Windows runner resolves — the git lookup
+    /// finds `git.exe` on PATH and bypasses a `git.bat` shim, so
+    /// the counter would see zero calls.
     #[cfg(unix)]
-    fn install_git_call_shim(shim_dir: &std::path::Path, log: &std::path::Path) {
+    fn install_git_call_shim(
+        shim_dir: &std::path::Path,
+        log: &std::path::Path,
+    ) -> (RestoreVar, RestoreVar, RestoreVar) {
         let real_git = find_real_git();
-        std::env::set_var("GIT_CALL_LOG", log);
-        std::env::set_var("REAL_GIT", &real_git);
+        let log_var = RestoreVar::set_os("GIT_CALL_LOG", log.as_os_str().to_os_string());
+        let real_git_var = RestoreVar::set_os("REAL_GIT", real_git.as_os_str().to_os_string());
         use std::os::unix::fs::PermissionsExt as _;
         let shim = shim_dir.join("git");
         std::fs::write(
@@ -6043,9 +6047,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut paths: Vec<std::path::PathBuf> =
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+            std::env::split_paths(&crate::env::var_os("PATH").unwrap_or_default()).collect();
         paths.insert(0, shim_dir.to_path_buf());
-        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let path_var = RestoreVar::set_os("PATH", std::env::join_paths(paths).unwrap());
+        (log_var, real_git_var, path_var)
     }
 
     #[test]
@@ -6075,7 +6080,7 @@ mod tests {
         // readers below must tolerate the trace output a
         // missing-key read carries.
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .current_dir(&root)
                 .env("GIT_TRACE", "1")
                 .args(args)
@@ -6102,16 +6107,16 @@ mod tests {
         // The three provenance keys are read in one invocation. On
         // unix a logging `git` shim on PATH counts the calls the
         // library makes; on Windows there is no executable shim
-        // `Command::new("git")` resolves (it looks up `git.exe`,
-        // bypassing a `git.bat`), so the count is unix-only and the
+        // the git lookup resolves `git.exe`, bypassing a
+        // `git.bat`, so the count is unix-only and the
         // provenance, trace and cleanup checks stay portable.
         #[cfg(unix)]
-        let (_shim_dir, log) = {
+        let (_shim_dir, log, _shim_vars) = {
             let shim_dir = tempfile::tempdir().unwrap();
             let log = shim_dir.path().join("git-calls.log");
             std::fs::write(&log, "").unwrap();
-            install_git_call_shim(shim_dir.path(), &log);
-            (shim_dir, log)
+            let vars = install_git_call_shim(shim_dir.path(), &log);
+            (shim_dir, log, vars)
         };
         let provenance = working_copy::submitted_pull_request_provenance(&root)
             .unwrap()
@@ -6641,7 +6646,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .current_dir(root)
                 .args(args)
                 .output()
@@ -6885,7 +6890,7 @@ mod tests {
 
     /// Set one local git config key in a parts checkout.
     fn git_parts_config(dir: &tempfile::TempDir, key: &str, value: &str) {
-        assert!(std::process::Command::new("git")
+        assert!(crate::env::command("git")
             .current_dir(dir.path())
             .args(["config", "--local", key, value])
             .output()
@@ -7452,7 +7457,7 @@ mod tests {
     fn serve_show_with_malformed_target(
         listener: std::net::TcpListener,
     ) -> std::thread::JoinHandle<()> {
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::{Read, Write};
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut served = 0;
@@ -7521,12 +7526,8 @@ mod tests {
     /// the loopback server ignores the Authorization header. The
     /// guards live as long as the caller keeps the returned values.
     /// The guards keeping the loopback OBS setup alive for a
-    /// test: the locks serialising the environment mutation, the
-    /// temp home, and the environment variables. Held, never read.
-    /// Fields drop in declaration order, so the locks come last:
-    /// they stay held until the restore guards have dropped the
-    /// environment back, never released while the test values
-    /// are still in place.
+    /// test: the temp home and the pinned environment variables.
+    /// Held, never read.
     struct LoopbackObsGuard {
         _dir: TestTempDir,
         _home_var: RestoreVar,
@@ -7535,13 +7536,9 @@ mod tests {
         _user_var: RestoreVar,
         _pass_var: RestoreVar,
         _clear: Vec<RestoreVar>,
-        _home_lock: std::sync::MutexGuard<'static, ()>,
-        _obs_lock: std::sync::MutexGuard<'static, ()>,
     }
 
     fn guard_loopback_obs(port: u16) -> LoopbackObsGuard {
-        let home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("show-debug");
         dir.keep();
         let home = dir.0.join("home");
@@ -7576,8 +7573,6 @@ mod tests {
             _user_var: user_var,
             _pass_var: pass_var,
             _clear: clear,
-            _home_lock: home_lock,
-            _obs_lock: obs_lock,
         }
     }
 

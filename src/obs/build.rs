@@ -6717,9 +6717,10 @@ impl VerdictFeed {
         let reader_stop = stop.clone();
         // A thread that cannot start is a lost feed, not a panic:
         // the wait falls back to polling.
-        if std::thread::Builder::new()
-            .spawn(move || feed_reader(stream, project, package, scope, sender, reader_stop))
-            .is_err()
+        if crate::env::spawn_with_builder(std::thread::Builder::new(), move || {
+            feed_reader(stream, project, package, scope, sender, reader_stop)
+        })
+        .is_err()
         {
             return None;
         }
@@ -6872,7 +6873,7 @@ mod tests {
     use crate::auth::EnvObsAuth;
     use crate::error::ErrorKind;
     use crate::obs::parse_project_meta;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, OBS_ENV_LOCK};
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
 
     #[test]
     fn parse_directory_entry_names_accepts_an_xml_prolog() {
@@ -7637,8 +7638,7 @@ mod tests {
 
     #[test]
     fn results_across_instances_records_a_malformed_url_as_that_instances_error() {
-        // The closure reads OBS credentials from the process environment (see OBS_ENV_LOCK).
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The closure reads OBS credentials from the environment.
         // A malformed `[instances]` URL fails when that instance
         // is read, not at load: each broken instance records its
         // own error — naming the bad URL's shape, never echoing

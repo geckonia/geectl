@@ -4603,7 +4603,7 @@ mod tests {
     use crate::auth::Credentials;
     use crate::obs::payload::change_devel_command;
     use crate::obs::request::refile_command;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, OBS_ENV_LOCK};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
     use crate::obs::{parse_comments, parse_request, ActionStaleness, FreshnessOutcome};
     use clap::Parser;
 
@@ -7863,7 +7863,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_flag_wins_over_credentials_and_env() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
         let http = FakeHttp::new();
@@ -7877,7 +7876,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_prefers_the_credentials_username() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
         let http = FakeHttp::new();
@@ -7891,7 +7889,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_falls_back_to_the_plain_variable() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
         let http = FakeHttp::new();
@@ -7912,7 +7909,6 @@ mod tests {
         // the credentials directly, as here. The CLI-reachable
         // behaviour (the refusal) is covered by
         // request_forward_check_under_instance_refuses_the_plain_username.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "plain-user");
         let _alias_user = RestoreVar::set("GEECTL_OBS_USERNAME_OTHER", "alias-user");
@@ -7926,7 +7922,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_under_instance_refuses_the_plain_variable() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "plain-user");
         let _alias_user = RestoreVar::remove("GEECTL_OBS_USERNAME_OTHER");
@@ -7954,7 +7949,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_without_any_account_is_a_config_error() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _env_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let http = FakeHttp::new();
@@ -7970,7 +7964,6 @@ mod tests {
 
     #[test]
     fn forward_check_user_treats_an_empty_variable_as_unset() {
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
         let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "");
         let http = FakeHttp::new();

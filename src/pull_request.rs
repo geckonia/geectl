@@ -14998,7 +14998,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .current_dir(root)
                 .args(args)
                 .output()
@@ -15103,7 +15103,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .current_dir(root)
                 .args(args)
                 .output()
@@ -15520,7 +15520,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let bare_dir = tempfile::tempdir().unwrap();
         let bare = bare_dir.path().join("bare");
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .current_dir(&wc.root)
                 .args(args)
                 .output()

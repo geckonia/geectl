@@ -1897,9 +1897,7 @@ fn push_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{
-        FakeHttp, RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
-    };
+    use crate::obs::test_support::{FakeHttp, RestoreVar, TestTempDir};
     use crate::working_copy::StatusEntry;
 
     fn wc() -> WorkingCopy {
@@ -2502,10 +2500,8 @@ mod tests {
         // With --instance the alias credentials resolve strictly,
         // so the test provides them; the assertion is only that the
         // flag selects the client base.
-        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _config_dir = TestTempDir::new("flagged-base");
         let _config = guard_example_config(&_config_dir);
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD_EXAMPLE", "secret");
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
@@ -2537,10 +2533,8 @@ mod tests {
         // with nothing configured, the client construction fails
         // with MissingCredentials before any backend is contacted,
         // in dry-run as in live runs.
-        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _config_dir = TestTempDir::new("no-creds");
         let _config = guard_example_config(&_config_dir);
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
@@ -2573,10 +2567,8 @@ mod tests {
     fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull() {
         // The client resolves OBS credentials even in dry-run, and
         // refuses without them.
-        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _config_dir = TestTempDir::new("dry-run-creds");
         let _config = guard_example_config(&_config_dir);
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
         // An ambient API key or password file would refuse the Basic pair; keep them out.
@@ -2610,10 +2602,8 @@ mod tests {
         // credential configured anywhere, an `--instance` flag
         // fails the call with MissingCredentials instead of
         // building a credential-less client.
-        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _config_dir = TestTempDir::new("live-update-no-creds");
         let _config = guard_example_config(&_config_dir);
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
@@ -2964,7 +2954,6 @@ mod tests {
         // The token is cleared, not assumed absent: the CI test
         // job runs with a provisioned Gitea token in the
         // environment, which would pass the gate.
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
         let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
         let err = checkout_pr("obs:123", &Debug::disabled(), false, None).unwrap_err();
@@ -2979,7 +2968,6 @@ mod tests {
         // The token is cleared, not assumed absent: the CI test
         // job runs with a provisioned Gitea token in the
         // environment, which would pass the gate.
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
         let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
         let err = checkout_pr("nonsense", &Debug::disabled(), false, None).unwrap_err();

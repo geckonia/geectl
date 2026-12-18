@@ -1331,14 +1331,14 @@ impl<'a> LocalBuild<'a> {
 /// counts only when it is a Windows-absolute path — Git Bash sets a
 /// POSIX-style `HOME` — and `USERPROFILE` is the fallback.
 pub fn default_cache_dir() -> Result<PathBuf, GeectlError> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+    if let Ok(xdg) = crate::env::var("XDG_CACHE_HOME") {
         let xdg = xdg.trim();
         if !xdg.is_empty() {
             return Ok(PathBuf::from(xdg).join("geectl"));
         }
     }
-    let home_var = std::env::var("HOME").ok();
-    let userprofile_var = std::env::var("USERPROFILE").ok();
+    let home_var = crate::env::var("HOME").ok();
+    let userprofile_var = crate::env::var("USERPROFILE").ok();
     // On Windows the home lookup also tries USERPROFILE; name it
     // so the error lists every variable that was actually consulted.
     let no_home = if cfg!(windows) {
@@ -3281,7 +3281,7 @@ impl<'a> LocalBuild<'a> {
     /// known: any other failure may mean the image exists and the
     /// engine cannot say so, so callers must not treat it as absent.
     fn podman_digest(&self, podman: &Path) -> Result<Option<String>, GeectlError> {
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(["image", "inspect", "--format", "{{.Digest}}", DEFAULT_IMAGE]);
         let output =
             run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).map_err(|e| {
@@ -3335,7 +3335,7 @@ impl<'a> LocalBuild<'a> {
     /// the engine and the image are fine, the build ran out of
     /// time during the pull.
     fn podman_pull(&self, podman: &Path, timeout: Duration) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(["pull", DEFAULT_IMAGE]);
         let output = run_with_timeout(&mut cmd, timeout).map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut {
@@ -3372,7 +3372,7 @@ impl<'a> LocalBuild<'a> {
     /// only, and the record says so by omission).
     fn podman_image_size(&self, digest: &str) -> Option<u64> {
         let podman = which(&self.podman)?;
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(["image", "inspect", "--format", "{{.Size}}", digest]);
         let output = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).ok()?;
         if !output.status.success() {
@@ -4137,7 +4137,7 @@ impl<'a> LocalBuild<'a> {
         let workers = PARALLEL_DEP_DOWNLOADS.min(parallel.len());
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| {
+                crate::env::spawn_scoped(scope, || {
                     let mut local_stats = CacheStats::default();
                     loop {
                         if failed.load(Ordering::Relaxed) {
@@ -5343,7 +5343,7 @@ impl PodmanContainer {
         argv: &[String],
         on_failed_run: impl FnOnce(String) -> GeectlError,
     ) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(argv);
         let output =
             run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).map_err(|e| {
@@ -5374,7 +5374,7 @@ impl PodmanContainer {
         argv: &[String],
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
-        let mut cmd = Command::new(&self.podman);
+        let mut cmd = crate::env::command(&self.podman);
         cmd.arg("exec")
             .arg("-w")
             .arg(&self.workdir)
@@ -5394,7 +5394,7 @@ impl PodmanContainer {
         stdin_bytes: &[u8],
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
-        let mut cmd = Command::new(&self.podman);
+        let mut cmd = crate::env::command(&self.podman);
         cmd.arg("exec")
             .arg("-i")
             .arg("-w")
@@ -5455,7 +5455,7 @@ impl PodmanContainer {
     }
 
     fn stop(&self) {
-        let mut cmd = Command::new(&self.podman);
+        let mut cmd = crate::env::command(&self.podman);
         cmd.args(["stop", "--time", "10", &self.name]);
         let _ = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS));
     }
@@ -5463,7 +5463,7 @@ impl PodmanContainer {
     /// Kill the container at once: the run has already failed, so
     /// nothing in the container has anything left to finish.
     fn kill(&self) {
-        let mut cmd = Command::new(&self.podman);
+        let mut cmd = crate::env::command(&self.podman);
         cmd.args(["kill", &self.name]);
         let _ = run_with_timeout(&mut cmd, Duration::from_secs(KILL_TIMEOUT_SECS));
     }
@@ -6031,7 +6031,7 @@ impl BuildContainer {
         container_path: &Path,
         deadline: std::time::Instant,
     ) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(self.inner.podman());
+        let mut cmd = crate::env::command(self.inner.podman());
         cmd.arg("cp").arg(host_path).arg(format!(
             "{}:{}",
             self.inner.name(),
@@ -6061,7 +6061,7 @@ impl BuildContainer {
         host_path: &Path,
         deadline: std::time::Instant,
     ) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(self.inner.podman());
+        let mut cmd = crate::env::command(self.inner.podman());
         cmd.arg("cp")
             .arg(format!(
                 "{}:{}",
@@ -6302,7 +6302,7 @@ impl BuildContainer {
                 "tar not found on PATH; cannot preserve the build root",
             )
         })?;
-        let mut create = Command::new(self.inner.podman());
+        let mut create = crate::env::command(self.inner.podman());
         create
             .arg("exec")
             .arg(self.inner.name())
@@ -6317,7 +6317,7 @@ impl BuildContainer {
             .arg("-C")
             .arg(engine_root)
             .arg(".mount");
-        let mut extract = Command::new(&tar);
+        let mut extract = crate::env::command(&tar);
         extract
             .arg("--xattrs")
             .arg("-xf")
@@ -6815,7 +6815,7 @@ fn run_with_stdin(
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let stdin_data = stdin_bytes.to_vec();
-    let stdin_writer = std::thread::spawn(move || {
+    let stdin_writer = crate::env::spawn_thread(move || {
         if let Some(mut stdin) = stdin.take() {
             use std::io::Write;
             // Dropping stdin closes it: the reader sees EOF after
@@ -6908,7 +6908,7 @@ fn run_tar_pipe(
     // the copy thread without EOF, so the join is bounded and the
     // thread is detached on expiry, never hung past the deadline.
     let (copy_tx, copy_rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::env::spawn_thread(move || {
         // A manual loop, not `io::copy`: the byte count is owed on
         // the tolerated broken-pipe path — the caller reports it —
         // and a short read must not end the stream.
@@ -7041,7 +7041,7 @@ fn spawn_drain(stream: Option<impl Read + Send + 'static>) -> Drain {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = mpsc::channel();
     let shared = Arc::clone(&buf);
-    std::thread::spawn(move || {
+    crate::env::spawn_thread(move || {
         drain_into(stream, &shared);
         let _ = done_tx.send(());
     });
@@ -7099,7 +7099,7 @@ fn which(path: &Path) -> Option<PathBuf> {
             None
         };
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = crate::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(path);
         if candidate.is_file() {
@@ -8420,7 +8420,7 @@ impl<'a> LocalBuild<'a> {
             seen.push(digest.clone());
             out.push((digest, size));
         }
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(["images", "--format", "{{.Repository}} {{.Digest}}"]);
         let output = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS));
         let Ok(output) = output else {
@@ -9167,7 +9167,7 @@ impl<'a> LocalBuild<'a> {
                 "podman not found on PATH",
             ));
         };
-        let mut cmd = Command::new(podman);
+        let mut cmd = crate::env::command(podman);
         cmd.args(["rmi", digest.to_string_lossy().as_ref()]);
         let output = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS))?;
         let status = output.status;
@@ -13306,7 +13306,18 @@ fn collect_root_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, GITEA_ENV_LOCK};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
+
+    /// Pin the variables `effective_config` reads as unset, so
+    /// the ambient environment cannot change the resolution.
+    fn pin_effective_env_unset() -> Vec<RestoreVar> {
+        vec![
+            RestoreVar::remove(crate::config::OBS_URL_VAR),
+            RestoreVar::remove(crate::config::GITEA_URL_VAR),
+            RestoreVar::remove(crate::config::FORMAT_VAR),
+            RestoreVar::remove("GEECTL_DOTENV"),
+        ]
+    }
 
     /// A fresh temp directory per test: no two tests share one,
     /// and a leftover directory from an interrupted run can never
@@ -13378,9 +13389,7 @@ mod tests {
         // The vertical built from the effective config must honour
         // the configured values, and fall back to the defaults when
         // they are absent.
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
@@ -13417,11 +13426,11 @@ mod tests {
 
     #[test]
     fn from_config_honours_selinux_relabel() {
+        let _env = pin_effective_env_unset();
         // The relabel toggle rides through the effective config
         // into the vertical; an explicit value wins either way.
         // The unset default follows the host (see
         // `selinux_relabel_defaults_to_the_host_enforcing_state`).
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file_config = crate::config::Config {
@@ -14540,7 +14549,7 @@ mod tests {
                 let mut handles = Vec::new();
                 for _ in 0..2 {
                     let start = std::sync::Arc::clone(&start);
-                    handles.push(scope.spawn(move || {
+                    handles.push(crate::env::spawn_scoped(scope, move || {
                         start.wait();
                         let mut stats = CacheStats::default();
                         vertical.ensure_cached(req, info, dep, binary, &mut stats, dead_mirrors)
@@ -15755,13 +15764,13 @@ exit 0
 
         #[test]
         fn build_container_mount_relabel_follows_the_unset_config_default() {
+            let _env = pin_effective_env_unset();
             // #896: with `build.selinux_relabel` unset, the relabel default
             // follows the host enforcing state all the way to the bind-mount
             // the build container gets — the vertical's flag alone does not
             // prove the mount carries it. The expectation is the live host
             // state, so the test pins the wiring on any host: enforcing
             // hosts relabel, permissive hosts do not.
-            let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = TempDir::new();
             let (podman, call_log, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
@@ -18399,7 +18408,7 @@ exit 0
             // inherits it as stdin and holds the open file
             // description until it exits.
             let dup = lock._file.try_clone().unwrap();
-            let mut child = Command::new("sleep")
+            let mut child = crate::env::command("sleep")
                 .arg("1")
                 .stdin(std::process::Stdio::from(dup))
                 .stdout(std::process::Stdio::null())
@@ -22091,7 +22100,7 @@ exit 0
 
         #[test]
         fn install_failure_detail_carries_stdout_and_stderr() {
-            let status = std::process::Command::new("false")
+            let status = crate::env::command("false")
                 .output()
                 .expect("false runs")
                 .status;
@@ -22122,7 +22131,7 @@ exit 0
         /// failure text, for the `install_with_repo_fallback`
         /// pins.
         fn failed_metadata_install() -> std::process::Output {
-            let status = std::process::Command::new("false")
+            let status = crate::env::command("false")
                 .output()
                 .expect("false runs")
                 .status;
@@ -22137,9 +22146,7 @@ exit 0
         /// A successful exec output, for the
         /// `install_with_repo_fallback` pins.
         fn successful_exec() -> std::process::Output {
-            std::process::Command::new("true")
-                .output()
-                .expect("true runs")
+            crate::env::command("true").output().expect("true runs")
         }
 
         #[test]
@@ -22279,7 +22286,7 @@ exit 0
                     let n = calls.get();
                     calls.set(n + 1);
                     if n == 0 {
-                        let status = std::process::Command::new("false")
+                        let status = crate::env::command("false")
                             .output()
                             .expect("false runs")
                             .status;
@@ -22621,7 +22628,7 @@ exit 0
                 } else {
                     // /usr/bin/true, not /bin/true: the latter
                     // does not exist on macOS.
-                    Command::new("/usr/bin/true").spawn()
+                    crate::env::command("/usr/bin/true").spawn()
                 }
             })
             .unwrap();
@@ -22679,7 +22686,7 @@ exit 0
                 } else {
                     // /usr/bin/true, not /bin/true: the latter
                     // does not exist on macOS.
-                    Command::new("/usr/bin/true").spawn()
+                    crate::env::command("/usr/bin/true").spawn()
                 }
             })
             .unwrap();
@@ -22725,7 +22732,7 @@ exit 0
                 } else {
                     // /usr/bin/true, not /bin/true: the latter
                     // does not exist on macOS.
-                    Command::new("/usr/bin/true").spawn()
+                    crate::env::command("/usr/bin/true").spawn()
                 }
             })
             .unwrap();
@@ -22751,7 +22758,7 @@ exit 0
             // Hold the script open for writing, as a forked child
             // does between fork and exec.
             let _held = std::fs::File::options().write(true).open(&script).unwrap();
-            let err = Command::new(&script).output().unwrap_err();
+            let err = crate::env::command(&script).output().unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
             assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
         }
@@ -22771,12 +22778,12 @@ exit 0
             // producer still exits 0, the shape the preserve hits
             // at the tail of a real root. The exact count assumes
             // the producer's first chunk lands whole.
-            let mut create = Command::new("/bin/sh");
+            let mut create = crate::env::command("/bin/sh");
             create.args([
                 "-c",
                 "head -c 8192 /dev/zero; sleep 0.2; head -c 1808 /dev/zero",
             ]);
-            let mut extract = Command::new("/usr/bin/head");
+            let mut extract = crate::env::command("/usr/bin/head");
             extract.args(["-c", "100"]);
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             let bytes = run_tar_pipe(&mut create, &mut extract, deadline)
@@ -27110,9 +27117,9 @@ exit 0
             let mut handles = Vec::new();
             for _ in 0..4 {
                 let stop = Arc::clone(&stop);
-                handles.push(std::thread::spawn(move || {
+                handles.push(crate::env::spawn_thread(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = std::process::Command::new("true").status();
+                        let _ = crate::env::command("true").status();
                     }
                 }));
             }
@@ -27695,12 +27702,12 @@ exit 0
         fn run_with_timeout_kills_a_hung_command() {
             // The probe deadline is the point: a hung command returns
             // `TimedOut` promptly instead of blocking the caller.
-            let mut cmd = Command::new("sleep");
+            let mut cmd = crate::env::command("sleep");
             cmd.arg("30");
             let err = run_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
             // And a fast command returns its output.
-            let mut cmd = Command::new("echo");
+            let mut cmd = crate::env::command("echo");
             cmd.arg("hi");
             let output = run_with_timeout(&mut cmd, Duration::from_secs(10)).unwrap();
             assert!(output.status.success());
@@ -27716,7 +27723,7 @@ exit 0
             // after the drain timeout instead.
             let dir = TempDir::new();
             let pidfile = dir.path().join("grandchild.pid");
-            let mut cmd = Command::new("sh");
+            let mut cmd = crate::env::command("sh");
             cmd.arg("-c").arg(format!(
                 "sleep 30 >&1 & echo $! > \"{}\"; echo done",
                 pidfile.display()
@@ -27731,7 +27738,7 @@ exit 0
             // Reap the grandchild so it does not outlive the test.
             if let Ok(pid) = fs::read_to_string(&pidfile) {
                 if let Ok(pid) = pid.trim().parse::<u32>() {
-                    let _ = Command::new("kill")
+                    let _ = crate::env::command("kill")
                         .args(["-KILL", &pid.to_string()])
                         .status();
                 }
@@ -28979,7 +28986,7 @@ exit 0
         /// resolve the checkout's project without a real checkout.
         fn make_working_copy(src: &Path, project: &str, package: &str, backend: &str) {
             let git = |args: &[&str]| {
-                let status = Command::new("git")
+                let status = crate::env::command("git")
                     .args(args)
                     .current_dir(src)
                     .status()
@@ -29251,7 +29258,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
-            let status = Command::new("git")
+            let status = crate::env::command("git")
                 .args(["config", "--local", "geectl.apiurl", "not a url"])
                 .current_dir(&src)
                 .status()
@@ -29772,7 +29779,7 @@ exit 0
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
-            let status = Command::new("git")
+            let status = crate::env::command("git")
                 .args(["config", "--local", "geectl.pr-ref", "refs/pull/1/head"])
                 .current_dir(&src)
                 .status()

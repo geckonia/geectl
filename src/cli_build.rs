@@ -4522,8 +4522,7 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_falls_back_to_the_default_cache_dir_on_a_malformed_config() {
-        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::RestoreVar;
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-malformed-config-{}",
             std::process::id()
@@ -4574,8 +4573,7 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_keeps_the_two_configs_guard_loud() {
-        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::RestoreVar;
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-two-configs-{}",
             std::process::id()
@@ -4639,8 +4637,7 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_uses_the_valid_sibling_config() {
         // XDG malformed, HOME valid: the valid sibling governs.
-        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::RestoreVar;
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-valid-sibling-{}",
             std::process::id()
@@ -4669,8 +4666,7 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_uses_the_xdg_config_when_home_is_malformed() {
-        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::RestoreVar;
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-xdg-sibling-{}",
             std::process::id()
@@ -4703,8 +4699,7 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_falls_back_when_both_configs_are_malformed() {
-        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::RestoreVar;
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-both-malformed-{}",
             std::process::id()

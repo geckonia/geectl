@@ -39,6 +39,7 @@ use crate::error::{ErrorKind, GeectlError};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::sync::OnceLock;
 
 /// The credentials a provider supplies, as data. The HTTP client applies
@@ -2282,26 +2283,36 @@ fn load_dotenv_at(path: &Path) -> Result<Option<HashMap<String, String>>, Geectl
 /// cannot change under a run between the startup load in `main.rs`
 /// and a later [`snapshot_env`] call. [`load_dotenv_at`] stays
 /// uncached, for tests that load explicit paths.
+#[cfg(not(test))]
 static DOTENV_CACHE: OnceLock<Result<Option<HashMap<String, String>>, GeectlError>> =
     OnceLock::new();
 
 /// Load the `.env` file from the current working directory, if
 /// present — see [`load_dotenv_at`]. The file is looked up in the
 /// working directory only, never in a parent directory, and only
-/// when the real process environment opts in with `GEECTL_DOTENV=1`:
-/// without the opt-in the file is never read, so a stray `.env` in a
-/// working copy cannot change a run. The opt-in is read from the real
-/// environment only — a `GEECTL_DOTENV=1` line in the file itself
-/// never opts in. The loaded snapshot is cached for the process (see
-/// `DOTENV_CACHE`).
+/// when the environment opts in with `GEECTL_DOTENV=1`: without
+/// the opt-in the file is never read, so a stray `.env` in a
+/// working copy cannot change a run. A `GEECTL_DOTENV=1` line in
+/// the file itself never opts in. The loaded snapshot is cached
+/// for the process.
 pub fn load_dotenv() -> Result<Option<HashMap<String, String>>, GeectlError> {
-    DOTENV_CACHE.get_or_init(load_dotenv_uncached).clone()
+    // Under `cfg(test)` the opt-in is pinned per test thread
+    // (see `crate::env`), so the process-wide cache would leak
+    // one test's opt-in into every later test: read uncached.
+    #[cfg(test)]
+    {
+        load_dotenv_uncached()
+    }
+    #[cfg(not(test))]
+    {
+        DOTENV_CACHE.get_or_init(load_dotenv_uncached).clone()
+    }
 }
 
 /// Read the working-directory `.env` file once, uncached: the
 /// `OnceLock` initializer for [`load_dotenv`].
 fn load_dotenv_uncached() -> Result<Option<HashMap<String, String>>, GeectlError> {
-    if !dotenv_opted_in_from(std::env::var(DOTENV_OPT_IN_VAR).ok().as_deref()) {
+    if !dotenv_opted_in_from(crate::env::var(DOTENV_OPT_IN_VAR).ok().as_deref()) {
         return Ok(None);
     }
     load_dotenv_at(Path::new(DOTENV_FILE))
@@ -2350,7 +2361,7 @@ pub(crate) fn merge_snapshot(
 pub(crate) fn snapshot_env(names: &[&str]) -> Result<HashMap<String, String>, GeectlError> {
     let mut real = HashMap::new();
     for name in names {
-        if let Some(value) = std::env::var_os(name) {
+        if let Some(value) = crate::env::var_os(name) {
             let value = value.into_string().map_err(|_| {
                 GeectlError::new(ErrorKind::ConfigError, format!("{name} is not valid UTF-8"))
             })?;
@@ -2779,7 +2790,7 @@ impl GiteaSshKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{RestoreVar, OBS_ENV_LOCK};
+    use crate::obs::test_support::RestoreVar;
 
     #[test]
     fn no_auth_supplies_no_credentials() {
@@ -4105,7 +4116,7 @@ mod tests {
             std::process::id(),
             SECRET_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let status = std::process::Command::new("mkfifo")
+        let status = crate::env::command("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");
@@ -4122,7 +4133,6 @@ mod tests {
         // reads as absent; a plain variable or another alias's
         // variable reads as configured, so the flagged alias's
         // absence fails closed instead of planning anonymously.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
@@ -4158,10 +4168,8 @@ mod tests {
         // as present (raw var_os) or absent.
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let var = "GEECTL_OBS_USERNAME_EXAMPLE";
-        let _guard = RestoreVar::remove(var);
-        std::env::set_var(var, OsStr::from_bytes(b"\xff"));
+        let _guard = RestoreVar::set_os(var, OsStr::from_bytes(b"\xff").to_os_string());
         let err = EnvObsAuth::obs_instance_has_any_credential("example").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
@@ -4171,7 +4179,6 @@ mod tests {
         // Same split as the OBS side: nothing set anywhere reads
         // as absent; a plain token or another alias's token reads
         // as configured.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _plain = RestoreVar::remove("GEECTL_GITEA_TOKEN");
         let _plain_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
         let _example = RestoreVar::remove("GEECTL_GITEA_TOKEN_EXAMPLE");

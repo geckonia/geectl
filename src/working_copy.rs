@@ -70,7 +70,6 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
-use std::process::Command;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -99,7 +98,7 @@ fn parse_git_network_timeout(value: Option<String>) -> Duration {
 fn git_network_timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
-        parse_git_network_timeout(std::env::var("GEectl_GIT_NETWORK_TIMEOUT_SECS").ok())
+        parse_git_network_timeout(crate::env::var("GEectl_GIT_NETWORK_TIMEOUT_SECS").ok())
     })
 }
 
@@ -2296,8 +2295,8 @@ fn ensure_ssh_dir_for(home: &Path) {
 /// throughout: no home directory, or a directory that cannot be
 /// created, leaves the operation to ssh's own behaviour.
 fn ensure_ssh_dir() {
-    let home_var = std::env::var("HOME").ok();
-    let userprofile_var = std::env::var("USERPROFILE").ok();
+    let home_var = crate::env::var("HOME").ok();
+    let userprofile_var = crate::env::var("USERPROFILE").ok();
     let Some(home) = crate::config::home_dir(home_var.as_deref(), userprofile_var.as_deref())
     else {
         return;
@@ -2345,7 +2344,7 @@ fn close_ssh_control_masters_in(dir: &Path) {
 /// the caller.
 #[cfg(unix)]
 fn run_ssh_control_exit(socket: &Path) -> std::io::Result<()> {
-    let mut child = Command::new("ssh")
+    let mut child = crate::env::command("ssh")
         .arg("-O")
         .arg("exit")
         .arg("-o")
@@ -7119,7 +7118,11 @@ pub fn status(wc: &WorkingCopy) -> Result<Vec<StatusEntry>, GeectlError> {
             let changes = name_status(&wc.root, &[])?;
             Ok::<_, GeectlError>((changes, unmerged_files(wc)))
         };
-        let worker = std::thread::Builder::new().spawn_scoped(scope, read_worktree);
+        let worker = crate::env::spawn_scoped_with_builder(
+            std::thread::Builder::new(),
+            scope,
+            read_worktree,
+        );
         let cached = name_status(&wc.root, &["--cached", &base]);
         let untracked = git(
             &wc.root,
@@ -13758,8 +13761,7 @@ mod tests {
     use crate::changelog::validate::Finding;
     use crate::http::HttpClient;
     use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, GITEA_ENV_LOCK,
-        HOME_ENV_LOCK,
+        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar,
     };
     use crate::pull_request::PullRequestClient;
     use crate::pull_request_handle::PullRequestEndpoint;
@@ -13852,44 +13854,33 @@ mod tests {
         }
     }
 
-    /// The tests pinning `git_identity` hold the HOME lock and
-    /// redirect HOME at an empty temp home, so they never read the
-    /// developer's real `~/.gitconfig`. Only for homes that stay
-    /// empty: a home that will hold files uses
-    /// `populated_home_guard`, which is retained before publishing.
-    fn empty_home_guard() -> (
-        std::sync::MutexGuard<'static, ()>,
-        TempDirGuard,
-        (RestoreVar, RestoreVar),
-    ) {
-        let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    /// The tests pinning `git_identity` redirect HOME at an
+    /// empty temp home, so they never read the developer's real
+    /// `~/.gitconfig`. Only for homes that stay empty: a home
+    /// that will hold files uses `populated_home_guard`, which
+    /// is retained before publishing.
+    fn empty_home_guard() -> (TempDirGuard, (RestoreVar, RestoreVar)) {
         let home = TempDirGuard::new("git-identity-fake-home");
         let guard = guard_home(&home);
-        (lock, home, guard)
+        (home, guard)
     }
 
     /// A populated fake home, retained before it is exposed: the
     /// files are written and the directory kept BEFORE `HOME`
     /// points at it, so no git child can inherit a path that a
     /// later unwind deletes, and no call site can publish the
-    /// home and forget the keep. The lock is first in the
-    /// returned tuple so it drops last, after the HOME restore.
-    /// Returns the lock, the kept home's path, and the env
-    /// guards; the home directory itself is kept for the process
-    /// lifetime, the guard drops without deleting it.
+    /// home and forget the keep. Returns the kept home's path
+    /// and the env guards; the home directory itself is kept
+    /// for the process lifetime, the guard drops without
+    /// deleting it.
     fn populated_home_guard(
         name: &str,
         populate: impl FnOnce(&Path),
-    ) -> (
-        std::sync::MutexGuard<'static, ()>,
-        PathBuf,
-        (RestoreVar, RestoreVar),
-    ) {
-        let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ) -> (PathBuf, (RestoreVar, RestoreVar)) {
         let home = TempDirGuard::new(name);
         populate(&home.path);
         let guard = guard_home(&home);
-        (lock, home.path.clone(), guard)
+        (home.path.clone(), guard)
     }
 
     fn set_local_identity(dir: &Path, name: &str, email: &str) {
@@ -13929,7 +13920,7 @@ mod tests {
 
     #[test]
     fn git_identity_reads_local_identity() {
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("git-identity-local");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         set_local_identity(&dir.path, "Jane Packager", "jane@example.com");
@@ -13946,7 +13937,7 @@ mod tests {
     fn git_identity_synthesized_local_identity_is_none() {
         // A working copy's repo-local `geectl` identity is never a
         // real person's identity.
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("git-identity-synth");
         init_repo(&dir.path);
         assert_eq!(git_identity(&dir.path).unwrap(), None);
@@ -13956,7 +13947,7 @@ mod tests {
     fn git_identity_local_placeholder_falls_through_to_global() {
         // The placeholder local values are skipped, not read: the
         // user's global identity shows through a working copy.
-        let (_lock, _home, _guard) = populated_home_guard("git-identity-fallthrough", |home| {
+        let (_home, _guard) = populated_home_guard("git-identity-fallthrough", |home| {
             set_global_identity(home, "Jane Packager", "jane@example.com");
         });
         let dir = TempDirGuard::new("git-identity-fallthrough");
@@ -13976,7 +13967,7 @@ mod tests {
         // is a configured pair, used as-is — the name must not
         // fall through to the global name while the email stays
         // local.
-        let (_lock, _home, _guard) = populated_home_guard("git-identity-mixed-name", |home| {
+        let (_home, _guard) = populated_home_guard("git-identity-mixed-name", |home| {
             set_global_identity(home, "Global Person", "global@example.com");
         });
         let dir = TempDirGuard::new("git-identity-mixed-name");
@@ -13996,7 +13987,7 @@ mod tests {
         // The mirror case: a placeholder local email with a real
         // local name is the configured local pair, not a mix of
         // the local name with the global email.
-        let (_lock, _home, _guard) = populated_home_guard("git-identity-mixed-email", |home| {
+        let (_home, _guard) = populated_home_guard("git-identity-mixed-email", |home| {
             set_global_identity(home, "Global Person", "global@example.com");
         });
         let dir = TempDirGuard::new("git-identity-mixed-email");
@@ -14015,7 +14006,7 @@ mod tests {
     fn git_identity_global_identity_outside_a_repo() {
         // A plain package directory is not a work tree, but the
         // global identity still applies.
-        let (_lock, _home, _guard) = populated_home_guard("git-identity-global", |home| {
+        let (_home, _guard) = populated_home_guard("git-identity-global", |home| {
             set_global_identity(home, "Jane Packager", "jane@example.com");
         });
         let dir = TempDirGuard::new("git-identity-plain-dir");
@@ -14030,7 +14021,7 @@ mod tests {
 
     #[test]
     fn git_identity_unset_is_none() {
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("git-identity-unset");
         assert_eq!(git_identity(&dir.path).unwrap(), None);
     }
@@ -14038,7 +14029,7 @@ mod tests {
     #[test]
     fn git_identity_partial_is_none() {
         // A name with no email anywhere identifies nobody.
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("git-identity-partial");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         git(
@@ -14053,7 +14044,7 @@ mod tests {
 
     #[test]
     fn git_identity_missing_dir_is_none() {
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         assert_eq!(
             git_identity(Path::new("/definitely/not/a/real/dir")).unwrap(),
             None
@@ -14068,7 +14059,7 @@ mod tests {
         // work committed there comes out authored as geectl - the
         // #1214 shape. Synthesized commits carry the identity
         // per-invocation instead (see `git_synth`).
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("write-record-no-identity");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         write_record(
@@ -14160,7 +14151,7 @@ mod tests {
         // The convert flow's identity with nothing configured
         // anywhere: the synthesized pair, resolved, never written
         // into the repo.
-        let (_lock, _home, _guard) = empty_home_guard();
+        let (_home, _guard) = empty_home_guard();
         let dir = TempDirGuard::new("commit-identity-synth");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         assert_eq!(
@@ -14184,7 +14175,7 @@ mod tests {
     fn commit_identity_uses_the_configured_identity_without_writing() {
         // With a global identity configured, that is the one
         // resolved — still without writing anything locally.
-        let (_lock, _home, _guard) = populated_home_guard("commit-identity-global", |home| {
+        let (_home, _guard) = populated_home_guard("commit-identity-global", |home| {
             set_global_identity(home, "Jane Packager", "jane@example.com");
         });
         let dir = TempDirGuard::new("commit-identity-global");
@@ -14215,7 +14206,7 @@ mod tests {
         // author. The per-invocation identity pins the author
         // and committer keys too, so the synthesized commit is
         // geectl whatever the config holds (#1219).
-        let (_lock, _home, _guard) = populated_home_guard("git-identity-precedence", |home| {
+        let (_home, _guard) = populated_home_guard("git-identity-precedence", |home| {
             set_global_identity_with_author(
                 home,
                 "Global User",
@@ -14264,16 +14255,15 @@ mod tests {
         // identity is the `user.*` pair, and the commit is
         // authored with it — not with the `author.*` pair git
         // would otherwise prefer (#1219).
-        let (_lock, _home, _guard) =
-            populated_home_guard("git-identity-resolved-precedence", |home| {
-                set_global_identity_with_author(
-                    home,
-                    "Jane Packager",
-                    "jane@example.com",
-                    "Sample",
-                    "sample@example.org",
-                );
-            });
+        let (_home, _guard) = populated_home_guard("git-identity-resolved-precedence", |home| {
+            set_global_identity_with_author(
+                home,
+                "Jane Packager",
+                "jane@example.com",
+                "Sample",
+                "sample@example.org",
+            );
+        });
         let dir = TempDirGuard::new("git-identity-resolved-precedence");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         let identity = commit_identity(&dir.path).unwrap();
@@ -16449,7 +16439,7 @@ mod tests {
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..8 {
-                handles.push(scope.spawn(|| {
+                handles.push(crate::env::spawn_scoped(scope, || {
                     for _ in 0..4 {
                         assert_eq!(build_staged_link_tree(&wc, &target).unwrap(), expected);
                     }
@@ -22534,7 +22524,7 @@ mod tests {
             .enumerate()
             .map(|(i, sha)| format!("{mode} {sha} {}\t{path}\n", i + 1))
             .collect::<String>();
-        let mut child = std::process::Command::new("git")
+        let mut child = crate::env::command("git")
             .args(["update-index", "--index-info"])
             .current_dir(dir)
             .stdin(std::process::Stdio::piped())
@@ -22923,7 +22913,7 @@ mod tests {
         let root = dir.path.clone();
         let stop_mutator = stop.clone();
         let broken_mutator = broken.clone();
-        let mutator = std::thread::spawn(move || {
+        let mutator = crate::env::spawn_thread(move || {
             while !stop_mutator.load(std::sync::atomic::Ordering::Relaxed) {
                 if git(&root, "reset", &["-q", "--", "a.spec"], &[]).is_err()
                     || git(&root, "add", &["a.spec"], &[]).is_err()
@@ -23218,13 +23208,13 @@ mod tests {
             let flag = shutdown.clone();
             // `git --exec-path` locates `git-http-backend` for
             // this git installation.
-            let exec_path = std::process::Command::new("git")
+            let exec_path = crate::env::command("git")
                 .arg("--exec-path")
                 .output()
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
                 .unwrap_or_default();
             let backend = PathBuf::from(exec_path).join("git-http-backend");
-            std::thread::spawn(move || {
+            crate::env::spawn_thread(move || {
                 // A blocking accept: the wake-up connect in
                 // `Drop` unblocks it for shutdown. An accept
                 // error is never fatal — under a full test load
@@ -23238,7 +23228,7 @@ mod tests {
                         Ok((stream, _)) => {
                             let root = root.clone();
                             let backend = backend.clone();
-                            std::thread::spawn(move || {
+                            crate::env::spawn_thread(move || {
                                 serve_http_backend(stream, &root, &backend);
                             });
                         }
@@ -23320,7 +23310,7 @@ mod tests {
         // The request is fully read: the reader turns back
         // into the stream for the response.
         let mut stream = reader.into_inner();
-        let mut cmd = std::process::Command::new(backend);
+        let mut cmd = crate::env::command(backend);
         cmd.env("GIT_PROJECT_ROOT", root);
         cmd.env("GIT_HTTP_EXPORT_ALL", "1");
         cmd.env("PATH_INFO", &path);
@@ -25172,7 +25162,7 @@ mod tests {
         // semantics, not geectl's implementation of them.
         let dir = TempDirGuard::new("git-urlmatch-probes");
         let probe = |url: &str| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args([
                     "-c",
                     "http.https://forge.example/gitea.reviewprobe=yes",
@@ -25216,7 +25206,7 @@ mod tests {
         // the request Git issues for the configured remote, so
         // it must not ground a refusal here.
         let double_slash_probe = |url: &str| {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args([
                     "-c",
                     "http.https://forge.example/team//.reviewprobe=yes",
@@ -25304,7 +25294,7 @@ mod tests {
             let base = format!("http://127.0.0.1:{port}");
             let scope = format!("{base}/team//");
             let url = format!("{base}{repo_path}");
-            let out = std::process::Command::new("git")
+            let out = crate::env::command("git")
                 .args(["ls-remote", &url])
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", format!("http.{scope}.extraHeader"))
@@ -26424,7 +26414,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::env::spawn_thread(move || {
             let mut found = None;
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -26458,7 +26448,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::env::spawn_thread(move || {
             let mut found = None;
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -29008,22 +28998,13 @@ mod tests {
         let _ = dir;
     }
 
-    /// Serializes the tests that pin `GIT_AUTHOR_DATE` /
-    /// `GIT_COMMITTER_DATE`: the dates are process-global, so a
-    /// guard drop in one test would remove them mid-commit in
-    /// the other and change its SHA.
-    static GIT_DATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn commit_git_synthesizes_a_commit_for_staged_changes() {
         // Fixed author and committer dates: the synthesized
         // commit's SHA is deterministic, so the OBS-side sync
-        // read can name it in advance. The dates are restored on
-        // drop, so no later test inherits them. The lock
-        // serializes the two date-pinning tests: the dates are
-        // process-global, so a guard drop in one test would
-        // otherwise remove them mid-commit in the other.
-        let _date_lock = GIT_DATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // read can name it in advance. The dates are pinned on
+        // this thread and restored on drop, so no later test
+        // inherits them.
         let _author_date = RestoreVar::set("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z");
         let _committer_date = RestoreVar::set("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
         let dir = TempDirGuard::new("git-commit-synth");
@@ -32249,13 +32230,12 @@ mod tests {
         // and `.gitconfig` must exist before any git child can
         // inherit the path, and the keep must not wait for an
         // assertion below to pass first.
-        let (_home_lock, _home, _home_guard) = populated_home_guard("fake-home", |home| {
+        let (_home, _home_guard) = populated_home_guard("fake-home", |home| {
             std::fs::write(home.join("excludes"), "*.patch\n").unwrap();
             // Gitconfig values treat `\` as an escape, so a Windows
             // path (`C:\...`) fails to parse; git on Windows accepts
-            // forward slashes. HOME is process-wide, so this config is
-            // visible to every test in this process: it must parse
-            // wherever a parallel test's `git init` reads it.
+            // forward slashes, so the config parses wherever
+            // this test's git children read it.
             let excludes = home.join("excludes").to_string_lossy().replace('\\', "/");
             std::fs::write(
                     home.join(".gitconfig"),
@@ -32362,7 +32342,7 @@ mod tests {
         // does not depend on scheduling luck.
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let repo = dir.path.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             // A dropped sender means the main thread already
             // failed its teardown asserts: report not-ignored
             // instead of panicking a second time.
@@ -32420,10 +32400,9 @@ mod tests {
             // tests use, so a fixture that stopped keeping would
             // fail here instead of a hand-rolled keep passing
             // in isolation.
-            let (_lock, home_dir, _guard) =
-                populated_home_guard("git-kept-home-gitconfig", |home| {
-                    set_global_identity(home, "Kept Person", "kept@example.com");
-                });
+            let (home_dir, _guard) = populated_home_guard("git-kept-home-gitconfig", |home| {
+                set_global_identity(home, "Kept Person", "kept@example.com");
+            });
             let home_path = home_dir.to_string_lossy().into_owned();
             // The git read runs on a thread after the teardown: the
             // channel orders it strictly after the keep, so the test
@@ -32433,7 +32412,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             let repo = dir.path.clone();
             let hp = home_path.clone();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 // A dropped sender means the main thread already
                 // failed its teardown asserts: report unreadable
                 // instead of panicking a second time.
@@ -32935,15 +32914,12 @@ mod tests {
         // directory: the synthesized commit skips it
         // (`--no-verify` plus the forced
         // `core.hooksPath=/dev/null`), so the commit still lands
-        // and pushes. Serialized with the other date-pinning
-        // test: see GIT_DATE_LOCK.
-        let _date_lock = GIT_DATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // and pushes.
         let _author_date = RestoreVar::set("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z");
         let _committer_date = RestoreVar::set("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hook");
@@ -33017,10 +32993,9 @@ mod tests {
         // A local commit with an empty message: the gate refuses
         // the push before anything is sent, and the origin head
         // does not move.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-empty-msg");
@@ -33071,10 +33046,9 @@ mod tests {
         // An empty local commit (no change against its parent):
         // the gate refuses the push, and the origin head does
         // not move.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-empty-commit");
@@ -33126,10 +33100,9 @@ mod tests {
         // pre-commit hook is ignored by design (see
         // `commit_git_ignores_a_failing_pre_commit_hook`); the
         // gate covers the push-time hook only.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hook");
@@ -33188,10 +33161,9 @@ mod tests {
         // no `.gitmodules`: the pointer has no URL, so nobody
         // downstream can resolve it, and the gate refuses the
         // push.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-no-url");
@@ -33249,10 +33221,9 @@ mod tests {
         // `.gitmodules`, but the recorded SHA is not present
         // locally: the gate refuses the push, naming the
         // submodule and the SHA.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-unresolved");
@@ -33321,10 +33292,9 @@ mod tests {
         // A gitlink with a URL in `.gitmodules`, pointing at a
         // commit object present locally: the gate passes and the
         // push lands.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-ok");
@@ -33398,10 +33368,9 @@ mod tests {
         // A pre-push hook without the executable bit is ignored
         // by git, so it is no guard that would be skipped: the
         // gate passes and the push lands.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hook-nonexec");
@@ -33462,10 +33431,9 @@ mod tests {
         // `core.hooksPath` points the gate at another directory:
         // an executable pre-push hook there blocks the push, even
         // though the checkout's own hooks directory is empty.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hooks-path");
@@ -33533,10 +33501,9 @@ mod tests {
         // The bad commit is the older of two pushed commits: a
         // head-only check would miss it, so the gate refuses the
         // push naming the empty message.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-older-bad-commit");
@@ -33593,10 +33560,9 @@ mod tests {
         // submodule, so the inherited pointer is not checked,
         // the gate passes, and the push lands. A checkout whose
         // submodules were never initialized pushes like this.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-inherited");
@@ -33668,10 +33634,9 @@ mod tests {
         // pointer to a SHA that is not present: the moved
         // pointer is a changed gitlink, so the gate refuses the
         // push naming the submodule and the SHA.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-moved");
@@ -33745,10 +33710,9 @@ mod tests {
         // directory: the gate refuses the push naming the path
         // itself, instead of failing the hook read with a
         // misleading remediation.
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the gate's global config read
-        // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the gate's
+        // global config read sees an empty home, never the
+        // developer's real one.
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hooks-path-file");
@@ -33889,10 +33853,6 @@ mod tests {
     fn effective_hooks_dir_reads_the_local_hooks_path() {
         // An absolute `core.hooksPath` in the local config is the
         // effective hooks directory as-is.
-        // HOME is process-wide: hold the lock for the whole
-        // test, so no HOME-redirecting test runs mid-test and
-        // no git subprocess reads a redirected HOME.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-local");
         init_repo(&dir.path);
         let hooks = dir.path.join("my-hooks");
@@ -33913,10 +33873,6 @@ mod tests {
     fn effective_hooks_dir_resolves_a_relative_hooks_path_against_the_checkout() {
         // A relative `core.hooksPath` resolves against the
         // checkout root, not the process working directory.
-        // HOME is process-wide: hold the lock for the whole
-        // test, so no HOME-redirecting test runs mid-test and
-        // no git subprocess reads a redirected HOME.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-relative");
         init_repo(&dir.path);
         git_ok(
@@ -33943,10 +33899,9 @@ mod tests {
         // HOME-redirecting test runs mid-test. The keep, not the
         // lock, is what protects git children launched outside
         // the lock.
-        let (_home_lock, home_path, _home_guards) =
-            populated_home_guard("git-hooks-fake-home", |home| {
-                write_global_hooks_path(home, "/global-hooks");
-            });
+        let (home_path, _home_guards) = populated_home_guard("git-hooks-fake-home", |home| {
+            write_global_hooks_path(home, "/global-hooks");
+        });
         let dir = TempDirGuard::new("git-hooks-scoped");
         init_repo(&dir.path);
         // The global value is a rooted path with no drive, so
@@ -34042,10 +33997,6 @@ mod tests {
         // worktree hooks directory. With the extension off, a
         // value in `config.worktree` is ignored and the local
         // value wins.
-        // HOME is process-wide: hold the lock for the whole
-        // test, so no HOME-redirecting test runs mid-test and
-        // no git subprocess reads a redirected HOME.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-worktree");
         init_repo(&dir.path);
         let local_hooks = dir.path.join("local-hooks");
@@ -34090,10 +34041,8 @@ mod tests {
         // the literal `~` path. Windows git cannot expand a
         // `~user/` path at all, so there the gate refuses it
         // instead (see below).
-        // HOME is process-wide: hold the lock and redirect it
-        // for the whole test, so the expansion is pinned to the
-        // fake home.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Redirect HOME for the whole test, so the expansion
+        // is pinned to the fake home.
         let home = TempDirGuard::new("git-hooks-tilde-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hooks-tilde");
@@ -34166,7 +34115,6 @@ mod tests {
         // cannot be expanded by git at all: the gate refuses the
         // push as a gate failure, never surfacing git's failure
         // as an infrastructure error.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-hooks-tilde-nouser-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hooks-tilde-nouser");
@@ -34206,10 +34154,11 @@ mod tests {
     /// config location) at a fake home for the rest of the test,
     /// restoring both on drop.
     ///
-    /// The home is retained before `HOME` is set, empty or not:
-    /// any git child may have inherited the path through process
-    /// `HOME`, and git fails its config read if the directory
-    /// disappears, even when it holds no file. A populated home
+    /// The home is retained before `HOME` is pinned, empty or
+    /// not: any git child may have inherited the path through
+    /// its `HOME`, and git fails its config read if the
+    /// directory disappears, even when it holds no file. A
+    /// populated home
     /// goes through `populated_home_guard`, which prepares the
     /// directory before publishing it here.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
@@ -34223,16 +34172,10 @@ mod tests {
 
     #[test]
     fn guard_home_keeps_the_published_home_after_teardown() {
-        // A home published through process HOME is never
-        // deleted: any git child may have inherited the path,
-        // and git fails its config read if the directory
-        // disappears, empty or not.
-        // The lock is held before `guard_home` and through the
-        // restore guards' drops: the test changes process-wide
-        // HOME and XDG_CONFIG_HOME, so without it another
-        // fixture's active values could be overwritten or
-        // stale ones restored.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A home published through HOME is never deleted: any
+        // git child may have inherited the path, and git fails
+        // its config read if the directory disappears, empty or
+        // not.
         let kept = {
             let home = TempDirGuard::new("git-guard-home-kept");
             let _guards = guard_home(&home);
@@ -37880,9 +37823,9 @@ mod tests {
         let path = format!(
             "{}:{}",
             shim_dir.path.display(),
-            std::env::var("PATH").unwrap_or_default()
+            crate::env::var("PATH").unwrap_or_default()
         );
-        std::env::set_var("PATH", &path);
+        let _path = RestoreVar::set("PATH", &path);
         let err = record_submitted_request(&dir.path, 1398493).unwrap_err();
         assert!(
             !err.stale_submitted_record(),
@@ -41100,8 +41043,7 @@ mod tests {
         // instance base matches the fixture checkout; the key
         // is a real file with a PEM shape and private mode,
         // which the key resolution requires.
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (_home_lock, _home, _home_guard) = empty_home_guard();
+        let (_home, _home_guard) = empty_home_guard();
         let key_path = dir.path.join("id_example");
         std::fs::write(
             &key_path,
@@ -41206,9 +41148,9 @@ mod tests {
         let stub_path = bin.join("ssh");
         std::fs::write(&stub_path, stub).unwrap();
         std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let old_path = crate::env::var_os("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
-        std::env::set_var("PATH", &new_path);
+        let _path = RestoreVar::set("PATH", &new_path);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = key_only_auth();
         let merged = |_: &PullRequestRef| {
@@ -41299,9 +41241,9 @@ mod tests {
         let stub_path = bin.join("ssh");
         std::fs::write(&stub_path, stub).unwrap();
         std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let old_path = crate::env::var_os("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
-        std::env::set_var("PATH", &new_path);
+        let _path = RestoreVar::set("PATH", &new_path);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = key_only_auth();
         let report = update_checked(
@@ -41554,9 +41496,9 @@ esac
         let stub_path = bin.join("ssh");
         std::fs::write(&stub_path, stub).unwrap();
         std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let old_path = crate::env::var_os("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
-        std::env::set_var("PATH", &new_path);
+        let _path = RestoreVar::set("PATH", &new_path);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = key_only_auth();
         let report = update_checked(
@@ -44496,7 +44438,7 @@ esac
         let http = checkout_http();
         let dir = TempDirGuard::new("adopt-fifo");
         osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
-        let status = std::process::Command::new("mkfifo")
+        let status = crate::env::command("mkfifo")
             .arg(dir.path.join("fifo"))
             .status()
             .unwrap();

@@ -12,7 +12,7 @@
 use crate::changelog::changes::ARCHIVE_SUFFIXES;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 /// How long a `tar` invocation may run.
@@ -171,7 +171,7 @@ fn drain_capped<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
 /// is drained on threads, capped at `MAX_TAR_OUTPUT`, so a large
 /// member cannot deadlock the caller on a full pipe or OOM it.
 fn run_tar(args: &[&str]) -> Result<std::process::Output, NewsError> {
-    let mut child: Child = match Command::new("tar")
+    let mut child: Child = match crate::env::command("tar")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -184,8 +184,8 @@ fn run_tar(args: &[&str]) -> Result<std::process::Output, NewsError> {
     };
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let stdout_drain = std::thread::spawn(move || drain_capped(stdout.take()));
-    let stderr_drain = std::thread::spawn(move || drain_capped(stderr.take()));
+    let stdout_drain = crate::env::spawn_thread(move || drain_capped(stdout.take()));
+    let stderr_drain = crate::env::spawn_thread(move || drain_capped(stderr.take()));
     let deadline = std::time::Instant::now() + TAR_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -528,7 +528,11 @@ mod tests {
     fn tar_round_trip_extracts_a_section() {
         // Build a real tarball with the `tar` command when it is
         // available; skip the test where it is not.
-        if Command::new("tar").arg("--version").output().is_err() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir =
@@ -541,7 +545,7 @@ mod tests {
         )
         .unwrap();
         let tarball = dir.join("foo-2.0.tar.gz");
-        let status = Command::new("tar")
+        let status = crate::env::command("tar")
             .args(["-czf"])
             .arg(&tarball)
             .args(["-C"])
@@ -617,7 +621,11 @@ mod tests {
         // A member whose name starts with `-` is an operand, never
         // an option: without the `--` separator `tar` parses it as a
         // flag.
-        if Command::new("tar").arg("--version").output().is_err() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -628,7 +636,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("--weird"), "## 2.0\n\n- Fix a crash\n").unwrap();
         let tarball = dir.join("foo-2.0.tar.gz");
-        let status = Command::new("tar")
+        let status = crate::env::command("tar")
             .args(["-czf"])
             .arg(&tarball)
             .args(["-C"])
@@ -646,7 +654,11 @@ mod tests {
 
     #[test]
     fn tar_extract_refuses_an_oversized_member() {
-        if Command::new("tar").arg("--version").output().is_err() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -658,7 +670,7 @@ mod tests {
         let big = "- filler\n".repeat(200_000);
         std::fs::write(dir.join("foo-2.0/NEWS"), format!("## 2.0\n\n{big}")).unwrap();
         let tarball = dir.join("foo-2.0.tar.gz");
-        let status = Command::new("tar")
+        let status = crate::env::command("tar")
             .args(["-czf"])
             .arg(&tarball)
             .args(["-C"])
