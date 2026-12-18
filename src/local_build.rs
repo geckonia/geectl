@@ -111,15 +111,18 @@ pub const DEFAULT_IMAGE: &str = "registry.opensuse.org/opensuse/tumbleweed:lates
 /// ever touches digests of this repository, never the machine's
 /// other images.
 const IMAGE_REPOSITORY: &str = "registry.opensuse.org/opensuse/tumbleweed";
-/// Fallback mirror for the container's `repo-oss`: the plain
-/// Tumbleweed image's baked-in repository points at
-/// `download.opensuse.org`, whose MirrorBrain redirect lands on
-/// mirrors that sometimes lack the snapshot's `appdata.xml.gz` —
-/// a 404 there fails every zypper refresh in the container. GWDG
-/// serves the same snapshot with the file present, so an install
-/// that fails on repository metadata retrieval re-points
-/// `repo-oss` at this mirror and retries once.
-const TUMBLEWEED_OSS_FALLBACK_URL: &str = "https://ftp.gwdg.de/pub/opensuse/tumbleweed/repo/oss/";
+/// Default fallback base URL for the container's `repo-oss`: the
+/// plain Tumbleweed image's baked-in repository can land on a
+/// mirror that lacks the snapshot's `appdata.xml.gz` — a 404
+/// there fails every zypper refresh in the container. The
+/// official openSUSE CDN base URL is not one mirror: zypp
+/// derives its mirror selection from an official `opensuse.org`
+/// base URL, with that base as the authoritative source for
+/// security-critical metadata. An install that fails on
+/// repository metadata retrieval re-points `repo-oss` here and
+/// retries once, unless `build.repo_oss_fallback_url` configures
+/// another repository base URL.
+pub const DEFAULT_REPO_OSS_FALLBACK_URL: &str = "https://cdn.opensuse.org/tumbleweed/repo/oss/";
 /// The default cache cap in GiB (low-water is 80% of it).
 pub const DEFAULT_CACHE_CAP_GIB: u64 = 20;
 /// The low-water mark as a fraction of the cap.
@@ -1092,6 +1095,10 @@ pub struct LocalBuild<'a> {
     /// `bind_mount_args`): the config value when set, else whether
     /// the host enforces SELinux (see `resolve_selinux_relabel`).
     selinux_relabel: bool,
+    /// Repository base URL for the one metadata-failure retry:
+    /// the configured `build.repo_oss_fallback_url`, or
+    /// [`DEFAULT_REPO_OSS_FALLBACK_URL`] when unset.
+    repo_oss_fallback_url: String,
     podman: PathBuf,
     debug: Debug,
     /// The source-vs-base validator registry the precommit gate
@@ -1136,6 +1143,7 @@ impl<'a> LocalBuild<'a> {
             cache_dir: std::path::absolute(&cache_dir).unwrap_or(cache_dir),
             cache_cap_bytes: DEFAULT_CACHE_CAP_GIB * 1024 * 1024 * 1024,
             selinux_relabel: false,
+            repo_oss_fallback_url: DEFAULT_REPO_OSS_FALLBACK_URL.to_string(),
             podman: PathBuf::from("podman"),
             debug: Debug::disabled(),
             validators: None,
@@ -1162,10 +1170,11 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// A vertical resolved from the config file: `build.cache_dir`,
-    /// `build.cache_cap_gib`, and `build.selinux_relabel` when set,
-    /// the XDG default, the 20 GiB cap, and the relabel default
-    /// from the host when the config leaves it unset (see
-    /// `resolve_selinux_relabel`).
+    /// `build.cache_cap_gib`, `build.selinux_relabel`, and
+    /// `build.repo_oss_fallback_url` when set; the XDG default,
+    /// the 20 GiB cap, the relabel default from the host, and
+    /// [`DEFAULT_REPO_OSS_FALLBACK_URL`] when the config leaves
+    /// them unset (see `resolve_selinux_relabel`).
     pub fn from_config(
         obs: Option<&'a ObsClient<'a>>,
         config: &Config,
@@ -1184,6 +1193,15 @@ impl<'a> LocalBuild<'a> {
                 .saturating_mul(1024);
         }
         vertical.resolve_selinux_relabel(config.build_selinux_relabel);
+        if let Some(url) = &config.build_repo_oss_fallback_url {
+            // Revalidated here too: a hand-built Config must not
+            // smuggle an unvalidated repository URL into the
+            // container's zypper configuration.
+            vertical.repo_oss_fallback_url = config::validate_repo_oss_fallback_url(
+                url,
+                "config file: 'build.repo_oss_fallback_url'",
+            )?;
+        }
         Ok(vertical)
     }
 
@@ -1242,6 +1260,12 @@ impl<'a> LocalBuild<'a> {
     /// Whether bind mounts are relabeled for SELinux.
     pub fn selinux_relabel(&self) -> bool {
         self.selinux_relabel
+    }
+
+    /// The repository base URL the metadata-failure retry
+    /// re-points `repo-oss` at.
+    pub fn repo_oss_fallback_url(&self) -> &str {
+        &self.repo_oss_fallback_url
     }
 
     /// Report decision lines to `debug` instead of dropping them.
@@ -1907,7 +1931,7 @@ impl<'a> LocalBuild<'a> {
         // the mounts bind-fallback, so the engine mounts inside a
         // rootless container.
         let container = BuildContainer::start(self, &source_dir, &root, req.privileged, deadline)?;
-        container.install_engine(deadline, &self.debug)?;
+        container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
         if !req.privileged {
             container.patch_engine(&engine_root, deadline)?;
         }
@@ -5400,7 +5424,7 @@ fn is_repo_metadata_failure(stderr: &str) -> bool {
 /// fallback mirror: drop the baked-in entry and add the mirror
 /// under the same alias, with autorefresh on so the retry
 /// install refreshes it like the original.
-fn swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
+fn swap_repo_oss_to_fallback_argv(fallback_url: &str) -> [Vec<String>; 2] {
     [
         vec![
             "zypper".to_string(),
@@ -5413,7 +5437,7 @@ fn swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
             "--non-interactive".to_string(),
             "addrepo".to_string(),
             "--refresh".to_string(),
-            TUMBLEWEED_OSS_FALLBACK_URL.to_string(),
+            fallback_url.to_string(),
             "repo-oss".to_string(),
         ],
     ]
@@ -5426,8 +5450,8 @@ fn swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
 /// the retry never happens, and the caller sees the original
 /// install output. The build container runs as root, so its
 /// re-point uses the plain form.
-fn service_swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
-    let mut argv = swap_repo_oss_to_fallback_argv();
+fn service_swap_repo_oss_to_fallback_argv(fallback_url: &str) -> [Vec<String>; 2] {
+    let mut argv = swap_repo_oss_to_fallback_argv(fallback_url);
     for cmd in argv.iter_mut() {
         let mut elevated = service_setpriv_prefix();
         elevated.append(cmd);
@@ -5455,6 +5479,7 @@ fn install_with_repo_fallback(
     exec: ContainerExec<'_>,
     install_argv: &[String],
     swap_argv: &[Vec<String>],
+    fallback_url: &str,
     deadline: std::time::Instant,
     debug: &Debug,
 ) -> Result<std::process::Output, GeectlError> {
@@ -5467,13 +5492,13 @@ fn install_with_repo_fallback(
         return Ok(install);
     }
     debug.emit(&format!(
-        "local-build: repository metadata fetch failed; re-pointing repo-oss at {TUMBLEWEED_OSS_FALLBACK_URL} and retrying the install once"
+        "local-build: repository metadata fetch failed; re-pointing repo-oss at {fallback_url} and retrying the install once"
     ));
     for argv in swap_argv {
         let swap = exec(argv, deadline)?;
         if !swap.status.success() {
             debug.emit(&format!(
-                "local-build: re-pointing repo-oss at {TUMBLEWEED_OSS_FALLBACK_URL} failed: {} exited {}: {}",
+                "local-build: re-pointing repo-oss at {fallback_url} failed: {} exited {}: {}",
                 argv.join(" "),
                 swap.status.code().unwrap_or(-1),
                 last_lines(&String::from_utf8_lossy(&swap.stderr), 5).join(" ")
@@ -5757,12 +5782,14 @@ impl BuildContainer {
     fn install_engine(
         &self,
         deadline: std::time::Instant,
+        fallback_url: &str,
         debug: &Debug,
     ) -> Result<(), GeectlError> {
         let output = install_with_repo_fallback(
             &|argv, d| self.exec(argv, d),
             &build_engine_install_argv(),
-            &swap_repo_oss_to_fallback_argv(),
+            &swap_repo_oss_to_fallback_argv(fallback_url),
+            fallback_url,
             deadline,
             debug,
         )?;
@@ -9189,7 +9216,7 @@ impl<'a> LocalBuild<'a> {
         // fresh in-container root, and the engine enters the copy.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         let container = BuildContainer::start(self, source_dir, &root, false, deadline)?;
-        container.install_engine(deadline, &self.debug)?;
+        container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
         container.patch_engine(&engine_root, deadline)?;
         container.copy_into(&root.join(".mount"), &engine_root.join(".mount"), deadline)?;
         // The synced `.build.packages` is a real directory of RPM
@@ -10698,7 +10725,8 @@ impl<'a> LocalBuild<'a> {
         let install = install_with_repo_fallback(
             &|argv, d| container.exec(argv, d),
             &service_install_argv(&["spec-cleaner".to_string()]),
-            &service_swap_repo_oss_to_fallback_argv(),
+            &service_swap_repo_oss_to_fallback_argv(&self.repo_oss_fallback_url),
+            &self.repo_oss_fallback_url,
             deadline,
             &self.debug,
         )?;
@@ -10931,7 +10959,8 @@ impl<'a> LocalBuild<'a> {
         let install = install_with_repo_fallback(
             &|argv, d| container.exec(argv, d),
             &service_install_argv(&["curl".to_string()]),
-            &service_swap_repo_oss_to_fallback_argv(),
+            &service_swap_repo_oss_to_fallback_argv(&self.repo_oss_fallback_url),
+            &self.repo_oss_fallback_url,
             deadline,
             &self.debug,
         )?;
@@ -10977,7 +11006,8 @@ impl<'a> LocalBuild<'a> {
         let install = install_with_repo_fallback(
             &|argv, d| container.exec(argv, d),
             &install_argv,
-            &service_swap_repo_oss_to_fallback_argv(),
+            &service_swap_repo_oss_to_fallback_argv(&self.repo_oss_fallback_url),
+            &self.repo_oss_fallback_url,
             deadline,
             &self.debug,
         )?;
@@ -12936,18 +12966,30 @@ mod tests {
             build_cache_dir: Some(cache.to_string_lossy().into_owned()),
             build_cache_cap_gib: Some(40),
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: Some(
+                "https://mirror.example.org/tumbleweed/repo/oss".to_string(),
+            ),
             ..Default::default()
         };
         let effective = crate::config::effective_config(&file_config).unwrap();
         let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         assert_eq!(vertical.cache_dir(), cache.as_path());
         assert_eq!(vertical.cache_cap_bytes(), 40 * 1024 * 1024 * 1024);
-        // Unset: the default cache dir and the 20 GiB cap.
+        assert_eq!(
+            vertical.repo_oss_fallback_url(),
+            "https://mirror.example.org/tumbleweed/repo/oss/"
+        );
+        // Unset: the default cache dir, the 20 GiB cap, and the
+        // official CDN fallback base URL.
         let effective = crate::config::effective_config(&crate::config::Config::default()).unwrap();
         let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         let expected = std::path::absolute(default_cache_dir().unwrap()).unwrap();
         assert_eq!(vertical.cache_dir(), expected.as_path());
         assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
+        assert_eq!(
+            vertical.repo_oss_fallback_url(),
+            DEFAULT_REPO_OSS_FALLBACK_URL
+        );
     }
 
     #[test]
@@ -21130,7 +21172,7 @@ exit 0
             assert!(!zypper[1].contains("setpriv"), "calls:\n{calls}");
             assert!(!zypper[2].contains("setpriv"), "calls:\n{calls}");
             assert!(zypper[2].contains(&format!(
-                " addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                " addrepo --refresh {DEFAULT_REPO_OSS_FALLBACK_URL} repo-oss"
             )));
             assert!(zypper[3].contains(" install build "));
         }
@@ -21317,7 +21359,7 @@ exit 0
                 "install".to_string(),
                 "build".to_string(),
             ];
-            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let swap_argv = swap_repo_oss_to_fallback_argv(DEFAULT_REPO_OSS_FALLBACK_URL);
             let calls = std::cell::Cell::new(0);
             let err = install_with_repo_fallback(
                 &|argv, _| {
@@ -21330,6 +21372,7 @@ exit 0
                 },
                 &install_argv,
                 &swap_argv,
+                DEFAULT_REPO_OSS_FALLBACK_URL,
                 deadline,
                 &debug,
             )
@@ -21355,11 +21398,12 @@ exit 0
                 "install".to_string(),
                 "build".to_string(),
             ];
-            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let swap_argv = swap_repo_oss_to_fallback_argv(DEFAULT_REPO_OSS_FALLBACK_URL);
             let err = install_with_repo_fallback(
                 &|_, _| Err(transport_error()),
                 &install_argv,
                 &swap_argv,
+                DEFAULT_REPO_OSS_FALLBACK_URL,
                 deadline,
                 &debug,
             )
@@ -21385,7 +21429,7 @@ exit 0
                 "install".to_string(),
                 "build".to_string(),
             ];
-            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let swap_argv = swap_repo_oss_to_fallback_argv(DEFAULT_REPO_OSS_FALLBACK_URL);
             let calls = std::cell::Cell::new(0);
             let err = install_with_repo_fallback(
                 &|argv, _| {
@@ -21402,6 +21446,7 @@ exit 0
                 },
                 &install_argv,
                 &swap_argv,
+                DEFAULT_REPO_OSS_FALLBACK_URL,
                 deadline,
                 &debug,
             )
@@ -21417,7 +21462,8 @@ exit 0
 
         #[test]
         fn repo_oss_fallback_swap_repoints_the_same_alias() {
-            let argv = swap_repo_oss_to_fallback_argv();
+            let argv =
+                swap_repo_oss_to_fallback_argv("https://mirror.example.org/tumbleweed/repo/oss/");
             assert_eq!(
                 argv[0].iter().map(String::as_str).collect::<Vec<_>>(),
                 vec!["zypper", "--non-interactive", "removerepo", "repo-oss"]
@@ -21429,7 +21475,7 @@ exit 0
                     "--non-interactive",
                     "addrepo",
                     "--refresh",
-                    TUMBLEWEED_OSS_FALLBACK_URL,
+                    "https://mirror.example.org/tumbleweed/repo/oss/",
                     "repo-oss"
                 ]
             );
@@ -21440,8 +21486,11 @@ exit 0
             // The service container runs as the invoking user: both
             // re-point commands carry the setpriv elevation, and the
             // rest matches the plain form command for command.
-            let plain = swap_repo_oss_to_fallback_argv();
-            let elevated = service_swap_repo_oss_to_fallback_argv();
+            let plain =
+                swap_repo_oss_to_fallback_argv("https://mirror.example.org/tumbleweed/repo/oss/");
+            let elevated = service_swap_repo_oss_to_fallback_argv(
+                "https://mirror.example.org/tumbleweed/repo/oss/",
+            );
             let prefix = service_setpriv_prefix();
             for (plain_cmd, elevated_cmd) in plain.iter().zip(elevated.iter()) {
                 assert_eq!(&elevated_cmd[..prefix.len()], &prefix[..]);
@@ -27547,7 +27596,7 @@ exit 0
                 .expect("swap ran");
             let addrepo = calls
                 .find(&format!(
-                    "zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                    "zypper --non-interactive addrepo --refresh {DEFAULT_REPO_OSS_FALLBACK_URL} repo-oss"
                 ))
                 .expect("addrepo ran");
             assert!(install < removerepo && removerepo < addrepo);
@@ -27566,7 +27615,7 @@ exit 0
                 "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive removerepo repo-oss"
             ));
             assert!(calls.contains(&format!(
-                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive addrepo --refresh {DEFAULT_REPO_OSS_FALLBACK_URL} repo-oss"
             )));
         }
 
@@ -31482,7 +31531,7 @@ exit 0
             );
             assert!(
                 calls.contains(&format!(
-                    "zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                    "zypper --non-interactive addrepo --refresh {DEFAULT_REPO_OSS_FALLBACK_URL} repo-oss"
                 )),
                 "calls:\n{calls}"
             );

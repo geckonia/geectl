@@ -17340,6 +17340,11 @@ fn config_show_reports_build_defaults_when_unset() {
     assert_eq!(value["build_cache_dir_source"], "default");
     assert_eq!(value["build_cache_cap_gib"], 20);
     assert_eq!(value["build_cache_cap_gib_source"], "default");
+    assert_eq!(
+        value["build_repo_oss_fallback_url"],
+        "https://cdn.opensuse.org/tumbleweed/repo/oss/"
+    );
+    assert_eq!(value["build_repo_oss_fallback_url_source"], "default");
     // And in text form, each line states the default that applies.
     let out = geectl_isolated(&dir)
         .env("XDG_CACHE_HOME", &dir.0)
@@ -17358,6 +17363,12 @@ fn config_show_reports_build_defaults_when_unset() {
         stdout.contains("build_cache_cap_gib: 20 GiB (default)"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains(
+            "build_repo_oss_fallback_url: https://cdn.opensuse.org/tumbleweed/repo/oss/ (default)"
+        ),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -17367,7 +17378,7 @@ fn config_show_reports_build_values_from_config_file() {
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("config.toml"),
-        "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\n",
+        "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\nrepo_oss_fallback_url = \"https://mirror.example.org/tumbleweed/repo/oss\"\n",
     )
     .unwrap();
     let out = geectl_isolated(&dir)
@@ -17390,6 +17401,11 @@ fn config_show_reports_build_values_from_config_file() {
     assert_eq!(value["build_cache_dir_source"], "config");
     assert_eq!(value["build_cache_cap_gib"], 40);
     assert_eq!(value["build_cache_cap_gib_source"], "config");
+    assert_eq!(
+        value["build_repo_oss_fallback_url"],
+        "https://mirror.example.org/tumbleweed/repo/oss/"
+    );
+    assert_eq!(value["build_repo_oss_fallback_url_source"], "config");
     let out = geectl_isolated(&dir)
         .args(["--format", "text", "config", "show"])
         .output()
@@ -17404,6 +17420,12 @@ fn config_show_reports_build_values_from_config_file() {
     );
     assert!(
         stdout.contains("build_cache_cap_gib: 40 GiB (config)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "build_repo_oss_fallback_url: https://mirror.example.org/tumbleweed/repo/oss/ (config)"
+        ),
         "{stdout}"
     );
 }

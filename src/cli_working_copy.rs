@@ -2524,6 +2524,7 @@ mod tests {
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
+                build_repo_oss_fallback_url: None,
             },
         };
         let client = obs_client(&http, &endpoints, &Debug::disabled()).unwrap();
@@ -2558,6 +2559,7 @@ mod tests {
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
+                build_repo_oss_fallback_url: None,
             },
         };
         let err = obs_client(&http, &endpoints, &Debug::disabled())
@@ -2594,6 +2596,7 @@ mod tests {
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
+                build_repo_oss_fallback_url: None,
             },
         };
         assert!(obs_client(&http, &endpoints, &Debug::disabled())
@@ -2634,6 +2637,7 @@ mod tests {
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
+                build_repo_oss_fallback_url: None,
             },
         };
         let err = obs_client(&http, &endpoints, &Debug::disabled())

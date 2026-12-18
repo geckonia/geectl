@@ -108,6 +108,12 @@ pub struct Config {
     /// host enforces SELinux, off otherwise. An explicit value wins
     /// either way. Relabeling changes the host paths' labels.
     pub build_selinux_relabel: Option<bool>,
+    /// The repository base URL the local-build container's
+    /// `repo-oss` is re-pointed at when repository metadata
+    /// retrieval fails. `None` uses the official openSUSE CDN
+    /// base URL, from which zypp derives its mirror selection;
+    /// a configured value replaces that default wholesale.
+    pub build_repo_oss_fallback_url: Option<String>,
 }
 
 /// The changelog identity: the name and email a `.changes` entry
@@ -185,6 +191,24 @@ pub(crate) fn identity_from_env_map(
             format!("{VC_MAILADDR_VAR} is set but {VC_REALNAME_VAR} is not"),
         )),
         (None, None) => Ok(None),
+    }
+}
+
+/// Validate a `build.repo_oss_fallback_url` value: the same URL
+/// discipline as an endpoint (https, or http only to loopback;
+/// no userinfo, query, or fragment), normalized to the trailing
+/// slash a repository base URL carries. The value is a base URL,
+/// never a mirrorlist document: zypp derives mirror selection
+/// from an official openSUSE base URL itself.
+pub(crate) fn validate_repo_oss_fallback_url(
+    text: &str,
+    source: &str,
+) -> Result<String, GeectlError> {
+    let value = validate_endpoint_url(text, source)?;
+    if value.ends_with('/') {
+        Ok(value)
+    } else {
+        Ok(format!("{value}/"))
     }
 }
 
@@ -349,6 +373,13 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
         }
         None => None,
     };
+    let build_repo_oss_fallback_url = match &config.build_repo_oss_fallback_url {
+        Some(url) => Some(validate_repo_oss_fallback_url(
+            url,
+            "config file: 'build.repo_oss_fallback_url'",
+        )?),
+        None => None,
+    };
     let build_cache_cap_gib = match config.build_cache_cap_gib {
         Some(0) => {
             return Err(GeectlError::new(
@@ -368,6 +399,7 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             build_cache_dir,
             build_cache_cap_gib,
             build_selinux_relabel: config.build_selinux_relabel,
+            build_repo_oss_fallback_url,
         },
         obs_url_source,
         gitea_url_source,
@@ -762,7 +794,11 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
             )
         })?;
         for key in build.keys() {
-            if key != "cache_dir" && key != "cache_cap_gib" && key != "selinux_relabel" {
+            if key != "cache_dir"
+                && key != "cache_cap_gib"
+                && key != "selinux_relabel"
+                && key != "repo_oss_fallback_url"
+            {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!("{}: unknown config key 'build.{key}'", path.display()),
@@ -817,6 +853,21 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
                 )
             })?;
             config.build_selinux_relabel = Some(relabel);
+        }
+        if let Some(value) = build.get("repo_oss_fallback_url") {
+            let text = value.as_str().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{}: 'build.repo_oss_fallback_url' must be a string",
+                        path.display()
+                    ),
+                )
+            })?;
+            config.build_repo_oss_fallback_url = Some(validate_repo_oss_fallback_url(
+                text,
+                &format!("{}: 'build.repo_oss_fallback_url'", path.display()),
+            )?);
         }
     }
     Ok(config)
@@ -1226,6 +1277,7 @@ gitea_url = "https://src.opensuse.org"
 # [build]
 # cache_dir = "/srv/geectl-cache"
 # cache_cap_gib = 20
+# repo_oss_fallback_url = "https://cdn.opensuse.org/tumbleweed/repo/oss/"
 "#;
 
 /// Write the template to `path`, refusing if the file already exists
@@ -2261,10 +2313,22 @@ mod tests {
         assert_eq!(config.build_selinux_relabel, Some(true));
         let config = parse_config("[build]\nselinux_relabel = false\n", &config_path()).unwrap();
         assert_eq!(config.build_selinux_relabel, Some(false));
+        // The repo-oss fallback URL parses and gains the trailing
+        // slash a repository base URL carries.
+        let config = parse_config(
+            "[build]\nrepo_oss_fallback_url = \"https://mirror.example.org/tumbleweed/repo/oss\"\n",
+            &config_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.build_repo_oss_fallback_url.as_deref(),
+            Some("https://mirror.example.org/tumbleweed/repo/oss/")
+        );
         // Absent table reads as defaults, like the endpoints.
         let config = parse_config("", &config_path()).unwrap();
         assert_eq!(config.build_cache_dir, None);
         assert_eq!(config.build_cache_cap_gib, None);
+        assert_eq!(config.build_repo_oss_fallback_url, None);
     }
 
     #[test]
@@ -2297,6 +2361,24 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         let err = parse_config("[build]\ncache_cap_gib = \"20\"\n", &config_path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // The fallback repository URL is a validated base URL:
+        // non-string, cleartext-remote, userinfo, and query forms
+        // all refuse, and the credential never echoes.
+        for text in [
+            "[build]\nrepo_oss_fallback_url = 42\n",
+            "[build]\nrepo_oss_fallback_url = \"http://mirror.example.org/tumbleweed/repo/oss/\"\n",
+            "[build]\nrepo_oss_fallback_url = \"https://user:secret@mirror.example.org/tumbleweed/repo/oss/\"\n",
+            "[build]\nrepo_oss_fallback_url = \"https://mirror.example.org/tumbleweed/repo/oss/?mirrorlist\"\n",
+        ] {
+            let err = parse_config(text, &config_path()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{text}");
+            assert!(
+                err.context.contains("build.repo_oss_fallback_url"),
+                "{}",
+                err.context
+            );
+            assert!(!err.context.contains("secret"), "{}", err.context);
+        }
     }
 
     #[test]
@@ -2682,7 +2764,7 @@ mod tests {
         // lock; without it this read could fail on their value.
         let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = parse_config(
-            "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\n",
+            "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\nrepo_oss_fallback_url = \"https://mirror.example.org/tumbleweed/repo/oss\"\n",
             &config_path(),
         )
         .unwrap();
@@ -2692,6 +2774,10 @@ mod tests {
             Some("/srv/geectl-cache")
         );
         assert_eq!(effective.config.build_cache_cap_gib, Some(40));
+        assert_eq!(
+            effective.config.build_repo_oss_fallback_url.as_deref(),
+            Some("https://mirror.example.org/tumbleweed/repo/oss/")
+        );
     }
 
     #[test]
@@ -2701,6 +2787,7 @@ mod tests {
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.build_cache_dir, None);
         assert_eq!(effective.config.build_cache_cap_gib, None);
+        assert_eq!(effective.config.build_repo_oss_fallback_url, None);
     }
 
     #[test]
@@ -2720,6 +2807,7 @@ mod tests {
                 build_cache_dir: Some(dir.to_string()),
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
+                build_repo_oss_fallback_url: None,
             };
             let err = effective_config(&config).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2734,6 +2822,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: Some(0),
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2742,6 +2831,20 @@ mod tests {
             "{}",
             err.context
         );
+        let config = Config {
+            build_repo_oss_fallback_url: Some(
+                "https://user:secret@mirror.example.org/tumbleweed/repo/oss/".to_string(),
+            ),
+            ..Default::default()
+        };
+        let err = effective_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("build.repo_oss_fallback_url"),
+            "{}",
+            err.context
+        );
+        assert!(!err.context.contains("secret"), "{}", err.context);
     }
 
     #[test]
@@ -2778,6 +2881,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2792,6 +2896,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(
@@ -2916,6 +3021,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.format.as_deref(), Some("text"));
@@ -2938,6 +3044,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -3230,6 +3337,7 @@ mod tests {
             build_cache_dir: None,
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
+            build_repo_oss_fallback_url: None,
         }
     }
 
