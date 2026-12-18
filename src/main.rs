@@ -477,6 +477,14 @@ fn config_show_payload(
             Some(relabel) => (relabel, "config"),
             None => (geectl::local_build::selinux_enforcing(), "default"),
         };
+    let (build_repo_oss_fallback_url, build_repo_oss_fallback_url_source) =
+        match &effective.config.build_repo_oss_fallback_url {
+            Some(url) => (url.clone(), "config"),
+            None => (
+                geectl::local_build::DEFAULT_REPO_OSS_FALLBACK_URL.to_string(),
+                "default",
+            ),
+        };
     // `--instance` names the OBS URL and its source: the
     // flagged alias's URL with source `flag`, else the effective
     // URL with its own source.
@@ -544,6 +552,8 @@ fn config_show_payload(
         "build_cache_cap_gib_source": build_cache_cap_gib_source,
         "build_selinux_relabel": build_selinux_relabel,
         "build_selinux_relabel_source": build_selinux_relabel_source,
+        "build_repo_oss_fallback_url": build_repo_oss_fallback_url,
+        "build_repo_oss_fallback_url_source": build_repo_oss_fallback_url_source,
         "instances": instances_json,
         "obs_auth": obs_auth_status(&obs_url, &effective.config.instances, instance),
         "gitea_auth": gitea_auth,
@@ -657,6 +667,15 @@ fn render_config_show_text(payload: &serde_json::Value) -> String {
             "build_selinux_relabel: {} ({})",
             payload["build_selinux_relabel"].as_bool().unwrap_or(false),
             payload["build_selinux_relabel_source"]
+                .as_str()
+                .unwrap_or("")
+        ),
+        format!(
+            "build_repo_oss_fallback_url: {} ({})",
+            payload["build_repo_oss_fallback_url"]
+                .as_str()
+                .unwrap_or(""),
+            payload["build_repo_oss_fallback_url_source"]
                 .as_str()
                 .unwrap_or("")
         ),
