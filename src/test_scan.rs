@@ -1006,16 +1006,36 @@ const COMMAND_RECEIVER_NAMES: &[&str] = &["cmd", "command", "git_cmd"];
 /// receivers read the same as the plain shapes; macro bodies
 /// are scanned as token streams for the same shapes.
 ///
+/// The scan is the early check under `cargo test`, not the
+/// enforcement: a syntax scan cannot resolve every alias,
+/// binding form, or macro fragment to its definition.
+/// Enforcement is clippy's `disallowed_methods`
+/// (`clippy.toml`), which resolves compiled code to the
+/// banned definitions through aliases, associated types,
+/// re-exports, macro expansion, and included files; the CI
+/// clippy legs compile the library for Linux, macOS, and
+/// Windows with all targets. Code a leg does not compile
+/// (another platform's `cfg`) is checked by the leg that
+/// compiles it, and a dependency reading the environment
+/// inside its own code is outside both checks. An
+/// `allow(clippy::disallowed_methods)` in library code is
+/// itself a bypass here, so the lint cannot be silenced
+/// outside `src/env.rs`; `include!` and `#[path]` /
+/// `cfg_attr(path)` redirections count too, since the files
+/// they pull in sit outside the scanned tree.
+///
 /// A `.spawn(` receiver counts as a child command only when
 /// it provably is one: a `crate::env::command` chain, a
 /// binding or field typed or built as a process command, or a
 /// receiver named exactly `cmd`, `command` or `git_cmd` (a
 /// thread builder reaching one of those exact names as an
-/// untyped parameter is the recorded limit of the name rule;
-/// a builder typed or bound in the file is caught). Renaming
-/// `env`, `thread`, `Command`, `Builder` or `Scope` on import
-/// counts as a bypass: the renamed uses are not recognisable
-/// as the seam.
+/// untyped parameter is the recorded limit of the name rule).
+/// Renaming `env`, `thread`, `Command`, `Builder` or `Scope`
+/// on import counts as a bypass: the renamed uses are not
+/// recognisable as the seam. `super::` and `self::` do not
+/// prove the seam either — a parent module can re-export
+/// `std::env` — so only `crate::env` (or `geectl::env`)
+/// reads as wrapped.
 pub fn env_bypass_offenders(text: &str) -> Result<Vec<(usize, String)>, syn::Error> {
     use syn::visit::Visit;
 
@@ -1042,13 +1062,14 @@ pub fn env_bypass_offenders(text: &str) -> Result<Vec<(usize, String)>, syn::Err
 }
 
 /// True when the segments before `at` name this crate:
-/// `crate::env::var` is the seam, `std::env::var` and a bare
-/// `env::var` bypass it.
+/// `crate::env::var` is the seam; `std::env::var`, a bare
+/// `env::var`, and `super::env::var` bypass it, since a
+/// parent module can re-export `std::env`.
 fn crate_prefixed(segments: &[String], at: usize) -> bool {
     at > 0
         && segments[..at]
             .iter()
-            .all(|segment| matches!(segment.as_str(), "crate" | "super" | "self" | "geectl"))
+            .all(|segment| matches!(segment.as_str(), "crate" | "geectl"))
 }
 
 /// The bypass a path names, if any: an environment read, a
@@ -1496,8 +1517,9 @@ fn flatten_macro_tokens(stream: &proc_macro2::TokenStream, tokens: &mut Vec<Macr
 /// environment reads, thread spawns, command construction,
 /// and `.spawn(` on a receiver that is not a known command
 /// name. A `.spawn(` on a chained receiver reads as a group
-/// boundary before the dot and is left alone: the chain root
-/// is not visible in the token stream.
+/// boundary before the dot and is left alone here: the chain
+/// root is not visible in the token stream, and clippy
+/// resolves the compiled receiver.
 fn macro_bypasses(
     stream: &proc_macro2::TokenStream,
     kinds: &ReceiverKinds,
@@ -1514,10 +1536,7 @@ fn macro_bypasses(
         |at: usize, want: char| matches!(tokens.get(at), Some(MacroToken::Punct(c)) if *c == want);
     let crate_before = |at: usize| {
         at >= 3
-            && matches!(
-                ident_at(at - 3),
-                Some(("crate" | "super" | "self" | "geectl", _))
-            )
+            && matches!(ident_at(at - 3), Some(("crate" | "geectl", _)))
             && punct_at(at - 2, ':')
             && punct_at(at - 1, ':')
     };
@@ -1595,6 +1614,36 @@ impl EnvBypassScan<'_> {
     fn flag_tokens(&mut self, stream: &proc_macro2::TokenStream) {
         self.offenders.extend(macro_bypasses(stream, self.kinds));
     }
+
+    /// A type alias to a seam-named type: `type B =
+    /// std::thread::Builder;`, an associated type, or a chain
+    /// through a re-export module (`type C = self::foo::Command;`)
+    /// names no seam path at the use site, so the alias itself
+    /// counts. `clap::Command` and `tempfile::Builder` are not
+    /// seam types.
+    fn flag_seam_alias(&mut self, ident: &syn::Ident, ty: &syn::Type) {
+        let syn::Type::Path(path) = ty else {
+            return;
+        };
+        let segments: Vec<String> = path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let (last, prev) = match segments.split_last() {
+            Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
+            None => return,
+        };
+        let seam_alias = matches!(last, "Builder" | "Command" | "Scope")
+            && !matches!(prev, Some("clap" | "tempfile"));
+        if seam_alias {
+            self.offenders.push((
+                ident.span().start().line,
+                format!("type {ident} = {}", segments.join("::")),
+            ));
+        }
+    }
 }
 
 impl syn::visit::Visit<'_> for EnvBypassScan<'_> {
@@ -1643,30 +1692,20 @@ impl syn::visit::Visit<'_> for EnvBypassScan<'_> {
     }
 
     fn visit_item_type(&mut self, node: &syn::ItemType) {
-        // A type alias to a seam type: `type B =
-        // std::thread::Builder;` then `B::new().spawn(..)`
-        // names no seam path at the use site.
-        if let syn::Type::Path(path) = &*node.ty {
-            let segments: Vec<String> = path
-                .path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
-            let (last, prev) = match segments.split_last() {
-                Some((last, rest)) => (last.as_str(), rest.last().map(String::as_str)),
-                None => ("", None),
-            };
-            let seam_alias = matches!(last, "Builder" | "Command" | "Scope")
-                && prev.is_none_or(|prev| matches!(prev, "std" | "thread" | "process"));
-            if seam_alias {
-                self.offenders.push((
-                    node.ident.span().start().line,
-                    format!("type {} = {}", node.ident, segments.join("::")),
-                ));
-            }
-        }
+        self.flag_seam_alias(&node.ident, &node.ty);
         syn::visit::visit_item_type(self, node);
+    }
+
+    fn visit_impl_item_type(&mut self, node: &syn::ImplItemType) {
+        self.flag_seam_alias(&node.ident, &node.ty);
+        syn::visit::visit_impl_item_type(self, node);
+    }
+
+    fn visit_trait_item_type(&mut self, node: &syn::TraitItemType) {
+        if let Some((_, ty)) = &node.default {
+            self.flag_seam_alias(&node.ident, ty);
+        }
+        syn::visit::visit_trait_item_type(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &syn::ExprMethodCall) {
@@ -1688,13 +1727,51 @@ impl syn::visit::Visit<'_> for EnvBypassScan<'_> {
 
     fn visit_macro(&mut self, node: &syn::Macro) {
         // Every macro position (expression, item, statement,
-        // type, pattern) visits its `Macro` node here.
+        // type, pattern) visits its `Macro` node here. An
+        // `include!` pulls in a file outside the scanned tree.
+        if let Some(last) = node.path.segments.last()
+            && last.ident == "include"
+        {
+            self.offenders
+                .push((last.ident.span().start().line, "include!".to_string()));
+        }
         self.flag_tokens(&node.tokens);
         syn::visit::visit_macro(self, node);
     }
 
     fn visit_attribute(&mut self, node: &syn::Attribute) {
+        let path = node.path();
+        let last = path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string());
+        let line = path
+            .segments
+            .first()
+            .map_or(0, |segment| segment.ident.span().start().line);
+        // `#[path = "..."]` redirects a module outside the
+        // scanned tree.
+        if last.as_deref() == Some("path") {
+            self.offenders.push((line, "#[path]".to_string()));
+        }
         if let syn::Meta::List(list) = &node.meta {
+            let mut tokens = Vec::new();
+            flatten_macro_tokens(&list.tokens, &mut tokens);
+            for (at, token) in tokens.iter().enumerate() {
+                let MacroToken::Ident(name, _) = token else {
+                    continue;
+                };
+                // `cfg_attr(..., path = "...")` is the same
+                // redirection behind a cfg.
+                if name == "path" && matches!(tokens.get(at + 1), Some(MacroToken::Punct('='))) {
+                    self.offenders.push((line, "cfg_attr(path)".to_string()));
+                }
+                // Silencing the clippy seam lint in library code.
+                if name == "disallowed_methods" {
+                    self.offenders
+                        .push((line, "allow(clippy::disallowed_methods)".to_string()));
+                }
+            }
             self.flag_tokens(&list.tokens);
         }
         syn::visit::visit_attribute(self, node);
@@ -2287,13 +2364,14 @@ mod tests {
     }
 
     /// Environment access, child commands, and thread spawns go
-    /// through `crate::env`, so a test pin reaches every read:
-    /// no library file outside `src/env.rs` reads the process
-    /// environment or the temporary directory directly, builds
-    /// a process command, or spawns a thread unwrapped. The
-    /// binary entry points (`src/main.rs` and `src/bin/`) read
-    /// argv and their startup variables directly and are
-    /// outside the pin.
+    /// through `crate::env`, so a test pin reaches every read.
+    /// This scan catches the plain bypass shapes in library
+    /// files outside `src/env.rs` under `cargo test`; clippy's
+    /// `disallowed_methods` is the enforcement over compiled
+    /// code (see `env_bypass_offenders`). The binary entry
+    /// points (`src/main.rs` and `src/bin/`) read argv and
+    /// their startup variables directly and are outside the
+    /// pin.
     #[test]
     fn library_env_access_goes_through_crate_env() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -2325,6 +2403,43 @@ mod tests {
             "library lines bypass crate::env:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// The compiler-resolved seam enforcement is clippy's
+    /// `disallowed_methods` in `clippy.toml`: it resolves
+    /// aliases, associated types, re-exports, macro fragments
+    /// and included files to the same definition, which the
+    /// syntax scan above cannot. The config must name every
+    /// seam method, and no `.clippy.toml` may shadow it.
+    #[test]
+    fn clippy_disallowed_methods_cover_the_env_seam() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            !root.join(".clippy.toml").exists(),
+            ".clippy.toml shadows clippy.toml"
+        );
+        let config = fs::read_to_string(root.join("clippy.toml")).expect("clippy.toml reads");
+        let mut required: Vec<String> = ENV_BANNED_FNS
+            .iter()
+            .map(|name| format!("std::env::{name}"))
+            .collect();
+        required.extend(
+            [
+                "std::thread::spawn",
+                "std::thread::Builder::spawn",
+                "std::thread::Builder::spawn_scoped",
+                "std::thread::Scope::spawn",
+                "std::process::Command::new",
+            ]
+            .iter()
+            .map(|path| path.to_string()),
+        );
+        for path in required {
+            assert!(
+                config.contains(&format!("path = \"{path}\"")),
+                "clippy.toml does not disallow {path}"
+            );
+        }
     }
 
     #[test]
@@ -2386,6 +2501,23 @@ mod tests {
             // A bypass inside a macro body.
             "fn f() { let s = format!(\"{:?}\", std::env::var(\"X\")); }",
             "fn f(s: &std::thread::Scope) { assert!(s.spawn(|| {}).join().is_ok()); }",
+            // `super::`/`self::` do not prove the seam: a parent
+            // module can re-export `std::env`/`std::thread`.
+            "mod outer { use std::env; use std::thread; mod inner { fn f() { let v = super::env::var(\"X\"); super::thread::spawn(|| {}); } } }",
+            "fn f() { let v = self::env::var(\"X\"); }",
+            // Associated-type aliases and alias chains through a
+            // re-export module name no seam path at the use site.
+            "trait Seam { type B; type C; } struct Holder; impl Seam for Holder { type B = std::thread::Builder; type C = std::process::Command; }",
+            "trait Seam { type B = std::thread::Builder; }",
+            "mod foo { pub use std::process::Command; pub use std::thread::Builder; } type ChainC = self::foo::Command; type ChainB = self::foo::Builder;",
+            // Included and path-redirected files sit outside the
+            // scanned tree.
+            "include!(\"evil.inc\");",
+            "#[path = \"../outside.rs\"] mod outside;",
+            "#[cfg_attr(test, path = \"../outside.rs\")] mod outside;",
+            // Silencing the clippy seam lint in library code.
+            "#[allow(clippy::disallowed_methods)] fn f() {}",
+            "#[cfg_attr(test, allow(clippy::disallowed_methods))] fn f() {}",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(!offenders.is_empty(), "missed: {source}");
@@ -2411,7 +2543,6 @@ mod tests {
             "fn f() { crate::env::spawn_thread(|| {}); }",
             "fn f(scope: &std::thread::Scope) { crate::env::spawn_scoped(scope, || {}); }",
             "fn f() { crate::env::spawn_with_builder(std::thread::Builder::new(), || {}); }",
-            "fn f() { let v = super::env::var(\"X\"); }",
             "fn f() { let c = clap::Command::new(\"build\"); }",
             "type Cmd = clap::Command;",
             "fn f(d: std::time::Duration) { std::thread::sleep(d); }",

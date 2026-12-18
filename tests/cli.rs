@@ -5,6 +5,8 @@
 //! `--help` and `--version` exit 0, the version payload is valid JSON on
 //! stdout, and errors go to stderr with a structured shape.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use geectl::changelog::changes::{parse_changes, parse_header};
 use std::process::Command;
 

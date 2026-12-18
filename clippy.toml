@@ -1,0 +1,25 @@
+# The env seam: library code reads the process environment,
+# builds child commands, and spawns threads through
+# crate::env, so test pins apply. These methods resolve to
+# the same definition through aliases, re-exports, associated
+# types, macro expansion, and included files, so the lint
+# catches shapes a syntax scan cannot. src/env.rs allows the
+# lint on the wrapper functions; the binary entry points,
+# integration tests, and benchmarks allow it at the crate
+# root. The scan in src/test_scan.rs flags an allow anywhere
+# else in library code.
+disallowed-methods = [
+  { path = "std::env::var", reason = "use crate::env::var so test pins apply" },
+  { path = "std::env::var_os", reason = "use crate::env::var_os so test pins apply" },
+  { path = "std::env::vars", reason = "read variables through crate::env so test pins apply" },
+  { path = "std::env::vars_os", reason = "read variables through crate::env so test pins apply" },
+  { path = "std::env::set_var", reason = "pin variables through crate::env overrides in tests" },
+  { path = "std::env::remove_var", reason = "pin variables through crate::env overrides in tests" },
+  { path = "std::env::temp_dir", reason = "use crate::env::temp_dir so test pins apply" },
+  { path = "std::env::home_dir", reason = "read HOME through crate::env so test pins apply" },
+  { path = "std::thread::spawn", reason = "use crate::env::spawn_thread so test pins inherit" },
+  { path = "std::thread::Builder::spawn", reason = "use crate::env::spawn_with_builder so test pins inherit" },
+  { path = "std::thread::Builder::spawn_scoped", reason = "use crate::env::spawn_scoped_with_builder so test pins inherit" },
+  { path = "std::thread::Scope::spawn", reason = "use crate::env::spawn_scoped so test pins inherit" },
+  { path = "std::process::Command::new", reason = "use crate::env::command so test pins reach the child" },
+]

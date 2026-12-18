@@ -20,6 +20,8 @@
 //! the service run makes no OBS client call, so the instance URL
 //! is only a formality there.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use geectl::auth::Credentials;
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;

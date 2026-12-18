@@ -7,6 +7,8 @@
 //! one exit path: the error kind's exit code, or the outcome
 //! code a command returns with its payload.
 
+// The binary entry point reads its startup variables and spawns the main thread directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use clap::Parser;
 use geectl::auth::{
     AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,

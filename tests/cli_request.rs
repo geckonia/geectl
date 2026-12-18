@@ -11,6 +11,8 @@
 //! without credentials before any request, with MissingCredentials
 //! (exit 51).
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};

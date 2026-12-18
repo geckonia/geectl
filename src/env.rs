@@ -4,7 +4,13 @@
 //! `src/bin/`) read argv and their startup variables directly,
 //! and `tempfile` resolves its own temporary directory inside
 //! the dependency; everything else in the library goes through
-//! here, pinned by the scan in `crate::test_scan`.
+//! here. Clippy's `disallowed_methods` (`clippy.toml`) bans
+//! the direct calls in library code — the lint resolves
+//! aliases, re-exports, macro expansion, and included files
+//! to the same definition — and the scan in
+//! `crate::test_scan` catches the plain shapes under
+//! `cargo test` and flags an allow of the lint outside this
+//! file.
 //!
 //! Production reads are the process environment, unchanged.
 //! Under `cfg(test)` a thread may pin overrides (see
@@ -148,6 +154,7 @@ fn pinned(name: &str) -> Option<Option<OsString>> {
 }
 
 /// Read one environment variable, as [`std::env::var_os`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn var_os(name: &str) -> Option<OsString> {
     #[cfg(test)]
     {
@@ -179,6 +186,7 @@ pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
 /// back to `USERPROFILE`, then the Windows directory from
 /// `SystemRoot` or `WINDIR`, then `C:\Windows`. A test can
 /// pin the temporary directory like any other variable.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn temp_dir() -> PathBuf {
     #[cfg(all(test, unix))]
     {
@@ -268,6 +276,7 @@ fn windows_temp_fallback(
 /// unset is removed from the child's environment. Later
 /// `env` / `env_remove` calls on the command still win, so a
 /// caller's scrub list keeps scrubbing.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut cmd = Command::new(program);
@@ -319,6 +328,7 @@ fn install_overrides(overrides: std::collections::HashMap<String, OverrideEntry>
 /// the new thread inherits this thread's pinned overrides, so
 /// work fanned out to worker threads reads the same environment
 /// as the test that pinned it.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_thread<F, T>(f: F) -> std::thread::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -340,6 +350,7 @@ where
 
 /// Spawn a scoped thread, as `Scope::spawn`, inheriting pinned
 /// overrides under `cfg(test)` like [`spawn_thread`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_scoped<'scope, 'env, F, T>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     f: F,
@@ -365,6 +376,7 @@ where
 /// Spawn a thread from a builder, as `Builder::spawn`,
 /// inheriting pinned overrides under `cfg(test)` like
 /// [`spawn_thread`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_with_builder<F, T>(
     builder: std::thread::Builder,
     f: F,
@@ -390,6 +402,7 @@ where
 /// Spawn a scoped thread from a builder, as
 /// `Builder::spawn_scoped`, inheriting pinned overrides under
 /// `cfg(test)` like [`spawn_thread`].
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_scoped_with_builder<'scope, 'env, F, T>(
     builder: std::thread::Builder,
     scope: &'scope std::thread::Scope<'scope, 'env>,
@@ -414,6 +427,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
