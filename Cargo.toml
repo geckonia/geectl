@@ -79,3 +79,10 @@ pedantic = { level = "allow", priority = -1 }
 
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
+
+[target."cfg(windows)".dependencies]
+# Stable Windows file identity (volume serial, file index, link
+# count) from GetFileInformationByHandle: std exposes those only
+# behind the unstable windows_by_handle feature, and the crate
+# forbids unsafe, so the safe wrapper is the route.
+winapi-util = "0.1"

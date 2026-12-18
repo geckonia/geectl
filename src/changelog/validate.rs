@@ -302,19 +302,16 @@ impl PackageSnapshot {
     /// leaves a check-then-use window: a swap between the check
     /// and the read is not closed, only a handle-relative open
     /// would close it, and the crate forbids `unsafe`. On Windows
-    /// the identity is (creation time, last write time), which
-    /// does not identify a directory: the comparison detects a
-    /// replacement only when the replacement's timestamps differ
-    /// from the captured pair. Two directories created within
-    /// the same timestamp quantum have equal timestamps on
-    /// filesystems with coarse resolution, so such a replacement
-    /// is invisible to the check; and both timestamps are
-    /// settable, so a crafted replacement can match them. The
-    /// check is a best-effort heuristic that catches an
-    /// ordinary swap whose replacement lands at a different
-    /// time, not a proof the directory stayed the same. std
-    /// exposes no stable file index or volume serial
-    /// on Windows, both nightly-only under `windows_by_handle`.
+    /// the identity is (volume serial number, file index,
+    /// creation time) from `GetFileInformationByHandle` — std
+    /// exposes the index and serial only behind the unstable
+    /// `windows_by_handle` feature, so the safe `winapi-util`
+    /// wrapper supplies them (see
+    /// `crate::auth::windows_path_information`). That is a real
+    /// identity like the unix pair, with the same check-then-use
+    /// window; the creation time keeps a filesystem without a
+    /// file index (a zero index, such as FAT) from matching
+    /// every replacement on the volume.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -328,15 +325,21 @@ impl PackageSnapshot {
         Ok(())
     }
 
-    /// The Windows re-check: (creation time, last write time)
-    /// against the captured pair. It detects a replacement only
-    /// when the replacement's timestamps differ — see the doc
-    /// above for what that does and does not catch.
+    /// The Windows re-check: (volume serial number, file index,
+    /// creation time) against the captured identity — see the
+    /// doc above.
     #[cfg(windows)]
-    fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
-        use std::os::windows::fs::MetadataExt;
-        let meta = std::fs::metadata(dir)?;
-        if (meta.creation_time(), meta.last_write_time()) != expected {
+    fn check_dir_identity(
+        dir: &std::path::Path,
+        expected: (u64, u64, Option<u64>),
+    ) -> std::io::Result<()> {
+        let info = crate::auth::windows_path_information(dir)?;
+        if (
+            info.volume_serial_number(),
+            info.file_index(),
+            info.creation_time(),
+        ) != expected
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "directory replaced during enumeration",
@@ -359,16 +362,12 @@ impl PackageSnapshot {
     /// (device, inode) identity is re-checked before each entry
     /// is used, so an ordinary swap is refused instead of read,
     /// but the check-then-use window stays open. On Windows the
-    /// re-check compares creation and last-write timestamps,
-    /// which do not identify a directory: it detects a
-    /// replacement only when the replacement's timestamps
-    /// differ, so a replacement created within the same
-    /// timestamp quantum is invisible to it. It catches an
-    /// ordinary swap and nothing more. Only Linux binds the
-    /// listing and the reads to the same directory; the other
-    /// platforms re-check an identity (macOS) or a heuristic
-    /// (Windows) because safe code has no handle-relative open
-    /// (`openat` needs `unsafe`, which the crate forbids). On
+    /// re-check compares the (volume serial number, file index,
+    /// creation time) identity from `GetFileInformationByHandle`,
+    /// with the same window. Only Linux binds the listing and the reads to the
+    /// same directory; the other platforms re-check an identity
+    /// because safe code has no handle-relative open (`openat`
+    /// needs `unsafe`, which the crate forbids). On
     /// unix the open is non-blocking and opens the path as a
     /// directory, so a non-directory is refused by the open itself
     /// before any open handler runs or `read_dir` is reached.
@@ -424,8 +423,8 @@ impl PackageSnapshot {
         // The identity of the opened directory, re-checked before
         // each entry on platforms without a handle-relative open
         // (see `check_dir_identity`): the capture comes from the
-        // opened handle on unix, from the path's own type on
-        // Windows, where a directory cannot be opened at all.
+        // opened handle on unix, from the handle information on
+        // Windows.
         #[cfg(all(unix, not(target_os = "linux")))]
         let dir_identity = {
             use std::os::unix::fs::MetadataExt;
@@ -434,15 +433,18 @@ impl PackageSnapshot {
         };
         #[cfg(windows)]
         let dir_identity = {
-            use std::os::windows::fs::MetadataExt;
-            let meta = std::fs::metadata(dir)?;
-            if !meta.is_dir() {
+            if !std::fs::metadata(dir)?.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "not a directory",
                 ));
             }
-            (meta.creation_time(), meta.last_write_time())
+            let info = crate::auth::windows_path_information(dir)?;
+            (
+                info.volume_serial_number(),
+                info.file_index(),
+                info.creation_time(),
+            )
         };
         #[cfg(not(any(unix, windows)))]
         {
@@ -499,9 +501,7 @@ impl PackageSnapshot {
             // directory the enumeration started from: refuse the
             // entry when the re-check shows it was replaced,
             // instead of reading names from one directory and
-            // content from another — on Windows the re-check is a
-            // timestamp heuristic, so it catches an ordinary swap
-            // and nothing more. On Linux this cannot happen — the
+            // content from another. On Linux this cannot happen — the
             // listing and the reads both resolve through the
             // opened handle — so there is nothing to re-check
             // here. The check-then-use window that remains on
@@ -9445,33 +9445,28 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn windows_dir_identity_check_refuses_differing_timestamps() {
-        // The Windows check compares (creation, last-write)
-        // timestamps, which detect a replacement only when the
-        // replacement's timestamps differ: two directories
-        // created within the same timestamp quantum have equal
-        // timestamps on filesystems with coarse resolution, so
-        // the test pins the comparison itself with an identity
-        // that differs by construction instead of relying on a
-        // replacement directory landing at a different time.
-        use std::os::windows::fs::MetadataExt;
+    fn windows_dir_identity_check_refuses_a_replaced_directory() {
+        // The Windows binding, pinned at the primitive like the
+        // macOS one: the (volume serial, file index, creation
+        // time) identity captured from a directory no longer
+        // matches once the path is rebound to a different
+        // directory. The identity is real, so the replacement
+        // always differs — no timestamp quantum can hide it.
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("pkg");
         std::fs::create_dir(&path).unwrap();
         let identity = {
-            let meta = std::fs::metadata(&path).unwrap();
-            (meta.creation_time(), meta.last_write_time())
+            let info = crate::auth::windows_path_information(&path).unwrap();
+            (
+                info.volume_serial_number(),
+                info.file_index(),
+                info.creation_time(),
+            )
         };
         PackageSnapshot::check_dir_identity(&path, identity).unwrap();
-        // One tick apart on either component: the comparison
-        // must refuse, whatever the filesystem's resolution.
-        let err =
-            PackageSnapshot::check_dir_identity(&path, (identity.0, identity.1.wrapping_add(1)))
-                .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        let err =
-            PackageSnapshot::check_dir_identity(&path, (identity.0.wrapping_add(1), identity.1))
-                .unwrap_err();
+        std::fs::rename(&path, base.path().join("pkg-old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = PackageSnapshot::check_dir_identity(&path, identity).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
