@@ -17476,9 +17476,14 @@ exit 0
             assert!(root_holds_stale_files(&root));
             fs::remove_file(root.join("stale-output")).unwrap();
             assert!(!root_holds_stale_files(&root));
-            // An unreadable directory lists as stale.
+            // An unreadable directory lists as stale — unless DAC
+            // override (root, capabilities) lists through mode
+            // 0000, where the fixture cannot fail and the assert
+            // is skipped.
             fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
-            assert!(root_holds_stale_files(&root));
+            if fs::read_dir(&root).is_err() {
+                assert!(root_holds_stale_files(&root));
+            }
             fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -17874,9 +17879,28 @@ exit 0
             }
         }
 
-        /// The root for the wipe tests: `cache/build-roots/<project>/        /// <package>/<repo>-<arch>`, with the marker and one stale
-        /// file in it. The source carries the spec the package name
-        /// comes from.
+        /// Whether a read-only directory actually blocks renames
+        /// here: DAC override (root, capabilities) renames through
+        /// mode 0555, so tests forcing a rename failure that way
+        /// probe first and skip where the fixture cannot fail.
+        #[cfg(unix)]
+        fn read_only_dir_blocks_rename(dir: &Path) -> bool {
+            use std::os::unix::fs::PermissionsExt;
+            let probe = dir.join("dac-probe");
+            fs::create_dir_all(&probe).unwrap();
+            fs::write(probe.join("file"), b"x").unwrap();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o555)).unwrap();
+            let blocked = fs::rename(probe.join("file"), dir.join("dac-probe-moved")).is_err();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&probe);
+            let _ = fs::remove_file(dir.join("dac-probe-moved"));
+            blocked
+        }
+
+        /// The root for the wipe tests:
+        /// `cache/build-roots/<project>/<package>/<repo>-<arch>`,
+        /// with the marker and one stale file in it. The source
+        /// carries the spec the package name comes from.
         fn wipe_fixture(dir: &TempDir) -> (PathBuf, PathBuf) {
             let root = dir
                 .path()
@@ -20066,11 +20090,12 @@ exit 0
         #[test]
         #[cfg(unix)]
         fn record_last_success_logs_a_marker_write_failure() {
-            use std::os::unix::fs::PermissionsExt;
-
-            // The write arm itself: a valid marker in a read-only
-            // root cannot be replaced, and that failure is traced
-            // instead of swallowed.
+            // The write arm itself: a valid marker whose atomic
+            // replacement cannot allocate a temp file is traced
+            // instead of swallowed. Exhausting every temp name
+            // write_atomic tries fails deterministically, unlike a
+            // read-only root, which DAC override (root, capabilities)
+            // writes through.
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
@@ -20098,9 +20123,11 @@ exit 0
                 serde_json::to_string(&marker).unwrap(),
             )
             .unwrap();
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            for n in 0..1000 {
+                fs::create_dir(root.join(format!(".geectl-tmp-{}-{n}", std::process::id())))
+                    .unwrap();
+            }
             vertical.record_last_success(&root, Some("sha256:abc".to_string()));
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
             let lines = lines.lock().expect("debug lines readable");
             assert_eq!(
                 lines
@@ -20326,6 +20353,13 @@ exit 0
             // read-only): the backup is restored with its RPMs
             // moved back, so the root keeps its `.mount` and the
             // record still sees the build's RPMs.
+            #[cfg(unix)]
+            {
+                let probe_dir = TempDir::new();
+                if !read_only_dir_blocks_rename(probe_dir.path()) {
+                    return;
+                }
+            }
             let dir = TempDir::new();
             let root = dir.path().join("root");
             let mount = root.join(".mount");
@@ -20370,6 +20404,13 @@ exit 0
             // target moved into staging). The move-back drops the
             // link first, so the staged directory lands as a real
             // `.build.packages` with the RPMs.
+            #[cfg(unix)]
+            {
+                let probe_dir = TempDir::new();
+                if !read_only_dir_blocks_rename(probe_dir.path()) {
+                    return;
+                }
+            }
             let dir = TempDir::new();
             let root = dir.path().join("root");
             let mount = root.join(".mount");
