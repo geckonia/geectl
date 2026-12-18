@@ -11,6 +11,7 @@ geectl is one operation surface over OBS and Git workflows for openSUSE packagin
 ## Before pushing
 
 - Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
+- Comments state current fact or why, short: no process or pending-state narration in code. `scripts/check-narration-comments.py` scans the diff and the whole tree (comments only) and runs in CI; narration belongs in the pull request body.
 - Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --locked`. The capped-read tests also run under the downstream gzip configuration (`cargo test --locked --lib http --features ureq/gzip`): a downstream crate can enable ureq's `gzip` feature, and the capped read must prove identity there too. All green before pushing; CI on the pushed head is the arbiter.
 - New behaviour gets a test. Tests live at the proper level; don't duplicate coverage geectl already has.
 
