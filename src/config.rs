@@ -1731,10 +1731,21 @@ fn entry_key(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::GITEA_ENV_LOCK;
+    use crate::obs::test_support::RestoreVar;
 
     fn config_path() -> PathBuf {
         PathBuf::from("/x/geectl/config.toml")
+    }
+
+    /// Pin the variables `effective_config` reads as unset, so
+    /// the ambient environment cannot change the resolution.
+    fn pin_effective_env_unset() -> Vec<RestoreVar> {
+        vec![
+            RestoreVar::remove(OBS_URL_VAR),
+            RestoreVar::remove(GITEA_URL_VAR),
+            RestoreVar::remove(FORMAT_VAR),
+            RestoreVar::remove("GEECTL_DOTENV"),
+        ]
     }
 
     /// Absolute fake homes for the path-resolution tests: unix
@@ -2513,7 +2524,7 @@ mod tests {
         // check refuses it before reading.
         let dir = TempDir::new();
         let path = dir.0.join("config.toml");
-        let status = std::process::Command::new("mkfifo")
+        let status = crate::env::command("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");
@@ -2737,9 +2748,7 @@ mod tests {
 
     #[test]
     fn effective_config_carries_identity() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         let config = parse_config(
             "[identity]\nname = \"Jane Packager\"\nemail = \"jane@example.com\"\n",
             &config_path(),
@@ -2757,9 +2766,7 @@ mod tests {
 
     #[test]
     fn effective_config_carries_build_cache_settings() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         let config = parse_config(
             "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\nrepo_oss_fallback_url = \"https://mirror.example.org/tumbleweed/repo/oss\"\n",
             &config_path(),
@@ -2779,7 +2786,6 @@ mod tests {
 
     #[test]
     fn effective_config_leaves_build_cache_settings_unset() {
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = parse_config("", &config_path()).unwrap();
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.build_cache_dir, None);
@@ -2789,7 +2795,6 @@ mod tests {
 
     #[test]
     fn effective_config_revalidates_build_cache_settings() {
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A Config built without going through parse_config must
         // not smuggle an empty cache dir or a zero cap past
         // effective_config: the former resolves nowhere, the
@@ -2862,9 +2867,7 @@ mod tests {
 
     #[test]
     fn effective_config_revalidates_file_values() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         // A Config built without going through parse_config must
         // not smuggle an unvalidated URL past effective_config:
         // the endpoint is validated at the point of use, not only
@@ -3006,9 +3009,7 @@ mod tests {
 
     #[test]
     fn effective_config_resolves_format_from_file() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         let config = Config {
             obs_url: None,
             gitea_url: None,
@@ -3027,9 +3028,7 @@ mod tests {
 
     #[test]
     fn effective_config_revalidates_format() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         // A Config built without going through parse_config must not
         // smuggle an unvalidated format past effective_config.
         let config = Config {
@@ -3050,9 +3049,7 @@ mod tests {
 
     #[test]
     fn effective_config_defaults_format_to_json() {
-        // The resolver tests set a malformed Gitea URL under this
-        // lock; without it this read could fail on their value.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = pin_effective_env_unset();
         let effective = effective_config(&Config::default()).unwrap();
         assert_eq!(effective.config.format.as_deref(), Some("json"));
         assert_eq!(effective.format_source, "default");
@@ -3357,38 +3354,14 @@ mod tests {
         assert!(err.context.contains("other"));
     }
 
-    /// Removes an environment variable, restoring the previous value
-    /// (or removing it) on drop: the effective URL reads the live
-    /// environment, so a changed variable must not leak into later
-    /// tests.
-    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
-
-    impl RestoreVar {
-        fn remove(name: &'static str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::remove_var(name);
-            RestoreVar(name, old)
-        }
-    }
-
-    impl Drop for RestoreVar {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(old) => std::env::set_var(self.0, old),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
-
     #[test]
     fn gitea_base_url_returns_the_effective_gitea_url() {
         // No instance parameter: the flag selects the account,
         // never the host, so the alias's URL — the OBS host — must
-        // never become the Gitea base. The effective URL reads the
-        // live environment, so the test removes the override under
-        // the shared Gitea env lock: CI's provisioned instance sets
-        // it, and the default must be what the test sees.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // never become the Gitea base. The effective URL reads
+        // the environment, so the test pins the override unset:
+        // CI's provisioned instance sets it, and the default must
+        // be what the test sees.
         let _url = RestoreVar::remove(GITEA_URL_VAR);
         let config = instances_config();
         assert_eq!(gitea_base_url(&config).unwrap(), DEFAULT_GITEA_URL);

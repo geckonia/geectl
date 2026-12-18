@@ -9228,7 +9228,7 @@ mod tests {
         // the signal.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.spec");
-        let status = std::process::Command::new("mkfifo")
+        let status = crate::env::command("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");
@@ -9258,7 +9258,7 @@ mod tests {
         // than fail — that is the signal.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fifo-dir");
-        let status = std::process::Command::new("mkfifo")
+        let status = crate::env::command("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");

@@ -1,0 +1,284 @@
+//! Environment access: the one place the library reads process
+//! environment variables, builds child-process commands, and
+//! spawns threads.
+//!
+//! Production reads are the process environment, unchanged.
+//! Under `cfg(test)` a thread may pin overrides (see
+//! [`set_override`]): reads on that thread see the pinned values,
+//! child commands built through [`command`] carry them in their
+//! own environment, and threads spawned through [`spawn_thread`]
+//! and friends inherit them. The process environment itself is
+//! never mutated, so parallel tests cannot race each other
+//! through it — and no `unsafe` is needed, which edition 2024
+//! would require for `std::env::set_var` / `remove_var` in a
+//! crate that forbids `unsafe_code`.
+
+use std::ffi::{OsStr, OsString};
+use std::process::Command;
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread environment overrides for tests: a name mapped
+    /// to `Some(value)` reads as set to that value, a name mapped
+    /// to `None` reads as unset, and an unmapped name falls
+    /// through to the process environment.
+    static OVERRIDES: std::cell::RefCell<
+        std::collections::HashMap<String, Option<OsString>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The previous override state of one variable, for restoring
+/// it when a test guard drops: `None` when the variable had no
+/// override, `Some(state)` when it had one.
+#[cfg(test)]
+pub(crate) type PreviousOverride = Option<Option<OsString>>;
+
+/// Pin one environment variable on this thread, returning its
+/// previous override state for [`restore_override`]. `None`
+/// pins the variable as unset.
+#[cfg(test)]
+pub(crate) fn set_override(name: &str, value: Option<OsString>) -> PreviousOverride {
+    OVERRIDES.with(|overrides| overrides.borrow_mut().insert(name.to_string(), value))
+}
+
+/// Restore one variable's override state from
+/// [`set_override`]'s return value.
+#[cfg(test)]
+pub(crate) fn restore_override(name: &str, previous: PreviousOverride) {
+    OVERRIDES.with(|overrides| {
+        let mut overrides = overrides.borrow_mut();
+        match previous {
+            Some(state) => {
+                overrides.insert(name.to_string(), state);
+            }
+            None => {
+                overrides.remove(name);
+            }
+        }
+    });
+}
+
+/// Read one environment variable, as [`std::env::var_os`].
+pub(crate) fn var_os(name: &str) -> Option<OsString> {
+    #[cfg(test)]
+    {
+        let pinned = OVERRIDES.with(|overrides| overrides.borrow().get(name).cloned());
+        if let Some(pinned) = pinned {
+            return pinned;
+        }
+    }
+    std::env::var_os(name)
+}
+
+/// Read one environment variable, as [`std::env::var`]: a set
+/// variable that is not valid UTF-8 is `NotUnicode`, never
+/// silently unset.
+pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
+    match var_os(name) {
+        None => Err(std::env::VarError::NotPresent),
+        Some(value) => value.into_string().map_err(std::env::VarError::NotUnicode),
+    }
+}
+
+/// Build a child-process command. Under `cfg(test)` the
+/// thread's pinned overrides ride in the child's own
+/// environment — a pinned `PATH`, `HOME`, or `GIT_*` date must
+/// reach the `git` / `ssh` / `podman` child exactly as a
+/// process-environment value would — and a variable pinned as
+/// unset is removed from the child's environment. Later
+/// `env` / `env_remove` calls on the command still win, so a
+/// caller's scrub list keeps scrubbing.
+pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(test)]
+    OVERRIDES.with(|overrides| {
+        for (name, value) in overrides.borrow().iter() {
+            match value {
+                Some(value) => {
+                    cmd.env(name, value);
+                }
+                None => {
+                    cmd.env_remove(name);
+                }
+            }
+        }
+    });
+    cmd
+}
+
+/// Capture this thread's overrides for a spawned thread.
+#[cfg(test)]
+fn capture_overrides() -> std::collections::HashMap<String, Option<OsString>> {
+    OVERRIDES.with(|overrides| overrides.borrow().clone())
+}
+
+/// Install captured overrides on a spawned thread.
+#[cfg(test)]
+fn install_overrides(overrides: std::collections::HashMap<String, Option<OsString>>) {
+    OVERRIDES.with(|slot| *slot.borrow_mut() = overrides);
+}
+
+/// Spawn a thread, as [`std::thread::spawn`]. Under `cfg(test)`
+/// the new thread inherits this thread's pinned overrides, so
+/// work fanned out to worker threads reads the same environment
+/// as the test that pinned it.
+pub(crate) fn spawn_thread<F, T>(f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    {
+        let overrides = capture_overrides();
+        std::thread::spawn(move || {
+            install_overrides(overrides);
+            f()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        std::thread::spawn(f)
+    }
+}
+
+/// Spawn a scoped thread, as `Scope::spawn`, inheriting pinned
+/// overrides under `cfg(test)` like [`spawn_thread`].
+pub(crate) fn spawn_scoped<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> std::thread::ScopedJoinHandle<'scope, T>
+where
+    F: FnOnce() -> T + Send + 'env,
+    T: Send + 'env,
+{
+    #[cfg(test)]
+    {
+        let overrides = capture_overrides();
+        scope.spawn(move || {
+            install_overrides(overrides);
+            f()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        scope.spawn(f)
+    }
+}
+
+/// Spawn a thread from a builder, as `Builder::spawn`,
+/// inheriting pinned overrides under `cfg(test)` like
+/// [`spawn_thread`].
+pub(crate) fn spawn_with_builder<F, T>(
+    builder: std::thread::Builder,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    {
+        let overrides = capture_overrides();
+        builder.spawn(move || {
+            install_overrides(overrides);
+            f()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        builder.spawn(f)
+    }
+}
+
+/// Spawn a scoped thread from a builder, as
+/// `Builder::spawn_scoped`, inheriting pinned overrides under
+/// `cfg(test)` like [`spawn_thread`].
+pub(crate) fn spawn_scoped_with_builder<'scope, 'env, F, T>(
+    builder: std::thread::Builder,
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'env,
+    T: Send + 'env,
+{
+    #[cfg(test)]
+    {
+        let overrides = capture_overrides();
+        builder.spawn_scoped(scope, move || {
+            install_overrides(overrides);
+            f()
+        })
+    }
+    #[cfg(not(test))]
+    {
+        builder.spawn_scoped(scope, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_pins_set_unset_and_restores_nested() {
+        let name = "GEectl_ENV_OVERRIDE_TEST";
+        // Unpinned: the process environment answers (unset here).
+        assert_eq!(var_os(name), std::env::var_os(name));
+        let outer = set_override(name, Some(OsString::from("outer")));
+        assert_eq!(var(name).unwrap(), "outer");
+        let inner = set_override(name, None);
+        assert_eq!(var(name), Err(std::env::VarError::NotPresent));
+        restore_override(name, inner);
+        assert_eq!(var(name).unwrap(), "outer");
+        restore_override(name, outer);
+        assert_eq!(var_os(name), std::env::var_os(name));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn override_non_utf8_reads_as_not_unicode() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = "GEectl_ENV_OVERRIDE_NON_UTF8";
+        let previous = set_override(name, Some(OsStr::from_bytes(b"\xff").to_os_string()));
+        assert!(matches!(var(name), Err(std::env::VarError::NotUnicode(_))));
+        assert_eq!(
+            var_os(name),
+            Some(OsStr::from_bytes(b"\xff").to_os_string())
+        );
+        restore_override(name, previous);
+    }
+
+    #[test]
+    fn command_carries_overrides_into_the_child_environment() {
+        let set = set_override("GEectl_ENV_OVERRIDE_CHILD", Some(OsString::from("pinned")));
+        let removed = set_override("GEectl_ENV_OVERRIDE_REMOVED", None);
+        let cmd = command("git");
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("GEectl_ENV_OVERRIDE_CHILD"),
+            Some(OsStr::new("pinned"))
+        )));
+        assert!(envs.contains(&(OsStr::new("GEectl_ENV_OVERRIDE_REMOVED"), None)));
+        restore_override("GEectl_ENV_OVERRIDE_CHILD", set);
+        restore_override("GEectl_ENV_OVERRIDE_REMOVED", removed);
+    }
+
+    #[test]
+    fn spawned_threads_inherit_overrides() {
+        let name = "GEectl_ENV_OVERRIDE_THREAD";
+        let previous = set_override(name, Some(OsString::from("pinned")));
+        let joined = spawn_thread(move || var(name).unwrap()).join().unwrap();
+        assert_eq!(joined, "pinned");
+        let scoped = std::thread::scope(|scope| {
+            spawn_scoped(scope, move || var(name).unwrap())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(scoped, "pinned");
+        restore_override(name, previous);
+        // The pin never reached the process environment.
+        assert_eq!(std::env::var_os(name), None);
+    }
+}

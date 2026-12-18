@@ -8575,7 +8575,6 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::obs::test_support::{
         basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
-        GITEA_ENV_LOCK, HOME_ENV_LOCK,
     };
     use crate::obs::BuildFlag;
     use crate::obs::DevelSource;
@@ -8750,10 +8749,11 @@ mod tests {
     // still reports at its own site.
     #[test]
     fn list_commands_parse_positionals() {
-        let child = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(list_commands_parse_positionals_inner)
-            .unwrap();
+        let child = crate::env::spawn_with_builder(
+            std::thread::Builder::new().stack_size(8 * 1024 * 1024),
+            list_commands_parse_positionals_inner,
+        )
+        .unwrap();
         match child.join() {
             Ok(()) => (),
             Err(payload) => std::panic::resume_unwind(payload),
@@ -15275,11 +15275,8 @@ mod tests {
     #[test]
     fn git_maintainers_for_package_maps_not_found_to_status() {
         // The --instance path resolves the alias's own token
-        // variables; the lock and the restores keep those
-        // process-wide variables inside this test. Both set is a
-        // configuration error, so the file variable is removed
-        // alongside the token set.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // variables. Both set is a configuration error, so the
+        // file variable is pinned unset alongside the token set.
         let _token = RestoreVar::set("GEECTL_GITEA_TOKEN_TEST", "test-token");
         let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_TEST");
         let debug = Debug::new(false, false);
@@ -15335,10 +15332,7 @@ mod tests {
         // scmsync URL names: the alias matching that host wins
         // over the plain variables, and the client is built for
         // that host. The fake home keeps the developer's real
-        // config out of the read; both locks serialize the
-        // process-wide variables this path reads.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // config out of the read.
         let home = TestTempDir::new("scmsync-noflag");
         home.keep();
         let xdg = home.0.join("xdg");

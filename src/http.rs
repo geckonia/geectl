@@ -3961,11 +3961,10 @@ impl HttpClient for UreqClient {
             let thread_url = url.clone();
             // A thread that cannot start is a failed open, not a
             // panic: the caller falls back to polling.
-            if std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = tx.send(open_event_stream(stream_agent, &thread_url));
-                })
-                .is_err()
+            if crate::env::spawn_with_builder(std::thread::Builder::new(), move || {
+                let _ = tx.send(open_event_stream(stream_agent, &thread_url));
+            })
+            .is_err()
             {
                 return Err(GeectlError::new(
                     ErrorKind::InternalError,
@@ -4980,7 +4979,7 @@ mod tests {
         // must not cost four attempts' worth of waiting.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         let port = listener.local_addr().expect("local addr").port();
-        let server = std::thread::spawn(move || {
+        let server = crate::env::spawn_thread(move || {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
@@ -7297,7 +7296,7 @@ mod tests {
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
@@ -7413,7 +7412,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let hits_thread = Arc::clone(&hits);
             let stop_thread = Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 loop {
                     if stop_thread.load(Ordering::Relaxed) {
                         break;
@@ -8526,7 +8525,7 @@ mod tests {
                 std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
@@ -8678,7 +8677,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("local addr").port();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -8799,7 +8798,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("local addr").port();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut closes = 0;
             loop {
@@ -8860,7 +8859,7 @@ mod tests {
         let captured: std::sync::Arc<std::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_clone = std::sync::Arc::clone(&captured);
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -8953,7 +8952,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -9013,7 +9012,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -9087,7 +9086,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -9157,7 +9156,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             use std::io::Write;
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -9247,7 +9246,7 @@ mod tests {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
         let on_connection = std::sync::Arc::new(on_connection);
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
@@ -9260,7 +9259,7 @@ mod tests {
                         // stall sleep, and the retry must not wait
                         // behind it.
                         let on_connection = std::sync::Arc::clone(&on_connection);
-                        std::thread::spawn(move || {
+                        crate::env::spawn_thread(move || {
                             // On macOS/BSD, the accepted stream inherits the
                             // listener's non-blocking mode: without this
                             // the read below returns WouldBlock at once
@@ -10674,7 +10673,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 let mut stream = loop {
                     match listener.accept() {
@@ -10931,7 +10930,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind socks server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 use std::io::{Read, Write};
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 let mut stream = loop {
@@ -11063,7 +11062,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind socks4 server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
-            let handle = std::thread::spawn(move || {
+            let handle = crate::env::spawn_thread(move || {
                 use std::io::{Read, Write};
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 let mut stream = loop {
@@ -11283,7 +11282,7 @@ mod tests {
             ),
         ];
         for (case, vars) in cases {
-            let mut cmd = std::process::Command::new(&exe);
+            let mut cmd = crate::env::command(&exe);
             cmd.arg("http::tests::proxy_env_subprocess_helper")
                 .arg("--exact")
                 .arg("--nocapture")

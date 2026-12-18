@@ -91,7 +91,7 @@ pub(crate) fn git_command(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::env::command("git");
     cmd.arg("-c")
         .arg("commit.gpgsign=false")
         .arg("-c")
@@ -184,14 +184,14 @@ pub(crate) fn run_git_inner(
     // polls: a child that fills a pipe with output (a `git show` of
     // a large file) must not block forever waiting for a reader.
     let stdout_thread = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
+        crate::env::spawn_thread(move || {
             let mut buf = Vec::new();
             let _ = out.read_to_end(&mut buf);
             buf
         })
     });
     let stderr_thread = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
+        crate::env::spawn_thread(move || {
             let mut buf = Vec::new();
             let _ = err.read_to_end(&mut buf);
             buf

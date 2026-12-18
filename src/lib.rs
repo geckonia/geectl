@@ -22,6 +22,10 @@
 //! - [`cli`]: the clap CLI definition for every command group — the shipped
 //!   binary parses these types, and the `geectl-gen` generator builds the same
 //!   `Command` from them, so the generated assets can never drift from the CLI.
+//! - `env`: environment access — process-environment reads,
+//!   child-process commands, and thread spawns, with per-thread
+//!   pinned overrides under `cfg(test)` so tests never mutate
+//!   the process environment.
 //! - [`debug`]: the debug channel — one coherent `--debug` stream of
 //!   human-readable lines on stderr (HTTP attempts, retries, library
 //!   decision points), with bodies only behind `--debug-body`.
@@ -92,6 +96,7 @@ pub mod cli_working_copy;
 pub mod config;
 pub mod debug;
 pub mod download;
+pub(crate) mod env;
 pub mod error;
 pub mod gitea;
 pub mod http;

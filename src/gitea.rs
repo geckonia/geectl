@@ -8098,7 +8098,6 @@ mod tests {
     use crate::obs::test_support::ControllableRetryClock;
     use crate::obs::test_support::FakeHttp;
     use crate::obs::test_support::RestoreVar;
-    use crate::obs::test_support::GITEA_ENV_LOCK;
     use crate::obs::{BuildResult, PackageBuildStatus};
 
     /// Fixture layout: the real openSUSE Gitea instance and the
@@ -14855,7 +14854,6 @@ mod tests {
         // A malformed `gitea_url` fails the resolver: the config
         // read runs on every call, so the failure surfaces here —
         // and only for a filing that reaches the resolver.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap();
         let _url = RestoreVar::set(config::GITEA_URL_VAR, "https://src.opensuse.org?x=1");
         let http = FakeHttp::new();
         let resolver = GiteaClient::scm_head_resolver(&http, None, Debug::disabled());
@@ -14874,7 +14872,6 @@ mod tests {
         // No Gitea token configured: the resolver resolves to no
         // head, so the freshness check is off — no client is built
         // and no read happens.
-        let _lock = GITEA_ENV_LOCK.lock().unwrap();
         let _token = RestoreVar::remove(GITEA_TOKEN_VAR);
         let _token_file = RestoreVar::remove(GITEA_TOKEN_FILE_VAR);
         let http = FakeHttp::new();
@@ -21655,7 +21652,7 @@ mod tests {
     fn serve_once(body: &'static str, status: u16) -> (u16, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::env::spawn_thread(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 use std::io::Write;
                 let _ = read_request(&mut stream);

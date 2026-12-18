@@ -775,7 +775,7 @@ pub fn run_local_build(
                 )
             })?;
             let home = periodic::resolve_home()?;
-            let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+            let xdg = crate::env::var("XDG_CONFIG_HOME").ok();
             let outcome = periodic::install(os, &exe, &home, xdg.as_deref(), !live)?;
             let header = format!("periodic: {}", os.name());
             let text = with_header(&header, render_periodic_outcome(&outcome, true));
@@ -789,7 +789,7 @@ pub fn run_local_build(
         LocalBuildCommand::PeriodicUninstall => {
             let os = periodic_os()?;
             let home = periodic::resolve_home()?;
-            let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+            let xdg = crate::env::var("XDG_CONFIG_HOME").ok();
             let outcome = periodic::uninstall(os, &home, xdg.as_deref(), !live)?;
             let header = format!("periodic: {}", os.name());
             let text = with_header(&header, render_periodic_outcome(&outcome, false));
@@ -803,7 +803,7 @@ pub fn run_local_build(
         LocalBuildCommand::PeriodicStatus => {
             let os = periodic_os()?;
             let home = periodic::resolve_home()?;
-            let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+            let xdg = crate::env::var("XDG_CONFIG_HOME").ok();
             let status = periodic::status(os, &home, xdg.as_deref())?;
             let header = format!("periodic: {}", os.name());
             let text = with_header(&header, render_periodic_status(&status));
@@ -894,7 +894,7 @@ fn auto_install_periodic_notice() -> Option<String> {
     let os = periodic_os().ok()?;
     let exe = std::env::current_exe().ok()?;
     let home = periodic::resolve_home().ok()?;
-    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let xdg = crate::env::var("XDG_CONFIG_HOME").ok();
     periodic::maybe_auto_install(os, &exe, &home, xdg.as_deref())
 }
 
@@ -2391,8 +2391,7 @@ mod tests {
         // when nothing is configured anywhere the resolution
         // itself refuses with MissingCredentials before any
         // backend is contacted: no credential-less read.
-        use crate::obs::test_support::{FakeHttp, RestoreVar, OBS_ENV_LOCK};
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{FakeHttp, RestoreVar};
         let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");

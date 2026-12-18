@@ -2055,7 +2055,7 @@ mod tests {
         // of failing the whole generate. A misconfiguration does
         // not fall through (see the InvalidInput test below).
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2064,7 +2064,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2089,7 +2089,7 @@ mod tests {
         // credential is never silently masked by the git
         // author.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2098,7 +2098,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2126,7 +2126,7 @@ mod tests {
         // the funnel reports the git failure instead of refusing
         // with "no changelog identity found".
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2148,7 +2148,7 @@ mod tests {
         // through to git, so a broken credential is never
         // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2157,7 +2157,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2181,7 +2181,7 @@ mod tests {
         // through to git, so a missing credential is never
         // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2190,7 +2190,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2215,7 +2215,7 @@ mod tests {
         // falling through to git, like the missing-credential
         // refusal.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2224,7 +2224,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2249,7 +2249,7 @@ mod tests {
         // through to git, so a broken credential is never
         // silently masked by the git author.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2258,7 +2258,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2281,7 +2281,7 @@ mod tests {
         // A genuine empty result — no username in the
         // credentials, so no OBS identity — falls through to git.
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        crate::env::command("git")
             .args(["init", "--quiet"])
             .current_dir(dir.path())
             .output()
@@ -2290,7 +2290,7 @@ mod tests {
             ("user.name", "Git Author"),
             ("user.email", "git@example.com"),
         ] {
-            std::process::Command::new("git")
+            crate::env::command("git")
                 .args(["config", "--local", key, value])
                 .current_dir(dir.path())
                 .output()
@@ -2803,7 +2803,7 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(root)
@@ -2824,7 +2824,7 @@ mod tests {
             "-m",
             "base",
         ]);
-        let sha_out = std::process::Command::new("git")
+        let sha_out = crate::env::command("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(root)
             .output()
@@ -2847,7 +2847,7 @@ mod tests {
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(root.join("README"), "base\n").unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(&root)
@@ -3185,7 +3185,7 @@ mod tests {
         )
         .unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(root)
@@ -3257,7 +3257,7 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("FOO.CHANGES"), &committed).unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(root)
@@ -3289,7 +3289,7 @@ mod tests {
 
     fn commit_all(root: &Path) {
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(root)
@@ -4390,7 +4390,7 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::env::command("git")
                 .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(&root)

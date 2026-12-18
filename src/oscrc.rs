@@ -633,8 +633,7 @@ pass = fake-password-9ZQ4
     #[test]
     #[cfg(unix)]
     fn locate_oscrc_path_broken_default_symlink_is_an_error() {
-        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, TestTempDir};
         let home = TestTempDir::new("broken-default");
         home.keep();
         let xdg = home.0.join("xdg");
@@ -736,8 +735,7 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn locate_oscrc_path_prefers_the_default() {
-        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, TestTempDir};
         let home = TestTempDir::new("default");
         home.keep();
         let xdg = home.0.join("xdg");
@@ -752,8 +750,7 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn locate_oscrc_path_falls_back_to_the_legacy_file() {
-        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, TestTempDir};
         let home = TestTempDir::new("legacy");
         home.keep();
         let legacy = home.0.join(".oscrc");
@@ -765,8 +762,7 @@ pass = fake-password-9ZQ4
 
     #[test]
     fn locate_oscrc_path_names_both_paths_and_oscrc_when_neither_exists() {
-        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, TestTempDir};
         let home = TestTempDir::new("neither");
         home.keep();
         let xdg = home.0.join("xdg");

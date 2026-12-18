@@ -403,9 +403,7 @@ pub fn skipped_arm_reason<B: Into<Arm>>(backend: B) -> &'static str {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{
-        RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
-    };
+    use crate::obs::test_support::{RestoreVar, TestTempDir};
     use crate::person::PersonBackend;
     use crate::pull_request::PullRequestBackend;
 
@@ -449,8 +447,6 @@ mod tests {
         // credentials fails closed before the closure runs, in
         // dry-run as in live runs. The case is a flagged instance,
         // so the failure names the alias variables.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("with-obs-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -471,8 +467,6 @@ mod tests {
         // credentials is the absent arm, not an unauthenticated
         // client — the Gitea-only check degrades instead of
         // aborting on the OBS arm.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("try-obs-absent");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -488,8 +482,6 @@ mod tests {
         // flagged alias with no OBS credentials fails closed,
         // naming the alias variables, instead of building an
         // unauthenticated client.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("try-obs-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -510,8 +502,6 @@ mod tests {
     fn try_obs_client_absent_still_fails_on_malformed_alias_credentials() {
         // Missing is absent, malformed is an error: a half-set
         // alias pair fails closed even for the optional arm.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("try-obs-malformed");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -528,8 +518,6 @@ mod tests {
     fn try_obs_client_absent_builds_when_the_alias_has_credentials() {
         // A flagged alias that does carry OBS credentials still
         // builds its client for the optional arm.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("try-obs-pair");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -569,8 +557,6 @@ mod tests {
         // Nothing configured anywhere: the strict resolution fails
         // closed naming the plain variables, before any backend is
         // contacted.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("discards");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -586,8 +572,6 @@ mod tests {
     fn resolve_obs_with_flagged_instance_and_nothing_configured_fails() {
         // A flagged alias with no credentials fails closed:
         // the strict resolution names the alias variables.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -605,8 +589,6 @@ mod tests {
         // A plain variable set anywhere means the flagged alias's
         // absence is a misconfiguration: the strict failure
         // propagates.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("stays-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -623,8 +605,6 @@ mod tests {
     #[test]
     fn resolve_obs_resolves_the_flagged_alias_credentials() {
         // The flagged alias's own pair resolves.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("alias-pair");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -645,8 +625,6 @@ mod tests {
         // non-production alias is configured, and the credentials
         // resolve unflagged for it (the plain pair, not the
         // alias's).
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("production-pin");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
@@ -705,8 +683,6 @@ mod tests {
         // Nothing configured anywhere: the strict resolution fails
         // closed naming the plain variables, before any backend is
         // contacted.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-plan-none");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
@@ -723,8 +699,6 @@ mod tests {
         // A plain token set anywhere means the flagged alias's
         // absence is a misconfiguration: the strict failure
         // propagates.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-stays-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
@@ -740,8 +714,6 @@ mod tests {
     #[test]
     fn resolve_gitea_with_flagged_instance_and_nothing_configured_fails() {
         // A flagged alias with no token fails closed.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-live-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
@@ -756,8 +728,6 @@ mod tests {
     #[test]
     fn resolve_gitea_resolves_the_flagged_alias_token() {
         // The flagged alias's own token resolves.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-alias-token");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
@@ -775,8 +745,6 @@ mod tests {
         // An unknown alias fails as unknown-instance even when
         // nothing is configured: the alias is validated before
         // the resolution runs.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-unknown-alias");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
@@ -793,8 +761,6 @@ mod tests {
         // Nothing configured anywhere: the pinned base still
         // resolves, but the credentials fail closed — the guards
         // never read production state without them.
-        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("production-pin-none");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
