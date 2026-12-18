@@ -1631,7 +1631,8 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
 /// the invocation site, which this file may not show. So
 /// do both segments as fragments (`$a::$b`), a seam head
 /// with a fragment tail (`env::$b`, `Command::$b`), a
-/// fragment method (`$b.$m()`), and a parenthesised simple
+/// fragment method call (`$b.$m()`, with a turbofish
+/// `$b.$m::<_, _>()`), and a parenthesised simple
 /// receiver (`($b).spawn()`, `(&b).spawn()`), which reads
 /// the same as the plain receiver. A
 /// `.spawn(` on a chained receiver reads as a group boundary
@@ -1717,14 +1718,56 @@ fn macro_bypasses(
                 offenders.push((line, format!("{name}::$..")));
             }
         }
-        // A fragment method (`$b.$m()`, `($b).$m()`): the
-        // fragment can be filled with `spawn`.
-        if at >= 2
-            && punct_at(at - 1, '$')
-            && punct_at(at - 2, '.')
-            && matches!(tokens.get(at + 1), Some(MacroToken::Open('(')))
-        {
-            offenders.push((line, ".$..()".to_string()));
+        // A fragment method call (`$b.$m()`, `($b).$m()`,
+        // with a turbofish `$b.$m::<_, _>()`): the fragment
+        // can be filled with `spawn`. The turbofish runs to
+        // its closing `>` at the same group depth, so a
+        // nested generic, an `Fn() -> _` arrow, and a
+        // braced const argument do not end it early; the
+        // call parens must follow it.
+        if at >= 2 && punct_at(at - 1, '$') && punct_at(at - 2, '.') {
+            let call_at = if matches!(tokens.get(at + 1), Some(MacroToken::Open('('))) {
+                Some(at + 1)
+            } else if punct_at(at + 1, ':') && punct_at(at + 2, ':') && punct_at(at + 3, '<') {
+                let mut angle = 0usize;
+                let mut group = 0usize;
+                let mut scan = at + 3;
+                let mut found = None;
+                while scan < tokens.len() {
+                    match tokens.get(scan) {
+                        Some(MacroToken::Open(_)) => group += 1,
+                        Some(MacroToken::Close) => {
+                            if group == 0 {
+                                break;
+                            }
+                            group -= 1;
+                        }
+                        Some(MacroToken::Punct('<')) if group == 0 => angle += 1,
+                        Some(MacroToken::Punct('-')) if group == 0 && punct_at(scan + 1, '>') => {
+                            scan += 1;
+                        }
+                        Some(MacroToken::Punct('>')) if group == 0 => {
+                            angle -= 1;
+                            if angle == 0 {
+                                found = Some(scan + 1);
+                                break;
+                            }
+                        }
+                        Some(MacroToken::Punct(';')) if group == 0 => break,
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+                found
+            } else {
+                None
+            };
+            if matches!(
+                call_at.and_then(|call| tokens.get(call)),
+                Some(MacroToken::Open('('))
+            ) {
+                offenders.push((line, ".$..()".to_string()));
+            }
         }
         // A parenthesised simple receiver (`($b).spawn()`,
         // `(&b).spawn()`, `(self.cmd).spawn()`): the group
@@ -2061,8 +2104,12 @@ fn seam_disallowed_paths() -> Vec<String> {
 /// the lint (or a group covering it) back. Both cargo
 /// config spellings count — `.cargo/config.toml` and the
 /// extensionless `.cargo/config`, which cargo reads the
-/// same way — and an `[env] CLIPPY_CONF_DIR` in either
-/// redirects clippy at another config, so it counts too.
+/// same way. In either, an `[env] CLIPPY_CONF_DIR`
+/// redirects clippy at another config, a `[build]`
+/// `rustc`, `rustc-wrapper`, or `rustc-workspace-wrapper`
+/// redirects the compiler invocation, and an `[alias]`
+/// `clippy` shadows the external clippy subcommand, so
+/// each counts too, in table, dotted, and inline form.
 fn seam_config_offenders(
     clippy_toml: &str,
     cargo_toml: &str,
@@ -2134,6 +2181,20 @@ fn seam_config_offenders(
                     .is_some_and(|env| env.contains_key("CLIPPY_CONF_DIR"))
                 {
                     offenders.push(format!("{name} [env] sets CLIPPY_CONF_DIR"));
+                }
+                if let Some(build) = table.get("build").and_then(toml::Value::as_table) {
+                    for key in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"] {
+                        if build.contains_key(key) {
+                            offenders.push(format!("{name} [build] sets {key}"));
+                        }
+                    }
+                }
+                if table
+                    .get("alias")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|alias| alias.contains_key("clippy"))
+                {
+                    offenders.push(format!("{name} [alias] shadows clippy"));
                 }
                 let mut rustflags: Vec<String> = Vec::new();
                 let mut collect = |value: Option<&toml::Value>| {
@@ -2814,9 +2875,11 @@ mod tests {
     /// syntax scan above cannot. The config is parsed as
     /// TOML: every seam method must be disallowed, no Cargo
     /// lint table or cargo config (`.cargo/config.toml` or
-    /// the extensionless `.cargo/config`) rustflags or
-    /// `[env] CLIPPY_CONF_DIR` may allow the lint back or
-    /// redirect clippy, and no `.clippy.toml` may shadow it.
+    /// the extensionless `.cargo/config`) rustflags,
+    /// `[env] CLIPPY_CONF_DIR`, `[build]` compiler
+    /// redirect, or `[alias] clippy` may allow the lint
+    /// back or redirect clippy, and no `.clippy.toml` may
+    /// shadow it.
     #[test]
     fn clippy_disallowed_methods_cover_the_env_seam() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -2875,9 +2938,11 @@ mod tests {
                 "missed: {weakened}"
             );
         }
-        // Rustflags silencing the lint, and an [env]
+        // Rustflags silencing the lint, an [env]
         // CLIPPY_CONF_DIR redirecting clippy at another
-        // config, in string and table form.
+        // config, a [build] compiler redirect, and an
+        // [alias] clippy shadowing the external subcommand,
+        // in string, table, dotted, and inline form.
         for config in [
             "[build]\nrustflags = [\"--cap-lints\", \"allow\"]\n",
             "[build]\nrustflags = [\"-A\", \"warnings\"]\n",
@@ -2885,6 +2950,13 @@ mod tests {
             "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"--allow=clippy::disallowed_methods\"]\n",
             "[env]\nCLIPPY_CONF_DIR = \"empty\"\n",
             "[env]\nCLIPPY_CONF_DIR = { value = \"empty\", force = true }\n",
+            "[build]\nrustc = \"./rustcwrap.sh\"\n",
+            "[build]\nrustc-wrapper = \"./wrap.sh\"\n",
+            "[build]\nrustc-workspace-wrapper = \"./wrap.sh\"\n",
+            "build.rustc-wrapper = \"./wrap.sh\"\n",
+            "build = { rustc = \"./rustcwrap.sh\" }\n",
+            "[alias]\nclippy = \"build\"\n",
+            "alias.clippy = \"build\"\n",
         ] {
             for name in [".cargo/config.toml", ".cargo/config"] {
                 assert!(
@@ -2893,6 +2965,11 @@ mod tests {
                 );
             }
         }
+        let clean_alias = "[build]\njobs = 2\n[alias]\nb = \"build\"\n";
+        assert!(
+            seam_config_offenders(&clippy, cargo, &[(".cargo/config.toml", Some(clean_alias))])
+                .is_empty()
+        );
         let clean = "[env]\nRUST_MIN_STACK = \"8388608\"\n";
         assert!(
             seam_config_offenders(
@@ -3019,6 +3096,13 @@ mod tests {
             "macro_rules! m { ($b:ident) => { fn f() { let v = thread::$b(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = Command::$b(\"git\"); } } }",
             "macro_rules! m { ($b:ident, $m:ident) => { fn f() { $b.$m(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { $b.$m::<_, _>(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { ($b).$m::<_, _>(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { $b.$m::<Vec<_>>(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { $b.$m::<dyn Fn() -> _>(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { $b.$m::<{ 1 > 0 }>(); } } }",
+            "macro_rules! m { ($b:ident, $m:ident, $t:ident) => { fn f() { $b.$m::<$t>(); } } }",
+            "fn f(b: std::thread::Builder) { b.spawn::<_, _>(|| {}); }",
             "macro_rules! m { ($a:ident) => { #[cfg_attr(unix, $a(warnings))] fn f() {} } }",
             "macro_rules! m { ($b:ident) => { fn f() { (($b)).spawn(|| {}); } } }",
         ] {
@@ -3081,6 +3165,9 @@ mod tests {
             "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { (cmd).spawn(); } } }",
             "macro_rules! m { ($m:ident) => { fn f() { let v = crate::env::$m(\"X\"); } } }",
             "macro_rules! m { ($m:ident) => { fn f() { let v = clap::Command::$m(\"x\"); } } }",
+            "macro_rules! m { ($m:ident) => { fn f() { let v = crate::env::$m::<_>(\"X\"); } } }",
+            "macro_rules! m { ($m:ident) => { fn f() { let c = clap::Command::$m::<_>(\"x\"); } } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { fn f() { let v = $b.$m; } } }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(offenders.is_empty(), "flagged {source}: {offenders:?}");
