@@ -13162,7 +13162,7 @@ mod tests {
     #[test]
     fn check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper()
     {
-        if std::env::var("GEectl_PODMAN_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_PODMAN_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         // A clean run with a pending download refuses for the

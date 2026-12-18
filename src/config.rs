@@ -2437,7 +2437,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let n = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = crate::env::temp_dir().join(format!(
                 "geectl-config-test-{}-{nanos}-{n}",
                 std::process::id()
             ));
@@ -2791,6 +2791,7 @@ mod tests {
 
     #[test]
     fn effective_config_leaves_build_cache_settings_unset() {
+        let _env = pin_effective_env_unset();
         let config = parse_config("", &config_path()).unwrap();
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.build_cache_dir, None);
@@ -2800,6 +2801,7 @@ mod tests {
 
     #[test]
     fn effective_config_revalidates_build_cache_settings() {
+        let _env = pin_effective_env_unset();
         // A Config built without going through parse_config must
         // not smuggle an empty cache dir or a zero cap past
         // effective_config: the former resolves nowhere, the
@@ -3363,11 +3365,11 @@ mod tests {
     fn gitea_base_url_returns_the_effective_gitea_url() {
         // No instance parameter: the flag selects the account,
         // never the host, so the alias's URL — the OBS host — must
-        // never become the Gitea base. The effective URL reads
-        // the environment, so the test pins the override unset:
-        // CI's provisioned instance sets it, and the default must
-        // be what the test sees.
-        let _url = RestoreVar::remove(GITEA_URL_VAR);
+        // never become the Gitea base. The effective config
+        // reads the environment, so the test pins those variables
+        // unset: CI's provisioned instance sets them, and the
+        // default must be what the test sees.
+        let _env = pin_effective_env_unset();
         let config = instances_config();
         assert_eq!(gitea_base_url(&config).unwrap(), DEFAULT_GITEA_URL);
         let mut configured = instances_config();

@@ -321,7 +321,7 @@ fn lock_package_dir(dir: &Path) -> Result<std::fs::File, GeectlError> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(std::env::temp_dir().join("geectl-ptf-release.lock"));
+        .open(crate::env::temp_dir().join("geectl-ptf-release.lock"));
     let file = file.map_err(|err| spec_io("open rewrite lock for", dir, err))?;
     file.lock().map_err(|err| spec_io("lock", dir, err))?;
     Ok(file)

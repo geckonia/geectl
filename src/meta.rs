@@ -919,7 +919,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new()
@@ -980,7 +980,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn obs_package_arm_force_bypasses_the_devel_project_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new()
@@ -1030,7 +1030,7 @@ mod tests {
     #[test]
     fn set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper()
      {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new().with_get(

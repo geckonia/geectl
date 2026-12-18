@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn contained_dest_keeps_the_caller_spelling_and_confines() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-download-test-{}-contained",
             std::process::id()
         ));

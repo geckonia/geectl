@@ -13869,7 +13869,7 @@ mod tests {
             bytes,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-download-binary-to-file-{}.rpm",
             std::process::id()
         ));

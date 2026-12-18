@@ -6122,7 +6122,7 @@ impl BuildContainer {
             // parallel builds share a process id, so a pid-keyed
             // stage would collide and one build could delete the
             // other's file mid-patch.
-            let staged = std::env::temp_dir().join(format!(
+            let staged = crate::env::temp_dir().join(format!(
                 "geectl-engine-patch-{}-{}",
                 self.inner.name(),
                 file.replace('/', "_")

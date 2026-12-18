@@ -535,8 +535,8 @@ mod tests {
         {
             return;
         }
-        let dir =
-            std::env::temp_dir().join(format!("geectl-changelog-news-test-{}", std::process::id()));
+        let dir = crate::env::temp_dir()
+            .join(format!("geectl-changelog-news-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("foo-2.0")).unwrap();
         std::fs::write(
@@ -567,7 +567,7 @@ mod tests {
     fn find_tarball_prefers_source0_then_version_then_sole() {
         // A distinct temp dir from the tar round-trip test: the two
         // run in parallel threads of one process.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-changelog-news-find-test-{}",
             std::process::id()
         ));
@@ -628,7 +628,7 @@ mod tests {
         {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-changelog-news-dash-test-{}",
             std::process::id()
         ));
@@ -661,7 +661,7 @@ mod tests {
         {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::env::temp_dir().join(format!(
             "geectl-changelog-news-cap-test-{}",
             std::process::id()
         ));

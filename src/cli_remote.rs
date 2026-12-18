@@ -10179,7 +10179,7 @@ mod tests {
     #[test]
     fn set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on_subprocess_helper()
      {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new().with_get(
@@ -10239,7 +10239,7 @@ mod tests {
     /// shared process read. Run directly it does nothing.
     #[test]
     fn set_package_meta_person_changes_force_bypasses_the_devel_project_guard_subprocess_helper() {
-        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+        if crate::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
         let http = FakeHttp::new()
@@ -10788,7 +10788,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-from-file-test-{}-{n}.xml",
             std::process::id()
         ));
@@ -10826,7 +10826,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_missing_file_names_the_path() {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-from-file-test-no-such-file-{}.xml",
             std::process::id()
         ));

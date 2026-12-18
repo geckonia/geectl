@@ -47,7 +47,9 @@
 //! an invalid proxy URL) are returned immediately.
 
 //!
-//! Proxy: the client honours the process proxy environment.
+//! Proxy: the client honours the proxy environment, read
+//! through `crate::env` like every other variable, so a test
+//! pin reaches the client exactly as a process value does.
 //! `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`,
 //! `HTTP_PROXY`, `http_proxy` are tried in that order; the first
 //! set variable with a valid URI wins, and one proxy serves all
@@ -1150,13 +1152,72 @@ pub struct UreqClient {
     proxy: Option<ureq::Proxy>,
 }
 
-/// Read the proxy from the process environment, if any: see the
+/// Read the proxy from the environment, if any: see the
 /// module docs for the variable order and `no_proxy` matching.
+/// The variables are read through `crate::env`, so a pinned
+/// value wins over the process environment under `cfg(test)`.
 /// A malformed proxy URI is skipped in favour of the next variable
 /// (no proxy only when every set variable is malformed), never
 /// failing client construction.
 fn proxy_from_env() -> Option<ureq::Proxy> {
-    ureq::Proxy::try_from_env()
+    // `NO_PROXY` wins over `no_proxy` when set, even when
+    // empty: the first set variable is the list, as in ureq's
+    // own environment read.
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| crate::env::var(name).ok());
+    for name in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        let Ok(value) = crate::env::var(name) else {
+            continue;
+        };
+        let Ok(proxy) = ureq::Proxy::new(&value) else {
+            continue;
+        };
+        return Some(with_no_proxy(proxy, no_proxy.as_deref()));
+    }
+    None
+}
+
+/// Attach the `NO_PROXY` list to a parsed proxy. `Proxy::new`
+/// carries no list, so the proxy is rebuilt through the
+/// builder from its parsed parts — protocol, host, port,
+/// credentials, resolve target — with each comma-separated
+/// entry added verbatim: surrounding spaces are not trimmed,
+/// matching ureq's environment read.
+fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
+    let Some(no_proxy) = no_proxy else {
+        return proxy;
+    };
+    let host = if proxy.host().contains(':') && !proxy.host().starts_with('[') {
+        format!("[{}]", proxy.host())
+    } else {
+        proxy.host().to_string()
+    };
+    let mut builder = ureq::Proxy::builder(proxy.protocol())
+        .host(&host)
+        .port(proxy.port())
+        .resolve_target(proxy.resolve_target());
+    if let Some(username) = proxy.username() {
+        builder = builder.username(username);
+    }
+    if let Some(password) = proxy.password() {
+        builder = builder.password(password);
+    }
+    for entry in no_proxy.split(',') {
+        builder = builder.no_proxy(entry);
+    }
+    // The parts came from a parsed proxy, so the rebuild
+    // parses: a failure here is a ureq invariant break, and
+    // silently dropping the `NO_PROXY` list would route
+    // exempt hosts through the proxy instead.
+    builder.build().expect("proxy rebuilt from parsed parts")
 }
 
 /// The shared agent config, from explicit timeouts: no redirects,
@@ -1313,7 +1374,7 @@ impl UreqClient {
     }
 
     /// Build a client with an explicit proxy (or none). `with_auth`
-    /// passes the proxy read from the process environment;
+    /// passes the proxy read from the environment;
     /// callers that need a fixed proxy pass one here, and tests
     /// build one by hand so proxy behaviour is pinned without
     /// mutating process environment variables.
@@ -4153,6 +4214,7 @@ impl HttpClient for UreqClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::test_support::RestoreVar;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4742,7 +4804,7 @@ mod tests {
         let (port, server) = serve_bytes_once(data.clone());
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
         let path =
-            std::env::temp_dir().join(format!("geectl-get-to-file-{}.rpm", std::process::id()));
+            crate::env::temp_dir().join(format!("geectl-get-to-file-{}.rpm", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let written = client.get_to_file(&url, &Credentials::None, &path).unwrap();
         assert_eq!(written, data.len() as u64);
@@ -4770,7 +4832,7 @@ mod tests {
         );
         let server = LoopbackServer::serve_raw(response);
         let client = UreqClient::new(Timeout::default()).unwrap();
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-charset-{}.txt",
             std::process::id()
         ));
@@ -4800,7 +4862,7 @@ mod tests {
         let client = UreqClient::new(Timeout::default()).unwrap();
         let (port, server) = serve_bytes_once(data);
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-exists-{}.rpm",
             std::process::id()
         ));
@@ -4887,7 +4949,7 @@ mod tests {
         let (port, count, server) = serve_download(body.clone(), DownloadBehavior::SeverOnce);
         let client = UreqClient::new(Timeout::default()).unwrap();
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-sever-{}.rpm",
             std::process::id()
         ));
@@ -4914,7 +4976,7 @@ mod tests {
         .unwrap();
         let client = UreqClient::new(timeout).unwrap();
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-stall-{}.rpm",
             std::process::id()
         ));
@@ -4936,7 +4998,7 @@ mod tests {
         let (port, count, server) = serve_download(body, DownloadBehavior::SeverAlways);
         let client = UreqClient::new(Timeout::default()).unwrap();
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-sever-budget-{}.rpm",
             std::process::id()
         ));
@@ -4967,7 +5029,7 @@ mod tests {
         .unwrap();
         let client = UreqClient::new(timeout).unwrap();
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-get-to-file-stall-budget-{}.rpm",
             std::process::id()
         ));
@@ -8138,8 +8200,8 @@ mod tests {
             }))),
         )
         .unwrap();
-        let path =
-            std::env::temp_dir().join(format!("geectl-mirror-redirect-{}.rpm", std::process::id()));
+        let path = crate::env::temp_dir()
+            .join(format!("geectl-mirror-redirect-{}.rpm", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let written = client
             .get_to_file_mirror(
@@ -8169,7 +8231,7 @@ mod tests {
         let target = LoopbackServer::serve("mirror-rpm-bytes");
         let redirect = LoopbackServer::serve_redirect(&target.url());
         let client = UreqClient::new(Timeout::default()).unwrap();
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::env::temp_dir().join(format!(
             "geectl-mirror-redirect-auth-{}.rpm",
             std::process::id()
         ));
@@ -8201,7 +8263,7 @@ mod tests {
         let server = CountingServer::serve_status("boom", 500);
         let client = UreqClient::new(Timeout::default()).unwrap();
         let path =
-            std::env::temp_dir().join(format!("geectl-mirror-5xx-{}.rpm", std::process::id()));
+            crate::env::temp_dir().join(format!("geectl-mirror-5xx-{}.rpm", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let err = client
             .get_to_file_mirror(
@@ -8235,8 +8297,8 @@ mod tests {
         );
         let server = LoopbackServer::serve_raw(response);
         let client = UreqClient::new(Timeout::default()).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("geectl-mirror-charset-{}.txt", std::process::id()));
+        let path = crate::env::temp_dir()
+            .join(format!("geectl-mirror-charset-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let downloaded = client
             .get_to_file_mirror(
@@ -8268,8 +8330,8 @@ mod tests {
         let client = UreqClient::new(Timeout::default()).unwrap();
         let (port, server) = serve_bytes_once(data);
         let url = format!("http://127.0.0.1:{port}/pkg.rpm");
-        let path =
-            std::env::temp_dir().join(format!("geectl-mirror-over-cap-{}.rpm", std::process::id()));
+        let path = crate::env::temp_dir()
+            .join(format!("geectl-mirror-over-cap-{}.rpm", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let err = client
             .get_to_file_mirror(&url, &Credentials::None, &path, 10)
@@ -10855,53 +10917,84 @@ mod tests {
         assert!(server.request().is_some());
     }
 
-    #[test]
-    fn default_client_reflects_proxy_env() {
-        // The default client reflects the process environment.
-        // No proxy variables, no proxy. The assertion is written
-        // against the ambient environment rather than mutating
-        // it: tests share one process, so setting a proxy variable
-        // here would reroute other tests' clients mid-run. When
-        // the environment does carry a proxy, the configured
-        // proxy must be exactly the one the environment names.
-        let client = UreqClient::new(Timeout::default()).unwrap();
-        let env_has_proxy = [
+    /// Pin every proxy variable unset, so the ambient
+    /// environment cannot change what the client picks up.
+    fn pin_proxy_env_unset() -> Vec<RestoreVar> {
+        [
             "ALL_PROXY",
             "all_proxy",
             "HTTPS_PROXY",
             "https_proxy",
             "HTTP_PROXY",
             "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
         ]
         .iter()
-        .any(|name| std::env::var_os(name).is_some());
-        if env_has_proxy {
-            // Independent of `try_from_env`: walk the variables in
-            // the documented order and take the first set one with
-            // a parseable URI.
-            let mut expected = None;
-            for name in [
-                "ALL_PROXY",
-                "all_proxy",
-                "HTTPS_PROXY",
-                "https_proxy",
-                "HTTP_PROXY",
-                "http_proxy",
-            ] {
-                let Ok(value) = std::env::var(name) else {
-                    continue;
-                };
-                if let Ok(proxy) = ureq::Proxy::new(&value) {
-                    expected = Some(proxy);
-                    break;
-                }
-            }
-            assert_eq!(
-                client.agent.config().proxy().map(|p| p.uri()),
-                expected.as_ref().map(|p| p.uri())
-            );
-        } else {
-            assert!(client.agent.config().proxy().is_none());
+        .map(|name| RestoreVar::remove(name))
+        .collect()
+    }
+
+    #[test]
+    fn default_client_reflects_proxy_env() {
+        // The default client reflects the pinned environment:
+        // no proxy variables, no proxy; a pinned variable is
+        // the proxy, in the documented precedence order, with
+        // a malformed URI skipped for the next variable.
+        let _env = pin_proxy_env_unset();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        assert!(client.agent.config().proxy().is_none());
+        {
+            let _all = RestoreVar::set("ALL_PROXY", "http://127.0.0.1:9");
+            let _https = RestoreVar::set("HTTPS_PROXY", "http://127.0.0.1:10");
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            let proxy = client.agent.config().proxy().expect("a proxy");
+            assert_eq!(proxy.host(), "127.0.0.1");
+            assert_eq!(proxy.port(), 9);
+        }
+        {
+            let _all = RestoreVar::set("ALL_PROXY", "http://[::1");
+            let _https = RestoreVar::set("HTTPS_PROXY", "http://127.0.0.1:10");
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            let proxy = client.agent.config().proxy().expect("a proxy");
+            assert_eq!(proxy.port(), 10);
+        }
+        {
+            let _http = RestoreVar::set("http_proxy", "socks5h://user:pass@[::1]:11");
+            let _no_proxy = RestoreVar::set("NO_PROXY", "example.com");
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            let proxy = client.agent.config().proxy().expect("a proxy");
+            assert_eq!(proxy.protocol(), ureq::ProxyProtocol::Socks5h);
+            assert_eq!(proxy.port(), 11);
+            assert_eq!(proxy.username(), Some("user"));
+            assert_eq!(proxy.password(), Some("pass"));
+            assert!(!proxy.resolve_target());
+            assert!(proxy.uri().to_string().contains("[::1]"), "{}", proxy.uri());
+        }
+    }
+
+    #[test]
+    fn pinned_no_proxy_bypasses_the_proxy() {
+        // A dead pinned proxy with `NO_PROXY` covering the
+        // loopback target: the request goes direct. An empty
+        // `NO_PROXY` is still the list — `no_proxy` is not
+        // consulted behind it — so the same request then fails
+        // against the dead proxy.
+        let _env = pin_proxy_env_unset();
+        let _all = RestoreVar::set("ALL_PROXY", "http://127.0.0.1:9");
+        let server = LoopbackServer::serve("hello");
+        let url = server.url();
+        {
+            let _no_proxy = RestoreVar::set("NO_PROXY", "127.0.0.1");
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            assert_eq!(client.get(&url).unwrap(), "hello");
+            assert!(server.request().is_some());
+        }
+        {
+            let _no_proxy = RestoreVar::set("NO_PROXY", "");
+            let _lower = RestoreVar::set("no_proxy", "127.0.0.1");
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            assert!(client.get(&url).is_err());
         }
     }
 
@@ -11215,7 +11308,7 @@ mod tests {
     /// environment.
     #[test]
     fn proxy_env_subprocess_helper() {
-        let Ok(case) = std::env::var("GEectl_PROXY_ENV_CASE") else {
+        let Ok(case) = crate::env::var("GEectl_PROXY_ENV_CASE") else {
             return;
         };
         let client = UreqClient::new(Timeout::default()).unwrap();
@@ -11258,11 +11351,11 @@ mod tests {
 
     #[test]
     fn proxy_env_precedence_and_malformed_in_subprocess() {
-        // Env precedence and the malformed-URI fallback cannot be
-        // pinned in-process: setting a proxy variable here would
-        // reroute other tests' clients in the shared process. Each
-        // case runs the helper above in a fresh process with a
-        // controlled environment instead.
+        // The pinned cases run in-process (see
+        // `default_client_reflects_proxy_env`); each case here
+        // runs the helper above in a fresh process with a
+        // controlled process environment, so the production
+        // read is exercised end to end.
         let exe = std::env::current_exe().expect("current test binary");
         let cases: &[(&str, &[(&str, &str)])] = &[
             (
