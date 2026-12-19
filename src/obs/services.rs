@@ -4,10 +4,11 @@
 //! [`ObsClient::list_services`] reads the stored `_service` text
 //! as typed definitions, and [`ObsClient::trigger_service`] triggers
 //! a server-side run of the package's services. A service run is
-//! otherwise triggered by a commit, never by this library. Wait and
-//! merge are out under the Factory scope filter (design §4): each
-//! exists only to drive server-side runs, which Factory declines.
-//! The commit path is intended to reuse `service_state` as its
+//! otherwise triggered by a commit, never by this library.
+//! [`ObsClient::wait_service`] blocks until a server-side run
+//! finishes; [`ObsClient::merge_service`] then commits the
+//! generated files and drops the `_service` definition. The
+//! commit path is intended to reuse `service_state` as its
 //! settlement read.
 
 use super::DirectoryListing;
@@ -404,6 +405,33 @@ fn skipped_list(skipped: &[SkippedService]) -> String {
         .join(", ")
 }
 
+/// The coordinates a service operation takes: valid OBS names,
+/// never `_project` (the server's service behaviour on a
+/// project's own services is untested, for every verb).
+fn validate_service_coordinates(
+    project: &str,
+    package: &str,
+    verb: &str,
+) -> Result<(), GeectlError> {
+    for (label, value) in [("project", project), ("package", package)] {
+        if !valid_obs_name(value) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS {label} name: {value:?}"),
+            ));
+        }
+    }
+    if package == "_project" {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot {verb} for _project: the server's service behaviour on a project's own services is untested"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl ObsClient<'_> {
     /// The directory listing behind a service read: the
     /// authenticated `/source/` listing, except for `_project`,
@@ -616,20 +644,7 @@ impl ObsClient<'_> {
         service: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<Option<ServiceTrigger>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
-        if package == "_project" {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "cannot trigger services for _project: the server's runservice behaviour on a project's own services is untested",
-            ));
-        }
+        validate_service_coordinates(project, package, "trigger services")?;
         if let Some(service) = service
             && (service.chars().count() < 3 || service.contains('/'))
         {
@@ -788,6 +803,87 @@ impl ObsClient<'_> {
             skipped,
         }))
     }
+
+    /// Wait for the server-side service run of package `package`
+    /// in project `project` to finish (`POST
+    /// /source/<project>/<package>?cmd=waitservice`) and return
+    /// the server's `<status code>`. The call blocks on the
+    /// server until the run finishes; a failed run is the
+    /// transport's error, never a code. Nothing is mutated: the
+    /// POST is the server's wait shape. Requires credentials.
+    /// The `_project` package is rejected, like the trigger.
+    pub fn wait_service(&self, project: &str, package: &str) -> Result<String, GeectlError> {
+        validate_service_coordinates(project, package, "wait for services")?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot wait for services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["source", project, package],
+            &[("cmd", "waitservice")],
+        );
+        let body = self.http.post(&url, "", &self.credentials)?;
+        let code = parse_status_code(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS waitservice response for package {project}/{package}"),
+            )
+        })?;
+        self.debug
+            .emit(&format!("wait_service {project}/{package}: {code}"));
+        Ok(code)
+    }
+
+    /// Merge the server-generated service files of package
+    /// `package` in project `project` into its sources and drop
+    /// the `_service` definition (`POST
+    /// /source/<project>/<package>?cmd=mergeservice`), after
+    /// waiting for the run to finish successfully: a failed wait
+    /// never reaches the merge. Returns the merge's `<status
+    /// code>`, or `None` in dry-run, when the plan is recorded
+    /// and neither POST runs. Live requires credentials, checked
+    /// before the wait. The `_project` package is rejected, like
+    /// the trigger.
+    pub fn merge_service(
+        &self,
+        project: &str,
+        package: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        validate_service_coordinates(project, package, "merge services")?;
+        if !dry_run.allow(&format!(
+            "wait for services of {project}/{package}, then merge the generated files and drop the _service definition"
+        )) {
+            return Ok(None);
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot merge services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        self.wait_service(project, package)?;
+        let url = build_url(
+            &self.base,
+            &["source", project, package],
+            &[("cmd", "mergeservice")],
+        );
+        let body = self.http.post(&url, "", &self.credentials)?;
+        if !parse_status_ok(&body) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS mergeservice response for package {project}/{package}"),
+            ));
+        }
+        let code =
+            parse_status_code(&body).expect("the status answer parsed ok, so it carries a code");
+        self.debug
+            .emit(&format!("merge_service {project}/{package}: {code}"));
+        Ok(Some(code))
+    }
 }
 
 #[cfg(test)]
@@ -797,6 +893,100 @@ mod tests {
     use crate::obs::ServiceCode;
     use crate::obs::test_support::{FakeHttp, basic_credentials};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn wait_service_posts_waitservice_authed() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=waitservice",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.wait_service("openSUSE:Factory", "foo").unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=waitservice".to_string(),
+                String::new(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn wait_service_refuses_an_unexpected_response() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=waitservice",
+            "<directory/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.wait_service("openSUSE:Factory", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn merge_service_waits_then_merges() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=waitservice",
+                "<status code=\"ok\"/>",
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=mergeservice",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let code = client
+            .merge_service("openSUSE:Factory", "foo", &DryRun::new(false))
+            .unwrap();
+        assert_eq!(code.as_deref(), Some("ok"));
+        assert_eq!(http.post_calls().len(), 2);
+        assert!(http.post_calls()[0].0.contains("waitservice"));
+        assert!(http.post_calls()[1].0.contains("mergeservice"));
+    }
+
+    #[test]
+    fn merge_service_failed_wait_never_merges() {
+        let http = FakeHttp::new().with_post_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=waitservice",
+            ErrorKind::ServerError,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .merge_service("openSUSE:Factory", "foo", &DryRun::new(false))
+                .is_err()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn merge_service_dry_run_posts_nothing() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let code = client
+            .merge_service("openSUSE:Factory", "foo", &dry_run)
+            .unwrap();
+        assert_eq!(code, None);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(dry_run.plan().len(), 1);
+    }
+
+    #[test]
+    fn service_wait_and_merge_reject_project_package() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client.wait_service("openSUSE:Factory", "_project").is_err());
+        assert!(
+            client
+                .merge_service("openSUSE:Factory", "_project", &DryRun::new(false))
+                .is_err()
+        );
+        assert!(http.post_calls().is_empty());
+    }
 
     const DIRECTORY_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo";
     const SERVICE_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/_service";

@@ -362,8 +362,10 @@ directory's `.env` only.
 - `geectl build buildconfig <PROJECT> <REPOSITORY>` — Read the build configuration for a project/repository: the expanded `_buildconfig` text the engine takes as `--dist`; key flags: --alternative-project <ALTERNATIVE_PROJECT>
 - `geectl build build-history <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — List the completed builds for a package, newest first; key flags: --limit <LIMIT>
 - `geectl build job-history <PROJECT> <REPOSITORY> <ARCH>` — List the build jobs that ran in a repository, newest first; key flags: --package <PACKAGE>, --limit <LIMIT>, --code <CODE>
+- `geectl build trigger-reason <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — Read why a package was triggered to build: the recorded explanation, trigger time, and package changes
+- `geectl build worker-info <WORKER>` — Read one build worker's status, addressed as `<hostarch>:<workerid>`; the fields are the server's, in server order
 - `geectl build list-binaries <PROJECT> <REPOSITORY> <ARCH>` — List the built files for a package (or the whole repository); key flags: --package <PACKAGE>
-- `geectl build download-binary --output <OUTPUT> <PROJECT> <PACKAGE> <REPOSITORY> <ARCH> [FILENAME]` — Download one built file by name; key flags: --all
+- `geectl build download-binary --output <OUTPUT> <PROJECT> <PACKAGE> <REPOSITORY> <ARCH> [FILENAME]` — Download one built file by name; key flags: --all, --no-sources, --no-debuginfo (with `--all`, skip source/debuginfo packages; without them every listed file downloads)
 - `geectl build fileinfo <PROJECT> <PACKAGE> <REPOSITORY> <ARCH> <FILENAME>` — Read the metadata of a built file: RPM header fields plus dependency lists; key flags: --ext
 - `geectl build dependson <PROJECT> <REPOSITORY> <ARCH>` — List which packages each package depends on for its build; key flags: --package <PACKAGE>
 - `geectl build whatdependson <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — List the packages that depend on a package for their build.
@@ -417,11 +419,13 @@ without evaluating trust.
 - `geectl maintenance patchinfo-create --project <PROJECT>` — Create the patchinfo of a maintenance incident or PTF project: the server generates the file content; key flags: --force (re-create the existing patchinfo instead of refusing); maintenance incident projects (`openSUSE:Maintenance:<id>`) and PTF projects (`PTF:<bug>`); any other maintained product refuses with exit 40 (`:Update` projects, bare `openSUSE:Maintenance`, any other `openSUSE:Maintenance:*` shape, or any project a maintenance project maintains); an existing patchinfo without --force refuses with exit 10; several existing patchinfo packages refuse with exit 2, and a post-create re-list that finds none or several refuses with exit 6; dry-run prints `[dry-run] would: create patchinfo in <PROJECT> (unverified: dry-run does not list packages)` (with --force the plan adds '; force')
 - `geectl maintenance patchinfo-update --project <PROJECT> --package <PACKAGE>` — Update the patchinfo of a maintenance incident or PTF project: the server collects the issues and packages; maintenance incident projects (`openSUSE:Maintenance:<id>`) and PTF projects (`PTF:<bug>`); any other maintained product refuses with exit 40 (`:Update` projects, bare `openSUSE:Maintenance`, any other `openSUSE:Maintenance:*` shape, or any project a maintenance project maintains); an absent package refuses with exit 3, and a present package that carries no patchinfo refuses with exit 3 too (the server answers 404); dry-run prints `[dry-run] would: update patchinfo for <PROJECT>/<PACKAGE> (unverified: dry-run does not list packages)`
 
-## `service` — service reads and trigger
+## `service` — service reads, trigger, wait, and merge
 
 - `geectl service list <PROJECT> <PACKAGE>` — List the services defined in a package's `_service` file.
 - `geectl service state <PROJECT> <PACKAGE>` — Show the last service run state of a package.
 - `geectl service trigger <PROJECT> <PACKAGE>` — Trigger a server-side run of a package's services; key flags: --service <SERVICE>. The trigger only queues the run; how the outcome is checked depends on what ran: `service state` for a service run, or the `_scmsync.obsinfo` `commit:` line matching the pushed head for a git-backed (scmsync) package with no `_service` file, which triggers the scmsync re-sync instead — the re-sync records no service state.
+- `geectl service wait <PROJECT> <PACKAGE>` — Wait for a package's server-side service run to finish; blocks on the server, a failed run is an error, and it mutates nothing so it always waits, with or without `--live`
+- `geectl service merge <PROJECT> <PACKAGE>` — Merge a package's server-generated service files into its sources and drop the `_service` definition, after waiting for the run to finish successfully; dry-run is the default, `--live` waits and merges
 
 ## `gitea` — Gitea operations
 
@@ -654,7 +658,8 @@ osc rbl openSUSE:Factory vim standard x86_64 --last
 The translated verbs: `co`, `up`, `st`, `diff`, `log`, `add`,
 `commit` (`ci`, `checkin`), `submit-request` (`sr`, `submitreq`),
 `lbl`, `rbl` (plus `rbuildlog`, `remotebuildlog`), `mbranch`,
-`maintained`, `sm`, `mr`. The mapping is mechanical
+`maintained`, `sm`, `mr`, `service` (remoterun/wait/merge),
+`triggerreason`, `workerinfo`, `getbinaries`. The mapping is mechanical
 (group + kebab-case leaf, positionals first): `osc rbl P Q R A -o
 -100 -s` reads the same log as `geectl build build-log P Q R A
 --start -100 --strip-time`. `-A/--apiurl` resolves a configured

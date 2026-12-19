@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-build\-download\-binary \- Download one built file by name. With `\-\-all`, every built file
 .SH SYNOPSIS
-\fBgeectl build download\-binary\fR [\fB\-\-all\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-output\fR> <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIREPOSITORY\fR> <\fIARCH\fR> [\fIFILENAME\fR] 
+\fBgeectl build download\-binary\fR [\fB\-\-all\fR] [\fB\-\-no\-sources\fR] [\fB\-\-no\-debuginfo\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-output\fR> <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIREPOSITORY\fR> <\fIARCH\fR> [\fIFILENAME\fR] 
 .SH DESCRIPTION
 Download one built file by name. With `\-\-all`, every built file
 .SH OPTIONS
@@ -14,6 +14,12 @@ Where to write the downloaded bytes: the file path (it must not already exist), 
 .TP
 \fB\-\-all\fR
 Download every built file into the `\-\-output` directory; a file already there is skipped and reported, never re\-downloaded and never deleted. The downloads are sequential, not atomic: if one fails, the files already downloaded stay
+.TP
+\fB\-\-no\-sources\fR
+With `\-\-all`, skip source packages (`.src.rpm`, `.sdeb`). Without it every listed file downloads
+.TP
+\fB\-\-no\-debuginfo\fR
+With `\-\-all`, skip debuginfo and debugsource packages. Without it every listed file downloads
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

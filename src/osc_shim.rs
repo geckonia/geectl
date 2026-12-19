@@ -20,7 +20,9 @@
 //! working-copy and filing leaves; `lbl` reads a local build log;
 //! `rbl` reads a remote build log; `mbranch` branches a maintained
 //! package (with `-c` composing the checkout); `maintained`/`sm`
-//! list maintained instances; `mr` files a maintenance incident.
+//! list maintained instances; `mr` files a maintenance incident;
+//! `service` remote verbs, `triggerreason`, `workerinfo`, and
+//! `getbinaries` read and download build state.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -701,6 +703,55 @@ pub enum OscCommand {
         #[arg(short, long, hide = true)]
         attribute: Option<String>,
     },
+    /// Handle source services: remoterun, wait, and merge map to
+    /// the `service` leaves; local runs point at
+    /// `local-build service-run`.
+    Service {
+        /// The service command and its coordinates.
+        #[arg(value_name = "ARGS")]
+        positional: Vec<String>,
+        /// Verbose local run (unmapped: local runs are not
+        /// shimmed).
+        #[arg(short = 'v', long, hide = true)]
+        verbose: bool,
+    },
+    /// Show why a package was triggered to build.
+    #[command(name = "triggerreason")]
+    TriggerReason {
+        /// REPOSITORY ARCH (in a checkout) or PROJECT PACKAGE
+        /// REPOSITORY ARCH.
+        #[arg(value_name = "COORD")]
+        positional: Vec<String>,
+    },
+    /// Show one build worker's status.
+    #[command(name = "workerinfo")]
+    WorkerInfo {
+        /// The worker address, `<hostarch>:<workerid>`.
+        worker: String,
+    },
+    /// Download a package's built files.
+    #[command(name = "getbinaries")]
+    GetBinaries {
+        /// PROJECT PACKAGE REPOSITORY ARCH.
+        #[arg(value_name = "COORD")]
+        positional: Vec<String>,
+        /// Destination directory.
+        #[arg(short = 'd', long, default_value = "./binaries")]
+        destdir: String,
+        /// Also fetch source packages (the geectl default;
+        /// without it sources are skipped, like osc).
+        #[arg(long)]
+        sources: bool,
+        /// Also fetch debuginfo packages (the geectl default;
+        /// without it debuginfo is skipped, like osc).
+        #[arg(long)]
+        debuginfo: bool,
+        /// Hidden unmapped flags.
+        #[arg(short = 'M', long = "multibuild-package", hide = true)]
+        multibuild_package: Option<String>,
+        #[arg(long, hide = true)]
+        ccache: bool,
+    },
 }
 
 /// Translate parsed osc args into geectl steps. Pure except for the
@@ -1320,12 +1371,176 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             }
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
         }
+        OscCommand::Service {
+            positional,
+            verbose,
+        } => {
+            refuse_if(
+                *verbose,
+                "local service runs are not shimmed; `geectl local-build service-run DIRECTORY` runs them in the container",
+            )?;
+            let argv = service_argv(positional, ctx)?;
+            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+        }
+        OscCommand::TriggerReason { positional } => {
+            let (project, package, repository, arch) = trigger_reason_coords(positional, ctx)?;
+            steps.push(OscStep::Run(geectl_argv(
+                vec![
+                    "build".to_string(),
+                    "trigger-reason".to_string(),
+                    project,
+                    package,
+                    repository,
+                    arch,
+                ],
+                live,
+                instance.clone(),
+            )));
+        }
+        OscCommand::WorkerInfo { worker } => {
+            steps.push(OscStep::Run(geectl_argv(
+                vec![
+                    "build".to_string(),
+                    "worker-info".to_string(),
+                    worker.clone(),
+                ],
+                live,
+                instance.clone(),
+            )));
+        }
+        OscCommand::GetBinaries {
+            positional,
+            destdir,
+            sources,
+            debuginfo,
+            multibuild_package,
+            ccache,
+        } => {
+            refuse_if(
+                multibuild_package.is_some(),
+                "multibuild flavors are not shimmed; name the flavor package directly (`osc getbinaries PROJECT PACKAGE:FLAVOR REPOSITORY ARCH`)",
+            )?;
+            refuse_if(
+                *ccache,
+                "ccache archives are not listed by geectl; the download covers the built files only",
+            )?;
+            let [project, package, repository, arch] = positional.as_slice() else {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "osc getbinaries takes PROJECT PACKAGE REPOSITORY ARCH",
+                ));
+            };
+            let mut argv = vec![
+                "build".to_string(),
+                "download-binary".to_string(),
+                project.clone(),
+                package.clone(),
+                repository.clone(),
+                arch.clone(),
+                "--all".to_string(),
+                "--output".to_string(),
+                destdir.clone(),
+            ];
+            if !sources {
+                argv.push("--no-sources".to_string());
+            }
+            if !debuginfo {
+                argv.push("--no-debuginfo".to_string());
+            }
+            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+        }
     }
     Ok(OscPlan {
         steps,
         live,
         instance,
     })
+}
+
+/// The geectl argv one `osc service` invocation runs: the
+/// remote verbs map to the `service` leaves (coordinates from
+/// the working copy when omitted); local runs name the
+/// container leaf instead.
+fn service_argv(positional: &[String], ctx: &OscContext<'_>) -> Result<Vec<String>, GeectlError> {
+    let Some((command, coords)) = positional.split_first() else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "osc service needs a command: remoterun, wait, or merge (local runs are `geectl local-build service-run DIRECTORY`)",
+        ));
+    };
+    let leaf = match command.as_str() {
+        "remoterun" | "rr" => "trigger",
+        "wait" => "wait",
+        "merge" => "merge",
+        "run" | "r" | "runall" | "ra" | "manualrun" | "mr" | "localrun" | "lr" | "disabledrun"
+        | "dr" | "precommit" => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "local service runs are not shimmed; `geectl local-build service-run DIRECTORY` runs them in the container",
+            ));
+        }
+        other => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid service command {other:?}: remoterun, wait, or merge (local runs are `geectl local-build service-run DIRECTORY`)"
+                ),
+            ));
+        }
+    };
+    let (project, package) = match coords {
+        [] => match wc_identity(ctx)? {
+            Some(wc) => (wc.project, wc.package),
+            None => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "osc service {command} needs PROJECT PACKAGE outside a working copy (run inside a geectl checkout or pass both)"
+                    ),
+                ));
+            }
+        },
+        [project, package] => (project.clone(), package.clone()),
+        _ => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("osc service {command} takes [PROJECT PACKAGE]"),
+            ));
+        }
+    };
+    Ok(vec![
+        "service".to_string(),
+        leaf.to_string(),
+        project,
+        package,
+    ])
+}
+
+/// Resolve `triggerreason` positionals: four coordinates, or
+/// repository and arch with the rest from the working copy.
+fn trigger_reason_coords(
+    positional: &[String],
+    ctx: &OscContext<'_>,
+) -> Result<(String, String, String, String), GeectlError> {
+    match positional {
+        [project, package, repository, arch] => Ok((
+            project.clone(),
+            package.clone(),
+            repository.clone(),
+            arch.clone(),
+        )),
+        [repository, arch] => match wc_identity(ctx)? {
+            Some(wc) => Ok((wc.project, wc.package, repository.clone(), arch.clone())),
+            None => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "osc triggerreason with REPOSITORY ARCH needs a working copy (run inside a geectl checkout or pass PROJECT PACKAGE REPOSITORY ARCH)",
+            )),
+        },
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "osc triggerreason takes PROJECT PACKAGE REPOSITORY ARCH, or REPOSITORY ARCH in a checkout",
+        )),
+    }
 }
 
 /// The `-m`/`-F` flags of a filing verb, if it is one: the single
@@ -1699,7 +1914,7 @@ fn maintained_argv(
 fn shim_commands_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::InvalidInput,
-        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr); everything else runs as geectl itself",
+        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr), service, triggerreason, workerinfo, getbinaries; everything else runs as geectl itself",
     )
 }
 
@@ -1844,6 +2059,133 @@ mod tests {
         argv.iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn service_remote_verbs_translate() {
+        let cli = parse(&["osc", "service", "wait", "P", "K"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "service", "wait", "P", "K", "--live"]
+        );
+        let cli = parse(&["osc", "service", "merge"]);
+        let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "service", "merge", "WP", "WQ", "--live"]
+        );
+        let cli = parse(&["osc", "service", "rr", "P", "K"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "service", "trigger", "P", "K", "--live"]
+        );
+        let cli = parse(&["osc", "service", "run"]);
+        assert!(translate(&cli, &ctx(&[], &some_wc)).is_err());
+        let cli = parse(&["osc", "service", "wait"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "service"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+    }
+
+    #[test]
+    fn triggerreason_workerinfo_getbinaries_translate() {
+        let cli = parse(&["osc", "triggerreason", "P", "K", "standard", "x86_64"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "build",
+                "trigger-reason",
+                "P",
+                "K",
+                "standard",
+                "x86_64",
+                "--live"
+            ]
+        );
+        let cli = parse(&["osc", "triggerreason", "standard", "x86_64"]);
+        let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "build",
+                "trigger-reason",
+                "WP",
+                "WQ",
+                "standard",
+                "x86_64",
+                "--live"
+            ]
+        );
+        let cli = parse(&["osc", "workerinfo", "x86_64:goat:1"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "build", "worker-info", "x86_64:goat:1", "--live"]
+        );
+        let cli = parse(&["osc", "getbinaries", "P", "K", "standard", "x86_64"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "build",
+                "download-binary",
+                "P",
+                "K",
+                "standard",
+                "x86_64",
+                "--all",
+                "--output",
+                "./binaries",
+                "--no-sources",
+                "--no-debuginfo",
+                "--live"
+            ]
+        );
+        let cli = parse(&[
+            "osc",
+            "getbinaries",
+            "--sources",
+            "--debuginfo",
+            "-d",
+            "out",
+            "P",
+            "K",
+            "standard",
+            "x86_64",
+        ]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "build",
+                "download-binary",
+                "P",
+                "K",
+                "standard",
+                "x86_64",
+                "--all",
+                "--output",
+                "out",
+                "--live"
+            ]
+        );
+        let cli = parse(&[
+            "osc",
+            "getbinaries",
+            "--ccache",
+            "P",
+            "K",
+            "standard",
+            "x86_64",
+        ]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
     }
 
     #[test]

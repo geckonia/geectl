@@ -153,6 +153,9 @@ beyond osc.
 | `getbinaries …` | `geectl build list-binaries` + `geectl build download-binary` | One osc command split into list vs download, mirroring the library split |
 | `getbinaries` implicit cwd/subdir writes | `geectl build download-binary --output PATH` (required) | Explicit destination |
 | `getbinaries PROJECT PACKAGE REPOSITORY ARCH` (whole package) | `geectl build download-binary --all --output DIR PROJECT PACKAGE REPOSITORY ARCH` | One list call plus one streaming download per file, into the named directory; downloads every listed file, including the `.src.rpm` and `-debuginfo` files; one invocation covers one architecture |
+| `getbinaries --sources` / `--debuginfo` | `geectl build download-binary --all` (the default); `--no-sources` / `--no-debuginfo` skip them | The filters invert: geectl downloads every listed file unless told to skip, osc skips unless told to fetch; the shim keeps osc's defaults. `--ccache` has no counterpart: the listing geectl reads carries no ccache archive |
+| `osc triggerreason [PROJECT PACKAGE] REPOSITORY ARCH` | `geectl build trigger-reason PROJECT PACKAGE REPOSITORY ARCH` | Typed reason (explain, time, package changes) instead of osc's raw XML; coordinates explicit, the shim resolves them from the checkout |
+| `osc workerinfo <hostarch>:<workerid>` | `geectl build worker-info WORKER` | The server's fields as typed pairs in server order instead of osc's raw XML; a nested or empty worker document refuses |
 | `rpmlintlog` | Use `geectl build download-binary … rpmlint.log --output …` | One generic download instead of per-artifact shortcuts |
 | `whatdependson REPOSITORY ARCH` | `geectl build whatdependson PROJECT PACKAGE REPOSITORY ARCH` | Explicit coordinates; package is a required positional per the library signature |
 | `osc rebuild [PROJECT [PACKAGE]]` | `geectl build rebuild-package PROJECT PACKAGE REPOSITORY ARCH` | One command per library operation, explicit coordinates; per-package only |
@@ -194,12 +197,16 @@ Unchanged: `--attribute` and
 layout. Incident filing lives with the other filings under `geectl request`
 (`geectl request file-maintenance-incident`).
 
-## `service` — service reads and trigger
+## `service` — service reads, trigger, wait, and merge
 
 | osc | geectl | Why |
 |---|---|---|
 | — | `geectl service list` / `geectl service state` | New surface: read a package's `_service` file and its last run state |
 | `osc service remoterun [PROJECT PACKAGE]` | `geectl service trigger PROJECT PACKAGE [--service NAME]` | Same server-side trigger (`POST /source/<project>/<package>?cmd=runservice`): the server runs the package's server-runnable services (default, `trylocal`, `serveronly` modes); `--service` names the service the trigger is for; a service name outside the stored `_service` fails closed, as does a package with no `_service` file. Manual, disabled, localonly, and buildtime services never run on the server: a mixed package triggers the rest and reports the skipped services, and a package with no server-runnable service (or a `--service` naming one that never runs server-side) refuses locally with the local-run path (`local-build service-run --mode manualrun` for manual services) instead of earning the server's bare 404. The trigger queues the run; how the outcome is read depends on what ran: `geectl service state` for a service run, or the `_scmsync.obsinfo` `commit:` line for a git-backed package with no `_service` file, where the run is a scmsync re-sync that records no service state. Dry-run is the default (the plan is printed); `--live` performs the trigger |
+
+| `osc service wait [PROJECT PACKAGE]` | `geectl service wait PROJECT PACKAGE` | Same blocking wait; it mutates nothing, so it always waits, with or without `--live`; coordinates are explicit in geectl, the shim resolves them from the checkout |
+| `osc service merge [PROJECT PACKAGE]` | `geectl service merge PROJECT PACKAGE` | Wait, then merge the generated files and drop the `_service` definition; dry-run is the default in geectl, `--live` waits and merges, and a failed wait never reaches the merge |
+| `osc service run/runall/manualrun/localrun/disabledrun/precommit` | `geectl local-build service-run DIRECTORY` | Local runs execute in the container, filtered by run mode; the shim names that leaf instead of translating |
 
 ## `gitea` — Gitea operations
 

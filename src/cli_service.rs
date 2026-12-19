@@ -2,16 +2,19 @@
 //! services (`_service`), their last run state, and the server-side
 //! trigger.
 //!
-//! Two reads and one mutation over `ObsClient`, thin like `remote`:
+//! Reads and mutations over `ObsClient`, thin like `remote`:
 //! the flags mirror the library parameters, the JSON payload carries
 //! the typed values, and the text renderer prints the same values in
 //! a human-readable form. No XML reaches the user anywhere.
 //!
-//! The trigger is the one mutation: it runs the package's services
-//! on the server. Wait and merge stay out by the Factory filter (see
-//! `docs/cli-swaps.md`); local runs belong to the podman build
-//! vertical (issue #43). There is no osc command for either read;
-//! osc reaches the same data only via `osc api`.
+//! The trigger queues a server-side run; `wait` blocks until a
+//! run finishes (a read: it always waits, `--live` or not, and
+//! mutates nothing); `merge` waits, then commits the generated
+//! files and drops the `_service` definition (a mutation:
+//! dry-run by default). Local runs belong to the podman build
+//! vertical (issue #43). There is no osc command for the list
+//! and state reads; osc reaches the same data only via
+//! `osc api`.
 //!
 //! Coordinate header (design rule 1):
 //! each text rendering opens with one header line echoing the query
@@ -91,6 +94,26 @@ pub enum ServiceCommand {
         /// without this flag, every server-runnable service runs.
         #[arg(long)]
         service: Option<String>,
+    },
+    /// Wait for a package's server-side service run to finish.
+    /// Blocks on the server; a failed run is an error. Mutates
+    /// nothing, so it always waits, with or without `--live`.
+    Wait {
+        /// The project the package lives in.
+        project: String,
+        /// The package to wait for.
+        package: String,
+    },
+    /// Merge a package's server-generated service files into its
+    /// sources and drop the `_service` definition, after waiting
+    /// for the run to finish successfully. A mutation: dry-run
+    /// is the default (only the plan is printed); `--live`
+    /// waits and merges.
+    Merge {
+        /// The project the package lives in.
+        project: String,
+        /// The package to merge.
+        package: String,
     },
 }
 
@@ -181,6 +204,47 @@ pub fn run_service(
                     &format!("project: {project} package: {package}"),
                     render_trigger(&triggered, &service, &dry_run, &project, &package),
                 ),
+            ))
+        }
+        ServiceCommand::Wait { project, package } => {
+            let code = client.wait_service(&project, &package)?;
+            let payload = json!({
+                "project": project,
+                "package": package,
+                "code": code,
+            });
+            Ok((
+                payload,
+                with_header(
+                    &format!("project: {project} package: {package}"),
+                    format!("code: {code}"),
+                ),
+            ))
+        }
+        ServiceCommand::Merge { project, package } => {
+            let merged = client.merge_service(&project, &package, &dry_run)?;
+            let mut payload = json!({
+                "project": project,
+                "package": package,
+                "merged": merged.is_some(),
+                "code": merged,
+                "dry_run": dry_run.enabled(),
+            });
+            if dry_run.enabled()
+                && let Value::Object(map) = &mut payload
+            {
+                map.insert(
+                    "plan".to_string(),
+                    Value::Array(dry_run.plan().into_iter().map(Value::String).collect()),
+                );
+            }
+            let text = match &payload["code"].as_str() {
+                Some(code) => format!("merged: yes\ncode: {code}"),
+                None => "merged: no (dry-run)".to_string(),
+            };
+            Ok((
+                payload,
+                with_header(&format!("project: {project} package: {package}"), text),
             ))
         }
     }
@@ -444,6 +508,18 @@ mod tests {
             }
             other => panic!("expected a trigger command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wait_and_merge_parse_positionals() {
+        assert!(matches!(
+            parse(&["geectl", "service", "wait", "P", "K"]),
+            ServiceCommand::Wait { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "service", "merge", "P", "K"]),
+            ServiceCommand::Merge { .. }
+        ));
     }
 
     #[test]

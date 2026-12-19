@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-service-merge 1  "geectl-service-merge 0.4.4" 
+.SH NAME
+geectl\-service\-merge \- Merge a package\*(Aqs server\-generated service files into its sources and drop the `_service` definition, after waiting for the run to finish successfully. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` waits and merges
+.SH SYNOPSIS
+\fBgeectl service merge\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Merge a package\*(Aqs server\-generated service files into its sources and drop the `_service` definition, after waiting for the run to finish successfully. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` waits and merges
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the package lives in
+.TP
+<\fIPACKAGE\fR>
+The package to merge
+.SH VERSION
+v0.4.4

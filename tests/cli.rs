@@ -8928,6 +8928,8 @@ fn build_help_lists_all_subcommands() {
         "check-constraints",
         "list-repositories",
         "check-sonames",
+        "trigger-reason",
+        "worker-info",
     ];
     for name in names {
         assert!(text.contains(name), "build --help misses {name}");
@@ -9113,7 +9115,7 @@ fn service_help_lists_all_subcommands() {
     let out = geectl().args(["service", "--help"]).output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    for name in ["list", "state", "trigger"] {
+    for name in ["list", "state", "trigger", "wait", "merge"] {
         assert!(text.contains(name), "service --help misses {name}");
     }
 }

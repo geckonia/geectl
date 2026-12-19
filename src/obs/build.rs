@@ -37,6 +37,148 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+/// True when `body` is a document rooted at `<tag>`: an optional
+/// prolog, then the root element first — a matching element
+/// later in the body is not the document.
+fn rooted_at(body: &str, tag: &str) -> bool {
+    let Ok(body) = skip_xml_prolog(body.trim()) else {
+        return false;
+    };
+    let Some(after) = body.strip_prefix(&format!("<{tag}")) else {
+        return false;
+    };
+    after
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_whitespace() || first == '/' || first == '>')
+}
+
+/// Parse a `<reason>` document. A foreign root, a duplicated
+/// explain/time, or a non-numeric time is a malformed response,
+/// never a partial reason.
+pub(crate) fn parse_trigger_reason(body: &str) -> Result<TriggerReason, GeectlError> {
+    let malformed = || {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected OBS trigger reason response: not a <reason> document",
+        )
+    };
+    if !rooted_at(body, "reason") {
+        return Err(malformed());
+    }
+    let explain = single_element_text(body, "explain", "reason", "trigger reason")
+        .map_err(|_| malformed())?
+        .map(|text| strip_terminal_controls_marked(&text))
+        .filter(|text| !text.is_empty());
+    let time = match single_element_text(body, "time", "reason", "trigger reason")
+        .map_err(|_| malformed())?
+    {
+        Some(text) => Some(text.trim().parse::<u64>().map_err(|_| malformed())?),
+        None => None,
+    };
+    let mut package_changes = Vec::new();
+    for (opening, _inner) in super::elements(body, "packagechange").map_err(|_| malformed())? {
+        package_changes.push(PackageChange {
+            change: super::tag_attr(&opening, "change"),
+            key: super::tag_attr(&opening, "key"),
+        });
+    }
+    Ok(TriggerReason {
+        explain,
+        time,
+        package_changes,
+    })
+}
+
+/// Parse a `<worker>` document into its direct child fields, in
+/// server order. A foreign root, a nested element inside a
+/// field, or no fields at all is a malformed response: the
+/// field set is the server's, but its shape is flat text.
+pub(crate) fn parse_worker_info(worker: &str, body: &str) -> Result<WorkerInfo, GeectlError> {
+    let malformed = || {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected OBS worker response: not a flat <worker> document",
+        )
+    };
+    if !rooted_at(body, "worker") {
+        return Err(malformed());
+    }
+    let roots = super::elements(body, "worker").map_err(|_| malformed())?;
+    let Some((_, inner)) = roots.into_iter().next() else {
+        return Err(malformed());
+    };
+    let mut fields = Vec::new();
+    for child in crate::xml::XmlChildren::new(&inner) {
+        let child = child.map_err(|_| malformed())?;
+        let crate::xml::XmlChild::Element {
+            name,
+            tag_end,
+            elem_end,
+            self_closing,
+            ..
+        } = child
+        else {
+            continue;
+        };
+        let value = if self_closing {
+            String::new()
+        } else {
+            let close = format!("</{name}>");
+            let Some(content) = inner[tag_end..elem_end].strip_suffix(&close) else {
+                return Err(malformed());
+            };
+            // A field is flat text: nested markup is a shape
+            // change, refused rather than flattened silently.
+            if content.contains('<') {
+                return Err(malformed());
+            }
+            strip_terminal_controls_marked(&xml_unescape(content.trim()))
+        };
+        fields.push((name.to_string(), value));
+    }
+    if fields.is_empty() {
+        return Err(malformed());
+    }
+    Ok(WorkerInfo {
+        worker: worker.to_string(),
+        fields,
+    })
+}
+
+/// Why a package was triggered to build: the server's recorded
+/// reason for the last trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerReason {
+    /// The explanation (`meta change`, `source change`, ...),
+    /// when the server recorded one.
+    pub explain: Option<String>,
+    /// When the trigger happened, epoch seconds, when recorded.
+    pub time: Option<u64>,
+    /// The package changes behind a meta-change trigger.
+    pub package_changes: Vec<PackageChange>,
+}
+
+/// One package change behind a trigger reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageChange {
+    /// What changed (`added`, `removed`, `modified`, ...).
+    pub change: Option<String>,
+    /// The changed package's key.
+    pub key: Option<String>,
+}
+
+/// One build worker's status: the fields the server reports, in
+/// server order. The field set is the server's, not a fixed
+/// schema, so the pairs carry it verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerInfo {
+    /// The worker as addressed (`<hostarch>:<workerid>`).
+    pub worker: String,
+    /// The reported fields, in server order.
+    pub fields: Vec<(String, String)>,
+}
+
 /// The build-results matrix for a project: one entry per
 /// repository/architecture cell, plus the state hash for polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4041,6 +4183,51 @@ impl<'a> ObsClient<'a> {
         );
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_buildinfo(&body)
+    }
+
+    /// Why `package` in `repository`/`arch` was triggered to
+    /// build (`GET /build/<project>/<repository>/<arch>/<package>/_reason`):
+    /// the explanation, the trigger time, and the package
+    /// changes behind a meta-change trigger. Requires OBS
+    /// credentials. A 404 is an error (unknown
+    /// project/package/repository).
+    pub fn trigger_reason(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<TriggerReason, GeectlError> {
+        Self::validate_build_coordinates(project, Some(package), repository, arch)?;
+        self.require_build_credentials()?;
+        let url = build_url(
+            &self.base,
+            &["build", project, repository, arch, package, "_reason"],
+            &[],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_trigger_reason(&body)
+    }
+
+    /// The status of one build worker (`GET /worker/<worker>`,
+    /// addressed as `<hostarch>:<workerid>`): the fields the
+    /// server reports, in server order. Requires OBS
+    /// credentials.
+    pub fn worker_info(&self, worker: &str) -> Result<WorkerInfo, GeectlError> {
+        if worker.is_empty()
+            || worker.contains('/')
+            || worker.chars().any(char::is_whitespace)
+            || !worker.contains(':')
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid worker address: {worker:?} (expected <hostarch>:<workerid>)"),
+            ));
+        }
+        self.require_build_credentials()?;
+        let url = build_url(&self.base, &["worker", worker], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_worker_info(worker, &body)
     }
 
     /// Validate a rebuild request and note its dry-run plan:
@@ -15115,6 +15302,89 @@ mod tests {
                 .is_err()
         );
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn trigger_reason_reads_the_reason_authed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/foo/_reason",
+            "<reason><explain>meta change</explain><time>1700000000</time><packagechange change=\"modified\" key=\"bar\"/></reason>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .trigger_reason("openSUSE:Factory", "foo", "standard", "x86_64")
+                .unwrap(),
+            TriggerReason {
+                explain: Some("meta change".to_string()),
+                time: Some(1_700_000_000),
+                package_changes: vec![PackageChange {
+                    change: Some("modified".to_string()),
+                    key: Some("bar".to_string()),
+                }],
+            }
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.get_calls()[0].1);
+    }
+
+    #[test]
+    fn parse_trigger_reason_refuses_foreign_and_malformed() {
+        assert!(parse_trigger_reason("").is_err());
+        assert!(parse_trigger_reason("<status code=\"ok\"/>").is_err());
+        assert!(parse_trigger_reason("<reason><time>soon</time></reason>").is_err());
+        assert_eq!(
+            parse_trigger_reason("<reason/>").unwrap(),
+            TriggerReason {
+                explain: None,
+                time: None,
+                package_changes: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn worker_info_reads_the_worker_fields_authed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/worker/x86_64:goat:1",
+            "<worker><hostarch>x86_64</hostarch><workerid>goat:1</workerid><state>building</state></worker>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let info = client.worker_info("x86_64:goat:1").unwrap();
+        assert_eq!(info.worker, "x86_64:goat:1");
+        assert_eq!(
+            info.fields,
+            vec![
+                ("hostarch".to_string(), "x86_64".to_string()),
+                ("workerid".to_string(), "goat:1".to_string()),
+                ("state".to_string(), "building".to_string()),
+            ]
+        );
+        assert!(http.get_calls()[0].1);
+    }
+
+    #[test]
+    fn worker_info_rejects_a_bad_address_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for worker in ["", "goat", "x86_64/goat:1", "x86_64: goat:1"] {
+            assert!(client.worker_info(worker).is_err(), "{worker:?}");
+        }
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn parse_worker_info_refuses_foreign_nested_and_empty() {
+        assert!(parse_worker_info("x86_64:goat:1", "").is_err());
+        assert!(parse_worker_info("x86_64:goat:1", "<status code=\"ok\"/>").is_err());
+        assert!(parse_worker_info("x86_64:goat:1", "<worker/>").is_err());
+        assert!(
+            parse_worker_info(
+                "x86_64:goat:1",
+                "<worker><job><name>foo</name></job></worker>"
+            )
+            .is_err()
+        );
     }
 
     #[test]

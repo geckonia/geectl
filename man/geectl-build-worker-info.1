@@ -1,0 +1,18 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-build-worker-info 1  "geectl-build-worker-info 0.4.4" 
+.SH NAME
+geectl\-build\-worker\-info \- Read one build worker\*(Aqs status, addressed as `<hostarch>:<workerid>`
+.SH SYNOPSIS
+\fBgeectl build worker\-info\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIWORKER\fR> 
+.SH DESCRIPTION
+Read one build worker\*(Aqs status, addressed as `<hostarch>:<workerid>`
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIWORKER\fR>
+The worker address, e.g. `x86_64:goat:1`
+.SH VERSION
+v0.4.4

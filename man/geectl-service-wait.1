@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-service-wait 1  "geectl-service-wait 0.4.4" 
+.SH NAME
+geectl\-service\-wait \- Wait for a package\*(Aqs server\-side service run to finish. Blocks on the server; a failed run is an error. Mutates nothing, so it always waits, with or without `\-\-live`
+.SH SYNOPSIS
+\fBgeectl service wait\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Wait for a package\*(Aqs server\-side service run to finish. Blocks on the server; a failed run is an error. Mutates nothing, so it always waits, with or without `\-\-live`
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the package lives in
+.TP
+<\fIPACKAGE\fR>
+The package to wait for
+.SH VERSION
+v0.4.4

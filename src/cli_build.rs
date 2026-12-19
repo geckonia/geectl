@@ -58,9 +58,9 @@ use crate::obs::build::wipe_binaries_scope_suffix;
 use crate::obs::{
     BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
     BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
-    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome,
-    VerdictScope, WipeBinariesOptions, WipeCode, parse_build_log_url, results_across_instances,
-    summarize_build_log,
+    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, TriggerReason,
+    VerdictOutcome, VerdictScope, WipeBinariesOptions, WipeCode, WorkerInfo, parse_build_log_url,
+    results_across_instances, summarize_build_log,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::mutation_result;
@@ -258,6 +258,24 @@ pub enum BuildCommand {
         /// The architecture the package builds for.
         arch: String,
     },
+    /// Read why a package was triggered to build: the recorded
+    /// explanation, trigger time, and package changes.
+    TriggerReason {
+        /// The project the package is in.
+        project: String,
+        /// The package to read the reason for.
+        package: String,
+        /// The repository the package builds in.
+        repository: String,
+        /// The architecture the package builds for.
+        arch: String,
+    },
+    /// Read one build worker's status, addressed as
+    /// `<hostarch>:<workerid>`.
+    WorkerInfo {
+        /// The worker address, e.g. `x86_64:goat:1`.
+        worker: String,
+    },
     /// Rebuild a package: rerun a build without touching the
     /// sources. A mutation: dry-run is the default (only the plan
     /// is printed); `--live` performs the rebuild.
@@ -433,6 +451,14 @@ pub enum BuildCommand {
         /// downloaded stay.
         #[arg(long, conflicts_with = "filename")]
         all: bool,
+        /// With `--all`, skip source packages (`.src.rpm`,
+        /// `.sdeb`). Without it every listed file downloads.
+        #[arg(long = "no-sources", conflicts_with = "filename")]
+        no_sources: bool,
+        /// With `--all`, skip debuginfo and debugsource
+        /// packages. Without it every listed file downloads.
+        #[arg(long = "no-debuginfo", conflicts_with = "filename")]
+        no_debuginfo: bool,
     },
     /// Read the metadata of a built file: RPM header fields plus
     /// dependency lists.
@@ -1066,6 +1092,25 @@ pub fn run_build(
                 with_header(&header, render_job_status_text(&job)),
             ))
         }
+        BuildCommand::TriggerReason {
+            project,
+            package,
+            repository,
+            arch,
+        } => {
+            let reason = client.trigger_reason(&project, &package, &repository, &arch)?;
+            Ok((
+                trigger_reason_payload(&project, &package, &repository, &arch, &reason),
+                with_header(&header, render_trigger_reason_text(&reason)),
+            ))
+        }
+        BuildCommand::WorkerInfo { worker } => {
+            let info = client.worker_info(&worker)?;
+            Ok((
+                worker_info_payload(&info),
+                with_header(&header, render_worker_info_text(&info)),
+            ))
+        }
         BuildCommand::RebuildPackage {
             project,
             package,
@@ -1262,6 +1307,8 @@ pub fn run_build(
             filename,
             output,
             all,
+            no_sources,
+            no_debuginfo,
         } => {
             if all {
                 // One list call plus one streaming download per
@@ -1286,8 +1333,9 @@ pub fn run_build(
                 // only when this run created it — a file that
                 // pre-existed or was never created (a failure
                 // before the first byte) is never deleted.
-                let files = client.list_binaries(&project, Some(&package), &repository, &arch)?;
-                validate_download_names(&files)?;
+                let listed = client.list_binaries(&project, Some(&package), &repository, &arch)?;
+                validate_download_names(&listed)?;
+                let (files, excluded) = filter_download_files(listed, no_sources, no_debuginfo);
                 std::fs::create_dir_all(&output).map_err(|e| {
                     GeectlError::new(
                         ErrorKind::InternalError,
@@ -1353,6 +1401,9 @@ pub fn run_build(
                     "repository": repository,
                     "arch": arch,
                     "output": output.to_string_lossy(),
+                    "no_sources": no_sources,
+                    "no_debuginfo": no_debuginfo,
+                    "excluded": excluded,
                     "files": downloaded
                         .iter()
                         .map(|(filename, size, dest)| {
@@ -1373,7 +1424,10 @@ pub fn run_build(
                         })
                         .collect::<Vec<_>>(),
                 });
-                let text = download_all_text(&downloaded, &skipped);
+                let mut text = download_all_text(&downloaded, &skipped);
+                if !excluded.is_empty() {
+                    text.push_str(&format!("\nexcluded {} file(s) by filter", excluded.len()));
+                }
                 Ok((payload, with_header(&header, text)))
             } else {
                 let filename = match filename {
@@ -1832,6 +1886,12 @@ fn coordinates_header(command: &BuildCommand) -> String {
             repository,
             arch,
             ..
+        }
+        | BuildCommand::TriggerReason {
+            project,
+            package,
+            repository,
+            arch,
         } => {
             coords.push(format!("project: {project}"));
             coords.push(format!("package: {package}"));
@@ -1944,6 +2004,9 @@ fn coordinates_header(command: &BuildCommand) -> String {
         }
         BuildCommand::ListRepositories { project } => {
             coords.push(format!("project: {project}"));
+        }
+        BuildCommand::WorkerInfo { worker } => {
+            coords.push(format!("worker: {worker}"));
         }
     }
     coords.join(" ")
@@ -2095,6 +2158,28 @@ fn wipe_binaries_result(
         dry_run,
         plan,
     )
+}
+
+/// Split a `--all` listing by the source/debuginfo filters:
+/// the files to download and the excluded names, both in
+/// listing order. The patterns are osc's getbinaries filters.
+fn filter_download_files(
+    files: Vec<BinaryFile>,
+    no_sources: bool,
+    no_debuginfo: bool,
+) -> (Vec<BinaryFile>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut excluded = Vec::new();
+    for file in files {
+        let source = file.name.ends_with(".src.rpm") || file.name.ends_with(".sdeb");
+        let debuginfo = file.name.contains("-debuginfo-") || file.name.contains("-debugsource-");
+        if (no_sources && source) || (no_debuginfo && debuginfo) {
+            excluded.push(file.name);
+        } else {
+            kept.push(file);
+        }
+    }
+    (kept, excluded)
 }
 
 /// Fail fast on the names a `--all` run would download: every name
@@ -3002,6 +3087,73 @@ fn render_job_status_text(job: &Option<JobStatus>) -> String {
     lines.extend(opt_line("jobid", &job.jobid));
     lines.extend(opt_num_line("attempt", &job.attempt));
     lines.join("\n")
+}
+
+fn trigger_reason_payload(
+    project: &str,
+    package: &str,
+    repository: &str,
+    arch: &str,
+    reason: &TriggerReason,
+) -> Value {
+    json!({
+        "project": project,
+        "package": package,
+        "repository": repository,
+        "arch": arch,
+        "explain": reason.explain,
+        "time": reason.time,
+        "package_changes": reason.package_changes.iter().map(|change| json!({
+            "change": change.change,
+            "key": change.key,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn render_trigger_reason_text(reason: &TriggerReason) -> String {
+    let mut lines = Vec::new();
+    lines.extend(opt_line("explain", &reason.explain));
+    lines.extend(opt_num_line("time", &reason.time));
+    for change in &reason.package_changes {
+        lines.push(format!(
+            "packagechange: {} {}",
+            change.change.as_deref().unwrap_or("-"),
+            change.key.as_deref().unwrap_or("-")
+        ));
+    }
+    if lines.is_empty() {
+        "no trigger reason recorded".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn worker_info_payload(info: &WorkerInfo) -> Value {
+    let mut fields = serde_json::Map::new();
+    for (name, value) in &info.fields {
+        match fields.get_mut(name) {
+            Some(Value::Array(values)) => values.push(json!(value)),
+            Some(existing) => {
+                let first = existing.take();
+                *existing = json!([first, value]);
+            }
+            None => {
+                fields.insert(name.clone(), json!(value));
+            }
+        }
+    }
+    json!({
+        "worker": info.worker,
+        "fields": Value::Object(fields),
+    })
+}
+
+fn render_worker_info_text(info: &WorkerInfo) -> String {
+    info.fields
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The `buildconfig` result: the payload carries the coordinates and
@@ -5828,6 +5980,108 @@ mod tests {
         full.extend_from_slice(args);
         let matches = build_command().try_get_matches_from(full).unwrap();
         BuildCommand::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn clap_trigger_reason_and_worker_info() {
+        assert!(matches!(
+            parse_build(&["trigger-reason", "P", "K", "standard", "x86_64"]),
+            BuildCommand::TriggerReason { .. }
+        ));
+        assert!(matches!(
+            parse_build(&["worker-info", "x86_64:goat:1"]),
+            BuildCommand::WorkerInfo { .. }
+        ));
+        assert!(matches!(
+            parse_build(&[
+                "download-binary",
+                "P",
+                "K",
+                "standard",
+                "x86_64",
+                "--all",
+                "--output",
+                "out",
+                "--no-sources",
+                "--no-debuginfo"
+            ]),
+            BuildCommand::DownloadBinary {
+                all: true,
+                no_sources: true,
+                no_debuginfo: true,
+                ..
+            }
+        ));
+        // The filters only apply to --all.
+        assert!(
+            build_command()
+                .try_get_matches_from([
+                    "build",
+                    "download-binary",
+                    "P",
+                    "K",
+                    "standard",
+                    "x86_64",
+                    "foo.rpm",
+                    "--output",
+                    "out",
+                    "--no-sources"
+                ])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn filter_download_files_splits_sources_and_debuginfo() {
+        let file = |name: &str| BinaryFile {
+            name: name.to_string(),
+            size: None,
+            mtime: None,
+        };
+        let files = vec![
+            file("foo-1.0-1.x86_64.rpm"),
+            file("foo-1.0-1.src.rpm"),
+            file("foo-debuginfo-1.0-1.x86_64.rpm"),
+            file("foo-debugsource-1.0-1.x86_64.rpm"),
+            file("foo_1.0.dsc"),
+            file("foo_1.0.sdeb"),
+        ];
+        let (kept, excluded) = filter_download_files(files.clone(), false, false);
+        assert_eq!(kept.len(), 6);
+        assert!(excluded.is_empty());
+        let (kept, excluded) = filter_download_files(files, true, true);
+        assert_eq!(
+            kept.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["foo-1.0-1.x86_64.rpm", "foo_1.0.dsc"]
+        );
+        assert_eq!(excluded.len(), 4);
+    }
+
+    #[test]
+    fn trigger_reason_and_worker_info_render() {
+        let reason = TriggerReason {
+            explain: Some("meta change".to_string()),
+            time: Some(1_700_000_000),
+            package_changes: vec![],
+        };
+        let text = render_trigger_reason_text(&reason);
+        assert!(text.contains("explain: meta change"), "{text}");
+        assert!(text.contains("time: 1700000000"), "{text}");
+        let info = WorkerInfo {
+            worker: "x86_64:goat:1".to_string(),
+            fields: vec![
+                ("state".to_string(), "building".to_string()),
+                ("state".to_string(), "idle".to_string()),
+            ],
+        };
+        assert_eq!(
+            worker_info_payload(&info)["fields"]["state"],
+            json!(["building", "idle"])
+        );
+        assert_eq!(
+            render_worker_info_text(&info),
+            "state: building\nstate: idle"
+        );
     }
 
     #[test]

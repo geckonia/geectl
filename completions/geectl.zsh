@@ -2309,6 +2309,33 @@ _arguments "${_arguments_options[@]}" : \
 ':arch -- The architecture the package builds for:_default' \
 && ret=0
 ;;
+(trigger-reason)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package is in:_default' \
+':package -- The package to read the reason for:_default' \
+':repository -- The repository the package builds in:_default' \
+':arch -- The architecture the package builds for:_default' \
+&& ret=0
+;;
+(worker-info)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':worker -- The worker address, e.g. `x86_64\:goat\:1`:_default' \
+&& ret=0
+;;
 (rebuild-package)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -2458,6 +2485,8 @@ _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '()--all[Download every built file into the \`--output\` directory; a file already there is skipped and reported, never re-downloaded and never deleted. The downloads are sequential, not atomic\: if one fails, the files already downloaded stay]' \
+'()--no-sources[With \`--all\`, skip source packages (\`.src.rpm\`, \`.sdeb\`). Without it every listed file downloads]' \
+'()--no-debuginfo[With \`--all\`, skip debuginfo and debugsource packages. Without it every listed file downloads]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
@@ -2607,6 +2636,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (job-status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(trigger-reason)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(worker-info)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3364,6 +3401,32 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to trigger the services of:_default' \
 && ret=0
 ;;
+(wait)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to wait for:_default' \
+&& ret=0
+;;
+(merge)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to merge:_default' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__service__subcmd__help_commands" \
@@ -3385,6 +3448,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (trigger)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(wait)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(merge)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5287,6 +5358,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(trigger-reason)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(worker-info)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (rebuild-package)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5532,6 +5611,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (trigger)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(wait)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(merge)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -6116,6 +6203,8 @@ _geectl__subcmd__build_commands() {
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
+'trigger-reason:Read why a package was triggered to build\: the recorded explanation, trigger time, and package changes' \
+'worker-info:Read one build worker'\''s status, addressed as \`<hostarch>\:<workerid>\`' \
 'rebuild-package:Rebuild a package\: rerun a build without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the rebuild' \
 'restart-build:Restart the running build of a package, without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the restart' \
 'abort-build:Abort the running build of a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the abort' \
@@ -6201,6 +6290,8 @@ _geectl__subcmd__build__subcmd__help_commands() {
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
+'trigger-reason:Read why a package was triggered to build\: the recorded explanation, trigger time, and package changes' \
+'worker-info:Read one build worker'\''s status, addressed as \`<hostarch>\:<workerid>\`' \
 'rebuild-package:Rebuild a package\: rerun a build without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the rebuild' \
 'restart-build:Restart the running build of a package, without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the restart' \
 'abort-build:Abort the running build of a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the abort' \
@@ -6317,6 +6408,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help results commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__trigger-reason_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__trigger-reason_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help trigger-reason commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__verdict_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__verdict_commands() {
     local commands; commands=()
@@ -6341,6 +6437,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__whatdependson-substring_commands()
 _geectl__subcmd__build__subcmd__help__subcmd__wipe-binaries_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help wipe-binaries commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__worker-info_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__worker-info_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help worker-info commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__job-history_commands] )) ||
 _geectl__subcmd__build__subcmd__job-history_commands() {
@@ -6377,6 +6478,11 @@ _geectl__subcmd__build__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build results commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__trigger-reason_commands] )) ||
+_geectl__subcmd__build__subcmd__trigger-reason_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build trigger-reason commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__verdict_commands] )) ||
 _geectl__subcmd__build__subcmd__verdict_commands() {
     local commands; commands=()
@@ -6401,6 +6507,11 @@ _geectl__subcmd__build__subcmd__whatdependson-substring_commands() {
 _geectl__subcmd__build__subcmd__wipe-binaries_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build wipe-binaries commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__worker-info_commands] )) ||
+_geectl__subcmd__build__subcmd__worker-info_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build worker-info commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__changelog_commands] )) ||
 _geectl__subcmd__changelog_commands() {
@@ -7016,6 +7127,8 @@ _geectl__subcmd__help__subcmd__build_commands() {
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
+'trigger-reason:Read why a package was triggered to build\: the recorded explanation, trigger time, and package changes' \
+'worker-info:Read one build worker'\''s status, addressed as \`<hostarch>\:<workerid>\`' \
 'rebuild-package:Rebuild a package\: rerun a build without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the rebuild' \
 'restart-build:Restart the running build of a package, without touching the sources. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the restart' \
 'abort-build:Abort the running build of a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the abort' \
@@ -7126,6 +7239,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build results commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__trigger-reason_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__trigger-reason_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build trigger-reason commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__verdict_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__verdict_commands() {
     local commands; commands=()
@@ -7150,6 +7268,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__whatdependson-substring_commands()
 _geectl__subcmd__help__subcmd__build__subcmd__wipe-binaries_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build wipe-binaries commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__worker-info_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__worker-info_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build worker-info commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__changelog_commands] )) ||
 _geectl__subcmd__help__subcmd__changelog_commands() {
@@ -8258,6 +8381,8 @@ _geectl__subcmd__help__subcmd__service_commands() {
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
 'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Only the server-runnable modes run\: manual, disabled, localonly, and buildtime services are skipped and reported, and a package with no server-runnable service refuses locally with the local-run path instead of earning the server'\''s bare 404. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
+'wait:Wait for a package'\''s server-side service run to finish. Blocks on the server; a failed run is an error. Mutates nothing, so it always waits, with or without \`--live\`' \
+'merge:Merge a package'\''s server-generated service files into its sources and drop the \`_service\` definition, after waiting for the run to finish successfully. A mutation\: dry-run is the default (only the plan is printed); \`--live\` waits and merges' \
     )
     _describe -t commands 'geectl help service commands' commands "$@"
 }
@@ -8265,6 +8390,11 @@ _geectl__subcmd__help__subcmd__service_commands() {
 _geectl__subcmd__help__subcmd__service__subcmd__list_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help service list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__service__subcmd__merge_commands] )) ||
+_geectl__subcmd__help__subcmd__service__subcmd__merge_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help service merge commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__service__subcmd__state_commands] )) ||
 _geectl__subcmd__help__subcmd__service__subcmd__state_commands() {
@@ -8275,6 +8405,11 @@ _geectl__subcmd__help__subcmd__service__subcmd__state_commands() {
 _geectl__subcmd__help__subcmd__service__subcmd__trigger_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help service trigger commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__service__subcmd__wait_commands] )) ||
+_geectl__subcmd__help__subcmd__service__subcmd__wait_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help service wait commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__status_commands] )) ||
 _geectl__subcmd__help__subcmd__status_commands() {
@@ -10061,6 +10196,8 @@ _geectl__subcmd__service_commands() {
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
 'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Only the server-runnable modes run\: manual, disabled, localonly, and buildtime services are skipped and reported, and a package with no server-runnable service refuses locally with the local-run path instead of earning the server'\''s bare 404. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
+'wait:Wait for a package'\''s server-side service run to finish. Blocks on the server; a failed run is an error. Mutates nothing, so it always waits, with or without \`--live\`' \
+'merge:Merge a package'\''s server-generated service files into its sources and drop the \`_service\` definition, after waiting for the run to finish successfully. A mutation\: dry-run is the default (only the plan is printed); \`--live\` waits and merges' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl service commands' commands "$@"
@@ -10071,6 +10208,8 @@ _geectl__subcmd__service__subcmd__help_commands() {
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
 'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Only the server-runnable modes run\: manual, disabled, localonly, and buildtime services are skipped and reported, and a package with no server-runnable service refuses locally with the local-run path instead of earning the server'\''s bare 404. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
+'wait:Wait for a package'\''s server-side service run to finish. Blocks on the server; a failed run is an error. Mutates nothing, so it always waits, with or without \`--live\`' \
+'merge:Merge a package'\''s server-generated service files into its sources and drop the \`_service\` definition, after waiting for the run to finish successfully. A mutation\: dry-run is the default (only the plan is printed); \`--live\` waits and merges' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl service help commands' commands "$@"
@@ -10085,6 +10224,11 @@ _geectl__subcmd__service__subcmd__help__subcmd__list_commands() {
     local commands; commands=()
     _describe -t commands 'geectl service help list commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__service__subcmd__help__subcmd__merge_commands] )) ||
+_geectl__subcmd__service__subcmd__help__subcmd__merge_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl service help merge commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__service__subcmd__help__subcmd__state_commands] )) ||
 _geectl__subcmd__service__subcmd__help__subcmd__state_commands() {
     local commands; commands=()
@@ -10095,10 +10239,20 @@ _geectl__subcmd__service__subcmd__help__subcmd__trigger_commands() {
     local commands; commands=()
     _describe -t commands 'geectl service help trigger commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__service__subcmd__help__subcmd__wait_commands] )) ||
+_geectl__subcmd__service__subcmd__help__subcmd__wait_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl service help wait commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__service__subcmd__list_commands] )) ||
 _geectl__subcmd__service__subcmd__list_commands() {
     local commands; commands=()
     _describe -t commands 'geectl service list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__service__subcmd__merge_commands] )) ||
+_geectl__subcmd__service__subcmd__merge_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl service merge commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__service__subcmd__state_commands] )) ||
 _geectl__subcmd__service__subcmd__state_commands() {
@@ -10109,6 +10263,11 @@ _geectl__subcmd__service__subcmd__state_commands() {
 _geectl__subcmd__service__subcmd__trigger_commands() {
     local commands; commands=()
     _describe -t commands 'geectl service trigger commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__service__subcmd__wait_commands] )) ||
+_geectl__subcmd__service__subcmd__wait_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl service wait commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__status_commands] )) ||
 _geectl__subcmd__status_commands() {
