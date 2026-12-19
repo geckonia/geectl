@@ -81,9 +81,9 @@ use crate::obs::{
     ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
     MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
     ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
-    RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
-    RequestStateInfo, ReviewState, ReviewTarget, SetBugownerPayload, SourceLinkStatus, SrFiling,
-    SrPayload,
+    RequestPriority, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
+    RequestState, RequestStateInfo, ReviewState, ReviewTarget, SetBugownerPayload,
+    SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
@@ -445,6 +445,87 @@ pub enum RequestCommand {
         old_id: String,
         /// The existing request superseding it.
         new_id: String,
+    },
+    /// Set a submit request's priority to critical, important,
+    /// moderate, or low, with a comment as the message left with
+    /// the change. A mutation: dry-run is the default (only the
+    /// plan is printed); `--live` performs it.
+    Prioritize {
+        /// The request id.
+        id: String,
+        /// The priority to set.
+        #[arg(value_parser = ["critical", "important", "moderate", "low"])]
+        priority: String,
+        /// The message left with the change. Values starting with `-` are taken literally: a comment may open with a `- ` bullet.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        comment: String,
+    },
+    /// Wipe a submit request: change its state to deleted. A
+    /// mutation: dry-run is the default (only the plan is
+    /// printed); `--live` performs it. Deleting a request is
+    /// destructive and admin-only on the server, so
+    /// `--confirm-wipe` is required in both modes: naming the
+    /// deletion is the confirmation. Revoke is the unguarded way
+    /// to withdraw a request.
+    Wipe {
+        /// The request id.
+        id: String,
+        /// Confirm the deletion: required, in dry-run as in live.
+        #[arg(long)]
+        confirm_wipe: bool,
+        /// The message left with the deletion. Values starting with `-` are taken literally: a comment may open with a `- ` bullet.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        comment: String,
+    },
+    /// Direct a maintenance submit request into a specific
+    /// incident, with a comment as the message left with the
+    /// change. A mutation: dry-run is the default (only the plan
+    /// is printed); `--live` performs it.
+    SetIncident {
+        /// The request id.
+        id: String,
+        /// The incident number to direct the request into.
+        incident: u64,
+        /// The message left with the change. Values starting with `-` are taken literally: a comment may open with a `- ` bullet.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        comment: String,
+    },
+    /// Clone a submit request's packages into a branch project,
+    /// with a comment as the branch message. A mutation: dry-run
+    /// is the default (only the plan is printed); `--live`
+    /// performs it and reports the project the clones landed in.
+    Clone {
+        /// The request id.
+        id: String,
+        /// The branch message. Values starting with `-` are taken literally: a comment may open with a `- ` bullet.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        comment: String,
+    },
+    /// Check out a submit request's source packages into
+    /// `<source-project>/<source-package>/` under the current
+    /// directory, at the revision each action pins. A mutation:
+    /// dry-run is the default (only the plan is printed);
+    /// `--live` writes the checkouts.
+    Checkout {
+        /// The request id.
+        id: String,
+    },
+    /// Accept every request in `new` state targeting a project
+    /// (and a package, with `--package`), with a comment as the
+    /// message left with each accept. A mutation: dry-run is the
+    /// default and lists the requests a live run would accept;
+    /// `--live` accepts them. A refused accept is reported in
+    /// the result and the rest still run; a credential failure
+    /// or a rate limit stops the run.
+    ApproveNew {
+        /// The project the new requests target.
+        project: String,
+        /// Only requests targeting this package in the project.
+        #[arg(long)]
+        package: Option<String>,
+        /// The message left with each accept. Values starting with `-` are taken literally: a comment may open with a `- ` bullet.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        comment: String,
     },
     /// File an add-role request: grant a person or a group a role on
     /// a project or a package.
@@ -1439,6 +1520,182 @@ pub fn run_with_reviewer_groups(
                     payload,
                     format!("superseded request {old_id} with {new_id}"),
                 ))
+            })
+        }
+        RequestCommand::Prioritize {
+            id,
+            priority,
+            comment,
+        } => {
+            // Clap's value_parser admits only the four priorities,
+            // and all four parse, so this cannot fail from the CLI.
+            let priority = RequestPriority::parse(&priority).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid request priority: {priority:?}"),
+                )
+            })?;
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                client.set_request_priority(&id, priority, &comment, &dry_run)?;
+                let mut payload = json!({
+                    "id": request_id_json(&id),
+                    "priority": priority.as_str(),
+                    "comment": comment,
+                    "dry_run": dry_run.enabled(),
+                });
+                add_plan(&mut payload, &dry_run);
+                let mut text = if dry_run.enabled() {
+                    format!(
+                        "dry-run: would set the priority of request {id} to {}",
+                        priority.as_str()
+                    )
+                } else {
+                    format!("set the priority of request {id} to {}", priority.as_str())
+                };
+                if !comment.is_empty() {
+                    text.push_str(&format!(" — {comment}"));
+                }
+                Ok((payload, text))
+            })
+        }
+        RequestCommand::Wipe {
+            id,
+            confirm_wipe,
+            comment,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                client.wipe_request(&id, &comment, confirm_wipe, &dry_run)?;
+                let mut payload = json!({
+                    "id": request_id_json(&id),
+                    "state": "deleted",
+                    "comment": comment,
+                    "dry_run": dry_run.enabled(),
+                });
+                add_plan(&mut payload, &dry_run);
+                let mut text = if dry_run.enabled() {
+                    format!("dry-run: would wipe request {id} (state deleted)")
+                } else {
+                    format!("wiped request {id} (state deleted)")
+                };
+                if !comment.is_empty() {
+                    text.push_str(&format!(" — {comment}"));
+                }
+                Ok((payload, text))
+            })
+        }
+        RequestCommand::SetIncident {
+            id,
+            incident,
+            comment,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                client.set_request_incident(&id, incident, &comment, &dry_run)?;
+                let mut payload = json!({
+                    "id": request_id_json(&id),
+                    "incident": incident,
+                    "comment": comment,
+                    "dry_run": dry_run.enabled(),
+                });
+                add_plan(&mut payload, &dry_run);
+                let mut text = if dry_run.enabled() {
+                    format!("dry-run: would set the incident of request {id} to {incident}")
+                } else {
+                    format!("set the incident of request {id} to {incident}")
+                };
+                if !comment.is_empty() {
+                    text.push_str(&format!(" — {comment}"));
+                }
+                Ok((payload, text))
+            })
+        }
+        RequestCommand::Clone { id, comment } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                let target = client.clone_request(&id, &comment, &dry_run)?;
+                let mut payload = json!({
+                    "id": request_id_json(&id),
+                    "target_project": target,
+                    "comment": comment,
+                    "dry_run": dry_run.enabled(),
+                });
+                add_plan(&mut payload, &dry_run);
+                let text = match (&target, dry_run.enabled()) {
+                    (Some(project), _) => {
+                        format!("cloned request {id} into project {project}")
+                    }
+                    (None, _) => {
+                        format!("dry-run: would clone request {id} into a branch project")
+                    }
+                };
+                Ok((payload, text))
+            })
+        }
+        RequestCommand::Checkout { id } => {
+            crate::cli_working_copy::checkout_request(&id, debug, live, instance)
+        }
+        RequestCommand::ApproveNew {
+            project,
+            package,
+            comment,
+        } => {
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                let outcomes = client.approve_new_requests(
+                    &project,
+                    package.as_deref(),
+                    &comment,
+                    &dry_run,
+                )?;
+                let accepted = outcomes.iter().filter(|outcome| outcome.accepted).count();
+                let failed = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.error.is_some())
+                    .count();
+                let mut payload = json!({
+                    "project": project,
+                    "package": package,
+                    "comment": comment,
+                    "requests": outcomes.iter().map(|outcome| json!({
+                        "id": outcome.id,
+                        "accepted": outcome.accepted,
+                        "error": outcome.error,
+                    })).collect::<Vec<_>>(),
+                    "dry_run": dry_run.enabled(),
+                });
+                add_plan(&mut payload, &dry_run);
+                let scope = match &package {
+                    Some(package) => format!("{project}/{package}"),
+                    None => project.clone(),
+                };
+                let mut text = if dry_run.enabled() {
+                    format!(
+                        "dry-run: would accept {} new request(s) targeting {scope}",
+                        outcomes.len()
+                    )
+                } else {
+                    format!(
+                        "accepted {accepted} of {} new request(s) targeting {scope}",
+                        outcomes.len()
+                    )
+                };
+                if failed > 0 {
+                    text.push_str(&format!(" ({failed} refused)"));
+                }
+                for outcome in &outcomes {
+                    match &outcome.error {
+                        Some(error) => {
+                            text.push_str(&format!("\n{}: refused: {error}", outcome.id))
+                        }
+                        None if dry_run.enabled() => {
+                            text.push_str(&format!("\n{}: would accept", outcome.id))
+                        }
+                        None => text.push_str(&format!("\n{}: accepted", outcome.id)),
+                    }
+                }
+                Ok((payload, text))
             })
         }
         RequestCommand::FileChangeDevel {
@@ -6316,6 +6573,63 @@ mod tests {
         let err = TestCli::try_parse_from(["geectl", "change-state", "42", "superseded"])
             .expect_err("superseded is not a changeable state");
         assert!(err.to_string().contains("invalid value"));
+    }
+
+    #[test]
+    fn clap_parses_the_osc_request_leaves() {
+        let cli = TestCli::try_parse_from(["geectl", "prioritize", "42", "critical"])
+            .expect("prioritize parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::Prioritize { ref id, ref priority, .. }
+                if id == "42" && priority == "critical"
+        ));
+        let err = TestCli::try_parse_from(["geectl", "prioritize", "42", "urgent"])
+            .expect_err("an unknown priority must not parse");
+        assert!(err.to_string().contains("invalid value"));
+
+        let cli = TestCli::try_parse_from(["geectl", "wipe", "42", "--confirm-wipe"])
+            .expect("wipe parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::Wipe {
+                confirm_wipe: true,
+                ..
+            }
+        ));
+        // Without the flag the leaf still parses: the guard is the
+        // library refusal, so the error names the confirmation
+        // instead of a clap usage line.
+        let cli = TestCli::try_parse_from(["geectl", "wipe", "42"]).expect("wipe parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::Wipe {
+                confirm_wipe: false,
+                ..
+            }
+        ));
+
+        let cli = TestCli::try_parse_from(["geectl", "set-incident", "42", "7"])
+            .expect("set-incident parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::SetIncident { incident: 7, .. }
+        ));
+
+        let cli = TestCli::try_parse_from(["geectl", "clone", "42"]).expect("clone parses");
+        assert!(matches!(cli.command, RequestCommand::Clone { .. }));
+
+        let cli = TestCli::try_parse_from(["geectl", "checkout", "42"]).expect("checkout parses");
+        assert!(matches!(cli.command, RequestCommand::Checkout { .. }));
+
+        let cli =
+            TestCli::try_parse_from(["geectl", "approve-new", "devel:example", "--package", "foo"])
+                .expect("approve-new parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::ApproveNew { ref project, package: Some(ref package), .. }
+                if project == "devel:example" && package == "foo"
+        ));
     }
 
     #[test]

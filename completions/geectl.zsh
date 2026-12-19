@@ -1704,6 +1704,87 @@ _arguments "${_arguments_options[@]}" : \
 ':new_id -- The existing request superseding it:_default' \
 && ret=0
 ;;
+(prioritize)
+_arguments "${_arguments_options[@]}" : \
+'--comment=[The message left with the change. Values starting with \`-\` are taken literally\: a comment may open with a \`- \` bullet]:COMMENT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The request id:_default' \
+':priority -- The priority to set:(critical important moderate low)' \
+&& ret=0
+;;
+(wipe)
+_arguments "${_arguments_options[@]}" : \
+'--comment=[The message left with the deletion. Values starting with \`-\` are taken literally\: a comment may open with a \`- \` bullet]:COMMENT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--confirm-wipe[Confirm the deletion\: required, in dry-run as in live]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The request id:_default' \
+&& ret=0
+;;
+(set-incident)
+_arguments "${_arguments_options[@]}" : \
+'--comment=[The message left with the change. Values starting with \`-\` are taken literally\: a comment may open with a \`- \` bullet]:COMMENT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The request id:_default' \
+':incident -- The incident number to direct the request into:_default' \
+&& ret=0
+;;
+(clone)
+_arguments "${_arguments_options[@]}" : \
+'--comment=[The branch message. Values starting with \`-\` are taken literally\: a comment may open with a \`- \` bullet]:COMMENT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The request id:_default' \
+&& ret=0
+;;
+(checkout)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The request id:_default' \
+&& ret=0
+;;
+(approve-new)
+_arguments "${_arguments_options[@]}" : \
+'--package=[Only requests targeting this package in the project]:PACKAGE:_default' \
+'--comment=[The message left with each accept. Values starting with \`-\` are taken literally\: a comment may open with a \`- \` bullet]:COMMENT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the new requests target:_default' \
+&& ret=0
+;;
 (file-add-role)
 _arguments "${_arguments_options[@]}" : \
 '--target-project=[The project the role is granted on]:TARGET_PROJECT:_default' \
@@ -1936,6 +2017,30 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (supersede)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(prioritize)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(wipe)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-incident)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clone)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(checkout)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(approve-new)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5372,6 +5477,30 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(prioritize)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(wipe)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-incident)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clone)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(checkout)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(approve-new)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (file-add-role)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8439,6 +8568,12 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'prioritize:Set a submit request'\''s priority to critical, important, moderate, or low, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'wipe:Wipe a submit request\: change its state to deleted. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it. Deleting a request is destructive and admin-only on the server, so \`--confirm-wipe\` is required in both modes\: naming the deletion is the confirmation. Revoke is the unguarded way to withdraw a request' \
+'set-incident:Direct a maintenance submit request into a specific incident, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'clone:Clone a submit request'\''s packages into a branch project, with a comment as the branch message. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it and reports the project the clones landed in' \
+'checkout:Check out a submit request'\''s source packages into \`<source-project>/<source-package>/\` under the current directory, at the revision each action pins. A mutation\: dry-run is the default (only the plan is printed); \`--live\` writes the checkouts' \
+'approve-new:Accept every request in \`new\` state targeting a project (and a package, with \`--package\`), with a comment as the message left with each accept. A mutation\: dry-run is the default and lists the requests a live run would accept; \`--live\` accepts them. A refused accept is reported in the result and the rest still run; a credential failure or a rate limit stops the run' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
@@ -8466,6 +8601,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__add-review_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request add-review commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__approve-new_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__approve-new_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request approve-new commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__change-review-state_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__change-review-state_commands() {
     local commands; commands=()
@@ -8475,6 +8615,16 @@ _geectl__subcmd__help__subcmd__request__subcmd__change-review-state_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__checkout_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__checkout_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request checkout commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__clone_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__clone_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request clone commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__decline_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__decline_commands() {
@@ -8556,6 +8706,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__open-submissions_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request open-submissions commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__prioritize_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__prioritize_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request prioritize commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__refile_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__refile_commands() {
     local commands; commands=()
@@ -8576,6 +8731,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request search commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__set-incident_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__set-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request set-incident commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__show_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__show_commands() {
     local commands; commands=()
@@ -8590,6 +8750,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__supersede_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__try-change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request try-change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__wipe_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__wipe_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request wipe commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__resolve_commands] )) ||
 _geectl__subcmd__help__subcmd__resolve_commands() {
@@ -10133,6 +10298,12 @@ _geectl__subcmd__request_commands() {
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'prioritize:Set a submit request'\''s priority to critical, important, moderate, or low, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'wipe:Wipe a submit request\: change its state to deleted. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it. Deleting a request is destructive and admin-only on the server, so \`--confirm-wipe\` is required in both modes\: naming the deletion is the confirmation. Revoke is the unguarded way to withdraw a request' \
+'set-incident:Direct a maintenance submit request into a specific incident, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'clone:Clone a submit request'\''s packages into a branch project, with a comment as the branch message. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it and reports the project the clones landed in' \
+'checkout:Check out a submit request'\''s source packages into \`<source-project>/<source-package>/\` under the current directory, at the revision each action pins. A mutation\: dry-run is the default (only the plan is printed); \`--live\` writes the checkouts' \
+'approve-new:Accept every request in \`new\` state targeting a project (and a package, with \`--package\`), with a comment as the message left with each accept. A mutation\: dry-run is the default and lists the requests a live run would accept; \`--live\` accepts them. A refused accept is reported in the result and the rest still run; a credential failure or a rate limit stops the run' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
@@ -10161,6 +10332,11 @@ _geectl__subcmd__request__subcmd__add-review_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request add-review commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__approve-new_commands] )) ||
+_geectl__subcmd__request__subcmd__approve-new_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request approve-new commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__change-review-state_commands] )) ||
 _geectl__subcmd__request__subcmd__change-review-state_commands() {
     local commands; commands=()
@@ -10170,6 +10346,16 @@ _geectl__subcmd__request__subcmd__change-review-state_commands() {
 _geectl__subcmd__request__subcmd__change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__checkout_commands] )) ||
+_geectl__subcmd__request__subcmd__checkout_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request checkout commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__clone_commands] )) ||
+_geectl__subcmd__request__subcmd__clone_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request clone commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__decline_commands] )) ||
 _geectl__subcmd__request__subcmd__decline_commands() {
@@ -10253,6 +10439,12 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
 'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'prioritize:Set a submit request'\''s priority to critical, important, moderate, or low, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'wipe:Wipe a submit request\: change its state to deleted. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it. Deleting a request is destructive and admin-only on the server, so \`--confirm-wipe\` is required in both modes\: naming the deletion is the confirmation. Revoke is the unguarded way to withdraw a request' \
+'set-incident:Direct a maintenance submit request into a specific incident, with a comment as the message left with the change. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
+'clone:Clone a submit request'\''s packages into a branch project, with a comment as the branch message. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it and reports the project the clones landed in' \
+'checkout:Check out a submit request'\''s source packages into \`<source-project>/<source-package>/\` under the current directory, at the revision each action pins. A mutation\: dry-run is the default (only the plan is printed); \`--live\` writes the checkouts' \
+'approve-new:Accept every request in \`new\` state targeting a project (and a package, with \`--package\`), with a comment as the message left with each accept. A mutation\: dry-run is the default and lists the requests a live run would accept; \`--live\` accepts them. A refused accept is reported in the result and the rest still run; a credential failure or a rate limit stops the run' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
@@ -10281,6 +10473,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__add-review_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help add-review commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__approve-new_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__approve-new_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help approve-new commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__change-review-state_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__change-review-state_commands() {
     local commands; commands=()
@@ -10290,6 +10487,16 @@ _geectl__subcmd__request__subcmd__help__subcmd__change-review-state_commands() {
 _geectl__subcmd__request__subcmd__help__subcmd__change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__checkout_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__checkout_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help checkout commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__clone_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__clone_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help clone commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__decline_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__decline_commands() {
@@ -10376,6 +10583,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__open-submissions_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help open-submissions commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__prioritize_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__prioritize_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help prioritize commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__refile_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__refile_commands() {
     local commands; commands=()
@@ -10396,6 +10608,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help search commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__set-incident_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__set-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help set-incident commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__show_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__show_commands() {
     local commands; commands=()
@@ -10410,6 +10627,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__supersede_commands() {
 _geectl__subcmd__request__subcmd__help__subcmd__try-change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help try-change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__wipe_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__wipe_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help wipe commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__list_commands] )) ||
 _geectl__subcmd__request__subcmd__list_commands() {
@@ -10431,6 +10653,11 @@ _geectl__subcmd__request__subcmd__open-submissions_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request open-submissions commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__prioritize_commands] )) ||
+_geectl__subcmd__request__subcmd__prioritize_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request prioritize commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__refile_commands] )) ||
 _geectl__subcmd__request__subcmd__refile_commands() {
     local commands; commands=()
@@ -10451,6 +10678,11 @@ _geectl__subcmd__request__subcmd__search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request search commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__set-incident_commands] )) ||
+_geectl__subcmd__request__subcmd__set-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request set-incident commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__show_commands] )) ||
 _geectl__subcmd__request__subcmd__show_commands() {
     local commands; commands=()
@@ -10465,6 +10697,11 @@ _geectl__subcmd__request__subcmd__supersede_commands() {
 _geectl__subcmd__request__subcmd__try-change-state_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request try-change-state commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__wipe_commands] )) ||
+_geectl__subcmd__request__subcmd__wipe_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request wipe commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__resolve_commands] )) ||
 _geectl__subcmd__resolve_commands() {

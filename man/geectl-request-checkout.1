@@ -1,0 +1,18 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-checkout 1  "geectl-request-checkout 0.4.4" 
+.SH NAME
+geectl\-request\-checkout \- Check out a submit request\*(Aqs source packages into `<source\-project>/<source\-package>/` under the current directory, at the revision each action pins. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` writes the checkouts
+.SH SYNOPSIS
+\fBgeectl request checkout\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIID\fR> 
+.SH DESCRIPTION
+Check out a submit request\*(Aqs source packages into `<source\-project>/<source\-package>/` under the current directory, at the revision each action pins. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` writes the checkouts
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIID\fR>
+The request id
+.SH VERSION
+v0.4.4
