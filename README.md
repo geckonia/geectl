@@ -88,6 +88,14 @@ startup as a config error naming the variable, never the value —
 except a malformed Basic value, which is ignored when a token is set
 for the same instance.
 
+An OBS session cookie from a Basic-authenticated response is
+reused instead of the Basic header for the same origin and
+login within one process, and dropped with one Basic retry on a
+401. Persisting it across processes is opt-in with
+`GEECTL_OBS_SESSION_COOKIE=1` (a 0600 file per origin and login
+under `$XDG_STATE_HOME/geectl/session-cookies/`); the password
+itself is never stored.
+
 A `.env` file in the working directory supplies the same variables, when the run opts in with `GEECTL_DOTENV=1` in the real process environment:
 geectl loads it at startup and merges it into the environment, with a
 real environment variable winning over the same key in the file. Only

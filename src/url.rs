@@ -1748,7 +1748,7 @@ pub(crate) fn normalize_name(name: &str) -> String {
 /// True when `name` (an attribute, JSON key, element, or bare
 /// `name: value` name, case-insensitive) looks credential-bearing:
 /// it contains `user`, `password`, `passwd`, `pwd`, `token`,
-/// `secret`, `sessionid`, `apikey`, `authorization`, `accesskey`,
+/// `secret`, `sessionid`, `cookie`, `apikey`, `authorization`, `accesskey`,
 /// or `privatekey` (with `-`, `_`, `.`, and spaces ignored, so
 /// `api_key`, `api.key`, `api key`, and `auth-token` all match). The match is
 /// `contains`, not equality: `secret_key`, `password_hash`, and
@@ -1766,6 +1766,7 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
         "token",
         "secret",
         "sessionid",
+        "cookie",
         "apikey",
         "authorization",
         "accesskey",

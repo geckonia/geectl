@@ -238,6 +238,34 @@ fn is_authorization_name(name: &str) -> bool {
     crate::url::normalize_name(name).contains("authorization")
 }
 
+/// True when `name` is a cookie header (`Cookie`, `Set-Cookie`,
+/// any case or separator spelling): its value is
+/// `name=value; name=value`, so every `;`-separated pair on the
+/// line is credential-bearing, not just the first.
+fn is_cookie_name(name: &str) -> bool {
+    crate::url::normalize_name(name).contains("cookie")
+}
+
+/// How an unquoted credential value is scanned: one token, the
+/// whole line (`Authorization`), or `;`-separated pairs to the
+/// end of the line (`Cookie` / `Set-Cookie`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueShape {
+    Token,
+    Line,
+    CookiePairs,
+}
+
+fn value_shape(name: &str) -> ValueShape {
+    if is_authorization_name(name) {
+        ValueShape::Line
+    } else if is_cookie_name(name) {
+        ValueShape::CookiePairs
+    } else {
+        ValueShape::Token
+    }
+}
+
 /// The marker a credential value is replaced with. The name, the
 /// quote style, and the surrounding syntax are kept; only the value
 /// changes.
@@ -286,31 +314,72 @@ fn scan_quoted(body: &str, start: usize, quote: u8) -> Option<usize> {
 /// name, or just past its closing quote): skip whitespace, expect
 /// `=` or `:`, skip whitespace again, then take the value. A
 /// quoted value runs to its closing quote (escapes skipped); an
-/// unquoted value runs to the next delimiter — or, when `line_value`
-/// is true (the `Authorization` header, whose value is `scheme
-/// credentials`), to the end of the line. Returns the value's
+/// unquoted value runs by `shape`: one token, the whole line
+/// (`Authorization`), or `;`-separated pairs to the end of the
+/// line (`Cookie`). Returns the value's
 /// byte range, with the end at the closing quote for a quoted
 /// value. `None` when there is no assignment here, when the value
 /// is a structured `[`/`{` value, or when it is empty — those copy
 /// through unchanged.
-fn assignment_value(body: &str, pos: usize, line_value: bool) -> Option<(usize, usize)> {
+fn assignment_value(body: &str, pos: usize, shape: ValueShape) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
-    let mut i = pos;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    // Skip whitespace, reporting whether a newline was crossed
+    // and whether the value line is indented after it. A line
+    // or cookie-pairs value split across lines (a JSON pair, a
+    // folded header) still redacts, but an empty value must
+    // not take the whole next line as its own: after a crossed
+    // newline only a quoted value or an indented continuation
+    // counts as this assignment's value.
+    let skip_ws = |mut i: usize| {
+        let mut crossed_newline = false;
+        let mut indented = false;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                crossed_newline = true;
+                indented = false;
+            } else if crossed_newline {
+                indented = true;
+            }
+            i += 1;
+        }
+        (i, crossed_newline, indented)
+    };
+    let (mut i, _, _) = skip_ws(pos);
     if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
         return None;
     }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    let (next, crossed_newline, indented) = skip_ws(i + 1);
+    i = next;
     if i >= bytes.len() {
+        return None;
+    }
+    if shape != ValueShape::Token
+        && crossed_newline
+        && !indented
+        && bytes[i] != b'"'
+        && bytes[i] != b'\''
+    {
         return None;
     }
     if bytes[i] == b'"' || bytes[i] == b'\'' {
         let close = scan_quoted(body, i, bytes[i])?;
+        if shape == ValueShape::CookiePairs {
+            // Pairs can follow a quoted first value
+            // (`Cookie: "a=1"; id=...`): they are part of the
+            // same header value, to the end of the line.
+            let mut end = close + 1;
+            while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+                end += 1;
+            }
+            while end > close + 1
+                && (bytes[end - 1].is_ascii_whitespace() || bytes[end - 1] == b';')
+            {
+                end -= 1;
+            }
+            if end > close + 1 {
+                return Some((i, end));
+            }
+        }
         if close == i + 1 {
             return None;
         }
@@ -320,21 +389,38 @@ fn assignment_value(body: &str, pos: usize, line_value: bool) -> Option<(usize, 
         return None;
     }
     let start = i;
-    // An Authorization value is `scheme credentials`: it runs to
-    // the end of the line. Any other unquoted value ends at the
-    // first whitespace.
+    // A token value ends at whitespace, `;`, or a structural
+    // delimiter; a line value (`Authorization`) runs to the
+    // line end but stops at structural delimiters. Cookie
+    // pairs run to the line end with no structural stop:
+    // quotes, `&`, `,`, and friends are valid cookie-octets
+    // inside a pair value, and stopping at one would leave
+    // the pairs after it in the preview. Same-line content
+    // after the pairs is over-redacted, the safe direction.
     while i < bytes.len()
-        && !(if line_value {
-            bytes[i] == b'\n' || bytes[i] == b'\r'
-        } else {
-            bytes[i].is_ascii_whitespace()
+        && !(match shape {
+            ValueShape::Token => {
+                bytes[i].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i],
+                        b';' | b',' | b'<' | b'>' | b'}' | b']' | b'"' | b'\'' | b'&'
+                    )
+            }
+            ValueShape::Line => {
+                matches!(
+                    bytes[i],
+                    b'\n' | b'\r' | b',' | b'<' | b'>' | b'}' | b']' | b'"' | b'\'' | b'&'
+                )
+            }
+            ValueShape::CookiePairs => bytes[i] == b'\n' || bytes[i] == b'\r',
         })
-        && !matches!(
-            bytes[i],
-            b',' | b'<' | b'>' | b'}' | b']' | b'"' | b'\'' | b';' | b'&'
-        )
     {
         i += 1;
+    }
+    // Trailing whitespace or a trailing `;` is syntax after the
+    // value, not part of it.
+    while i > start && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';') {
+        i -= 1;
     }
     if i == start {
         return None;
@@ -426,7 +512,7 @@ fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usi
     if !crate::url::is_credential_name(name) {
         return None;
     }
-    assignment_value(body, close + 1, is_authorization_name(name))
+    assignment_value(body, close + 1, value_shape(name))
 }
 
 /// Redact credential-looking values in `body`, replacing each value
@@ -486,7 +572,7 @@ pub fn redact_body(body: &str) -> String {
         {
             if crate::url::is_credential_name(name)
                 && let Some((value_start, value_end)) =
-                    assignment_value(body, after_name, is_authorization_name(name))
+                    assignment_value(body, after_name, value_shape(name))
             {
                 out.push_str(&body[i..value_start]);
                 out.push_str(REDACTED);
@@ -926,6 +1012,53 @@ Host: api.opensuse.org";
         assert!(!redacted.contains("dXNlcjpwYXNzZmFrZQ=="));
         assert!(redacted.contains("Authorization: [redacted]"));
         assert!(redacted.contains("Host: api.opensuse.org"));
+    }
+
+    #[test]
+    fn redact_body_redacts_every_cookie_pair() {
+        // A bare Cookie/Set-Cookie value is `;`-separated
+        // pairs: redacting only the first pair would leave a
+        // later session cookie in the preview.
+        let body = "Cookie: pref=dark; openSUSE_session=sess-fake\n\
+                    Set-Cookie: openSUSE_session=sess-fake2; Path=/; HttpOnly\n\
+                    Host: api.opensuse.org";
+        let redacted = redact_body(body);
+        assert!(!redacted.contains("sess-fake"), "{redacted}");
+        assert!(redacted.contains("Cookie: [redacted]"), "{redacted}");
+        assert!(redacted.contains("Set-Cookie: [redacted]"), "{redacted}");
+        assert!(redacted.contains("Host: api.opensuse.org"), "{redacted}");
+        // The quoted-name shape with an unquoted value scans
+        // the pairs too.
+        let redacted = redact_body(r#""cookie": pref=dark; openSUSE_session=sess-fake3"#);
+        assert!(!redacted.contains("sess-fake3"), "{redacted}");
+        // Structural characters inside a pair value (a quoted
+        // cookie-value, `&`, a comma joining two Set-Cookie
+        // headers) do not end the scan: later pairs redact.
+        for body in [
+            "Cookie: id=\"quoted-fake\"; openSUSE_session=sess-fake4",
+            "Cookie: pref=a&b; openSUSE_session=sess-fake5",
+            "Set-Cookie: pref=dark; Path=/, openSUSE_session=sess-fake6; Path=/",
+            "Cookie: \"quoted-fake\"; openSUSE_session=sess-fake7",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("fake"), "{body} -> {redacted}");
+        }
+        // An empty cookie value does not take the next line.
+        let redacted = redact_body("Cookie: \nHost: api.opensuse.org");
+        assert!(redacted.contains("Host: api.opensuse.org"), "{redacted}");
+        // A value split onto the next line still redacts when
+        // it is quoted or an indented continuation, for cookie
+        // and authorization names alike.
+        for body in [
+            "\"cookie\":\n \"a=1; openSUSE_session=sess-fake8\"",
+            "Cookie:\n openSUSE_session=sess-fake9",
+            "Authorization:\n Bearer sess-fake10",
+            "\"authorization\":\n \"Bearer sess-fake11\"",
+            "Cookie: \"\"; openSUSE_session=sess-fake12",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("fake"), "{body} -> {redacted}");
+        }
     }
 
     #[test]

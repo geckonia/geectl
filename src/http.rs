@@ -61,12 +61,23 @@
 //! trimmed, so `NO_PROXY=localhost, 127.0.0.1` leaves the second
 //! entry unmatched. Loopback targets go through the proxy too
 //! unless `NO_PROXY` lists them — a cleartext loopback request
-//! with credentials exposes its `Authorization` header to the
-//! proxy. Credentials otherwise never travel to the proxy: auth
+//! with credentials exposes its `Authorization` header (or
+//! its session `Cookie` header) to the proxy. Credentials otherwise never travel to the proxy: auth
 //! still comes only from the [`AuthProvider`] seam. A proxy URL
 //! carrying userinfo is a different matter: ureq sends it to the
 //! proxy as `Proxy-Authorization: Basic` on CONNECT. SOCKS proxies
 //! (`socks5://`, `socks4://`) are honoured too.
+//!
+//! Session cookies: a response to a Basic-authenticated request
+//! can carry a session cookie, and the next request to the same
+//! origin for the same login sends that cookie instead of the
+//! `Authorization: Basic` header, sparing the server a password
+//! verification per request (see `crate::session_cookie`). A
+//! 401 on a cookie-authenticated request drops the cookie and
+//! retries the request once with Basic auth — including a
+//! non-retryable mutation, which a 401 refused before it ran.
+//! Unauthenticated and Bearer requests never send or store a
+//! session cookie.
 //!
 //! Non-2xx statuses are converted to a [`crate::error::GeectlError`] at
 //! this layer, before any caller sees the body, so callers never have to
@@ -77,6 +88,7 @@ use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
 use crate::metrics;
+use crate::session_cookie::{SessionCookies, SessionKey};
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
 use crate::xml::{XmlDoc, scan_tag, xml_unescape};
@@ -1143,6 +1155,10 @@ pub trait HttpClient: Sync {
 pub struct UreqClient {
     agent: ureq::Agent,
     auth: Option<Box<dyn AuthProvider>>,
+    /// Session cookies from Basic-authenticated responses,
+    /// reused instead of Basic auth (see
+    /// `crate::session_cookie`).
+    session_cookies: SessionCookies,
     debug: Debug,
     /// The timeouts this client was built with: the event stream
     /// reuses the connect timeout instead of the default.
@@ -1361,6 +1377,30 @@ fn build_recording_agent(
 type EmptyOnStatus<'a, T> =
     Option<&'a mut dyn FnMut(u16, &ureq::http::header::HeaderMap) -> Option<T>>;
 
+/// How one attempt authenticated, for session-cookie capture
+/// and the 401 retry: by a stored session cookie, by Basic
+/// auth (either carrying the origin+login key), or by anything
+/// else (no credentials, Bearer), which never touches the
+/// session store.
+enum AppliedAuth {
+    Cookie(SessionKey),
+    Basic(SessionKey),
+    Other,
+}
+
+impl AppliedAuth {
+    fn key(&self) -> Option<&SessionKey> {
+        match self {
+            AppliedAuth::Cookie(key) | AppliedAuth::Basic(key) => Some(key),
+            AppliedAuth::Other => None,
+        }
+    }
+
+    fn used_cookie(&self) -> bool {
+        matches!(self, AppliedAuth::Cookie(_))
+    }
+}
+
 impl UreqClient {
     pub fn new(timeout: Timeout) -> Result<Self, GeectlError> {
         UreqClient::with_auth(timeout, None)
@@ -1398,6 +1438,7 @@ impl UreqClient {
         Ok(UreqClient {
             agent,
             auth,
+            session_cookies: SessionCookies::from_env()?,
             debug: Debug::disabled(),
             timeout,
             proxy,
@@ -1494,28 +1535,93 @@ impl UreqClient {
         self
     }
 
+    /// Apply `credentials` to a request for `url`, reporting
+    /// how it authenticated (see [`AppliedAuth`]). A Basic
+    /// request with a stored session cookie for its origin and
+    /// login sends the cookie instead of the `Authorization`
+    /// header; every other shape is as before.
     fn apply_auth<B>(
         &self,
         request: ureq::RequestBuilder<B>,
+        url: &str,
         credentials: &Credentials,
-    ) -> Result<ureq::RequestBuilder<B>, GeectlError> {
+    ) -> Result<(ureq::RequestBuilder<B>, AppliedAuth), GeectlError> {
         match credentials {
-            Credentials::None => Ok(request),
+            Credentials::None => Ok((request, AppliedAuth::Other)),
             Credentials::Basic { username, password } => {
                 let (username, password) = validate_basic(username, password)?;
+                let key = url::Url::parse(url)
+                    .ok()
+                    .and_then(|parsed| {
+                        let key = SessionKey::for_request(&parsed, &username)?;
+                        match self.session_cookies.cookie_header(&key, &parsed) {
+                            Ok(Some(cookie)) => Some(Ok((key, Some(cookie)))),
+                            Ok(None) => Some(Ok((key, None))),
+                            Err(e) => Some(Err(e)),
+                        }
+                    })
+                    .transpose()?;
+                if let Some((key, Some(cookie))) = key {
+                    return Ok((request.header("Cookie", cookie), AppliedAuth::Cookie(key)));
+                }
                 let token = format!("{username}:{password}");
                 use base64::Engine;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
-                Ok(request.header("Authorization", format!("Basic {encoded}")))
+                let applied = match key {
+                    Some((key, None)) => AppliedAuth::Basic(key),
+                    _ => AppliedAuth::Other,
+                };
+                Ok((
+                    request.header("Authorization", format!("Basic {encoded}")),
+                    applied,
+                ))
             }
             Credentials::Bearer { token } => {
                 let token = validate_bearer_token(token)?;
-                Ok(request.header("Authorization", format!("Bearer {token}")))
+                Ok((
+                    request.header("Authorization", format!("Bearer {token}")),
+                    AppliedAuth::Other,
+                ))
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "HTTP accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
             )),
+        }
+    }
+
+    /// Record a response's session cookies for the login the
+    /// request authenticated as. An authentication refusal
+    /// (401, 403, 407) or a redirect records nothing: a cookie
+    /// set on such a response is not a proven authenticated
+    /// session — an expired session can answer with a login
+    /// redirect or a 403 carrying an anonymous cookie, and
+    /// storing it would suppress Basic auth on every later
+    /// request with no 401 to drop it.
+    fn record_session_cookies(
+        &self,
+        applied: &AppliedAuth,
+        url: &str,
+        resp: &ureq::http::Response<ureq::Body>,
+    ) {
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403 | 407) || resp.status().is_redirection() {
+            return;
+        }
+        let Some(key) = applied.key() else {
+            return;
+        };
+        if let Ok(parsed) = url::Url::parse(url) {
+            self.session_cookies
+                .store_response(key, &parsed, resp.headers());
+        }
+    }
+
+    /// Drop the session cookie a 401 just refused, so the
+    /// retry carries Basic auth.
+    fn drop_session_cookie(&self, applied: &AppliedAuth) {
+        if let AppliedAuth::Cookie(key) = applied {
+            self.session_cookies.drop_key(key);
         }
     }
 
@@ -1534,7 +1640,10 @@ impl UreqClient {
         io_error_kind: ErrorKind,
         retry_body_error: impl Fn(&GeectlError) -> bool,
         make_request: impl FnMut() -> Result<
-            Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+            (
+                Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+                AppliedAuth,
+            ),
             GeectlError,
         >,
         read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
@@ -1599,7 +1708,10 @@ impl UreqClient {
         io_error_kind: ErrorKind,
         retry_body_error: impl Fn(&GeectlError) -> bool,
         mut make_request: impl FnMut() -> Result<
-            Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+            (
+                Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+                AppliedAuth,
+            ),
             GeectlError,
         >,
         mut read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
@@ -1609,8 +1721,8 @@ impl UreqClient {
         // Credentials never travel over cleartext http, except to a
         // loopback host (see require_credentials_transport).
         require_credentials_transport(url, credentials)?;
-        let mut last_error: Option<GeectlError> = None;
-        let mut last_desc = String::new();
+        let mut last_error: Option<GeectlError>;
+        let mut last_desc: String;
         // Whether an earlier attempt already failed ambiguously (a
         // lost response: a timeout, a 5xx, or a socket error after
         // connect): the mutation may have applied, and the final
@@ -1622,13 +1734,19 @@ impl UreqClient {
         // request, so the first sent attempt is never a retry
         // even when an earlier attempt failed before sending.
         let mut sent_attempts = 0u32;
-        for attempt in 0..=RETRY_POLICY.max_retries {
+        let mut attempt = 0u32;
+        // The one Basic-auth retry after a session cookie is
+        // refused with 401: it does not consume the transient
+        // retry budget, and it happens at most once per call —
+        // a second 401 is the Basic credentials' own failure.
+        let mut cookie_retry_used = false;
+        loop {
             // The wait before the next attempt, when a transient
             // status named one (`Retry-After` floor); `None`
             // falls back to the policy backoff at the sleep.
             let mut pending_delay: Option<Duration> = None;
             let started = std::time::Instant::now();
-            let result = make_request()?;
+            let (result, applied) = make_request()?;
             // Count the attempt if it was sent (and the retry,
             // past the first sent attempt). A setup failure above
             // returns before this point, and a pre-send failure
@@ -1639,6 +1757,30 @@ impl UreqClient {
             match result {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    self.record_session_cookies(&applied, url, &resp);
+                    if status == 401 && applied.used_cookie() {
+                        // Drop the refused cookie even when the
+                        // one Basic retry is already spent (a
+                        // cookie re-set by a transient failure
+                        // can be refused again in the same
+                        // call): the next call must not pay
+                        // another 401 for it.
+                        self.drop_session_cookie(&applied);
+                        if !cookie_retry_used {
+                            cookie_retry_used = true;
+                            if emit_debug_attempts {
+                                self.debug_attempt(
+                                    method,
+                                    url,
+                                    "401 (session cookie dropped)",
+                                    started.elapsed(),
+                                    attempt + 1,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     if resp.status().is_redirection() {
                         let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
                         if emit_debug_attempts {
@@ -1873,14 +2015,14 @@ impl UreqClient {
                 is_retryable_method(method),
                 "{method} must stay retryable; a new method needs its own gate"
             );
-            if attempt < RETRY_POLICY.max_retries {
-                std::thread::sleep(
-                    pending_delay.unwrap_or_else(|| RETRY_POLICY.backoff_for(attempt)),
-                );
+            if attempt >= RETRY_POLICY.max_retries {
+                break;
             }
+            std::thread::sleep(pending_delay.unwrap_or_else(|| RETRY_POLICY.backoff_for(attempt)));
+            attempt += 1;
         }
         if emit_debug_attempts && last_error.is_some() {
-            self.debug_exhausted(method, url, RETRY_POLICY.max_retries + 1, &last_desc);
+            self.debug_exhausted(method, url, sent_attempts, &last_desc);
         }
         Err(flag_mutation_uncertainty(
             last_error.unwrap_or_else(|| {
@@ -1903,8 +2045,13 @@ impl UreqClient {
         non_retryable_reason: &str,
         url: &str,
         credentials: &Credentials,
-        send: impl FnOnce()
-            -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, GeectlError>,
+        send: impl FnMut() -> Result<
+            (
+                Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+                AppliedAuth,
+            ),
+            GeectlError,
+        >,
     ) -> Result<String, GeectlError> {
         let result =
             self.single_attempt_inner(method, non_retryable_reason, url, credentials, send);
@@ -1930,56 +2077,90 @@ impl UreqClient {
         non_retryable_reason: &str,
         url: &str,
         credentials: &Credentials,
-        send: impl FnOnce()
-            -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, GeectlError>,
+        mut send: impl FnMut() -> Result<
+            (
+                Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+                AppliedAuth,
+            ),
+            GeectlError,
+        >,
     ) -> Result<String, GeectlError> {
         require_credentials_transport(url, credentials)?;
         debug_assert!(
             !is_retryable_method(method),
             "{method} must stay non-retryable; {non_retryable_reason}"
         );
-        // A single attempt: the method is never retried.
-        let started = std::time::Instant::now();
-        let result = send()?;
-        // Count the attempt if it was sent. A setup failure above
-        // returns before this point, and a pre-send failure
-        // records no request.
-        record_attempt_if_sent(&result, false);
-        match result {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_redirection() {
-                    let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                    self.debug_single_attempt(method, url, &status.to_string(), started.elapsed());
-                    return Err(redirect_error(status, location));
-                }
-                // Attempt line first (see read_response_body).
-                self.debug_single_attempt(method, url, &status.to_string(), started.elapsed());
-                if !resp.status().is_success() {
-                    // A non-2xx status arrives as a response (see
-                    // http_status_as_error(false) in with_auth): map
-                    // it with its body.
-                    let retry_after = parse_retry_after(resp.headers());
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    // No retry: a Retry action is returned as the
-                    // error, immediately, carrying any named
-                    // `Retry-After` wait for a caller with its
-                    // own retry cadence.
-                    return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => {
-                            Err(err.with_retry_after_signal(retry_after))
+        // A single attempt: the method is never retried. The
+        // one exception is a session cookie refused with 401:
+        // the mutation was refused before it ran, so dropping
+        // the cookie and re-issuing once with Basic auth cannot
+        // duplicate it.
+        let mut cookie_retry_used = false;
+        loop {
+            let started = std::time::Instant::now();
+            let (result, applied) = send()?;
+            // Count the attempt if it was sent. A setup failure above
+            // returns before this point, and a pre-send failure
+            // records no request.
+            record_attempt_if_sent(&result, false);
+            match result {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    self.record_session_cookies(&applied, url, &resp);
+                    if status == 401 && applied.used_cookie() {
+                        // Drop even when the retry is spent, as
+                        // in the retry executor.
+                        self.drop_session_cookie(&applied);
+                        if !cookie_retry_used {
+                            cookie_retry_used = true;
+                            self.debug_single_attempt(
+                                method,
+                                url,
+                                "401 (session cookie dropped)",
+                                started.elapsed(),
+                            );
+                            continue;
                         }
-                    };
+                    }
+                    if resp.status().is_redirection() {
+                        let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
+                        self.debug_single_attempt(
+                            method,
+                            url,
+                            &status.to_string(),
+                            started.elapsed(),
+                        );
+                        return Err(redirect_error(status, location));
+                    }
+                    // Attempt line first (see read_response_body).
+                    self.debug_single_attempt(method, url, &status.to_string(), started.elapsed());
+                    if !resp.status().is_success() {
+                        // A non-2xx status arrives as a response (see
+                        // http_status_as_error(false) in with_auth): map
+                        // it with its body.
+                        let retry_after = parse_retry_after(resp.headers());
+                        let body = read_error_body(resp.into_body().into_reader());
+                        let safe_url = sanitize_url_for_error(url);
+                        // No retry: a Retry action is returned as the
+                        // error, immediately, carrying any named
+                        // `Retry-After` wait for a caller with its
+                        // own retry cadence.
+                        return match status_action_with_body(status, &safe_url, &body) {
+                            StatusAction::Return(err) | StatusAction::Retry(err) => {
+                                Err(err.with_retry_after_signal(retry_after))
+                            }
+                        };
+                    }
+                    let body =
+                        self.read_response_body(resp.into_body().into_reader(), method, url)?;
+                    self.debug_body("response", method, url, &body);
+                    return Ok(body);
                 }
-                let body = self.read_response_body(resp.into_body().into_reader(), method, url)?;
-                self.debug_body("response", method, url, &body);
-                Ok(body)
-            }
-            Err(e) => {
-                let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
-                self.debug_single_attempt(method, url, classified.label, started.elapsed());
-                Err(GeectlError::new(classified.kind, classified.message))
+                Err(e) => {
+                    let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
+                    self.debug_single_attempt(method, url, classified.label, started.elapsed());
+                    return Err(GeectlError::new(classified.kind, classified.message));
+                }
             }
         }
     }
@@ -2050,14 +2231,14 @@ impl UreqClient {
                 // both the API and WebUI route sets (the owner search
                 // proved it) unless the request asks for XML. A binary
                 // download sends no `Accept` header (see `get_bytes`).
-                let mut request = self.apply_auth(agent.get(url), credentials)?;
+                let (mut request, applied) = self.apply_auth(agent.get(url), url, credentials)?;
                 if let Some(accept) = accept {
                     request = request.header("Accept", accept);
                 }
                 for (name, value) in extra_headers {
                     request = request.header(*name, *value);
                 }
-                Ok(request.call())
+                Ok((request.call(), applied))
             },
             read_body,
             empty_on_status,
@@ -2120,100 +2301,115 @@ impl UreqClient {
         // anyway — the guard still runs per hop, so a credentialed
         // first hop over plain http fails here instead of leaking.
         require_credentials_transport(url, credentials)?;
-        let request = self.apply_auth(self.agent.get(url), credentials)?;
-        let result = request.call();
-        // Count the hop if it was sent: the guard and
-        // authentication above already passed, and a pre-send
-        // failure records no request.
-        record_attempt_if_sent(&result, false);
-        match result {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_redirection() {
-                    let Some(location) =
-                        resp.headers().get("location").and_then(|v| v.to_str().ok())
-                    else {
-                        return Err(GeectlError::new(
-                            ErrorKind::ServerError,
-                            format!(
-                                "mirror at {} redirected without a Location header",
-                                sanitize_url_for_error(url),
-                            ),
-                        )
-                        .with_status(status));
-                    };
-                    return Ok(MirrorHop::Redirect(location.to_string()));
-                }
-                if !resp.status().is_success() {
-                    let retry_after = parse_retry_after(resp.headers());
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => {
-                            Err(err.with_retry_after_signal(retry_after))
+        // A session cookie refused with 401 drops and the hop
+        // retries once with Basic auth, like every other path.
+        // Later hops carry no credentials (the caller strips
+        // them), so no cookie travels to a redirect target.
+        let mut cookie_retry_used = false;
+        loop {
+            let (request, applied) = self.apply_auth(self.agent.get(url), url, credentials)?;
+            let result = request.call();
+            // Count the hop if it was sent: the guard and
+            // authentication above already passed, and a pre-send
+            // failure records no request.
+            record_attempt_if_sent(&result, false);
+            match result {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    self.record_session_cookies(&applied, url, &resp);
+                    if status == 401 && applied.used_cookie() {
+                        self.drop_session_cookie(&applied);
+                        if !cookie_retry_used {
+                            cookie_retry_used = true;
+                            continue;
                         }
-                    };
-                }
-                if let Some(content_length) = resp
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    && content_length > max_bytes
-                {
-                    return Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "mirror download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
-                            sanitize_url_for_error(url),
-                        ),
-                    ));
-                }
-                let mut file = std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
-                // Copy in a loop, not `io::copy`: a read failure is
-                // the network, a write failure is the disk, and the
-                // two must not share one error kind — the same loop
-                // as `get_to_file`, plus the size cap: a body that
-                // grows past the cap fails mid-stream, leaving a
-                // partial file for the caller to delete.
-                let mut reader = resp.into_body().into_reader();
-                let mut buf = [0u8; 65536];
-                let mut bytes: u64 = 0;
-                loop {
-                    let n = match reader.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            return Err(download_io_error(DownloadIoPhase::Read, path, &e));
-                        }
-                    };
-                    if n == 0 {
-                        break;
                     }
-                    if bytes + n as u64 > max_bytes {
+                    if resp.status().is_redirection() {
+                        let Some(location) =
+                            resp.headers().get("location").and_then(|v| v.to_str().ok())
+                        else {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "mirror at {} redirected without a Location header",
+                                    sanitize_url_for_error(url),
+                                ),
+                            )
+                            .with_status(status));
+                        };
+                        return Ok(MirrorHop::Redirect(location.to_string()));
+                    }
+                    if !resp.status().is_success() {
+                        let retry_after = parse_retry_after(resp.headers());
+                        let body = read_error_body(resp.into_body().into_reader());
+                        let safe_url = sanitize_url_for_error(url);
+                        return match status_action_with_body(status, &safe_url, &body) {
+                            StatusAction::Return(err) | StatusAction::Retry(err) => {
+                                Err(err.with_retry_after_signal(retry_after))
+                            }
+                        };
+                    }
+                    if let Some(content_length) = resp
+                        .headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        && content_length > max_bytes
+                    {
                         return Err(GeectlError::new(
                             ErrorKind::ServerError,
                             format!(
-                                "mirror download of {} exceeds the {max_bytes}-byte cap",
+                                "mirror download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
                                 sanitize_url_for_error(url),
                             ),
                         ));
                     }
-                    file.write_all(&buf[..n])
-                        .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
-                    bytes += n as u64;
+                    let mut file = std::fs::File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
+                    // Copy in a loop, not `io::copy`: a read failure is
+                    // the network, a write failure is the disk, and the
+                    // two must not share one error kind — the same loop
+                    // as `get_to_file`, plus the size cap: a body that
+                    // grows past the cap fails mid-stream, leaving a
+                    // partial file for the caller to delete.
+                    let mut reader = resp.into_body().into_reader();
+                    let mut buf = [0u8; 65536];
+                    let mut bytes: u64 = 0;
+                    loop {
+                        let n = match reader.read(&mut buf) {
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                return Err(download_io_error(DownloadIoPhase::Read, path, &e));
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if bytes + n as u64 > max_bytes {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "mirror download of {} exceeds the {max_bytes}-byte cap",
+                                    sanitize_url_for_error(url),
+                                ),
+                            ));
+                        }
+                        file.write_all(&buf[..n])
+                            .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
+                        bytes += n as u64;
+                    }
+                    file.sync_all()
+                        .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
+                    return Ok(MirrorHop::Downloaded(bytes));
                 }
-                file.sync_all()
-                    .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
-                Ok(MirrorHop::Downloaded(bytes))
-            }
-            Err(e) => {
-                let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
-                Err(GeectlError::new(classified.kind, classified.message))
+                Err(e) => {
+                    let classified = classify_send_error(&e, ErrorKind::NetworkError, url);
+                    return Err(GeectlError::new(classified.kind, classified.message));
+                }
             }
         }
     }
@@ -2390,10 +2586,10 @@ impl UreqClient {
                     .post(url)
                     .header("Content-Type", content_type)
                     .header("Accept", "application/xml");
-                let request = self.apply_auth(request, credentials)?;
+                let (request, applied) = self.apply_auth(request, url, credentials)?;
                 // A single attempt: POST is never retried.
                 self.debug_body("request", "POST", url, body);
-                Ok(request.send(body))
+                Ok((request.send(body), applied))
             },
         )
     }
@@ -2425,10 +2621,10 @@ impl UreqClient {
                     .patch(url)
                     .header("Content-Type", content_type)
                     .header("Accept", "application/xml");
-                let request = self.apply_auth(request, credentials)?;
+                let (request, applied) = self.apply_auth(request, url, credentials)?;
                 // A single attempt: PATCH is never retried.
                 self.debug_body("request", "PATCH", url, body);
-                Ok(request.send(body))
+                Ok((request.send(body), applied))
             },
         )
     }
@@ -2483,9 +2679,9 @@ impl UreqClient {
                     .put(url)
                     .header("Content-Type", content_type)
                     .header("Accept", "application/xml");
-                let request = self.apply_auth(request, credentials)?;
+                let (request, applied) = self.apply_auth(request, url, credentials)?;
                 debug_request_body(self);
-                Ok(request.send(body))
+                Ok((request.send(body), applied))
             },
             |resp, _attempt| {
                 let body = self.read_response_body(resp.into_body().into_reader(), "PUT", url)?;
@@ -2559,18 +2755,21 @@ impl UreqClient {
                 if body.is_some() {
                     request = request.header("Content-Type", "application/json");
                 }
-                let request = self.apply_auth(request, credentials)?;
+                let (request, applied) = self.apply_auth(request, url, credentials)?;
                 // A single attempt: DELETE is never retried.
-                Ok(match body {
-                    Some(body) => {
-                        self.debug_body("request", "DELETE", url, body);
-                        // ureq types DELETE as bodyless, so a body-carrying
-                        // DELETE goes through force_send_body, its escape hatch
-                        // for exactly this shape.
-                        request.force_send_body().send(body)
-                    }
-                    None => request.call(),
-                })
+                Ok((
+                    match body {
+                        Some(body) => {
+                            self.debug_body("request", "DELETE", url, body);
+                            // ureq types DELETE as bodyless, so a body-carrying
+                            // DELETE goes through force_send_body, its escape hatch
+                            // for exactly this shape.
+                            request.force_send_body().send(body)
+                        }
+                        None => request.call(),
+                    },
+                    applied,
+                ))
             },
         )
     }
@@ -7545,6 +7744,398 @@ mod tests {
                 let _ = handle.join();
             }
         }
+    }
+
+    /// A sequential loopback server for the session-cookie
+    /// tests: answers each connection with the next response
+    /// in order and records every request, so a test can prove
+    /// which authentication each attempt carried. The accept
+    /// loop is deadline-bounded: a client that makes fewer
+    /// requests than scripted fails the assertions instead of
+    /// hanging the suite.
+    struct SessionServer {
+        port: u16,
+        handle: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    impl SessionServer {
+        fn serve(responses: Vec<String>) -> SessionServer {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("local addr").port();
+            let handle = crate::env::spawn_thread(move || {
+                use std::io::Write;
+                let mut requests = Vec::new();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                for response in &responses {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break Some(stream),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if std::time::Instant::now() > deadline {
+                                    break None;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(_) => break None,
+                        }
+                    };
+                    let Some(stream) = stream.as_mut() else {
+                        break;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let buf = read_request(stream).into_bytes();
+                    requests.push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                requests
+            });
+            SessionServer { port, handle }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/test", self.port)
+        }
+
+        fn requests(self) -> Vec<String> {
+            self.handle.join().expect("session server thread")
+        }
+    }
+
+    /// One scripted response: `status`, an optional
+    /// `Set-Cookie` value, and a short body.
+    fn session_response(status: u16, set_cookie: Option<&str>) -> String {
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let cookie = match set_cookie {
+            Some(value) => format!("Set-Cookie: {value}\r\n"),
+            None => String::new(),
+        };
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n{cookie}Connection: close\r\n\r\nok"
+        )
+    }
+
+    fn request_header(request: &str, name: &str) -> Option<String> {
+        let headers = request.split("\r\n\r\n").next().unwrap_or(request);
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    fn basic(username: &str) -> Credentials {
+        Credentials::Basic {
+            username: username.to_string(),
+            password: "secret".to_string(),
+        }
+    }
+
+    #[test]
+    fn session_cookie_replaces_basic_for_the_same_login_only() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=abc123; Path=/; HttpOnly")),
+            session_response(200, None),
+            session_response(200, None),
+            session_response(200, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        // First request: Basic auth, and the response's session
+        // cookie is stored.
+        client.get_with(&url, &basic("alice")).unwrap();
+        // Second request, same login: the cookie instead of
+        // Basic auth — no password verification on the server.
+        client.get_with(&url, &basic("alice")).unwrap();
+        // Another login never reuses alice's session.
+        client.get_with(&url, &basic("bob")).unwrap();
+        // An unauthenticated read stays unauthenticated.
+        client.get_with(&url, &Credentials::None).unwrap();
+        // A Bearer request never carries the session cookie.
+        client
+            .get_with(
+                &url,
+                &Credentials::Bearer {
+                    token: "tok".to_string(),
+                },
+            )
+            .unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(
+            request_header(&requests[0], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "first request must carry Basic auth: {}",
+            redact_authorization(&requests[0])
+        );
+        assert_eq!(request_header(&requests[0], "cookie"), None);
+        assert_eq!(
+            request_header(&requests[1], "cookie").as_deref(),
+            Some("openSUSE_session=abc123")
+        );
+        assert_eq!(request_header(&requests[1], "authorization"), None);
+        assert!(
+            request_header(&requests[2], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "another login must carry its own Basic auth"
+        );
+        assert_eq!(request_header(&requests[2], "cookie"), None);
+        assert_eq!(request_header(&requests[3], "authorization"), None);
+        assert_eq!(request_header(&requests[3], "cookie"), None);
+        assert_eq!(request_header(&requests[4], "cookie"), None);
+    }
+
+    #[test]
+    fn session_cookie_401_drops_and_retries_once_with_basic() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=stale; Path=/; HttpOnly")),
+            // The cookie is refused; the anonymous cookie on
+            // the 401 must not be stored.
+            session_response(401, Some("openSUSE_session=anon; Path=/; HttpOnly")),
+            session_response(200, Some("openSUSE_session=fresh; Path=/; HttpOnly")),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &basic("alice")).unwrap();
+        // Cookie 401: dropped, retried once with Basic, and
+        // the fresh cookie from that response is stored.
+        client.get_with(&url, &basic("alice")).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(
+            request_header(&requests[1], "cookie").as_deref(),
+            Some("openSUSE_session=stale")
+        );
+        assert!(
+            request_header(&requests[2], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the 401 retry must carry Basic auth"
+        );
+        assert_eq!(request_header(&requests[2], "cookie"), None);
+        assert_eq!(
+            request_header(&requests[3], "cookie").as_deref(),
+            Some("openSUSE_session=fresh"),
+            "the fresh cookie replaces the dropped one; the 401's cookie is never stored"
+        );
+        assert_eq!(request_header(&requests[3], "authorization"), None);
+    }
+
+    #[test]
+    fn session_cookie_401_on_post_retries_once_but_basic_401_does_not() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=stale; Path=/; HttpOnly")),
+            session_response(401, None),
+            session_response(200, None),
+            session_response(401, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &basic("alice")).unwrap();
+        // POST with the stale cookie: refused before it ran,
+        // so one Basic retry cannot duplicate it.
+        client.post(&url, "<request/>", &basic("alice")).unwrap();
+        // POST with Basic auth refused: no retry — the
+        // credentials themselves failed.
+        let err = client
+            .post(&url, "<request/>", &basic("alice"))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests[1].starts_with("POST "), "{}", requests[1]);
+        assert_eq!(
+            request_header(&requests[1], "cookie").as_deref(),
+            Some("openSUSE_session=stale")
+        );
+        assert!(requests[2].starts_with("POST "), "{}", requests[2]);
+        assert!(
+            request_header(&requests[2], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the POST retry must carry Basic auth"
+        );
+        assert!(requests[3].starts_with("POST "), "{}", requests[3]);
+        assert!(
+            request_header(&requests[3], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "a Basic 401 is not retried and carries no cookie"
+        );
+        assert_eq!(request_header(&requests[3], "cookie"), None);
+    }
+
+    #[test]
+    fn persisted_session_cookie_survives_a_new_client_when_opted_in() {
+        let state = crate::obs::test_support::TestTempDir::new("session-cookie");
+        let _opt_in = RestoreVar::set("GEECTL_OBS_SESSION_COOKIE", "1");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=abc123; Path=/; HttpOnly")),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        first.get_with(&url, &basic("alice")).unwrap();
+        drop(first);
+        // The persisted store: one 0600 file under the state
+        // directory, keyed by origin+login.
+        let store_dir = state.0.join("geectl").join("session-cookies");
+        let files: Vec<_> = std::fs::read_dir(&store_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "store file mode {mode:o}");
+        }
+        // A new client (a new process, for the store's
+        // purposes) sends the cookie, not Basic auth.
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        second.get_with(&url, &basic("alice")).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(
+            request_header(&requests[1], "cookie").as_deref(),
+            Some("openSUSE_session=abc123")
+        );
+        assert_eq!(request_header(&requests[1], "authorization"), None);
+    }
+
+    #[test]
+    fn corrupt_persisted_session_cookie_store_is_an_error_before_any_request() {
+        let state = crate::obs::test_support::TestTempDir::new("session-cookie-corrupt");
+        let _opt_in = RestoreVar::set("GEECTL_OBS_SESSION_COOKIE", "1");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = SessionServer::serve(vec![session_response(
+            200,
+            Some("openSUSE_session=abc123; Path=/; HttpOnly"),
+        )]);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        first.get_with(&url, &basic("alice")).unwrap();
+        drop(first);
+        let store_dir = state.0.join("geectl").join("session-cookies");
+        let store_file = std::fs::read_dir(&store_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("persisted store file");
+        std::fs::write(&store_file, "not json").unwrap();
+        // The corrupt store fails the call before any request
+        // is sent, naming the file — never silently used and
+        // never silently discarded.
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(&store_file.display().to_string()),
+            "{}",
+            err.context
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "no request after the corrupt store");
+    }
+
+    #[test]
+    fn session_cookie_covers_byte_and_mirror_reads() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=abc123; Path=/; HttpOnly")),
+            session_response(200, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &basic("alice")).unwrap();
+        // The byte read shares the retry executor; the mirror
+        // download has its own attempt loop. Both send the
+        // cookie instead of Basic auth.
+        assert_eq!(
+            client.get_bytes(&url, &basic("alice")).unwrap(),
+            b"ok".to_vec()
+        );
+        let dir = crate::obs::test_support::TestTempDir::new("session-cookie-mirror");
+        let path = dir.0.join("download.bin");
+        let written = client
+            .get_to_file_mirror(&url, &basic("alice"), &path, 1024)
+            .unwrap();
+        assert_eq!(written, 2);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        for request in &requests[1..] {
+            assert_eq!(
+                request_header(request, "cookie").as_deref(),
+                Some("openSUSE_session=abc123")
+            );
+            assert_eq!(request_header(request, "authorization"), None);
+        }
+    }
+
+    #[test]
+    fn session_cookie_is_not_stored_from_auth_refusals_or_redirects() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        // A 403, a 407, and a login redirect can all carry an
+        // anonymous cookie. Storing any would suppress
+        // Basic auth on every later request, with no 401 to
+        // drop it: the next request must carry Basic auth.
+        for status in [403, 407, 302] {
+            let mut redirect = session_response(status, Some("openSUSE_session=anon; Path=/"));
+            if status == 302 {
+                redirect =
+                    redirect.replace("Connection: close", "Location: /login\r\nConnection: close");
+            }
+            let server = SessionServer::serve(vec![redirect, session_response(200, None)]);
+            let client = UreqClient::new(Timeout::default()).unwrap();
+            let url = server.url();
+            let _ = client.get_with(&url, &basic("alice"));
+            client.get_with(&url, &basic("alice")).unwrap();
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "status {status}: {requests:?}");
+            assert!(
+                request_header(&requests[1], "authorization")
+                    .is_some_and(|v| v.starts_with("Basic ")),
+                "status {status}: the refusal's cookie must not replace Basic auth"
+            );
+            assert_eq!(request_header(&requests[1], "cookie"), None);
+        }
+    }
+
+    #[test]
+    fn session_cookie_401_drops_even_when_the_basic_retry_is_spent() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        // Basic 500 sets a cookie, the cookie retry is refused
+        // and drops it, the Basic retry's 500 sets another, and
+        // that cookie is refused with the retry already spent:
+        // it must still be dropped, so the next call starts
+        // with Basic auth instead of paying another 401.
+        let server = SessionServer::serve(vec![
+            session_response(500, Some("openSUSE_session=one; Path=/")),
+            session_response(401, None),
+            session_response(500, Some("openSUSE_session=two; Path=/")),
+            session_response(401, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        client.get_with(&url, &basic("alice")).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_eq!(
+            request_header(&requests[3], "cookie").as_deref(),
+            Some("openSUSE_session=two")
+        );
+        assert!(
+            request_header(&requests[4], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the spent-retry 401 must still drop the cookie"
+        );
+        assert_eq!(request_header(&requests[4], "cookie"), None);
     }
 
     /// A recorded request with the Authorization header value

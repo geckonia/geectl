@@ -111,6 +111,25 @@ the Gitea token: a half-configured or malformed token fails fast
 wherever it is resolved, and a missing token fails closed live and
 in dry-run alike.
 
+A Basic-authenticated OBS response can carry a session cookie
+(`openSUSE_session` on api.opensuse.org). geectl keeps it on the
+HTTP client and sends it instead of the `Authorization: Basic`
+header on the next request to the same origin for the same
+login, so the server verifies the password once per client
+instead of once per request. A 401 on a cookie-authenticated
+request drops the cookie and retries the request once with
+Basic auth; a cookie set on an authentication refusal or a
+redirect is never stored. Unauthenticated and token-authenticated requests
+never send or store the cookie, and a cookie is never sent to
+another origin or for another login. Persisting the cookie
+across processes is opt-in, because geectl otherwise stores no
+credentials: with `GEECTL_OBS_SESSION_COOKIE=1` in the
+real process environment, the cookie is kept in a 0600 file per origin and
+login under `$XDG_STATE_HOME/geectl/session-cookies/` (default
+`~/.local/state/geectl/session-cookies/`), dropped on a 401,
+and a corrupt store file is a configuration error naming the
+file. Without the opt-in the cookie lives only in memory.
+
 The devel-packages index lookup is no exception: it is a Gitea
 API raw read on src.opensuse.org and authenticates with the
 Gitea token, resolved strictly when the index is consulted; a
