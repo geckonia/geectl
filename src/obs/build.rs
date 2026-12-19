@@ -4564,6 +4564,37 @@ impl<'a> ObsClient<'a> {
         arch: &str,
         filename: &str,
     ) -> Result<Vec<u8>, GeectlError> {
+        self.download_binary_inner(project, package, repository, arch, filename, false)
+    }
+
+    /// [`ObsClient::download_binary`] for the warmed binary
+    /// after its warm listing succeeded: the designated
+    /// recovery download, admitted past the auth breaker's
+    /// in-process consecutive-401 bound like
+    /// [`ObsClient::warm_binary_versions`]. Parallel workers'
+    /// binary 401s can exhaust that bound between the warm
+    /// success and this download; refusing it would fail a
+    /// download the warm already recovered.
+    pub(crate) fn warmed_download_binary(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.download_binary_inner(project, package, repository, arch, filename, true)
+    }
+
+    fn download_binary_inner(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        recovery: bool,
+    ) -> Result<Vec<u8>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
@@ -4577,7 +4608,11 @@ impl<'a> ObsClient<'a> {
             &["build", project, repository, arch, package, filename],
             &[],
         );
-        self.http.get_bytes(&url, &self.credentials)
+        if recovery {
+            self.http.get_bytes_recovery(&url, &self.credentials)
+        } else {
+            self.http.get_bytes(&url, &self.credentials)
+        }
     }
 
     /// Download one built file (`filename`) for `package` in
@@ -4596,6 +4631,40 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
+        self.download_binary_to_file_inner(
+            project, package, repository, arch, filename, dest, false,
+        )
+    }
+
+    /// [`ObsClient::download_binary_to_file`] as the
+    /// designated recovery download, like
+    /// [`ObsClient::warmed_download_binary`]: the streamed
+    /// completion of a dep download parallel workers' binary
+    /// 401s must not refuse at the auth breaker's in-process
+    /// bound.
+    pub(crate) fn download_binary_to_file_recovery(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        dest: &Path,
+    ) -> Result<u64, GeectlError> {
+        self.download_binary_to_file_inner(project, package, repository, arch, filename, dest, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_binary_to_file_inner(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        dest: &Path,
+        recovery: bool,
+    ) -> Result<u64, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
@@ -4609,7 +4678,12 @@ impl<'a> ObsClient<'a> {
             &["build", project, repository, arch, package, filename],
             &[],
         );
-        self.http.get_to_file(&url, &self.credentials, dest)
+        if recovery {
+            self.http
+                .get_to_file_recovery(&url, &self.credentials, dest)
+        } else {
+            self.http.get_to_file(&url, &self.credentials, dest)
+        }
     }
 
     /// Download one file from a published-repo mirror URL, streaming
@@ -4650,6 +4724,38 @@ impl<'a> ObsClient<'a> {
         arch: &str,
         binary: &str,
     ) -> Result<Vec<BinaryVersion>, GeectlError> {
+        self.binary_versions_inner(project, repository, arch, binary, false)
+    }
+
+    /// [`ObsClient::binary_versions`] as the warm listing
+    /// after a download answered 404 or 401 for an unfetched
+    /// download-on-demand binary: the designated recovery
+    /// request, admitted past the auth breaker's in-process
+    /// bound on consecutive 401s after a proven success (see
+    /// [`crate::http::HttpClient::get_with_recovery`]).
+    /// Parallel dep downloads can exhaust that bound with
+    /// binary 401s before any warm listing returns; refusing
+    /// the listing would fail valid credentials. A trip
+    /// still refuses it, and a warm listing rejected past the
+    /// bound stops further recovery requests.
+    pub(crate) fn warm_binary_versions(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        binary: &str,
+    ) -> Result<Vec<BinaryVersion>, GeectlError> {
+        self.binary_versions_inner(project, repository, arch, binary, true)
+    }
+
+    fn binary_versions_inner(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        binary: &str,
+        recovery: bool,
+    ) -> Result<Vec<BinaryVersion>, GeectlError> {
         Self::validate_build_coordinates(project, None, repository, arch)?;
         if !valid_obs_name(binary) {
             return Err(GeectlError::new(
@@ -4663,7 +4769,11 @@ impl<'a> ObsClient<'a> {
             &["build", project, repository, arch, "_repository"],
             &[("view", "binaryversions"), ("binary", binary)],
         );
-        let body = self.http.get_with(&url, &self.credentials)?;
+        let body = if recovery {
+            self.http.get_with_recovery(&url, &self.credentials)?
+        } else {
+            self.http.get_with(&url, &self.credentials)?
+        };
         parse_binary_version_list(&body)
     }
 
