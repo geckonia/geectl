@@ -406,14 +406,22 @@ fn scheme_slash_run(rest: &str, special: bool) -> (usize, usize) {
 }
 
 /// True when a URL carries credentials — userinfo, a credential-named
-/// query value, or a nested credentialed URL — by the same definition
-/// `sanitize_url_for_error` redacts by: the sanitizer changes exactly
-/// the credentialed parts, so a URL it leaves byte-identical carries
-/// none. A bare username counts: a meta or scmsync URL never needs
-/// userinfo at all, and a password may hide behind a percent-encoded
-/// colon (`user%3Apass@host`) the literal-`:` check would miss — the
-/// authority strip keys on `@`, not `:`, so it is caught here too.
+/// query value, or a nested credentialed URL. A bare username counts:
+/// a meta or scmsync URL never needs userinfo at all, and a password
+/// may hide behind a percent-encoded colon (`user%3Apass@host`) the
+/// literal-`:` check would miss — the authority strip keys on `@`,
+/// not `:`, so it is caught here too. Validation is separate from
+/// display masking: an entity reference spelling punctuation makes
+/// the sanitizer suppress the whole URL, but that alone is not a
+/// credential (`/docs/O&apos;Brien` is a benign path), so the
+/// decoded reading is judged instead — an entity-spelled userinfo
+/// or credential pair still counts, and an unknown reference fails
+/// closed.
 pub fn url_has_credentials(url: &str) -> bool {
+    if entity_spelling_is_unjudged(url, true) {
+        let decoded = decode_name_spelling(url);
+        return decoded.contains(UNRESOLVABLE_NAME) || sanitize_url_for_error(&decoded) != decoded;
+    }
     sanitize_url_for_error(url) != url
 }
 
