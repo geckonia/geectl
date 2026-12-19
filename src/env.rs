@@ -177,6 +177,28 @@ pub(crate) fn var(name: &str) -> Result<String, std::env::VarError> {
     }
 }
 
+/// Read one environment variable that must be explicit in
+/// tests: production reads the process environment, but under
+/// `cfg(test)` only a pinned value answers — an ambient value
+/// reads as unset. Persisted-state resolution uses this, so a
+/// unit test that does not pin its state path can never read
+/// or write the developer's real state directory through an
+/// inherited variable; only an explicitly pinned path
+/// persists. A non-UTF-8 value reads as unset, matching the
+/// `var(..).ok()` shape the callers used before.
+pub(crate) fn var_explicit(name: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        pinned(name)
+            .flatten()
+            .and_then(|value| value.into_string().ok())
+    }
+    #[cfg(not(test))]
+    {
+        var(name).ok()
+    }
+}
+
 /// The system temporary directory, as [`std::env::temp_dir`]:
 /// production is the standard lookup unchanged (`TMPDIR` on
 /// Unix, the `TMP`/`TEMP` chain on Windows). Under `cfg(test)`
@@ -586,6 +608,19 @@ mod tests {
                 _not_send: std::marker::PhantomData,
             },
         );
+    }
+
+    #[test]
+    fn var_explicit_reads_only_the_pin_in_tests() {
+        // Unpinned: the ambient value (PATH is set in the test
+        // process) must not answer.
+        assert_eq!(var_explicit("PATH"), None);
+        let pinned = set_override("PATH", Some(OsString::from("/pinned/bin")));
+        assert_eq!(var_explicit("PATH").as_deref(), Some("/pinned/bin"));
+        restore_override("PATH", pinned);
+        let unset = set_override("PATH", None);
+        assert_eq!(var_explicit("PATH"), None);
+        restore_override("PATH", unset);
     }
 
     #[test]

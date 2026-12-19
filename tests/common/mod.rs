@@ -9,10 +9,14 @@
 use std::path::Path;
 use std::process::Command;
 
-/// The geectl binary with an isolated environment: HOME and
-/// XDG_CONFIG_HOME point at the temp dir (so no real config is read
-/// or written), and every GEECTL_* variable is removed (so the
-/// developer's own environment cannot leak into the test), plus
+/// The geectl binary with an isolated environment: HOME,
+/// XDG_CONFIG_HOME, and XDG_STATE_HOME point at the temp dir
+/// (so no real config or persisted auth state is read or
+/// written — an inherited absolute XDG_STATE_HOME would
+/// otherwise take fixture 401 trips into the developer's
+/// actual state directory), and every GEECTL_* variable is
+/// removed (so the developer's own environment cannot leak
+/// into the test), plus
 /// the proxy variables (the live bases are loopback, and a proxy
 /// would send them off-host). The removal list is the union of
 /// what the test files each removed: the OBS and Gitea credential
@@ -26,6 +30,7 @@ pub fn geectl_isolated(dir: impl AsRef<Path>) -> Command {
     let dir = dir.as_ref();
     cmd.env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir)
+        .env("XDG_STATE_HOME", dir)
         .env_remove("GEECTL_OBS_URL")
         .env_remove("GEECTL_OBS_USERNAME")
         .env_remove("GEECTL_OBS_PASSWORD")
