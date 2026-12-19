@@ -268,8 +268,10 @@ pub fn validate_basic(username: &str, password: &str) -> Result<(String, String)
 /// break the header's quoting — rejected, never escaped into a
 /// form the server may not unescape. Non-ASCII is rejected too:
 /// the header value cannot carry it, and failing here names the
-/// variable instead of dying at send time. A colon is ordinary
-/// content here (no Basic separator), so it is allowed.
+/// variable instead of dying at send time. A colon is rejected:
+/// no OBS login carries one, and `home:<user>` would read it as
+/// the project separator, mapping the name onto a subproject of
+/// another user's home.
 pub(crate) fn validate_signature_username(username: &str) -> Result<String, GeectlError> {
     let username = username.trim_end_matches(['\r', '\n']);
     if username.trim().is_empty() {
@@ -288,6 +290,12 @@ pub(crate) fn validate_signature_username(username: &str) -> Result<String, Geec
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "signature auth username must not contain a quote or backslash",
+        ));
+    }
+    if username.contains(':') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username must not contain ':'",
         ));
     }
     if !username.is_ascii() {
@@ -4667,8 +4675,11 @@ mod tests {
     }
 
     #[test]
-    fn obs_signature_username_is_validated_for_the_quoted_key_id() {
-        for bad in ["al\"ice", "al\\ice", "al\u{1}ice", "   ", "alïce"] {
+    fn obs_signature_username_is_validated() {
+        // A colon is rejected too: no OBS login carries one,
+        // and `home:al:ice` is a subproject of `home:al`, not
+        // a distinct user home.
+        for bad in ["al\"ice", "al\\ice", "al\u{1}ice", "   ", "alïce", "al:ice"] {
             let map = vars(&[(OBS_USERNAME_VAR, bad), (OBS_SSH_KEY_VAR, TEST_FINGERPRINT)]);
             let err = resolve_obs_plain(
                 &lookup(&map),
@@ -4679,18 +4690,6 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError, "{bad:?}");
             assert!(err.context.contains(OBS_USERNAME_VAR));
         }
-        // A colon is fine: Signature has no user:password split.
-        let map = vars(&[
-            (OBS_USERNAME_VAR, "al:ice"),
-            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
-        ]);
-        let creds = resolve_obs_plain(
-            &lookup(&map),
-            &reader(&empty_files()),
-            &opener(&empty_files(), Some(0o100600)),
-        )
-        .unwrap();
-        assert_eq!(creds.username(), Some("al:ice"));
     }
 
     #[test]
