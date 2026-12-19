@@ -691,7 +691,7 @@ osc rbl openSUSE:Factory vim standard x86_64 --last
 The translated verbs: `co`, `up`, `st`, `diff`, `log`, `add`,
 `commit` (`ci`, `checkin`), `submit-request` (`sr`, `submitreq`),
 `lbl`, `rbl` (plus `rbuildlog`, `remotebuildlog`), `mbranch`,
-`maintained`, `sm`, `mr`. The mapping is mechanical
+`maintained`, `sm`, `mr`, `request` (`rq`). The mapping is mechanical
 (group + kebab-case leaf, positionals first): `osc rbl P Q R A -o
 -100 -s` reads the same log as `geectl build build-log P Q R A
 --start -100 --strip-time`. `-A/--apiurl` resolves a configured
@@ -729,6 +729,22 @@ plan never shows it (the login is only known live).
 target by flag — pass one or the other, not both).
 `mbranch --version` prints the version of the maintained package
 (read-only; never branches).
+`osc request`/`rq` maps six actions onto the matching
+`geectl request` leaves: `prioritize` (plus osc's `priorize`)
+`ID PRIORITY`, `wipe ID`, `setincident` (or `set-incident`)
+`ID INCIDENT`, `clone ID`, `checkout`/`co ID`, and `approvenew`
+(or `approve-new`) `PROJECT` (or `-P PROJECT`, with
+`-p/--package` narrowing to one package). `-m/--message` (also
+`--comment`) is the leaf's `--comment` and parses before or
+after the action, like osc; it is optional, and no editor or
+prompt opens without it. `wipe` supplies the leaf's `--confirm-wipe` — naming
+the action is the confirmation, in dry-run as in live — and
+`approvenew` asks no confirmation prompt: the invocation
+confirms, `--dry-run` previews the requests it would accept.
+`--force` on `wipe`/`approvenew` and `wipe --or-revoke` refuse:
+the leaves have no equivalent. The other request actions
+(`list`, `show`, `accept`, …) refuse naming the `geectl request`
+leaf that covers them.
 Unmapped flags and unknown verbs fail naming what exists;
 `sr -r/-s`, `commit -n/-f`, and `mr --enforce-branching` name
 the geectl leaf that covers the intent instead.
