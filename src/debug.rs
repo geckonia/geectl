@@ -300,7 +300,7 @@ pub fn mask_argv(args: &[String]) -> Vec<String> {
                 out.push("--apiurl=<apiurl>".to_string());
                 continue;
             }
-            if crate::url::is_credential_name(name) {
+            if crate::url::is_credential_name(name) || name_is_unresolvable(name) {
                 match value {
                     Some(_) => out.push(format!("--{name}=[redacted]")),
                     None => {
@@ -567,31 +567,43 @@ fn structured_value_end(body: &str, start: usize) -> usize {
     bytes.len()
 }
 
-/// The content of the credential element opening at `body[i]`
-/// (`<name>text</name>`, with an optional namespace prefix and
-/// any attributes, or `<tag name="credential">text</tag>` where
-/// the `name` attribute carries the credential name — the shape
-/// OBS token responses use: `<data name="token">SECRET</data>`):
-/// returns the content's byte range, running to the matching
-/// close tag (nested markup included) or the end of the body.
-/// A malformed tag on a credential element — an unquoted or
-/// valueless attribute, an unterminated quote — still masks the
-/// content, from just past the tag name. `None` when the tag at
-/// `i` is not a credential element: a non-credential name with
-/// no credential `name` attribute, a closing tag, or a
-/// self-closing tag.
+/// The masked range of the credential element opening at
+/// `body[i]` (`<name>text</name>`, with an optional namespace
+/// prefix and any attributes, or `<tag name="credential">`
+/// where the `name` attribute carries the credential name —
+/// the shape OBS token responses use:
+/// `<data name="token">SECRET</data>`): from just past the tag
+/// name, so attribute values mask with the content, to the
+/// matching close tag (nested markup included) or the end of
+/// the body. An element or attribute name an unknown entity
+/// makes unresolvable, and a malformed tag on a credential
+/// element — an unquoted or valueless attribute, an
+/// unterminated quote — mask the same range. `None` when the
+/// tag at `i` is not a credential element: a non-credential
+/// name with no credential `name` attribute, a closing tag,
+/// or a self-closing tag carrying no attributes.
 fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
-    let (mut pos, mut name) = read_name(body, i + 1)?;
-    if pos < bytes.len() && bytes[pos] == b':' {
-        let (local_end, local) = read_name(body, pos + 1)?;
-        name = local;
-        pos = local_end;
-    }
+    let (mut pos, unresolvable) = read_unresolvable_name(body, i + 1, true)?;
     let full_name = &body[i + 1..pos];
+    let name = full_name.rsplit(':').next().unwrap_or(full_name);
+    if unresolvable {
+        // An element name an unknown entity makes unresolvable
+        // fails closed: the tag remainder and content mask,
+        // unless the tag is self-closing and carries nothing.
+        let mut probe = pos;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        if probe + 1 < bytes.len() && bytes[probe] == b'/' && bytes[probe + 1] == b'>' {
+            return None;
+        }
+        return malformed_credential_range(body, pos, full_name, true);
+    }
     let tag_name_end = pos;
     let tag_is_credential = crate::url::is_credential_name(name);
     let mut named_credential = false;
+    let mut saw_attribute = false;
     loop {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
@@ -608,14 +620,20 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
             if !tag_is_credential && !named_credential {
                 return None;
             }
-            let content_start = pos + 1;
-            let content_end = element_content_end(body, content_start, full_name);
-            return Some((content_start, content_end));
+            // The attributes on a credential element are part
+            // of it: a value carried there masks with the
+            // content, from just past the tag name.
+            let content_end = element_content_end(body, pos + 1, full_name);
+            return Some((tag_name_end, content_end));
         }
         if bytes[pos] == b'/' {
-            // A self-closing tag has no content; a stray `/`
-            // is a malformed tag.
+            // A self-closing tag has no content, but a
+            // credential element's attributes still mask; a
+            // stray `/` is a malformed tag.
             if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                if (tag_is_credential || named_credential) && saw_attribute {
+                    return Some((tag_name_end, pos + 2));
+                }
                 return None;
             }
             return malformed_credential_range(
@@ -625,7 +643,7 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
                 tag_is_credential || named_credential,
             );
         }
-        let Some((attr_end, attr_name)) = read_name(body, pos) else {
+        let Some((attr_end, attr_unresolvable)) = read_unresolvable_name(body, pos, true) else {
             return malformed_credential_range(
                 body,
                 tag_name_end,
@@ -633,6 +651,17 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
                 tag_is_credential || named_credential,
             );
         };
+        if attr_unresolvable {
+            // An attribute name an unknown entity makes
+            // unresolvable fails closed the same way: its value
+            // sits in the tag remainder the range masks.
+            return malformed_credential_range(body, tag_name_end, full_name, true);
+        }
+        let attr_name = body[pos..attr_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&body[pos..attr_end]);
+        saw_attribute = true;
         pos = attr_end;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
@@ -675,13 +704,14 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
 }
 
 /// Whether a `name` attribute value names a credential, with
-/// entity spellings decoded. An unknown reference reads as
-/// either nothing or a space, so neither reading smuggles the
-/// name past.
+/// entity spellings decoded. A value carrying an unknown
+/// reference is unresolvable — the reference stands for
+/// whatever its (redacted) declaration held, a middle letter
+/// of `token` included — so it fails closed as a credential
+/// name instead of being read as nothing or a space.
 fn decoded_name_is_credential(value: &str) -> bool {
     let decoded = decode_entities(value);
-    crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, ""))
-        || crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, " "))
+    decoded.contains(UNKNOWN_ENTITY) || crate::url::is_credential_name(&decoded)
 }
 
 /// The masked range for a malformed tag on a credential
@@ -746,8 +776,10 @@ fn raw_name_attr_is_credential(body: &str, from: usize) -> bool {
                 return true;
             }
             pos = close + 1;
-        } else if let Some((value_end, value)) = read_name(body, value_pos) {
-            if crate::url::is_credential_name(value) {
+        } else if let Some((value_end, unresolvable)) =
+            read_unresolvable_name(body, value_pos, false)
+        {
+            if unresolvable || crate::url::is_credential_name(&body[value_pos..value_end]) {
                 return true;
             }
             pos = value_end;
@@ -854,11 +886,18 @@ fn truncated_assignment_value(body: &str, pos: usize) -> Option<(usize, usize)> 
 fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usize)> {
     let close = scan_quoted(body, i, quote)?;
     let name = &body[i + 1..close];
-    if !crate::url::is_credential_name(name) {
+    let unresolvable = name_is_unresolvable(name);
+    if !unresolvable && !crate::url::is_credential_name(name) {
         return None;
     }
-    assignment_value(body, close + 1, value_shape(name))
-        .or_else(|| truncated_assignment_value(body, close + 1))
+    // An unresolvable name's value shape is unknown too, so
+    // the whole line masks rather than one token of it.
+    let shape = if unresolvable {
+        ValueShape::Line
+    } else {
+        value_shape(name)
+    };
+    assignment_value(body, close + 1, shape).or_else(|| truncated_assignment_value(body, close + 1))
 }
 
 /// Redact credential shapes that carry no name next to them: an
@@ -870,6 +909,16 @@ fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usi
 /// expired`) passes through: the scheme form needs a value of at
 /// least eight credential characters, the prefixes a long tail.
 pub(crate) fn redact_credential_shapes(text: &str) -> String {
+    redact_credential_shapes_inner(text, true)
+}
+
+/// The credential shapes with or without the auth-scheme form.
+/// Reversed segment judging reads without the scheme: a scheme
+/// split across segments is judged by
+/// [`reverse_scheme_split`], while gluing or spacing reversed
+/// benign words after a scheme word (`token expired` +
+/// neighbours) would invent a scheme value no segment carried.
+fn redact_credential_shapes_inner(text: &str, scheme: bool) -> String {
     let text = redact_pem_blocks(text);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -884,7 +933,8 @@ pub(crate) fn redact_credential_shapes(text: &str) -> String {
             continue;
         }
         // An auth scheme keeps its name; only the credential goes.
-        if bytes[i].is_ascii_alphabetic()
+        if scheme
+            && bytes[i].is_ascii_alphabetic()
             && (i == 0 || !is_shape_word_byte(bytes[i - 1]))
             && let Some((scheme_end, value_end)) = auth_scheme_value(&text, i)
         {
@@ -1035,10 +1085,11 @@ fn decode_layer(text: &str) -> String {
 /// The name scan, URL redaction, and credential-shape redaction
 /// together: the full check a decoded value gets, so an encoded
 /// credential is judged by the same rules as a literal one.
-fn redact_plain_text(text: &str) -> String {
-    redact_credential_shapes(&crate::url::redact_credentials_in_text(
-        &redact_body_scan_plain(text),
-    ))
+fn redact_plain_text(text: &str, scheme: bool) -> String {
+    redact_credential_shapes_inner(
+        &crate::url::redact_credentials_in_text(&redact_body_scan_plain(text)),
+        scheme,
+    )
 }
 
 /// The same checks over the full scan, encoded tokens included:
@@ -1057,16 +1108,25 @@ fn redact_text(text: &str) -> String {
 /// the same as a singly encoded one; a value still peelable past
 /// the cap is not proven benign and counts as a credential.
 fn encoded_layers_carry_credential(value: &str) -> bool {
+    encoded_layers_carry_credential_inner(value, true)
+}
+
+fn encoded_layers_carry_credential_inner(value: &str, scheme: bool) -> bool {
     if !value.contains(['%', '&', '+']) {
         return false;
     }
     let mut current = value.to_string();
     for _ in 0..crate::url::MAX_ENCODED_LAYERS {
+        if unresolvable_name_carries_credential(&current) {
+            return true;
+        }
         let decoded = decode_layer(&current);
         if decoded == current {
             return false;
         }
-        if redact_plain_text(&decoded) != decoded {
+        if redact_plain_text(&decoded, scheme) != decoded
+            || unresolvable_name_carries_credential(&decoded)
+        {
             return true;
         }
         current = decoded;
@@ -1077,7 +1137,13 @@ fn encoded_layers_carry_credential(value: &str) -> bool {
 /// True when `value` itself, or any encoded layer of it, carries
 /// a credential.
 fn value_carries_credential(value: &str) -> bool {
-    redact_plain_text(value) != value || encoded_layers_carry_credential(value)
+    value_carries_credential_inner(value, true)
+}
+
+fn value_carries_credential_inner(value: &str, scheme: bool) -> bool {
+    redact_plain_text(value, scheme) != value
+        || unresolvable_name_carries_credential(value)
+        || encoded_layers_carry_credential_inner(value, scheme)
 }
 
 /// True when `name` is credential-bearing after peeling its
@@ -1087,7 +1153,7 @@ fn value_carries_credential(value: &str) -> bool {
 fn encoded_name_is_credential(name: &str) -> bool {
     let mut current = name.to_string();
     for _ in 0..crate::url::MAX_ENCODED_LAYERS {
-        if crate::url::is_credential_name(&current) {
+        if crate::url::is_credential_name(&current) || name_is_unresolvable(&current) {
             return true;
         }
         let decoded = decode_layer(&current);
@@ -1096,7 +1162,9 @@ fn encoded_name_is_credential(name: &str) -> bool {
         }
         current = decoded;
     }
-    crate::url::is_credential_name(&current) || decode_layer(&current) != current
+    crate::url::is_credential_name(&current)
+        || name_is_unresolvable(&current)
+        || decode_layer(&current) != current
 }
 
 /// The text segments of one structured value — an XML element's
@@ -1115,14 +1183,21 @@ type Segments = Vec<Segment>;
 struct Segment {
     text: std::rc::Rc<str>,
     direct: bool,
+    /// A name-position segment (a JSON key, a tag name): its
+    /// text names a field rather than carrying a value, which
+    /// reversed scheme judging must not read as the value.
+    name: bool,
 }
 
 /// The placeholder for an unknown XML entity reference in decoded
 /// text: its DOCTYPE is redacted, so the reference stands for
-/// whatever the declaration held, and both readings — nothing and
-/// a space — are judged. Literal text carrying the character is
-/// mapped away from it ([`sanitize_sentinel`]) before decoding, so
-/// only a real reference produces it.
+/// whatever the declaration held. The nothing and space readings
+/// are judged, and a name or prefix the reference makes
+/// unresolvable fails closed
+/// ([`unresolvable_name_carries_credential`]). Literal text
+/// carrying the character is mapped away from it
+/// ([`sanitize_sentinel`]) before decoding, so only a real
+/// reference produces it.
 const UNKNOWN_ENTITY: char = '\u{E000}';
 
 fn sanitize_sentinel(text: &str) -> std::borrow::Cow<'_, str> {
@@ -1134,6 +1209,187 @@ fn sanitize_sentinel(text: &str) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(text)
     }
+}
+
+/// The length of the unknown entity reference opening `text`
+/// (`&foo;`, or a character reference that decodes to nothing),
+/// or `None` when `text` does not open with one. The five
+/// predefined entities and decodable character references are
+/// resolvable and do not count.
+fn unknown_entity_ref_len(text: &str) -> Option<usize> {
+    let after = text.strip_prefix('&')?;
+    let reference_len = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_'))
+        .map(|c| c.len_utf8())
+        .sum::<usize>();
+    let reference = &after[..reference_len];
+    if reference.is_empty() || !after[reference_len..].starts_with(';') {
+        return None;
+    }
+    let resolvable = match reference {
+        "amp" | "lt" | "gt" | "apos" | "quot" => true,
+        _ => reference
+            .strip_prefix('#')
+            .and_then(|digits| {
+                let value = match digits.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => digits.parse::<u32>().ok(),
+                };
+                value.and_then(char::from_u32)
+            })
+            .is_some(),
+    };
+    (!resolvable).then_some(1 + reference_len + 1)
+}
+
+/// Read a name run starting at `start`: name characters
+/// (`[A-Za-z0-9_.-]`, plus `:` when `allow_colon` for XML
+/// qualified names) interleaved with unknown entity references.
+/// Returns the index just past the run and whether an unknown
+/// reference sits inside or against the name characters, making
+/// the name unresolvable. `None` when no name character or
+/// unknown reference sits at `start`.
+fn read_unresolvable_name(body: &str, start: usize, allow_colon: bool) -> Option<(usize, bool)> {
+    let bytes = body.as_bytes();
+    let mut end = start;
+    let mut unresolvable = false;
+    loop {
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'_' | b'-' | b'.')
+                || (allow_colon && bytes[end] == b':'))
+        {
+            end += 1;
+        }
+        if end < bytes.len()
+            && bytes[end] == b'&'
+            && let Some(len) = unknown_entity_ref_len(&body[end..])
+        {
+            unresolvable = true;
+            end += len;
+            continue;
+        }
+        break;
+    }
+    if end == start {
+        return None;
+    }
+    Some((end, unresolvable))
+}
+
+/// `text` with unknown entity references normalized to
+/// [`UNKNOWN_ENTITY`]: decoded segment text already carries the
+/// placeholder and stands as it is, raw text decodes through
+/// [`decode_entities`] so a known reference resolves and only
+/// an unknown one becomes the placeholder.
+fn normalize_unknown_entities(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(UNKNOWN_ENTITY) || !text.contains('&') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(decode_entities(text))
+    }
+}
+
+/// True when `name`, in a name position (a `name` attribute
+/// value, a JSON key, a flag, an element or attribute name),
+/// carries an unknown entity reference: the name is
+/// unresolvable — the reference could stand for a middle
+/// letter of `token` or for the whole name — so the position
+/// fails closed as credential-bearing.
+fn name_is_unresolvable(name: &str) -> bool {
+    normalize_unknown_entities(name).contains(UNKNOWN_ENTITY)
+}
+
+/// True when `text` carries a credential under a name or prefix
+/// an unknown entity makes unresolvable, in any position the
+/// resolvable spellings are judged: an assignment
+/// (`tok&foo;n=value`), a scheme word before its value
+/// (`Bear&foo;r value`), or a long token whose prefix cannot
+/// be resolved (`gh&foo;_value...`, at the shortest known
+/// prefix-plus-tail length). The reference is never expanded;
+/// the unresolvable spelling itself fails closed.
+fn unresolvable_name_carries_credential(text: &str) -> bool {
+    let normalized = normalize_unknown_entities(text);
+    if !normalized.contains(UNKNOWN_ENTITY) {
+        return false;
+    }
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // One word run: name characters and unknown references.
+        let start = i;
+        let mut unresolvable = false;
+        let mut letters = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                letters += 1;
+                i += 1;
+            } else if matches!(bytes[i], b'_' | b'-' | b'.') {
+                i += 1;
+            } else if normalized[i..].starts_with(UNKNOWN_ENTITY) {
+                unresolvable = true;
+                i += UNKNOWN_ENTITY.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i == start {
+            i += normalized[i..].chars().next().map_or(1, |c| c.len_utf8());
+            continue;
+        }
+        if !unresolvable {
+            continue;
+        }
+        // A long token with an unresolvable prefix.
+        let run_chars = normalized[start..i].chars().count();
+        if run_chars >= 15 && letters >= 3 {
+            return true;
+        }
+        // An assignment under the unresolvable name, with an
+        // optional closing quote between name and separator.
+        let mut pos = i;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+        if pos < bytes.len() && matches!(bytes[pos], b'=' | b':') {
+            let mut value = pos + 1;
+            while value < bytes.len() && bytes[value].is_ascii_whitespace() {
+                value += 1;
+            }
+            if value < bytes.len() && !matches!(bytes[value], b',' | b'}' | b']' | b'>' | b';') {
+                return true;
+            }
+        }
+        // A scheme word before its value: whitespace, then a
+        // value token long enough to be a credential.
+        let mut pos = i;
+        if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+                pos += 1;
+            }
+            let value_start = pos;
+            while pos < bytes.len() && is_credential_value_byte(bytes[pos]) {
+                pos += 1;
+            }
+            if pos - value_start >= 8 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The placeholder for an already redacted value in a residual
@@ -1179,6 +1435,7 @@ fn residual_segment(text: &str, direct: bool) -> Segment {
     Segment {
         text: std::rc::Rc::from(out.as_str()),
         direct,
+        name: false,
     }
 }
 
@@ -1187,15 +1444,19 @@ fn residual_segment(text: &str, direct: bool) -> Segment {
 /// body length, and past the budget the value fails closed
 /// instead of costing quadratic scans on crafted nesting.
 fn segment_budget(len: usize) -> usize {
-    len.saturating_mul(16).saturating_add(4096)
+    len.saturating_mul(32).saturating_add(4096)
 }
 
 /// True when the segments joined carry a credential no segment
-/// carried alone. Both readings of a segment boundary are judged
+/// carried alone, in document order or reversed: a value
+/// segment preceding its scheme or name segment leaks piece by
+/// piece the same way, and the preview shows both pieces
+/// either way. Both readings of a segment boundary are judged
 /// — glued (`tok` + `en=...`) and spaced (`Bearer` + value) —
-/// and both readings of an unknown entity. A single segment was
-/// already judged alone, except one carrying an unknown entity,
-/// whose readings only the joined check sees.
+/// and both readings of an unknown entity, with an
+/// unresolvable name or prefix failing closed. A single
+/// segment was already judged alone, except one carrying an
+/// unknown entity, whose readings only the joined check sees.
 fn judge_segments(segments: &[Segment], budget: &mut usize) -> bool {
     if segments.is_empty() {
         return false;
@@ -1210,28 +1471,62 @@ fn judge_segments(segments: &[Segment], budget: &mut usize) -> bool {
         .iter()
         .any(|segment| segment.text.contains(REDACTED_BARRIER));
     let total: usize = segments.iter().map(|segment| segment.text.len()).sum();
-    let variants = if segments.len() > 1 { 2 } else { 1 } * if has_unknown_entity { 2 } else { 1 };
+    let readings = if segments.len() > 1 { 4 } else { 1 };
+    let variants = readings * if has_unknown_entity { 2 } else { 1 };
     let charge = total.saturating_mul(variants);
     if charge > *budget {
         *budget = 0;
         return true;
     }
     *budget -= charge;
-    // A partial value redacted at the end of a direct-text
-    // segment continues into the next direct segment when that
-    // segment opens with a bare value token: the continuation is
-    // part of the credential, whatever it spells.
+    if judge_segment_sequence(segments, has_unknown_entity, has_barrier, false) {
+        return true;
+    }
+    if segments.len() > 1 {
+        if reverse_scheme_split(segments) {
+            return true;
+        }
+        let reversed: Segments = segments.iter().rev().cloned().collect();
+        return judge_segment_sequence(&reversed, has_unknown_entity, has_barrier, true);
+    }
+    false
+}
+
+/// One segment sequence judged joined: the barrier-continuation
+/// pairs and the glued and spaced readings.
+fn judge_segment_sequence(
+    segments: &[Segment],
+    has_unknown_entity: bool,
+    has_barrier: bool,
+    reversed: bool,
+) -> bool {
+    // A partial value redacted at the end of a segment
+    // continues into the next segment when that segment opens
+    // with a bare value token: the continuation is part of the
+    // credential, whatever it spells. Direct text continuing
+    // into a child element's separate field is the exception.
     for pair in segments.windows(2) {
         let (head, next) = (&pair[0], &pair[1]);
         let head_text = head.text.trim_end();
-        if !next.direct
+        if (head.direct && !next.direct)
             || !head_text.ends_with(REDACTED_BARRIER)
             || head_text.trim() == REDACTED_BARRIER.to_string()
         {
             continue;
         }
         let token = next.text.split_whitespace().next().unwrap_or("");
-        if !token.is_empty()
+        // A non-direct head (an argv word, a JSON string, an
+        // attribute value) continues only into a value-shaped
+        // token: a plain lowercase word beside a secret flag
+        // is the next subcommand, not the value's continuation.
+        let value_shaped = head.direct
+            || token.bytes().any(|byte| {
+                byte.is_ascii_digit()
+                    || byte.is_ascii_uppercase()
+                    || matches!(byte, b'_' | b'+' | b'/' | b'.')
+            });
+        if value_shaped
+            && !token.is_empty()
             && token
                 .bytes()
                 .all(|byte| is_credential_value_byte(byte) && byte != b'=')
@@ -1256,15 +1551,93 @@ fn judge_segments(segments: &[Segment], budget: &mut usize) -> bool {
         } else {
             vec![reading]
         };
+        // Reversed readings judge without the auth-scheme
+        // form: gluing or spacing reversed benign words after
+        // a scheme word (`token expired`, a `token` key before
+        // a `password` key) would invent a scheme value no
+        // segment carried. A genuine reverse scheme split --
+        // value segment before its scheme segment -- is judged
+        // by [`reverse_scheme_split`].
+        let scheme = !reversed;
         for reading in barrier_readings {
             if has_unknown_entity {
-                if value_carries_credential(&reading.replace(UNKNOWN_ENTITY, ""))
-                    || value_carries_credential(&reading.replace(UNKNOWN_ENTITY, " "))
+                if unresolvable_name_carries_credential(&reading)
+                    || value_carries_credential_inner(&reading.replace(UNKNOWN_ENTITY, ""), scheme)
+                    || value_carries_credential_inner(&reading.replace(UNKNOWN_ENTITY, " "), scheme)
                 {
                     return true;
                 }
-            } else if value_carries_credential(&reading) {
+            } else if value_carries_credential_inner(&reading, scheme) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a value segment precedes its auth-scheme segment:
+/// the last few segments spell or end with a scheme word
+/// (`Bearer`, `Basic`, `Token`) and the segment before them
+/// ends with a bare value token long enough to be a
+/// credential. The forward twin is the scheme form in the
+/// joined reading; reversed, the scheme word must sit at the
+/// end of the sequence so benign reversed prose naming a
+/// scheme (`token expired`, adjacent credential keys) does
+/// not invent a value.
+fn reverse_scheme_split(segments: &[Segment]) -> bool {
+    for suffix_len in 1..=4.min(segments.len().saturating_sub(1)) {
+        let split = segments.len() - suffix_len;
+        for joiner in ["", " "] {
+            let suffix = segments[split..]
+                .iter()
+                .map(|segment| &*segment.text)
+                .collect::<Vec<_>>()
+                .join(joiner);
+            if suffix.contains(REDACTED_BARRIER) {
+                continue;
+            }
+            let suffix = suffix.trim().trim_end_matches([':', ';', ',']);
+            let last_word = suffix
+                .rsplit(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if !["bearer", "basic", "token"]
+                .iter()
+                .any(|scheme| last_word.eq_ignore_ascii_case(scheme))
+            {
+                continue;
+            }
+            // The value token ending the segments before the
+            // scheme, glued across a split value.
+            for prefix_len in 1..=4.min(split) {
+                let prefix = segments[split - prefix_len..split]
+                    .iter()
+                    .map(|segment| &*segment.text)
+                    .collect::<Vec<_>>()
+                    .join("");
+                let token = prefix
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !is_credential_value_byte(c as u8) || !c.is_ascii());
+                // A value glued across segments, or carried in
+                // a name segment, must carry a digit or
+                // credential punctuation: joined benign words
+                // (`keep` + `title`) and a long key name
+                // (`description` before a `Bearer` value) are
+                // not a value token.
+                let name_prefix = segments[split - prefix_len..split]
+                    .iter()
+                    .any(|segment| segment.name);
+                let glued_value = (prefix_len == 1 && !name_prefix)
+                    || token.bytes().any(|byte| {
+                        byte.is_ascii_digit()
+                            || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+                    });
+                if glued_value && token.len() >= 8 && token.bytes().all(is_credential_value_byte) {
+                    return true;
+                }
             }
         }
     }
@@ -1406,8 +1779,10 @@ fn redact_json_value(
             let mut segments: Segments = Vec::new();
             let mut text_segments: Segments = Vec::new();
             for (key, item) in map.iter_mut() {
-                segments.push(residual_segment(&sanitize_sentinel(key), false));
-                if crate::url::is_credential_name(key) {
+                let mut key_segment = residual_segment(&sanitize_sentinel(key), false);
+                key_segment.name = true;
+                segments.push(key_segment);
+                if crate::url::is_credential_name(key) || name_is_unresolvable(key) {
                     let empty = match &*item {
                         serde_json::Value::String(text) => text.is_empty(),
                         serde_json::Value::Array(items) => items.is_empty(),
@@ -1752,8 +2127,11 @@ fn close_frames_to(
         } else if !frame.acc.judged
             && judge_segment_sequences(&frame.acc.segments, &frame.acc.text_segments, budget)
         {
-            if content_end > frame.content_start {
-                spans.push((frame.content_start, content_end, None));
+            // The joined credential may carry a piece in an
+            // attribute value, so the span covers the tag as
+            // well as the content.
+            if content_end > frame.raw_start {
+                spans.push((frame.raw_start, content_end, None));
             }
             let barrier = vec![residual_segment(REDACTED, false)];
             (barrier.clone(), barrier)
@@ -1919,7 +2297,8 @@ fn flush_character_data(
     let scanned = redact_text(raw);
     let residual = decode_character_data(&scanned);
     let carries = |text: &str| {
-        value_carries_credential(&text.replace(UNKNOWN_ENTITY, ""))
+        unresolvable_name_carries_credential(text)
+            || value_carries_credential(&text.replace(UNKNOWN_ENTITY, ""))
             || value_carries_credential(&text.replace(UNKNOWN_ENTITY, " "))
     };
     if carries(&decoded) && carries(&residual) {
@@ -1993,22 +2372,17 @@ fn xml_tag_credential(
     spans: &mut Vec<(usize, usize, Option<String>)>,
 ) -> Option<(bool, Segments)> {
     let local = tag.local_name().as_ref().to_string();
-    let mut credential = crate::url::is_credential_name(&local);
-    let mut segments: Segments = Vec::new();
+    let mut credential = crate::url::is_credential_name(&local) || name_is_unresolvable(&local);
     // Attribute values borrow from the tag buffer, whose start is
     // the name's start, one byte past the `<` in the body.
     let buffer_start = tag.name().as_ref().as_ptr() as usize;
+    let mut attributes: Vec<(String, usize, String)> = Vec::new();
     for attr in tag.attributes().with_checks(false) {
         let attr = attr.ok()?;
         let key = attr.key.as_ref().to_string();
-        let key_local = key.rsplit(':').next().unwrap_or(&key);
-        if key_local.eq_ignore_ascii_case("name") {
-            let decoded = decode_entities(&attr.value);
-            if crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, ""))
-                || crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, " "))
-            {
-                credential = true;
-            }
+        let key_local = key.rsplit(':').next().unwrap_or(&key).to_string();
+        if key_local.eq_ignore_ascii_case("name") && decoded_name_is_credential(&attr.value) {
+            credential = true;
         }
         if attr.value.is_empty() {
             continue;
@@ -2021,18 +2395,32 @@ fn xml_tag_credential(
         {
             return None;
         }
-        let value_start = tag_start + 1 + value_offset;
-        if crate::url::is_credential_name(key_local) {
-            spans.push((value_start, value_start + attr.value.len(), None));
+        attributes.push((
+            key_local,
+            tag_start + 1 + value_offset,
+            attr.value.as_ref().to_string(),
+        ));
+    }
+    let mut segments: Segments = Vec::new();
+    for (key_local, value_start, value) in attributes {
+        // A credential element's attribute values are part of
+        // the credential, the `name` attribute that names it
+        // aside; a credential-named or unresolvable attribute
+        // name redacts its value on any element.
+        if (credential && !key_local.eq_ignore_ascii_case("name"))
+            || crate::url::is_credential_name(&key_local)
+            || name_is_unresolvable(&key_local)
+        {
+            spans.push((value_start, value_start + value.len(), None));
             segments.push(residual_segment(REDACTED, false));
         } else {
             // A non-credential attribute can still carry a
             // credential assignment in its value.
-            let scanned = redact_body_scan(&attr.value);
-            if scanned != attr.value.as_ref() {
+            let scanned = redact_body_scan(&value);
+            if scanned != value {
                 spans.push((
                     value_start,
-                    value_start + attr.value.len(),
+                    value_start + value.len(),
                     Some(scanned.clone()),
                 ));
             }
@@ -2065,7 +2453,12 @@ fn redact_form_body(body: &str) -> Option<String> {
     let mut out = String::with_capacity(trimmed.len());
     for (index, pair) in trimmed.split('&').enumerate() {
         let (name, value) = pair.split_once('=')?;
-        if name.is_empty() {
+        if name.is_empty() || name.contains(';') {
+            // A `;` in a pair name is the tail of an entity
+            // reference the `&` split cut in half
+            // (`tok&foo;n=...`): not a form body, so the name
+            // scan judges it and fails the unresolvable name
+            // closed.
             return None;
         }
         if index > 0 {
@@ -2176,7 +2569,9 @@ fn markup_segments(scanned: &str) -> (Segments, Segments) {
         let inner = rest[1..close].trim_start_matches('/');
         let (name_end, name) = read_name(inner, 0).unwrap_or((0, ""));
         if !name.is_empty() {
-            segments.push(residual_segment(&sanitize_sentinel(name), false));
+            let mut name_segment = residual_segment(&sanitize_sentinel(name), false);
+            name_segment.name = true;
+            segments.push(name_segment);
         }
         // Attribute values, quoted or bare.
         let mut pos = name_end;
@@ -2287,9 +2682,44 @@ fn redact_body_scan_plain(body: &str) -> String {
             i += len;
             continue;
         }
-        if bytes[i].is_ascii_alphabetic()
-            && let Some((after_name, name)) = read_name(body, i)
+        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'&')
+            && let Some((after_name, unresolvable)) = read_unresolvable_name(body, i, false)
         {
+            let name = &body[i..after_name];
+            if unresolvable {
+                // The name cannot be resolved, so its value
+                // shape is unknown too: an assignment masks the
+                // whole line, and a scheme-shaped value token
+                // after whitespace masks as a scheme's would.
+                if let Some((value_start, value_end)) =
+                    assignment_value(body, after_name, ValueShape::Line)
+                        .or_else(|| truncated_assignment_value(body, after_name))
+                {
+                    out.push_str(&body[i..value_start]);
+                    out.push_str(REDACTED);
+                    i = value_end;
+                    continue;
+                }
+                let mut pos = after_name;
+                if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    let value_start = pos;
+                    while pos < bytes.len() && is_credential_value_byte(bytes[pos]) {
+                        pos += 1;
+                    }
+                    if pos - value_start >= 8 {
+                        out.push_str(&body[i..value_start]);
+                        out.push_str(REDACTED);
+                        i = pos;
+                        continue;
+                    }
+                }
+                out.push_str(name);
+                i = after_name;
+                continue;
+            }
             if crate::url::is_credential_name(name)
                 && let Some((value_start, value_end)) =
                     assignment_value(body, after_name, value_shape(name))
@@ -3219,6 +3649,121 @@ Host: api.opensuse.org";
         // Benign structured content keeps its shape.
         let body = r#"{"name":"keep","title":"Bearer token expired"}"#;
         assert!(redact_body(body).contains("keep"), "{}", redact_body(body));
+    }
+
+    #[test]
+    fn redact_body_fails_closed_on_unresolvable_entity_names() {
+        // An unknown entity inside or against a name makes the
+        // name unresolvable: its expansion is whatever the
+        // (redacted) DOCTYPE declared, so every name position
+        // fails closed instead of judging only the empty and
+        // space readings.
+        for body in [
+            "<!DOCTYPE data [<!ENTITY foo \"e\">]><data name=\"tok&foo;n\">MARKERvalue123</data>",
+            "<!DOCTYPE data [<!ENTITY foo \"e\">]><data name=\"tok&foo;n\">MARKERvalue123",
+            r#"<data name="t&foo;ken">MARKERvalue123</data>"#,
+            r#"<data name="passwo&foo;d">MARKERvalue123</data>"#,
+            r#"<data name="t&foo;k&bar;n">MARKERvalue123</data>"#,
+            r#"<root><data name="tok&foo;n">MARKERvalue123</data></root>"#,
+            r#"see <data name="tok&foo;n">MARKERvalue123</data> end"#,
+            r#"see <data name="tok&foo;n">MARKERvalue123"#,
+            r#"<data tok&foo;en="MARKERvalue123">keep</data>"#,
+            r#"see <data tok&foo;en="MARKERvalue123">keep</data> end"#,
+            "<tok&foo;en>MARKERvalue123</tok&foo;en>",
+            "see <tok&foo;en>MARKERvalue123</tok&foo;en> end",
+            "<tok&foo;en>MARKERvalue123",
+            "tok&foo;n=MARKERvalue123",
+            "tok&foo;n = MARKERvalue123",
+            "Authoriz&foo;tion: Bearer MARKERvalue123",
+            r#""tok&foo;n": "MARKERvalue123""#,
+            "&foo;token=MARKERvalue123",
+            "&foo;token = MARKERvalue123",
+            "<next>tok&foo;n=MARKERvalue123</next>",
+            r#"<a title="tok&foo;n=MARKERvalue123">keep</a>"#,
+            "<next><!-- tok&foo;n=MARKERvalue123 --></next>",
+            "<next><?x tok&foo;n=MARKERvalue123?></next>",
+            "next=tok&foo;n=MARKERvalue123&name=keep",
+            "tok&foo;n=MARKERvalue123&name=keep",
+            r#"{"next":"tok&foo;n=MARKERvalue123","name":"keep"}"#,
+            r#"{"tok&foo;n":"MARKERvalue123","name":"keep"}"#,
+            "key gh&foo;_MARKERvalue1234567890abcd leaked",
+            "<next>gh&foo;_MARKERvalue1234567890abcd</next>",
+            r#"{"next":"gh&foo;_MARKERvalue1234567890abcd"}"#,
+            "Bear&foo;r MARKERvalue123",
+            "<next>Bear&foo;r MARKERvalue123</next>",
+            r#"{"next":"Bear&foo;r MARKERvalue123"}"#,
+            r#"<token a="MARKERvalue123">keep</token>"#,
+            r#"<data name="token" a="MARKERvalue123">keep</data>"#,
+            r#"<token a="MARKERvalue123"/>"#,
+            r#"see <token a="MARKERvalue123">keep</token> end"#,
+            r#"see <token a="MARKERvalue123"/> end"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        for args in [
+            vec!["--tok&foo;n", "MARKERvalue123"],
+            vec!["Bear&foo;r", "MARKERvalue123"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+        }
+        // Benign content with no unresolvable name keeps its shape.
+        for body in [
+            "<p>fish &amp; chips</p>",
+            "hello &foo; chips",
+            r#"<data name="content">keep</data>"#,
+            r#"{"name":"keep","title":"hello world"}"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(
+                redacted.contains("chips") || redacted.contains("keep"),
+                "{body} -> {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_body_judges_split_credentials_in_reverse_order() {
+        // A credential split across segments leaks piece by
+        // piece in either order: the value segment preceding
+        // its scheme or name segment is judged joined reversed
+        // as well as forward.
+        for body in [
+            r#"<next a="MARKERvalue123">Bearer</next>"#,
+            "<next><b>MARKERvalue123</b>Bearer</next>",
+            "<next>MARKERvalue123<b>Bearer</b></next>",
+            "<next>MARKERvalue123<!--x-->Bearer</next>",
+            r#"["MARKERvalue123","Bearer"]"#,
+            r#"{"a":"MARKERvalue123","b":"Bearer"}"#,
+            "MARKERvalue123<!--x-->Bearer",
+            r#"["MARKERvalue123","token="]"#,
+            r#"{"a":"MARKERvalue123","b":"token="}"#,
+            "MARKERvalue123<!--x-->token=",
+            r#"<next a="MARKERvalue123">token=</next>"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        for args in [
+            vec!["MARKERvalue123", "Bearer"],
+            vec!["MARKERvalue123", "--token="],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+        }
+        // Benign reversed prose keeps content.
+        let body = r#"["expired","Bearer"]"#;
+        assert!(
+            redact_body(body).contains("expired"),
+            "{}",
+            redact_body(body)
+        );
+        let args: Vec<String> = ["expired", "Bearer"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(mask_argv(&args).join(" ").contains("expired"));
     }
 
     #[test]
