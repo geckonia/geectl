@@ -1002,9 +1002,10 @@ const COMMAND_RECEIVER_NAMES: &[&str] = &["cmd", "command", "git_cmd"];
 /// spawned outside the `crate::env` spawn wrappers. The file
 /// is parsed with `syn` and the scan runs over the syntax
 /// tree, so grouped, nested and renamed imports, type
-/// aliases, function pointers, UFCS calls and parenthesized
-/// receivers read the same as the plain shapes; macro bodies
-/// are scanned as token streams for the same shapes.
+/// aliases, function pointers, UFCS calls and grouped
+/// (parenthesised or block) receivers read the same as
+/// the plain shapes; macro bodies are scanned as token
+/// streams for the same shapes.
 ///
 /// The scan is the early check under `cargo test`, not the
 /// enforcement: a syntax scan cannot resolve every alias,
@@ -1018,7 +1019,7 @@ const COMMAND_RECEIVER_NAMES: &[&str] = &["cmd", "command", "git_cmd"];
 /// platforms' `cfg`s is checked by the leg that compiles
 /// it. The scan itself is cfg-blind: it flags the plain
 /// shapes, macro fragments composing the seam path (either
-/// segment, or both, as a fragment, and a parenthesised
+/// segment, or both, as a fragment, and a grouped
 /// fragment receiver), and silencing allows under any
 /// `cfg`, including one no leg compiles. A macro defined
 /// outside the scanned file and invoked with a seam
@@ -1318,6 +1319,15 @@ fn is_command_new_call(expr: &syn::Expr) -> bool {
     last == "new" && prev == Some("Command") && before_prev != Some("clap")
 }
 
+/// The tail expression a block evaluates to, when its
+/// last statement is an expression with no semicolon.
+fn block_tail_expr(block: &syn::Block) -> Option<&syn::Expr> {
+    match block.stmts.last() {
+        Some(syn::Stmt::Expr(expr, None)) => Some(expr),
+        _ => None,
+    }
+}
+
 /// The kind an initializer expression builds, if the file
 /// shows it: a seam command, a `Command::new`, a thread
 /// builder, or a chain or binding of one of those.
@@ -1325,6 +1335,15 @@ fn expr_kind(expr: &syn::Expr, kinds: &ReceiverKinds) -> Option<ReceiverKind> {
     match expr {
         syn::Expr::Paren(paren) => expr_kind(&paren.expr, kinds),
         syn::Expr::Group(group) => expr_kind(&group.expr, kinds),
+        syn::Expr::Block(block) => {
+            block_tail_expr(&block.block).and_then(|tail| expr_kind(tail, kinds))
+        }
+        syn::Expr::Unsafe(unsafe_expr) => {
+            block_tail_expr(&unsafe_expr.block).and_then(|tail| expr_kind(tail, kinds))
+        }
+        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            expr_kind(&unary.expr, kinds)
+        }
         syn::Expr::Reference(reference) => expr_kind(&reference.expr, kinds),
         syn::Expr::MethodCall(call) => expr_kind(&call.receiver, kinds),
         syn::Expr::Call(_) => {
@@ -1456,6 +1475,15 @@ fn receiver_is_command(expr: &syn::Expr, kinds: &ReceiverKinds) -> bool {
     match expr {
         syn::Expr::Paren(paren) => receiver_is_command(&paren.expr, kinds),
         syn::Expr::Group(group) => receiver_is_command(&group.expr, kinds),
+        syn::Expr::Block(block) => {
+            block_tail_expr(&block.block).is_some_and(|tail| receiver_is_command(tail, kinds))
+        }
+        syn::Expr::Unsafe(unsafe_expr) => {
+            block_tail_expr(&unsafe_expr.block).is_some_and(|tail| receiver_is_command(tail, kinds))
+        }
+        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_is_command(&unary.expr, kinds)
+        }
         syn::Expr::Reference(reference) => receiver_is_command(&reference.expr, kinds),
         syn::Expr::MethodCall(call) => receiver_is_command(&call.receiver, kinds),
         syn::Expr::Call(_) => is_env_command_call(expr),
@@ -1484,6 +1512,15 @@ fn receiver_roots_at_command_new(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Paren(paren) => receiver_roots_at_command_new(&paren.expr),
         syn::Expr::Group(group) => receiver_roots_at_command_new(&group.expr),
+        syn::Expr::Block(block) => {
+            block_tail_expr(&block.block).is_some_and(receiver_roots_at_command_new)
+        }
+        syn::Expr::Unsafe(unsafe_expr) => {
+            block_tail_expr(&unsafe_expr.block).is_some_and(receiver_roots_at_command_new)
+        }
+        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
+            receiver_roots_at_command_new(&unary.expr)
+        }
         syn::Expr::Reference(reference) => receiver_roots_at_command_new(&reference.expr),
         syn::Expr::MethodCall(call) => receiver_roots_at_command_new(&call.receiver),
         syn::Expr::Call(_) => is_command_new_call(expr),
@@ -1625,9 +1662,12 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
 /// macro argument list: a callable expression directly
 /// precedes it (a name, a path or turbofish call, a macro
 /// `!`, a grouped or indexed callable, a tuple field).
-/// A keyword introducing the grouped expression
-/// (`return ($b).spawn()`) and a bare `!` negation do not
-/// make it one.
+/// For a brace group that is what separates macro
+/// arguments (`make_cmd!{$b}`, `make_cmd{$b}`) from a
+/// block receiver (`{ $b }.spawn()`). A keyword
+/// introducing the grouped expression
+/// (`return ($b).spawn()`, `unsafe { $b }.spawn()`) and
+/// a bare `!` negation do not make it one.
 fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
     // A turbofish call (`make_cmd::<_>($b)`): the `<`
     // matching the `>` before the group follows a `::`.
@@ -1670,7 +1710,18 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
     let callable_name = |at: usize| match tokens.get(at) {
         Some(MacroToken::Ident(name, _)) => !matches!(
             name.as_str(),
-            "return" | "if" | "while" | "match" | "for" | "in" | "break" | "else"
+            "return"
+                | "if"
+                | "while"
+                | "match"
+                | "for"
+                | "in"
+                | "break"
+                | "else"
+                | "unsafe"
+                | "async"
+                | "const"
+                | "loop"
         ),
         Some(MacroToken::Close) => true,
         Some(MacroToken::Punct('>')) => turbofish_before(at),
@@ -1700,9 +1751,9 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
 /// do both segments as fragments (`$a::$b`), a seam head
 /// with a fragment tail (`env::$b`, `Command::$b`), a
 /// fragment method call (`$b.$m()`, with a turbofish
-/// `$b.$m::<_, _>()`), and a parenthesised simple
-/// receiver (`($b).spawn()`, `(&b).spawn()`,
-/// `(&mut $b).spawn()`), which reads
+/// `$b.$m::<_, _>()`), and a grouped simple receiver
+/// (`($b).spawn()`, `(&b).spawn()`, `(&mut $b).spawn()`,
+/// `{ $b }.spawn()`, `({ $b }).spawn()`), which reads
 /// the same as the plain receiver. A
 /// `.spawn(` on a chained receiver reads as a group boundary
 /// before the dot and is left alone here: the chain root is
@@ -1710,7 +1761,9 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
 /// compiled receiver. A call argument list
 /// (`make_cmd($b).spawn()`) and an index group
 /// (`cmds[$b].spawn()`) are chained receivers of that
-/// kind, not grouped receivers.
+/// kind, not grouped receivers; a brace group after a
+/// macro `!` or a callable name is macro arguments of
+/// that kind, not a block receiver.
 fn macro_bypasses(
     stream: &proc_macro2::TokenStream,
     kinds: &ReceiverKinds,
@@ -1841,9 +1894,10 @@ fn macro_bypasses(
                 offenders.push((line, ".$..()".to_string()));
             }
         }
-        // A parenthesised simple receiver (`($b).spawn()`,
+        // A grouped simple receiver (`($b).spawn()`,
         // `(&b).spawn()`, `(&mut $b).spawn()`,
-        // `(self.cmd).spawn()`): the group
+        // `(self.cmd).spawn()`, `{ $b }.spawn()`,
+        // `({ $b }).spawn()`): the group
         // before the dot holds only the receiver, so it
         // reads the same as the plain shape.
         if matches!(name, "spawn" | "spawn_scoped")
@@ -1866,34 +1920,49 @@ fn macro_bypasses(
                     _ => {}
                 }
             }
-            // Only a parenthesised group is a grouped
-            // receiver, and a call argument list is a
-            // chained receiver, left alone like any other
-            // chain: the call's return type is not visible
-            // in the token stream.
+            // Only a parenthesised group or a brace block
+            // is a grouped receiver, and a call or macro
+            // argument list is a chained receiver, left
+            // alone like any other chain: the call's
+            // return type is not visible in the token
+            // stream. An index group is a chain the same
+            // way.
             if let Some(open) = open
-                && matches!(tokens.get(open), Some(MacroToken::Open('(')))
+                && matches!(tokens.get(open), Some(MacroToken::Open('(' | '{')))
                 && !group_is_call_arguments(&tokens, open)
             {
                 let mut inner = &tokens[open + 1..at - 2];
+                let mut inner_at = open + 1;
                 // Unwrap nested groups and references, with
                 // the `mut` of a mutable borrow (`&mut $b`).
+                // A nested brace group unwraps only as a
+                // block, not as macro arguments.
                 loop {
-                    if inner.len() >= 2
-                        && matches!(inner.first(), Some(MacroToken::Open('(')))
+                    let grouped = inner.len() >= 2
                         && matches!(inner.last(), Some(MacroToken::Close))
-                    {
+                        && match inner.first() {
+                            Some(MacroToken::Open('(')) => true,
+                            Some(MacroToken::Open('{')) => {
+                                !group_is_call_arguments(&tokens, inner_at)
+                            }
+                            _ => false,
+                        };
+                    if grouped {
                         inner = &inner[1..inner.len() - 1];
+                        inner_at += 1;
                     } else if matches!(inner.first(), Some(MacroToken::Punct('&'))) {
                         inner = &inner[1..];
+                        inner_at += 1;
                         if matches!(
                             inner.first(),
                             Some(MacroToken::Ident(name, _)) if name == "mut"
                         ) {
                             inner = &inner[1..];
+                            inner_at += 1;
                         }
                     } else if matches!(inner.first(), Some(MacroToken::Punct('*'))) {
                         inner = &inner[1..];
+                        inner_at += 1;
                     } else {
                         break;
                     }
@@ -3205,6 +3274,19 @@ mod tests {
             "macro_rules! m { ($b:ident) => { fn f() { return ($b).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = !($b).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = [($b).spawn(|| {})]; } } }",
+            // A brace-block simple receiver reads the same
+            // as the parenthesised one, nested either way.
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = ({ $b }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (( { $b } )).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { return { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident, $s:ident) => { fn f() { return { $b }.spawn_scoped($s, || {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { &mut $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { ($b) }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = unsafe { $b }.spawn(|| {}); } } }",
+            "fn f(b: std::thread::Builder) { { b }.spawn(|| {}); }",
+            "fn f() { let cmd = { std::thread::Builder::new() }; cmd.spawn(|| {}); }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(!offenders.is_empty(), "missed: {source}");
@@ -3281,6 +3363,20 @@ mod tests {
             "macro_rules! m { ($b:ident) => { make_cmd!($b).spawn() } }",
             "macro_rules! m { ($b:ident) => { (make_cmd)($b).spawn() } }",
             "macro_rules! m { ($b:ident) => { cmds[$b].spawn() } }",
+            // A brace group after a macro `!` or a callable
+            // name is macro arguments, not a block receiver;
+            // a block holding a command receiver is wrapped.
+            "macro_rules! m { ($b:ident) => { make_cmd!{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident) => { foo::make_cmd!{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident, $m:ident) => { $m!{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident) => { (make_cmd!{$b}).spawn() } }",
+            "macro_rules! m { ($b:ident) => { make_cmd{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident) => { cmds[($b)].spawn() } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { cmd }.spawn(); } } }",
+            "fn f(cmd: &mut std::process::Command) { { cmd }.spawn(); }",
+            "fn f(cmd: &mut std::process::Command) { unsafe { cmd }.spawn(); }",
+            "fn f() { { crate::env::command(\"git\") }.spawn(); }",
+            "fn f() { let x = { crate::env::command(\"git\") }; x.spawn(); }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(offenders.is_empty(), "flagged {source}: {offenders:?}");
