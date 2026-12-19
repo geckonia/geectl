@@ -1077,6 +1077,17 @@ pub struct BuildDisplay {
     pub incomplete: bool,
 }
 
+/// Whether an error is a credential failure: the credential
+/// itself failed or is missing, so no further authenticated
+/// request may issue after it. Other failures (a server error, a
+/// missing cell) say nothing about the credential.
+fn credential_failure(err: &GeectlError) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::AuthFailed | ErrorKind::MissingCredentials | ErrorKind::CredentialsNotForwarded
+    )
+}
+
 /// Parse a `<buildinfo ...>...</buildinfo>` document into the error
 /// blocking the build, if any, and the build dependency names. A
 /// document that is not a buildinfo — or a `<bdep>` without a name —
@@ -4586,15 +4597,22 @@ impl<'a> ObsClient<'a> {
     /// `linkinfo.lsrcmd5 == revision` with no expansion error.
     /// `scheduled` is confirmed through `_status` and `building`
     /// through `_jobstatus`; both are branch activity, never
-    /// revision proof, so they report unbound. Dirty cells,
-    /// missing statuses, unproven expansions and every other
-    /// code report `unknown` (a matrix `broken`/`unresolvable`
-    /// keeps its code, unbound). The source head must sit at
-    /// `revision` before and after the read: a moved head
-    /// reports no rows and `incomplete`, never rows bound to the
-    /// wrong revision. A confirming read that fails marks the
-    /// display `incomplete` and its row `unknown`.
-    /// Requires OBS credentials.
+    /// revision proof, so they report unbound. Dirty cells (one
+    /// `unknown` row per known plain/flavor status), missing
+    /// statuses, unproven expansions and every other code report
+    /// `unknown` (a matrix `broken`/`unresolvable` keeps its
+    /// code, unbound). The source head must sit at `revision`
+    /// before and after the read: a moved head reports no rows
+    /// and `incomplete`, never rows bound to the wrong revision.
+    /// A confirming read that fails marks the display
+    /// `incomplete` and its row `unknown` — except a credential
+    /// failure (`AuthFailed`, `MissingCredentials`,
+    /// `CredentialsNotForwarded`), which propagates at once: no
+    /// further authenticated request issues after it, so a
+    /// polling consumer stops instead of hammering a failing
+    /// credential. `revision` is the lowercase srcmd5 spelling
+    /// the server reports; an uppercase spelling is invalid
+    /// input. Requires OBS credentials.
     pub fn build_display(
         &self,
         project: &str,
@@ -4609,7 +4627,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if !is_md5(revision) {
+        if !is_md5(revision)
+            || !revision
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS source revision: {revision:?} is not a srcmd5"),
@@ -4633,9 +4655,11 @@ impl<'a> ObsClient<'a> {
             || head.entries.iter().any(|entry| entry.name == "_link");
         let mut incomplete = false;
         let expanded_srcmd5 = if linked {
-            self.expanded_srcmd5(project, package, revision)
-                .ok()
-                .flatten()
+            match self.expanded_srcmd5(project, package, revision) {
+                Ok(expanded) => expanded,
+                Err(err) if credential_failure(&err) => return Err(err),
+                Err(_) => None,
+            }
         } else {
             Some(revision.to_string())
         };
@@ -4656,25 +4680,22 @@ impl<'a> ObsClient<'a> {
                 incomplete = true;
                 continue;
             }
-            let statuses: Vec<(&PackageBuildStatus, Option<String>)> = if cell.dirty {
-                Vec::new()
-            } else {
-                cell.statuses
-                    .iter()
-                    .filter_map(|status| {
-                        if status.package == package {
-                            Some((status, None))
-                        } else {
-                            status
-                                .package
-                                .strip_prefix(package)
-                                .and_then(|rest| rest.strip_prefix(':'))
-                                .filter(|flavor| !flavor.is_empty())
-                                .map(|flavor| (status, Some(flavor.to_string())))
-                        }
-                    })
-                    .collect()
-            };
+            let statuses: Vec<(&PackageBuildStatus, Option<String>)> = cell
+                .statuses
+                .iter()
+                .filter_map(|status| {
+                    if status.package == package {
+                        Some((status, None))
+                    } else {
+                        status
+                            .package
+                            .strip_prefix(package)
+                            .and_then(|rest| rest.strip_prefix(':'))
+                            .filter(|flavor| !flavor.is_empty())
+                            .map(|flavor| (status, Some(flavor.to_string())))
+                    }
+                })
+                .collect();
             if statuses.is_empty() {
                 rows.push(BuildDisplayRow {
                     repository: cell.repository.clone(),
@@ -4687,13 +4708,21 @@ impl<'a> ObsClient<'a> {
                 continue;
             }
             for (status, flavor) in statuses {
-                let (state, revision_bound) = self.confirm_display_state(
-                    project,
-                    cell,
-                    status,
-                    expanded_srcmd5.as_deref(),
-                    &mut incomplete,
-                );
+                // A dirty cell proves nothing, but its known
+                // statuses still name the flavor rows: one
+                // `unknown` row each, never one collapsed plain
+                // row.
+                let (state, revision_bound) = if cell.dirty {
+                    ("unknown".to_string(), false)
+                } else {
+                    self.confirm_display_state(
+                        project,
+                        cell,
+                        status,
+                        expanded_srcmd5.as_deref(),
+                        &mut incomplete,
+                    )?
+                };
                 rows.push(BuildDisplayRow {
                     repository: cell.repository.clone(),
                     arch: cell.arch.clone(),
@@ -4713,8 +4742,10 @@ impl<'a> ObsClient<'a> {
 
     /// The expanded srcmd5 of a linked package at `revision`:
     /// the `expand=1&rev=<revision>` directory's srcmd5, proven
-    /// by `linkinfo.lsrcmd5 == revision` and no expansion error.
-    /// None when the expansion is unproven for the revision.
+    /// by `linkinfo.lsrcmd5 == revision`, no expansion error,
+    /// and `linkinfo.xsrcmd5` agreeing with the directory
+    /// srcmd5 when present. None when the expansion is
+    /// unproven for the revision.
     fn expanded_srcmd5(
         &self,
         project: &str,
@@ -4734,12 +4765,24 @@ impl<'a> ObsClient<'a> {
         if link.error.is_some() || link.lsrcmd5.as_deref() != Some(revision) {
             return Ok(None);
         }
-        Ok(listing.srcmd5.filter(|srcmd5| is_md5(srcmd5)))
+        let Some(srcmd5) = listing.srcmd5.filter(|srcmd5| is_md5(srcmd5)) else {
+            return Ok(None);
+        };
+        if link
+            .xsrcmd5
+            .as_deref()
+            .is_some_and(|xsrcmd5| xsrcmd5 != srcmd5)
+        {
+            return Ok(None);
+        }
+        Ok(Some(srcmd5))
     }
 
     /// Confirm one matrix status for the display: the proven
     /// state and whether it is revision-bound. A confirming read
-    /// that fails marks `incomplete` and proves nothing.
+    /// that fails marks `incomplete` and proves nothing, except
+    /// a credential failure, which propagates so no further
+    /// authenticated request issues.
     fn confirm_display_state(
         &self,
         project: &str,
@@ -4747,16 +4790,17 @@ impl<'a> ObsClient<'a> {
         status: &PackageBuildStatus,
         expanded_srcmd5: Option<&str>,
         incomplete: &mut bool,
-    ) -> (String, bool) {
+    ) -> Result<(String, bool), GeectlError> {
         let unknown = || ("unknown".to_string(), false);
         match status.code.as_str() {
             "scheduled" => {
                 match self.build_status(project, &status.package, &cell.repository, &cell.arch) {
-                    Ok(Some(code)) if code == "scheduled" => ("scheduled".to_string(), false),
-                    Ok(_) => unknown(),
+                    Ok(Some(code)) if code == "scheduled" => Ok(("scheduled".to_string(), false)),
+                    Ok(_) => Ok(unknown()),
+                    Err(err) if credential_failure(&err) => Err(err),
                     Err(_) => {
                         *incomplete = true;
-                        unknown()
+                        Ok(unknown())
                     }
                 }
             }
@@ -4768,22 +4812,23 @@ impl<'a> ObsClient<'a> {
                             && job.endtime.is_none()
                             && job.arch.as_ref().is_none_or(|arch| arch == &cell.arch) =>
                     {
-                        ("building".to_string(), false)
+                        Ok(("building".to_string(), false))
                     }
-                    Ok(_) => unknown(),
+                    Ok(_) => Ok(unknown()),
+                    Err(err) if credential_failure(&err) => Err(err),
                     Err(_) => {
                         *incomplete = true;
-                        unknown()
+                        Ok(unknown())
                     }
                 }
             }
             code @ ("succeeded" | "failed" | "broken" | "unresolvable") => {
                 let Some(expanded) = expanded_srcmd5 else {
-                    return if matches!(code, "broken" | "unresolvable") {
+                    return Ok(if matches!(code, "broken" | "unresolvable") {
                         (code.to_string(), false)
                     } else {
                         unknown()
-                    };
+                    });
                 };
                 match self.job_history(
                     project,
@@ -4804,22 +4849,25 @@ impl<'a> ObsClient<'a> {
                                     .is_none_or(|repo| repo == &cell.repository)
                                 && job.arch.as_ref().is_none_or(|arch| arch == &cell.arch) =>
                         {
-                            (code.to_string(), true)
+                            Ok((code.to_string(), true))
                         }
-                        _ if matches!(code, "broken" | "unresolvable") => (code.to_string(), false),
-                        _ => unknown(),
+                        _ if matches!(code, "broken" | "unresolvable") => {
+                            Ok((code.to_string(), false))
+                        }
+                        _ => Ok(unknown()),
                     },
+                    Err(err) if credential_failure(&err) => Err(err),
                     Err(_) => {
                         *incomplete = true;
                         if matches!(code, "broken" | "unresolvable") {
-                            (code.to_string(), false)
+                            Ok((code.to_string(), false))
                         } else {
-                            unknown()
+                            Ok(unknown())
                         }
                     }
                 }
             }
-            _ => unknown(),
+            _ => Ok(unknown()),
         }
     }
 
@@ -8033,6 +8081,160 @@ mod tests {
         let err = client.build_display("home:test", "foo", "42").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
+        // An uppercase srcmd5 is not the revision spelling the
+        // server reports; it is invalid input, not a moved head.
+        let err = client
+            .build_display("home:test", "foo", &DISPLAY_REV.to_uppercase())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn build_display_auth_failure_stops_without_further_requests() {
+        // An auth failure on a confirming read propagates and
+        // stops the display: the second cell and the final head
+        // re-read never issue another authenticated request.
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result><result project=\"home:test\" repository=\"standard\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix)
+            .with_get_error(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+                ErrorKind::AuthFailed,
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/aarch64/_jobhistory?package=foo&limit=1",
+                &format!("<jobhistlist><jobhist package=\"foo\" code=\"failed\" srcmd5=\"{DISPLAY_REV}\"/></jobhistlist>"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let calls = http.get_calls();
+        let urls: Vec<&str> = calls.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://api.opensuse.org/source/home:test/foo",
+                "https://api.opensuse.org/build/home:test/_result?package=foo&multibuild=1",
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_display_expansion_auth_failure_stops_without_further_requests() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"_link\"/><linkinfo project=\"devel:example\" package=\"foo\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix).with_get_error(
+            &format!("https://api.opensuse.org/source/home:test/foo?expand=1&rev={DISPLAY_REV}"),
+            ErrorKind::AuthFailed,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(http.get_calls().len(), 2, "{:?}", http.get_calls());
+    }
+
+    #[test]
+    fn build_display_scheduled_auth_failure_propagates() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"building\" state=\"building\"><status package=\"foo\" code=\"scheduled\"/></result></resultlist>";
+        let http = display_http(&head, matrix).with_get_error(
+            "https://api.opensuse.org/build/home:test/standard/x86_64/foo/_status",
+            ErrorKind::MissingCredentials,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert_eq!(http.get_calls().len(), 3, "{:?}", http.get_calls());
+    }
+
+    #[test]
+    fn build_display_non_auth_confirming_failure_stays_incomplete() {
+        // A confirming read that fails for a non-auth reason
+        // still marks the display incomplete and proves nothing;
+        // only credential failures stop the read.
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix).with_get_error(
+            "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+            ErrorKind::ServerError,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(display.incomplete);
+        assert_eq!(display.rows.len(), 1);
+        assert_eq!(display.rows[0].state, "unknown");
+        assert!(!display.rows[0].revision_bound);
+    }
+
+    #[test]
+    fn build_display_dirty_multibuild_cell_keeps_flavor_rows() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"true\"><status package=\"foo\" code=\"succeeded\"/><status package=\"foo:test\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert_eq!(display.rows.len(), 2, "{:?}", display.rows);
+        assert_eq!(display.rows[0].package, "foo");
+        assert_eq!(display.rows[0].flavor, None);
+        assert_eq!(display.rows[1].package, "foo:test");
+        assert_eq!(display.rows[1].flavor.as_deref(), Some("test"));
+        assert!(
+            display
+                .rows
+                .iter()
+                .all(|row| row.state == "unknown" && !row.revision_bound)
+        );
+    }
+
+    #[test]
+    fn build_display_xsrcmd5_mismatch_is_unproven() {
+        // The linkinfo's own expanded srcmd5 must agree with the
+        // directory srcmd5 jobs bind to; a disagreement is an
+        // unproven expansion, never a bound row.
+        let expanded = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"_link\"/><linkinfo project=\"devel:example\" package=\"foo\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix)
+            .with_get(
+                &format!("https://api.opensuse.org/source/home:test/foo?expand=1&rev={DISPLAY_REV}"),
+                &format!("<directory name=\"foo\" srcmd5=\"{expanded}\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{DISPLAY_REV}\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\"/></directory>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+                &format!("<jobhistlist><jobhist package=\"foo\" code=\"failed\" srcmd5=\"{expanded}\"/></jobhistlist>"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(display.incomplete);
+        assert_eq!(display.expanded_srcmd5, None);
+        assert_eq!(display.rows[0].state, "unknown");
+        assert!(!display.rows[0].revision_bound);
     }
 
     #[test]
