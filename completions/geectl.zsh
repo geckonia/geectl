@@ -6133,7 +6133,7 @@ _geectl__subcmd__build_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
-'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -6224,7 +6224,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
-'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -7045,7 +7045,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
-'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \

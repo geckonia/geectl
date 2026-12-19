@@ -184,7 +184,8 @@ pub enum BuildCommand {
     /// Read the revision-bound build display for a package at
     /// one unexpanded source revision: one row per
     /// repository/architecture/flavor cell, each state proven
-    /// for the revision or reported unbound/`unknown`.
+    /// for the revision or reported unbound/`unknown`. A
+    /// credential failure stops the read and exits non-zero.
     Display {
         /// The project the package is in.
         project: String,
