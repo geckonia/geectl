@@ -8391,13 +8391,22 @@ pub(crate) mod tests {
 
     #[test]
     fn auth_breaker_persists_across_clients_without_storing_the_secret() {
+        // One distinctive synthetic marker is both the
+        // credential presented and the string asserted absent
+        // from the persisted file, so the assertion fails if
+        // the password is ever written verbatim.
+        const SECRET_MARKER: &str = "auth-breaker-secret-marker-7f3b";
+        let credential = Credentials::Basic {
+            username: "alice".to_string(),
+            password: SECRET_MARKER.to_string(),
+        };
         let state = crate::obs::test_support::TestTempDir::new("auth-breaker");
         let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
         let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
         let server = CountingServer::serve_status("bad credentials", 401);
         let url = server.url();
         let first = UreqClient::new(Timeout::default()).unwrap();
-        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        let _ = first.get_with(&url, &credential).unwrap_err();
         drop(first);
         assert_eq!(server.hits(), 1);
         // The persisted trip: one 0600 file under the state
@@ -8422,13 +8431,13 @@ pub(crate) mod tests {
         }
         let stored = std::fs::read_to_string(&files[0]).unwrap();
         assert!(
-            !stored.contains("hunter2"),
+            !stored.contains(SECRET_MARKER),
             "the secret must not be persisted"
         );
         // A new client (a new process, for the breaker's
         // purposes) refuses the same credential locally.
         let second = UreqClient::new(Timeout::default()).unwrap();
-        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        let err = second.get_with(&url, &credential).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
         assert_eq!(server.hits(), 1, "the persisted breaker sends nothing");

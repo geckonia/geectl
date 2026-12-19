@@ -307,10 +307,12 @@ impl AuthBreaker {
     /// still applies, and refusing every credentialed request
     /// because `HOME` is unset would break the container and
     /// agent runs that need the breaker most. Under
-    /// `cfg(test)` only a pinned `XDG_STATE_HOME` persists,
-    /// so unit tests never touch the developer's real state.
+    /// `cfg(test)` only a pinned `XDG_STATE_HOME` persists
+    /// (an ambient one reads as unset through
+    /// [`crate::env::var_explicit`]), so unit tests never
+    /// touch the developer's real state.
     pub(crate) fn from_env() -> AuthBreaker {
-        let xdg_state_home = crate::env::var("XDG_STATE_HOME").ok();
+        let xdg_state_home = crate::env::var_explicit("XDG_STATE_HOME");
         let home = crate::env::var("HOME").ok();
         let userprofile = crate::env::var("USERPROFILE").ok();
         let home = home_dir(home.as_deref(), userprofile.as_deref());
@@ -1603,6 +1605,26 @@ mod tests {
         // spec; under cfg(test) the home default is skipped.
         assert_eq!(state_dir(Some("relative"), Some(TEST_HOME)), None);
         assert_eq!(state_dir(None, None), None);
+    }
+
+    #[test]
+    fn from_env_persists_only_to_a_pinned_state_home_in_tests() {
+        use crate::obs::test_support::RestoreVar;
+        // Unpinned: an ambient absolute XDG_STATE_HOME is the
+        // developer's real state directory and must not be
+        // used, so a fixture 401 cannot write a trip there.
+        assert_eq!(AuthBreaker::from_env().state_dir, None);
+        // A pinned HOME alone does not persist either: only
+        // a pinned XDG_STATE_HOME names the state path.
+        let _home = RestoreVar::set("HOME", TEST_HOME);
+        assert_eq!(AuthBreaker::from_env().state_dir, None);
+        drop(_home);
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-pinned");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        assert_eq!(
+            AuthBreaker::from_env().state_dir,
+            Some(state.0.join("geectl").join("auth-breaker"))
+        );
     }
 
     fn memory_breaker() -> AuthBreaker {
