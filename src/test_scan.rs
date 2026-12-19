@@ -1621,6 +1621,74 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
     offenders
 }
 
+/// True when the group opening at `open` is a call or
+/// macro argument list: a callable expression directly
+/// precedes it (a name, a path or turbofish call, a macro
+/// `!`, a grouped or indexed callable, a tuple field).
+/// A keyword introducing the grouped expression
+/// (`return ($b).spawn()`) and a bare `!` negation do not
+/// make it one.
+fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
+    // A turbofish call (`make_cmd::<_>($b)`): the `<`
+    // matching the `>` before the group follows a `::`.
+    // An arrow `->` and groups inside the turbofish do
+    // not count as angle brackets.
+    let turbofish_before = |close_angle: usize| {
+        let mut angle = 0usize;
+        let mut group = 0usize;
+        for back in (0..=close_angle).rev() {
+            match tokens.get(back) {
+                Some(MacroToken::Close) => group += 1,
+                Some(MacroToken::Open(_)) => {
+                    if group == 0 {
+                        return false;
+                    }
+                    group -= 1;
+                }
+                Some(MacroToken::Punct('>')) if group == 0 => {
+                    if back > 0 && matches!(tokens.get(back - 1), Some(MacroToken::Punct('-'))) {
+                        continue;
+                    }
+                    angle += 1;
+                }
+                Some(MacroToken::Punct('<')) if group == 0 => {
+                    if angle == 0 {
+                        return false;
+                    }
+                    angle -= 1;
+                    if angle == 0 {
+                        return back >= 2
+                            && matches!(tokens.get(back - 1), Some(MacroToken::Punct(':')))
+                            && matches!(tokens.get(back - 2), Some(MacroToken::Punct(':')));
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    let callable_name = |at: usize| match tokens.get(at) {
+        Some(MacroToken::Ident(name, _)) => !matches!(
+            name.as_str(),
+            "return" | "if" | "while" | "match" | "for" | "in" | "break" | "else"
+        ),
+        Some(MacroToken::Close) => true,
+        Some(MacroToken::Punct('>')) => turbofish_before(at),
+        _ => false,
+    };
+    if open == 0 {
+        return false;
+    }
+    match tokens.get(open - 1) {
+        Some(MacroToken::Punct('!')) => open >= 2 && callable_name(open - 2),
+        // A tuple field callable (`t.0($b)`).
+        Some(MacroToken::Other) => {
+            open >= 2 && matches!(tokens.get(open - 2), Some(MacroToken::Punct('.')))
+        }
+        _ => callable_name(open - 1),
+    }
+}
+
 /// The bypasses a macro body names, scanned as a token
 /// stream for the same shapes the syntax tree scan catches:
 /// environment reads, thread spawns, command construction,
@@ -1639,7 +1707,10 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
 /// `.spawn(` on a chained receiver reads as a group boundary
 /// before the dot and is left alone here: the chain root is
 /// not visible in the token stream, and clippy resolves the
-/// compiled receiver.
+/// compiled receiver. A call argument list
+/// (`make_cmd($b).spawn()`) and an index group
+/// (`cmds[$b].spawn()`) are chained receivers of that
+/// kind, not grouped receivers.
 fn macro_bypasses(
     stream: &proc_macro2::TokenStream,
     kinds: &ReceiverKinds,
@@ -1795,13 +1866,21 @@ fn macro_bypasses(
                     _ => {}
                 }
             }
-            if let Some(open) = open {
+            // Only a parenthesised group is a grouped
+            // receiver, and a call argument list is a
+            // chained receiver, left alone like any other
+            // chain: the call's return type is not visible
+            // in the token stream.
+            if let Some(open) = open
+                && matches!(tokens.get(open), Some(MacroToken::Open('(')))
+                && !group_is_call_arguments(&tokens, open)
+            {
                 let mut inner = &tokens[open + 1..at - 2];
                 // Unwrap nested groups and references, with
                 // the `mut` of a mutable borrow (`&mut $b`).
                 loop {
                     if inner.len() >= 2
-                        && matches!(inner.first(), Some(MacroToken::Open(_)))
+                        && matches!(inner.first(), Some(MacroToken::Open('(')))
                         && matches!(inner.last(), Some(MacroToken::Close))
                     {
                         inner = &inner[1..inner.len() - 1];
@@ -3121,6 +3200,11 @@ mod tests {
             "fn f(b: std::thread::Builder) { b.spawn::<_, _>(|| {}); }",
             "macro_rules! m { ($a:ident) => { #[cfg_attr(unix, $a(warnings))] fn f() {} } }",
             "macro_rules! m { ($b:ident) => { fn f() { (($b)).spawn(|| {}); } } }",
+            // A grouped receiver after a keyword, a `!`, or
+            // an array opening is still the receiver.
+            "macro_rules! m { ($b:ident) => { fn f() { return ($b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = !($b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = [($b).spawn(|| {})]; } } }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(!offenders.is_empty(), "missed: {source}");
@@ -3186,6 +3270,17 @@ mod tests {
             "macro_rules! m { ($m:ident) => { fn f() { let v = crate::env::$m::<_>(\"X\"); } } }",
             "macro_rules! m { ($m:ident) => { fn f() { let c = clap::Command::$m::<_>(\"x\"); } } }",
             "macro_rules! m { ($b:ident, $m:ident) => { fn f() { let v = $b.$m; } } }",
+            // A call argument list is not a grouped receiver:
+            // the chain root is the call, whose return type
+            // the token stream does not show.
+            "macro_rules! m { ($b:ident) => { make_cmd($b).spawn() } }",
+            "macro_rules! m { ($b:ident, $s:ident) => { make_cmd($b).spawn_scoped($s, || {}) } }",
+            "macro_rules! m { ($b:ident) => { make_cmd(&mut $b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { foo::make_cmd($b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { make_cmd::<_>($b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { make_cmd!($b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { (make_cmd)($b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { cmds[$b].spawn() } }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(offenders.is_empty(), "flagged {source}: {offenders:?}");
