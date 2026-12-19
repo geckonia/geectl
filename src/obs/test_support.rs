@@ -186,6 +186,7 @@ pub(crate) struct FakeHttp {
     post_hooks: Mutex<HashMap<String, std::sync::Arc<dyn Fn() + Send + Sync>>>,
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
+    post_error_may_have_applied: Mutex<HashSet<String>>,
     post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     post_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     post_error_retry_after_sequences:
@@ -260,6 +261,7 @@ impl FakeHttp {
             post_hooks: Mutex::new(HashMap::new()),
             post_errors: Mutex::new(HashMap::new()),
             post_error_statuses: Mutex::new(HashMap::new()),
+            post_error_may_have_applied: Mutex::new(HashSet::new()),
             post_error_texts: Mutex::new(HashMap::new()),
             post_error_retry_afters: Mutex::new(HashMap::new()),
             post_error_retry_after_sequences: Mutex::new(HashMap::new()),
@@ -664,6 +666,22 @@ impl FakeHttp {
             .unwrap()
             .insert(url.to_string(), VecDeque::from([(kind, status)]));
         self
+    }
+
+    /// Answer POSTs of `url` with this status error carrying
+    /// the may-have-applied signal: the shape an ambiguous
+    /// unsigned mutation returns.
+    pub(crate) fn with_post_error_status_may_have_applied(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        status: u16,
+    ) -> Self {
+        self.post_error_may_have_applied
+            .lock()
+            .unwrap()
+            .insert(url.to_string());
+        self.with_post_error_status(url, kind, status)
     }
 
     /// Answer the next POSTs to `url` with these status errors,
@@ -1583,6 +1601,14 @@ impl HttpClient for FakeHttp {
             }
             if let Some((_, signal)) = post_signal {
                 err = err.with_retry_after_signal(signal);
+            }
+            if self
+                .post_error_may_have_applied
+                .lock()
+                .unwrap()
+                .contains(url)
+            {
+                err = err.with_may_have_applied();
             }
             return Err(err);
         }

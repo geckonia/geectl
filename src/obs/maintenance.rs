@@ -2113,6 +2113,33 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_branch_ambiguous_post_keeps_may_have_applied() {
+        // An unsigned Signature POST answered 503 is ambiguous:
+        // the maintenance caller must preserve the signal and
+        // status instead of remapping it to a permission denial
+        // naming the :Update fallback.
+        let http = FakeHttp::new().with_post_error_status_may_have_applied(
+            "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package=foo",
+            ErrorKind::AuthFailed,
+            503,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.status(), Some(503));
+        assert!(
+            err.may_have_applied(),
+            "the ambiguous POST signal survives the maintenance caller: {err}"
+        );
+        assert!(
+            !err.to_string().contains(":Update project instead"),
+            "an ambiguous failure is not a permission denial: {err}"
+        );
+    }
+
+    #[test]
     fn maintained_product_target_refusal_names_the_operation() {
         // A name the predicate matches is refused without a server
         // read: no canned response exists, so any lookup would
