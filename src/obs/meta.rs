@@ -2601,6 +2601,9 @@ mod tests {
         }
         assert!(validate_meta_url("https://example.com/foo").is_ok());
         assert!(validate_meta_url("https://example.com/foo?next=bar").is_ok());
+        // A benign entity-spelled path is display masking,
+        // not a credential: it validates.
+        assert!(validate_meta_url("https://h.example/docs/O&apos;Brien").is_ok());
         // Non-sensitive query control: a nested URL carrying a plain
         // query value is accepted.
         assert!(
