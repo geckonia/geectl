@@ -32,7 +32,12 @@
 //! accepted credentials and a 407 is the proxy refusing its
 //! own credentials; neither counts. A 401 on a
 //! session-cookie request counts nothing either: the password
-//! was not presented, and the one Basic retry decides.
+//! was not presented, and the one Basic retry decides. A 2xx
+//! on a session-cookie request proves the session for this
+//! login, so it marks the credential proven like any other
+//! 2xx: a download-on-demand binary that then refuses both
+//! the cookie and the Basic retry does not trip the breaker
+//! before the warm listing can run.
 //!
 //! A credential that already proved itself in this process
 //! (a 2xx response) does not persist a trip on a later 401:
@@ -49,7 +54,16 @@
 //! Requests already in flight when a trip lands still
 //! complete; the bound is on requests started after it, so
 //! parallel callers can present a rejected credential as
-//! many times as they had in flight, and no more.
+//! many times as they had in flight, and no more. Within a
+//! process, generation revalidation orders a paused trip or
+//! clear writer against the later outcome that superseded
+//! it. Across processes, a trip writer paused across
+//! another process's success clear can still land its trip
+//! after the clear deleted the file — there is no tombstone
+//! to compare against, and creating state on every success
+//! to leave one is worse than the bound: the proving
+//! process keeps running, and its next success (or the
+//! cooldown) clears the recreated trip.
 //!
 //! Failure shape: a corrupt or unsafe persisted file (bad
 //! JSON, loose permissions, a symlink, an envelope for
@@ -216,10 +230,25 @@ fn hex(bytes: &[u8]) -> String {
 struct KeyState {
     /// The credential answered 2xx in this process.
     proven: bool,
+    /// When the latest proven success was decided. A
+    /// persisted trip decided at or before it is the old
+    /// trip that success is clearing, not newer evidence:
+    /// a check that reads it before the clear lands must
+    /// not reinstall it.
+    proven_at_nanos: Option<u64>,
     /// 401s since the last 2xx.
     consecutive_401: u32,
     /// Unix time until which the credential is refused.
     tripped_until_unix: Option<u64>,
+    /// Mutation counter for persisted-state decisions. A
+    /// trip or clear decision snapshots it and revalidates
+    /// it under the file lock, so a writer paused between
+    /// decision and persist cannot recreate a trip a later
+    /// success cleared (or delete a trip a later decision
+    /// owns). Bumped by every decision that owns the
+    /// persisted file: a trip, a credential 2xx, and a
+    /// session-cookie 2xx.
+    generation: u64,
     /// The persisted fingerprint for one salt, cached so the
     /// deliberately slow KDF runs once per credential per
     /// process, not once per request. Keyed by the salt it
@@ -282,30 +311,7 @@ impl AuthBreaker {
     /// caller records its outcome with [`Self::record`].
     pub(crate) fn check(&self, key: &BreakerKey) -> Result<(), GeectlError> {
         let now = now_unix();
-        {
-            let inner = self.inner.lock().expect("auth breaker lock");
-            if let Some(state) = inner.get(key) {
-                if let Some(until) = state.tripped_until_unix
-                    && until > now
-                {
-                    return Err(blocked_error(key, until - now, None));
-                }
-                if state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
-                    return Err(GeectlError::new(
-                        ErrorKind::AuthFailed,
-                        format!(
-                            "authentication circuit breaker is open for {}: \
-                             {} consecutive 401 responses after a proven success in this process; \
-                             no further request with this credential will be sent",
-                            key.origin, state.consecutive_401
-                        ),
-                    )
-                    .with_remediation(
-                        "fix the credential, or start a new process once the server accepts it again",
-                    ));
-                }
-            }
-        }
+        let generation = self.check_in_process(key, now)?;
         // The persisted trip: another process may have tripped
         // this credential since this client last looked, so
         // the file is read on every check. A missing salt or
@@ -313,19 +319,119 @@ impl AuthBreaker {
         let Some(dir) = &self.state_dir else {
             return Ok(());
         };
-        let Some(salt) = read_salt(dir)? else {
-            return Ok(());
-        };
-        let path = dir.join(format!("{}.json", self.fingerprint(key, &salt)?));
-        let Some(until) = read_trip_file(&path, key)? else {
+        let Some((path, until, decided_nanos)) = self.read_persisted_trip(dir, key)? else {
             return Ok(());
         };
         if until > now {
-            let mut inner = self.inner.lock().expect("auth breaker lock");
-            inner.entry(key.clone()).or_default().tripped_until_unix = Some(until);
-            return Err(blocked_error(key, until - now, Some(&path)));
+            return self.apply_persisted_trip(key, generation, until, decided_nanos, &path, now);
         }
         Ok(())
+    }
+
+    /// The in-process half of [`Self::check`]: refuse a
+    /// credential tripped or bound-exhausted in this process,
+    /// and return the generation the persisted read that
+    /// follows is taken at.
+    fn check_in_process(&self, key: &BreakerKey, now: u64) -> Result<u64, GeectlError> {
+        let inner = self.inner.lock().expect("auth breaker lock");
+        let Some(state) = inner.get(key) else {
+            return Ok(0);
+        };
+        if let Some(until) = state.tripped_until_unix
+            && until > now
+        {
+            return Err(blocked_error(key, until - now, None));
+        }
+        if state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+            return Err(bound_error(key, state.consecutive_401));
+        }
+        Ok(state.generation)
+    }
+
+    /// Read the persisted trip for `key`, when one exists:
+    /// its path and expiry.
+    fn read_persisted_trip(
+        &self,
+        dir: &Path,
+        key: &BreakerKey,
+    ) -> Result<Option<(PathBuf, u64, u64)>, GeectlError> {
+        let Some(salt) = read_salt(dir)? else {
+            return Ok(None);
+        };
+        let path = dir.join(format!("{}.json", self.fingerprint(key, &salt)?));
+        let Some((until, decided_nanos)) = read_trip_file(&path, key)? else {
+            return Ok(None);
+        };
+        Ok(Some((path, until, decided_nanos)))
+    }
+
+    /// Apply a persisted trip read at `generation`. When the
+    /// key changed while the file was being read — a success
+    /// cleared the trip, a session proved itself, a newer
+    /// trip landed — the snapshot is stale and the current
+    /// in-process state decides instead: installing the
+    /// snapshot would resurrect a trip the later outcome
+    /// already superseded.
+    fn apply_persisted_trip(
+        &self,
+        key: &BreakerKey,
+        generation: u64,
+        until: u64,
+        decided_nanos: u64,
+        path: &Path,
+        now: u64,
+    ) -> Result<(), GeectlError> {
+        let mut inner = self.inner.lock().expect("auth breaker lock");
+        let state = inner.entry(key.clone()).or_default();
+        if state.proven
+            && state
+                .proven_at_nanos
+                .is_some_and(|proven_at| decided_nanos <= proven_at)
+        {
+            // The trip this success is clearing, read before
+            // the clear landed: not newer evidence. A newer
+            // trip another check already installed in-process
+            // still blocks.
+            if let Some(tripped_until) = state.tripped_until_unix
+                && tripped_until > now
+            {
+                return Err(blocked_error(key, tripped_until - now, None));
+            }
+            if state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+                return Err(bound_error(key, state.consecutive_401));
+            }
+            return Ok(());
+        }
+        if state.generation != generation {
+            if let Some(tripped_until) = state.tripped_until_unix
+                && tripped_until > now
+            {
+                return Err(blocked_error(key, tripped_until - now, None));
+            }
+            if state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+                return Err(bound_error(key, state.consecutive_401));
+            }
+            if state
+                .proven_at_nanos
+                .is_some_and(|proven_at| decided_nanos > proven_at)
+            {
+                // Decided after the latest proven success:
+                // newer evidence, not the stale snapshot the
+                // generation change superseded.
+                let until = state
+                    .tripped_until_unix
+                    .map_or(until, |existing| existing.max(until));
+                state.tripped_until_unix = Some(until);
+                return Err(blocked_error(key, until - now, Some(path)));
+            }
+            return Ok(());
+        }
+        // Never shorten a trip already installed in-process.
+        let until = state
+            .tripped_until_unix
+            .map_or(until, |existing| existing.max(until));
+        state.tripped_until_unix = Some(until);
+        Err(blocked_error(key, until - now, Some(path)))
     }
 
     /// Record the outcome of a request that presented the
@@ -337,42 +443,132 @@ impl AuthBreaker {
     /// completed, so a write failure must not fail it or mask
     /// the 401, and the in-process state applies either way.
     pub(crate) fn record(&self, key: &BreakerKey, status: u16) {
-        let now = now_unix();
-        let action = {
-            let mut inner = self.inner.lock().expect("auth breaker lock");
-            let state = inner.entry(key.clone()).or_default();
-            if (200..300).contains(&status) {
-                state.proven = true;
-                state.consecutive_401 = 0;
-                state.tripped_until_unix = None;
-                RecordAction::Clear
-            } else if status == 401 {
-                state.consecutive_401 += 1;
-                if state.proven {
-                    RecordAction::None
-                } else {
-                    state.tripped_until_unix = Some(now + COOLDOWN.as_secs());
-                    RecordAction::Trip(now)
-                }
-            } else {
-                RecordAction::None
+        let action = self.record_decision(key, status, now_unix_nanos());
+        self.apply_record_action(key, action);
+    }
+
+    /// Record a 2xx on a session-cookie request: the session
+    /// proved itself for this login, so the credential is
+    /// proven in this process and a later Basic 401 is
+    /// bounded in-process instead of persisting a trip. The
+    /// persisted trip clears like any other proven success,
+    /// so a trip decided before this success in this process
+    /// cannot land after it and block the warm listing that
+    /// follows.
+    pub(crate) fn record_session_success(&self, key: &BreakerKey) {
+        let action = self.record_decision(key, 200, now_unix_nanos());
+        self.apply_record_action(key, action);
+    }
+
+    /// Decide a credential-presenting outcome in memory,
+    /// returning the persisted-file action it owns. Split
+    /// from [`Self::apply_record_action`] so the interleaving
+    /// of a paused writer against a later outcome is
+    /// testable deterministically.
+    fn record_decision(&self, key: &BreakerKey, status: u16, now: u64) -> RecordAction {
+        let mut inner = self.inner.lock().expect("auth breaker lock");
+        let state = inner.entry(key.clone()).or_default();
+        if (200..300).contains(&status) {
+            state.proven = true;
+            state.proven_at_nanos = Some(now);
+            state.consecutive_401 = 0;
+            state.tripped_until_unix = None;
+            state.generation += 1;
+            RecordAction::Clear {
+                generation: state.generation,
+                decided_at_nanos: now,
             }
-        };
+        } else if status == 401 {
+            state.consecutive_401 += 1;
+            if state.proven {
+                RecordAction::None
+            } else {
+                let tripped_at = now / 1_000_000_000;
+                state.tripped_until_unix = Some(tripped_at + COOLDOWN.as_secs());
+                state.generation += 1;
+                RecordAction::Trip {
+                    tripped_at,
+                    tripped_at_nanos: now,
+                    generation: state.generation,
+                }
+            }
+        } else {
+            RecordAction::None
+        }
+    }
+
+    /// Land one decision's persisted-file action. The action
+    /// revalidates its generation under the file lock (see
+    /// [`Self::persist_trip`] and [`Self::clear_persisted`]),
+    /// so a decision superseded while its writer was paused
+    /// does not touch the file: the newer decision owns it.
+    fn apply_record_action(&self, key: &BreakerKey, action: RecordAction) {
         let Some(dir) = &self.state_dir else {
             return;
         };
         match action {
-            RecordAction::Clear => self.clear_persisted(dir, key),
-            RecordAction::Trip(tripped_at) => self.persist_trip(dir, key, tripped_at),
+            RecordAction::Clear {
+                generation,
+                decided_at_nanos,
+            } => self.clear_persisted(dir, key, generation, decided_at_nanos),
+            RecordAction::Trip {
+                tripped_at,
+                tripped_at_nanos,
+                generation,
+            } => self.persist_trip(dir, key, tripped_at, tripped_at_nanos, generation),
             RecordAction::None => {}
         }
+    }
+
+    /// Whether `generation` is still the key's current
+    /// persisted-state decision, with the state a trip
+    /// decision left behind.
+    fn trip_is_current(&self, key: &BreakerKey, generation: u64, tripped_at: u64) -> bool {
+        let inner = self.inner.lock().expect("auth breaker lock");
+        inner.get(key).is_some_and(|state| {
+            state.generation == generation
+                && !state.proven
+                && state.tripped_until_unix == Some(tripped_at + COOLDOWN.as_secs())
+        })
+    }
+
+    /// Whether `generation` is still the key's current
+    /// persisted-state decision, with the state a clear
+    /// decision left behind.
+    fn clear_is_current(&self, key: &BreakerKey, generation: u64) -> bool {
+        let inner = self.inner.lock().expect("auth breaker lock");
+        inner.get(key).is_some_and(|state| {
+            state.generation == generation && state.proven && state.tripped_until_unix.is_none()
+        })
     }
 }
 
 enum RecordAction {
     None,
-    Clear,
-    Trip(u64),
+    Clear {
+        generation: u64,
+        decided_at_nanos: u64,
+    },
+    Trip {
+        tripped_at: u64,
+        tripped_at_nanos: u64,
+        generation: u64,
+    },
+}
+
+/// The refusal when the in-process bound on consecutive
+/// 401s after a proven success is exhausted.
+fn bound_error(key: &BreakerKey, consecutive_401: u32) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::AuthFailed,
+        format!(
+            "authentication circuit breaker is open for {}: \
+             {consecutive_401} consecutive 401 responses after a proven success in this process; \
+             no further request with this credential will be sent",
+            key.origin
+        ),
+    )
+    .with_remediation("fix the credential, or start a new process once the server accepts it again")
 }
 
 /// The refusal for a tripped credential. The kind stays
@@ -409,6 +605,17 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Decision time at nanosecond resolution: trip and clear
+/// decisions from different processes in the same second
+/// still order by when they were decided, not by which
+/// writer reached the file lock last.
+fn now_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -490,7 +697,7 @@ fn read_salt(dir: &Path) -> Result<Option<String>, GeectlError> {
 /// login, and the window must be exactly one cooldown that
 /// did not start in the future — a planted file cannot block
 /// a credential forever.
-fn read_trip_file(path: &Path, key: &BreakerKey) -> Result<Option<u64>, GeectlError> {
+fn read_trip_file(path: &Path, key: &BreakerKey) -> Result<Option<(u64, u64)>, GeectlError> {
     let Some(text) = read_breaker_file(path)? else {
         return Ok(None);
     };
@@ -511,10 +718,27 @@ fn read_trip_file(path: &Path, key: &BreakerKey) -> Result<Option<u64>, GeectlEr
     ) else {
         return Err(corrupt_breaker(path, "missing trip window"));
     };
-    if tripped_until != tripped_at + COOLDOWN.as_secs() || tripped_at > now_unix() + 300 {
+    if tripped_at > now_unix().saturating_add(300)
+        || tripped_at.checked_add(COOLDOWN.as_secs()) != Some(tripped_until)
+    {
         return Err(corrupt_breaker(path, "trip window is not one cooldown"));
     }
-    Ok(Some(tripped_until))
+    // The decision time at nanosecond resolution, when the
+    // writer recorded it; an envelope without it orders at
+    // its whole second.
+    let decided_nanos = match field("tripped_at_nanos") {
+        None => tripped_at * 1_000_000_000,
+        Some(value) => {
+            let Some(nanos) = value.as_u64() else {
+                return Err(corrupt_breaker(path, "malformed trip decision time"));
+            };
+            if nanos / 1_000_000_000 != tripped_at {
+                return Err(corrupt_breaker(path, "malformed trip decision time"));
+            }
+            nanos
+        }
+    };
+    Ok(Some((tripped_until, decided_nanos)))
 }
 
 /// Read one breaker file with the store's safety rules: the
@@ -635,8 +859,23 @@ impl AuthBreaker {
     /// salt is created here) the KDF runs under the lock
     /// once, which only delays another process's persist or
     /// clear, never a check.
-    fn persist_trip(&self, dir: &Path, key: &BreakerKey, tripped_at: u64) {
+    fn persist_trip(
+        &self,
+        dir: &Path,
+        key: &BreakerKey,
+        tripped_at: u64,
+        tripped_at_nanos: u64,
+        generation: u64,
+    ) {
         with_breaker_lock(dir, || {
+            // Revalidate under the file lock: a success (or a
+            // newer trip) decided after this trip supersedes
+            // it, and its own clear/write owns the file. A
+            // stale writer recreating the trip here would
+            // block the warm listing the success proved.
+            if !self.trip_is_current(key, generation, tripped_at) {
+                return None;
+            }
             let salt = load_or_create_salt(dir)?;
             let envelope = serde_json::json!({
                 "version": 1,
@@ -644,11 +883,19 @@ impl AuthBreaker {
                 "kind": key.kind,
                 "username": key.username,
                 "tripped_at_unix": tripped_at,
+                "tripped_at_nanos": tripped_at_nanos,
                 "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
             })
             .to_string();
             let fingerprint = self.fingerprint(key, &salt).ok()?;
             let path = dir.join(format!("{fingerprint}.json"));
+            // A newer trip persisted by another process is
+            // not shortened by this older decision.
+            if let Ok(Some((_, decided_nanos))) = read_trip_file(&path, key)
+                && decided_nanos > tripped_at_nanos
+            {
+                return Some(());
+            }
             secure_write(&path, envelope.as_bytes()).ok()
         });
     }
@@ -657,7 +904,13 @@ impl AuthBreaker {
     /// proved itself. Best-effort, like
     /// [`Self::persist_trip`]: a file that survives expires
     /// on its own.
-    fn clear_persisted(&self, dir: &Path, key: &BreakerKey) {
+    fn clear_persisted(
+        &self,
+        dir: &Path,
+        key: &BreakerKey,
+        generation: u64,
+        decided_at_nanos: u64,
+    ) {
         // No directory or no salt means no trip was ever
         // persisted: clearing must not create state on a
         // successful request.
@@ -669,11 +922,25 @@ impl AuthBreaker {
             return;
         }
         with_breaker_lock(dir, || {
+            // Revalidate under the file lock, like the trip
+            // write: a decision newer than this clear owns
+            // the file.
+            if !self.clear_is_current(key, generation) {
+                return None;
+            }
             // No salt means no trip was ever persisted: clearing
             // must not create state on a successful request.
             let salt = read_salt(dir).ok()??;
             let fingerprint = self.fingerprint(key, &salt).ok()?;
             let path = dir.join(format!("{fingerprint}.json"));
+            // A trip another process persisted after this
+            // success was decided is newer evidence than the
+            // success: it survives the clear.
+            if let Ok(Some((_, decided_nanos))) = read_trip_file(&path, key)
+                && decided_nanos > decided_at_nanos
+            {
+                return Some(());
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => Some(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
@@ -812,6 +1079,389 @@ mod tests {
             key.fingerprint("0123456789abcdef0123456789abcdef").unwrap(),
             "471edae9075f1bd34cc688f14f7f975d273ceededbee9513ffbc25985ebd5628"
         );
+    }
+
+    fn persisting_breaker(dir: &Path) -> AuthBreaker {
+        AuthBreaker {
+            inner: Mutex::new(HashMap::new()),
+            state_dir: Some(dir.to_path_buf()),
+        }
+    }
+
+    fn trip_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn stale_trip_writer_cannot_recreate_a_trip_after_a_success() {
+        // The interleaving: a 401 decides a trip and its
+        // writer pauses before the file lock; a 2xx then
+        // proves the credential and clears; the paused writer
+        // resumes. It must not recreate the persisted trip.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-trip");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        let stale = breaker.record_decision(&key, 401, now_unix_nanos());
+        breaker.record(&key, 200);
+        breaker.apply_record_action(&key, stale);
+        assert!(
+            trip_files(&dir).is_empty(),
+            "the stale trip writer must not recreate the file: {:?}",
+            trip_files(&dir)
+        );
+        breaker.check(&key).unwrap();
+        persisting_breaker(&dir).check(&key).unwrap();
+    }
+
+    #[test]
+    fn stale_trip_writer_cannot_recreate_a_trip_after_a_session_success() {
+        // The same interleaving with the success on a session
+        // cookie: the warm listing the session proved must
+        // not be blocked by the paused trip writer.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-session");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        let stale = breaker.record_decision(&key, 401, now_unix_nanos());
+        breaker.record_session_success(&key);
+        breaker.apply_record_action(&key, stale);
+        assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
+        breaker.check(&key).unwrap();
+        // And the Basic 401 that follows the session success
+        // is bounded in-process, never persisted.
+        breaker.record(&key, 401);
+        assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
+        breaker.check(&key).unwrap();
+    }
+
+    #[test]
+    fn stale_persisted_read_cannot_resurrect_a_cleared_trip() {
+        // The read side: the persisted trip is read, a 2xx
+        // then proves the credential and clears the file, and
+        // the paused check applies its snapshot. The cleared
+        // trip must stay cleared.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-read");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        persisting_breaker(&dir).record(&key, 401);
+        assert_eq!(trip_files(&dir).len(), 1);
+        let breaker = persisting_breaker(&dir);
+        let now = now_unix();
+        let generation = breaker.check_in_process(&key, now).unwrap();
+        let (path, until, decided_nanos) = breaker
+            .read_persisted_trip(&dir, &key)
+            .unwrap()
+            .expect("persisted trip");
+        breaker.record(&key, 200);
+        breaker
+            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now)
+            .unwrap();
+        breaker.check(&key).unwrap();
+    }
+
+    #[test]
+    fn check_reading_the_old_trip_before_the_clear_lands_does_not_reinstall_it() {
+        // A success decides its clear and pauses; a check
+        // then reads the old persisted trip before the clear
+        // lands. The trip predates the success, so the check
+        // must not reinstall it or invalidate the clear.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-clear-pending");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        persisting_breaker(&dir).record(&key, 401);
+        assert_eq!(trip_files(&dir).len(), 1);
+        let breaker = persisting_breaker(&dir);
+        let clear = breaker.record_decision(&key, 200, now_unix_nanos());
+        breaker.check(&key).unwrap();
+        breaker.apply_record_action(&key, clear);
+        assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
+        breaker.check(&key).unwrap();
+    }
+
+    #[test]
+    fn stale_persisted_read_still_blocks_when_a_newer_trip_landed() {
+        // The other direction: the snapshot is stale because
+        // a newer 401 tripped in this process while the file
+        // was being read. Revalidating must not wave the
+        // request through; the current state blocks it.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-read-trip");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        persisting_breaker(&dir).record(&key, 401);
+        let breaker = persisting_breaker(&dir);
+        let now = now_unix();
+        let generation = breaker.check_in_process(&key, now).unwrap();
+        let (path, until, decided_nanos) = breaker
+            .read_persisted_trip(&dir, &key)
+            .unwrap()
+            .expect("persisted trip");
+        breaker.record(&key, 401);
+        let err = breaker
+            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now)
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+    }
+
+    #[test]
+    fn stale_clear_cannot_delete_a_newer_persisted_trip() {
+        // A success decides a clear and pauses; another
+        // process persists a trip decided after that success.
+        // The paused clear must not delete the newer trip.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-clear");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        let decided_at = now_unix_nanos();
+        let stale = breaker.record_decision(&key, 200, decided_at);
+        // The other process's trip, decided after the success.
+        let other = persisting_breaker(&dir);
+        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000);
+        other.apply_record_action(&key, action);
+        assert_eq!(trip_files(&dir).len(), 1);
+        breaker.apply_record_action(&key, stale);
+        assert_eq!(
+            trip_files(&dir).len(),
+            1,
+            "the stale clear must not delete the newer trip"
+        );
+    }
+
+    #[test]
+    fn stale_trip_writer_cannot_shorten_a_newer_persisted_trip() {
+        // An older trip decision paused while a newer trip
+        // persisted: resuming must not overwrite the newer
+        // window with the older one. The in-process
+        // generation is still current (no success intervened
+        // in this process), so the persisted window decides.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-stale-shorten");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        let decided_at = now_unix_nanos();
+        let stale = breaker.record_decision(&key, 401, decided_at);
+        let other = persisting_breaker(&dir);
+        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000);
+        other.apply_record_action(&key, action);
+        breaker.apply_record_action(&key, stale);
+        let (_, until, _) = breaker
+            .read_persisted_trip(&dir, &key)
+            .unwrap()
+            .expect("persisted trip");
+        assert_eq!(
+            until,
+            (decided_at + 10_000_000_000) / 1_000_000_000 + COOLDOWN.as_secs()
+        );
+    }
+
+    #[test]
+    fn old_snapshot_does_not_wave_past_an_installed_newer_trip() {
+        // One check reads the old persisted trip; another
+        // installs a newer trip in-process; the first check
+        // then applies its old snapshot. The proven-success
+        // branch must not wave it past the installed trip.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-installed-newer");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        breaker.record(&key, 200);
+        let now = now_unix();
+        let generation = breaker.check_in_process(&key, now).unwrap();
+        let path = dir.join("snapshot.json");
+        // The newer trip installs first.
+        let err = breaker
+            .apply_persisted_trip(
+                &key,
+                generation,
+                now + COOLDOWN.as_secs(),
+                u64::MAX,
+                &path,
+                now,
+            )
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        // The old snapshot applies second and still blocks.
+        let err = breaker
+            .apply_persisted_trip(&key, generation, now + COOLDOWN.as_secs(), 0, &path, now)
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+    }
+
+    #[test]
+    fn same_second_decisions_order_by_decision_time_not_writer() {
+        // A trip decided after a success in the same second
+        // survives the success's paused clear; a success
+        // decided after a trip in the same second clears it.
+        // Whole-second timestamps cannot tell these apart.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-same-second");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let base = now_unix() * 1_000_000_000 + 100_000_000;
+        // Success first, trip 1 ms later, clear lands last.
+        let breaker = persisting_breaker(&dir);
+        let clear = breaker.record_decision(&key, 200, base);
+        let other = persisting_breaker(&dir);
+        let trip = other.record_decision(&key, 401, base + 1_000_000);
+        other.apply_record_action(&key, trip);
+        breaker.apply_record_action(&key, clear);
+        assert_eq!(
+            trip_files(&dir).len(),
+            1,
+            "the later same-second trip survives the clear"
+        );
+        // Trip first, success 1 ms later: the check reading
+        // the trip before the clear lands allows, and the
+        // clear then deletes it.
+        let breaker = persisting_breaker(&dir);
+        let clear = breaker.record_decision(&key, 200, base + 2_000_000);
+        breaker.check(&key).unwrap();
+        breaker.apply_record_action(&key, clear);
+        assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
+    }
+
+    fn write_envelope(dir: &Path, name: &str, envelope: serde_json::Value) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, envelope.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn old_envelope_without_decision_nanos_orders_at_its_second() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-old-envelope");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let tripped_at = now_unix();
+        let path = write_envelope(
+            &dir,
+            "trip.json",
+            serde_json::json!({
+                "version": 1,
+                "origin": key.origin,
+                "kind": key.kind,
+                "username": key.username,
+                "tripped_at_unix": tripped_at,
+                "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
+            }),
+        );
+        let (until, decided_nanos) = read_trip_file(&path, &key).unwrap().unwrap();
+        assert_eq!(until, tripped_at + COOLDOWN.as_secs());
+        assert_eq!(decided_nanos, tripped_at * 1_000_000_000);
+    }
+
+    #[test]
+    fn malformed_decision_nanos_and_overflowing_window_are_corrupt() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-malformed-nanos");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let tripped_at = now_unix();
+        for (name, envelope) in [
+            (
+                "string-nanos.json",
+                serde_json::json!({
+                    "version": 1, "origin": key.origin, "kind": key.kind,
+                    "username": key.username,
+                    "tripped_at_unix": tripped_at,
+                    "tripped_at_nanos": "soon",
+                    "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
+                }),
+            ),
+            (
+                "mismatched-nanos.json",
+                serde_json::json!({
+                    "version": 1, "origin": key.origin, "kind": key.kind,
+                    "username": key.username,
+                    "tripped_at_unix": tripped_at,
+                    "tripped_at_nanos": (tripped_at + 1) * 1_000_000_000,
+                    "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
+                }),
+            ),
+            (
+                "overflow.json",
+                serde_json::json!({
+                    "version": 1, "origin": key.origin, "kind": key.kind,
+                    "username": key.username,
+                    "tripped_at_unix": u64::MAX,
+                    "tripped_until_unix": u64::MAX,
+                }),
+            ),
+        ] {
+            let path = write_envelope(&dir, name, envelope);
+            let err = read_trip_file(&path, &key).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::ConfigError,
+                "{name}: {}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn newer_snapshot_after_an_intervening_success_still_blocks() {
+        // The generation changed (a success intervened) but
+        // the snapshot was decided after that success: it is
+        // newer evidence and blocks, unlike the stale
+        // snapshot the success superseded.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-newer-snapshot");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        let now = now_unix();
+        let generation = breaker.check_in_process(&key, now).unwrap();
+        breaker.record(&key, 200);
+        let err = breaker
+            .apply_persisted_trip(
+                &key,
+                generation,
+                now + COOLDOWN.as_secs(),
+                u64::MAX,
+                &dir.join("snapshot.json"),
+                now,
+            )
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+    }
+
+    #[test]
+    fn cross_process_stale_trip_after_a_clear_is_bounded() {
+        // The accepted cross-process bound: a trip writer in
+        // one process paused across another process's success
+        // clear lands its trip after the clear. The proving
+        // process keeps running (its success is newer than
+        // the trip decision); a fresh process is blocked
+        // until the next success or the cooldown.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-cross-process");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let stale_writer = persisting_breaker(&dir);
+        let stale = stale_writer.record_decision(&key, 401, now_unix_nanos());
+        let proving = persisting_breaker(&dir);
+        proving.record(&key, 200);
+        stale_writer.apply_record_action(&key, stale);
+        assert_eq!(trip_files(&dir).len(), 1);
+        proving.check(&key).unwrap();
+        let err = persisting_breaker(&dir).check(&key).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        proving.record(&key, 200);
+        persisting_breaker(&dir).check(&key).unwrap();
     }
 
     #[test]
