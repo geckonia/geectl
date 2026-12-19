@@ -4594,6 +4594,10 @@ impl<'a> LocalBuild<'a> {
             // 16.0): the buildinfo read already authenticated
             // with these credentials, so either status here is
             // the not-fetched signal and the warm listing runs.
+            // The listing is the designated recovery request:
+            // parallel workers can exhaust the auth breaker's
+            // in-process 401 bound with binary 401s before any
+            // warm returns, and the listing still runs.
             // Genuinely bad credentials fail the warm too, and
             // the original error is kept below.
             Err(e)
@@ -4612,7 +4616,7 @@ impl<'a> LocalBuild<'a> {
                 let warmed = loop {
                     match self
                         .require_obs()?
-                        .binary_versions(project, repo, arch, &dep.name)
+                        .warm_binary_versions(project, repo, arch, &dep.name)
                     {
                         Ok(versions) => break Ok(versions),
                         Err(warm)
@@ -4666,7 +4670,7 @@ impl<'a> LocalBuild<'a> {
                         for name in &candidates {
                             match self
                                 .require_obs()?
-                                .download_binary(project, package, repo, arch, name)
+                                .warmed_download_binary(project, package, repo, arch, name)
                             {
                                 Ok(bytes) => {
                                     return Ok(DownloadedDep::InMemory(
@@ -4916,7 +4920,10 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// Stream one dep RPM to a temp file in the cache directory: the
-    /// over-cap fallback for `download_dep`. On success the caller
+    /// over-cap fallback for `download_dep`, as the designated
+    /// recovery download: parallel workers' binary 401s can
+    /// exhaust the auth breaker's in-process bound before the
+    /// streamed completion starts. On success the caller
     /// verifies it and renames it into the cache.
     fn stream_dep(
         &self,
@@ -4932,7 +4939,7 @@ impl<'a> LocalBuild<'a> {
         let arch = Self::dep_arch(dep, req);
         let obs = self.require_obs()?;
         let tmp = self.stream_to_temp(dir, |tmp| {
-            obs.download_binary_to_file(project, package, repo, arch, filename, tmp)
+            obs.download_binary_to_file_recovery(project, package, repo, arch, filename, tmp)
         })?;
         Ok(DownloadedDep::Streamed(tmp, warmed_hdrmd5))
     }
@@ -25059,6 +25066,204 @@ exit 0
             };
             assert_eq!(bytes, rpm);
             assert_eq!(warmed.as_deref(), Some(real_hdrmd5.as_str()));
+        }
+
+        #[test]
+        fn parallel_unfetched_deps_warm_past_the_auth_breaker_bound() {
+            // Four workers share one client. The credential proves
+            // itself first (the buildinfo read), then every
+            // unfetched binary answers 401: the server holds the
+            // binary responses until all four downloads are in
+            // flight, so four 401s record before any warm listing
+            // can return, and holds the warm responses until all
+            // four listings arrive. The in-process bound on
+            // consecutive 401s after a proven success must not
+            // refuse those warm listings: they are the recovery
+            // that proves the credential again, and every
+            // download then lands under its warmed name.
+            use std::io::{Read as _, Write as _};
+
+            use crate::http::{HttpClient as _, Timeout, UreqClient};
+            use crate::obs::test_support::RestoreVar;
+
+            #[derive(Default)]
+            struct Counts {
+                proof: usize,
+                binaries: usize,
+                warms: usize,
+                candidates: usize,
+            }
+
+            let dir = TempDir::new();
+            let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+            let state = dir.path().join("state");
+            let _xdg = RestoreVar::set("XDG_STATE_HOME", state.to_str().unwrap());
+            let counts = Arc::new((Mutex::new(Counts::default()), std::sync::Condvar::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind warm server");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("local addr").port();
+            let accept_counts = Arc::clone(&counts);
+            let accept_stop = Arc::clone(&stop);
+            let accept = crate::env::spawn_thread(move || {
+                loop {
+                    if accept_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let counts = Arc::clone(&accept_counts);
+                            crate::env::spawn_thread(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                                let mut request = Vec::new();
+                                let mut chunk = [0u8; 4096];
+                                loop {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            request.extend_from_slice(&chunk[..n]);
+                                            if request.windows(4).any(|w| w == b"\r\n\r\n")
+                                                || request.len() > 8192
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let text = String::from_utf8_lossy(&request);
+                                let path = text
+                                    .lines()
+                                    .next()
+                                    .and_then(|line| line.split_whitespace().nth(1))
+                                    .unwrap_or("")
+                                    .to_string();
+                                let (status, body) = if path == "/proof" {
+                                    counts.0.lock().unwrap().proof += 1;
+                                    (200, "ok".to_string())
+                                } else if path.contains("view=binaryversions") {
+                                    let binary =
+                                        path.rsplit("binary=").next().unwrap_or("").to_string();
+                                    let (lock, changed) = &*counts;
+                                    let mut held = lock.lock().unwrap();
+                                    held.warms += 1;
+                                    changed.notify_all();
+                                    let deadline =
+                                        std::time::Instant::now() + Duration::from_secs(10);
+                                    while held.warms < 4 {
+                                        let remaining = deadline
+                                            .saturating_duration_since(std::time::Instant::now());
+                                        if remaining.is_zero() {
+                                            break;
+                                        }
+                                        let (next, _) =
+                                            changed.wait_timeout(held, remaining).unwrap();
+                                        held = next;
+                                    }
+                                    drop(held);
+                                    (
+                                        200,
+                                        format!(
+                                            "<binaryversionlist><binary name=\"{binary}.rpm\" sizek=\"10\"/></binaryversionlist>"
+                                        ),
+                                    )
+                                } else if path.contains("-1.0-1.") {
+                                    let (lock, changed) = &*counts;
+                                    let mut held = lock.lock().unwrap();
+                                    held.binaries += 1;
+                                    changed.notify_all();
+                                    let deadline =
+                                        std::time::Instant::now() + Duration::from_secs(10);
+                                    while held.binaries < 4 {
+                                        let remaining = deadline
+                                            .saturating_duration_since(std::time::Instant::now());
+                                        if remaining.is_zero() {
+                                            break;
+                                        }
+                                        let (next, _) =
+                                            changed.wait_timeout(held, remaining).unwrap();
+                                        held = next;
+                                    }
+                                    drop(held);
+                                    (401, "unfetched".to_string())
+                                } else if path.ends_with(".rpm") {
+                                    counts.0.lock().unwrap().candidates += 1;
+                                    (200, "fake warmed rpm".to_string())
+                                } else {
+                                    (404, "no such path".to_string())
+                                };
+                                let reason = if status == 200 { "OK" } else { "Error" };
+                                let response = format!(
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let base = format!("http://127.0.0.1:{port}");
+            let http = UreqClient::new(Timeout::default()).unwrap();
+            // The proving read: the credential works in this
+            // process before the unfetched binaries refuse it.
+            http.get_with(&format!("{base}/proof"), &basic_credentials())
+                .unwrap();
+            let client =
+                ObsClient::with_base_and_credentials(&http, &base, basic_credentials()).unwrap();
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
+            let arch = host_arch();
+            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let deps: Vec<BuildDep> = (0..4)
+                .map(|i| BuildDep {
+                    name: format!("dep{i}"),
+                    project: Some("testproject".to_string()),
+                    repository: Some("standard".to_string()),
+                    package: None,
+                    binary: None,
+                    version: None,
+                    release: None,
+                    arch: None,
+                    epoch: None,
+                    hdrmd5: None,
+                    preinstall: true,
+                    vminstall: false,
+                    runscripts: false,
+                    noinstall: false,
+                    repoarch: None,
+                    installonly: false,
+                    sysroot: false,
+                })
+                .collect();
+            let work: Vec<DepWork<'_>> = deps
+                .iter()
+                .enumerate()
+                .map(|(i, dep)| DepWork {
+                    dep,
+                    filename: Ok(format!("dep{i}-1.0-1.{arch}.rpm")),
+                })
+                .collect();
+            let mut stats = CacheStats::default();
+            let cached = vertical
+                .ensure_all_cached(&req, &empty_info(), &work, &mut stats)
+                .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+            let _ = accept.join();
+            assert_eq!(cached.len(), 4);
+            for path in &cached {
+                assert_eq!(fs::read(path).unwrap(), b"fake warmed rpm");
+            }
+            let counts = counts.0.lock().unwrap();
+            assert_eq!(counts.proof, 1);
+            assert_eq!(counts.binaries, 4, "four binary 401s recorded");
+            assert_eq!(counts.warms, 4, "every warm listing ran");
+            assert_eq!(counts.candidates, 4, "every download recovered");
         }
 
         #[test]

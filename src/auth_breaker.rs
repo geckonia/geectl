@@ -49,7 +49,22 @@
 //! so a loop cannot hammer a login that stopped working
 //! mid-command; the bound is not persisted, and the next
 //! process probes once and trips then if the credential is
-//! still rejected.
+//! still rejected. One request shape is exempt from that
+//! bound: a recovery request the caller designates as the
+//! proving step after a resource-specific 401, or as the
+//! download completing that recovery (the warm listing
+//! after an unfetched binary refuses the download, and the
+//! warmed download after it).
+//! Parallel workers can record the bound's worth of binary
+//! 401s before any warm listing returns, so refusing the
+//! listing would fail valid credentials; the listing runs,
+//! its 2xx resets the bound, and a 401 on a request admitted
+//! past the bound closes the exemption until the next proven
+//! success, so a genuinely rejected credential still stops.
+//! The exemption never bypasses a trip: a credential that
+//! has not proved itself in this process, or one another
+//! process tripped after the latest proven success, is
+//! refused recovery requests like any other.
 //!
 //! Requests already in flight when a trip lands still
 //! complete; the bound is on requests started after it, so
@@ -238,6 +253,12 @@ struct KeyState {
     proven_at_nanos: Option<u64>,
     /// 401s since the last 2xx.
     consecutive_401: u32,
+    /// A recovery request admitted past the consecutive-401
+    /// bound was itself answered 401, with no proven success
+    /// since it was admitted: the proving step rejected the
+    /// credential, so no further recovery request is admitted
+    /// past the bound until a 2xx proves it again.
+    recovery_probe_rejected: bool,
     /// Unix time until which the credential is refused.
     tripped_until_unix: Option<u64>,
     /// Mutation counter for persisted-state decisions. A
@@ -254,6 +275,21 @@ struct KeyState {
     /// process, not once per request. Keyed by the salt it
     /// was derived with: a recreated salt re-derives.
     fingerprint: Option<(String, String)>,
+}
+
+/// One admitted request: the key its outcome is recorded
+/// under, and whether it was admitted past the
+/// consecutive-401 bound as a recovery probe, at which
+/// generation. The generation orders the probe's outcome
+/// against a proven success that lands while it is in
+/// flight: a probe 401 decided after such a success is
+/// stale evidence and does not close the recovery exemption
+/// the success reopened.
+#[derive(Debug)]
+pub(crate) struct BreakerAdmission {
+    pub(crate) key: BreakerKey,
+    recovery_probe: bool,
+    generation: u64,
 }
 
 /// The breaker: in-process state per credential, plus the
@@ -307,45 +343,78 @@ impl AuthBreaker {
     }
 
     /// Refuse a request whose credential is tripped, before
-    /// anything is sent. `Ok(())` lets the request run; the
-    /// caller records its outcome with [`Self::record`].
-    pub(crate) fn check(&self, key: &BreakerKey) -> Result<(), GeectlError> {
+    /// anything is sent. `Ok` lets the request run; the
+    /// caller records its outcome with
+    /// [`Self::record_admission`].
+    pub(crate) fn check(&self, key: BreakerKey) -> Result<BreakerAdmission, GeectlError> {
+        self.check_inner(key, false)
+    }
+
+    /// [`Self::check`] for a designated recovery request:
+    /// the proving step after a resource-specific 401. It is
+    /// admitted past the in-process consecutive-401 bound
+    /// (see the module docs), and refused like any other
+    /// request by a trip or by a recovery probe that was
+    /// already rejected past the bound.
+    pub(crate) fn check_recovery(&self, key: BreakerKey) -> Result<BreakerAdmission, GeectlError> {
+        self.check_inner(key, true)
+    }
+
+    fn check_inner(
+        &self,
+        key: BreakerKey,
+        recovery: bool,
+    ) -> Result<BreakerAdmission, GeectlError> {
         let now = now_unix();
-        let generation = self.check_in_process(key, now)?;
+        let (generation, recovery_probe) = self.check_in_process(&key, now, recovery)?;
+        let admission = BreakerAdmission {
+            key,
+            recovery_probe,
+            generation,
+        };
+        let key = &admission.key;
         // The persisted trip: another process may have tripped
         // this credential since this client last looked, so
         // the file is read on every check. A missing salt or
         // file means no trip was ever persisted for it.
         let Some(dir) = &self.state_dir else {
-            return Ok(());
+            return Ok(admission);
         };
         let Some((path, until, decided_nanos)) = self.read_persisted_trip(dir, key)? else {
-            return Ok(());
+            return Ok(admission);
         };
         if until > now {
-            return self.apply_persisted_trip(key, generation, until, decided_nanos, &path, now);
+            self.apply_persisted_trip(key, generation, until, decided_nanos, &path, now, recovery)?;
         }
-        Ok(())
+        Ok(admission)
     }
 
     /// The in-process half of [`Self::check`]: refuse a
     /// credential tripped or bound-exhausted in this process,
     /// and return the generation the persisted read that
-    /// follows is taken at.
-    fn check_in_process(&self, key: &BreakerKey, now: u64) -> Result<u64, GeectlError> {
+    /// follows is taken at, with whether this request was
+    /// admitted past the bound as a recovery probe.
+    fn check_in_process(
+        &self,
+        key: &BreakerKey,
+        now: u64,
+        recovery: bool,
+    ) -> Result<(u64, bool), GeectlError> {
         let inner = self.inner.lock().expect("auth breaker lock");
         let Some(state) = inner.get(key) else {
-            return Ok(0);
+            return Ok((0, false));
         };
         if let Some(until) = state.tripped_until_unix
             && until > now
         {
             return Err(blocked_error(key, until - now, None));
         }
-        if state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
-            return Err(bound_error(key, state.consecutive_401));
+        if let Some(err) = bound_refusal(key, state, recovery) {
+            return Err(err);
         }
-        Ok(state.generation)
+        let recovery_probe =
+            recovery && state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS;
+        Ok((state.generation, recovery_probe))
     }
 
     /// Read the persisted trip for `key`, when one exists:
@@ -372,6 +441,7 @@ impl AuthBreaker {
     /// in-process state decides instead: installing the
     /// snapshot would resurrect a trip the later outcome
     /// already superseded.
+    #[allow(clippy::too_many_arguments)]
     fn apply_persisted_trip(
         &self,
         key: &BreakerKey,
@@ -380,6 +450,7 @@ impl AuthBreaker {
         decided_nanos: u64,
         path: &Path,
         now: u64,
+        recovery: bool,
     ) -> Result<(), GeectlError> {
         let mut inner = self.inner.lock().expect("auth breaker lock");
         let state = inner.entry(key.clone()).or_default();
@@ -397,8 +468,8 @@ impl AuthBreaker {
             {
                 return Err(blocked_error(key, tripped_until - now, None));
             }
-            if state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
-                return Err(bound_error(key, state.consecutive_401));
+            if let Some(err) = bound_refusal(key, state, recovery) {
+                return Err(err);
             }
             return Ok(());
         }
@@ -408,8 +479,8 @@ impl AuthBreaker {
             {
                 return Err(blocked_error(key, tripped_until - now, None));
             }
-            if state.proven && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS {
-                return Err(bound_error(key, state.consecutive_401));
+            if let Some(err) = bound_refusal(key, state, recovery) {
+                return Err(err);
             }
             if state
                 .proven_at_nanos
@@ -442,9 +513,21 @@ impl AuthBreaker {
     /// and clearing are best-effort: the request already
     /// completed, so a write failure must not fail it or mask
     /// the 401, and the in-process state applies either way.
+    #[cfg(test)]
     pub(crate) fn record(&self, key: &BreakerKey, status: u16) {
-        let action = self.record_decision(key, status, now_unix_nanos());
+        let action = self.record_decision(key, status, now_unix_nanos(), None);
         self.apply_record_action(key, action);
+    }
+
+    /// Record the outcome of a request admitted by
+    /// [`Self::check`] or [`Self::check_recovery`]: a 401 on
+    /// a recovery probe admitted past the bound closes the
+    /// recovery exemption (see the module docs).
+    pub(crate) fn record_admission(&self, admission: &BreakerAdmission, status: u16) {
+        let probe_generation = admission.recovery_probe.then_some(admission.generation);
+        let action =
+            self.record_decision(&admission.key, status, now_unix_nanos(), probe_generation);
+        self.apply_record_action(&admission.key, action);
     }
 
     /// Record a 2xx on a session-cookie request: the session
@@ -456,7 +539,7 @@ impl AuthBreaker {
     /// cannot land after it and block the warm listing that
     /// follows.
     pub(crate) fn record_session_success(&self, key: &BreakerKey) {
-        let action = self.record_decision(key, 200, now_unix_nanos());
+        let action = self.record_decision(key, 200, now_unix_nanos(), None);
         self.apply_record_action(key, action);
     }
 
@@ -465,13 +548,20 @@ impl AuthBreaker {
     /// from [`Self::apply_record_action`] so the interleaving
     /// of a paused writer against a later outcome is
     /// testable deterministically.
-    fn record_decision(&self, key: &BreakerKey, status: u16, now: u64) -> RecordAction {
+    fn record_decision(
+        &self,
+        key: &BreakerKey,
+        status: u16,
+        now: u64,
+        recovery_probe_generation: Option<u64>,
+    ) -> RecordAction {
         let mut inner = self.inner.lock().expect("auth breaker lock");
         let state = inner.entry(key.clone()).or_default();
         if (200..300).contains(&status) {
             state.proven = true;
             state.proven_at_nanos = Some(now);
             state.consecutive_401 = 0;
+            state.recovery_probe_rejected = false;
             state.tripped_until_unix = None;
             state.generation += 1;
             RecordAction::Clear {
@@ -480,6 +570,15 @@ impl AuthBreaker {
             }
         } else if status == 401 {
             state.consecutive_401 += 1;
+            if recovery_probe_generation == Some(state.generation) {
+                // The proving step was rejected past the bound
+                // with no proven success since it was admitted
+                // (a success bumps the generation): the
+                // credential is genuinely rejected, and no
+                // further recovery request passes the bound
+                // until a 2xx proves it again.
+                state.recovery_probe_rejected = true;
+            }
             if state.proven {
                 RecordAction::None
             } else {
@@ -554,6 +653,22 @@ enum RecordAction {
         tripped_at_nanos: u64,
         generation: u64,
     },
+}
+
+/// The refusal when the in-process bound on consecutive
+/// 401s after a proven success is exhausted, or `None`
+/// when the request runs: below the bound, or a recovery
+/// request while no recovery probe has been rejected past
+/// the bound since the latest proven success.
+fn bound_refusal(key: &BreakerKey, state: &KeyState, recovery: bool) -> Option<GeectlError> {
+    if state.proven
+        && state.consecutive_401 >= MAX_CONSECUTIVE_401_AFTER_SUCCESS
+        && !(recovery && !state.recovery_probe_rejected)
+    {
+        Some(bound_error(key, state.consecutive_401))
+    } else {
+        None
+    }
 }
 
 /// The refusal when the in-process bound on consecutive
@@ -1109,7 +1224,7 @@ mod tests {
         let dir = state.0.join("auth-breaker");
         let key = basic_key("https://api.example.org/", "alice", "one");
         let breaker = persisting_breaker(&dir);
-        let stale = breaker.record_decision(&key, 401, now_unix_nanos());
+        let stale = breaker.record_decision(&key, 401, now_unix_nanos(), None);
         breaker.record(&key, 200);
         breaker.apply_record_action(&key, stale);
         assert!(
@@ -1117,8 +1232,8 @@ mod tests {
             "the stale trip writer must not recreate the file: {:?}",
             trip_files(&dir)
         );
-        breaker.check(&key).unwrap();
-        persisting_breaker(&dir).check(&key).unwrap();
+        breaker.check(key.clone()).unwrap();
+        persisting_breaker(&dir).check(key.clone()).unwrap();
     }
 
     #[test]
@@ -1130,16 +1245,16 @@ mod tests {
         let dir = state.0.join("auth-breaker");
         let key = basic_key("https://api.example.org/", "alice", "one");
         let breaker = persisting_breaker(&dir);
-        let stale = breaker.record_decision(&key, 401, now_unix_nanos());
+        let stale = breaker.record_decision(&key, 401, now_unix_nanos(), None);
         breaker.record_session_success(&key);
         breaker.apply_record_action(&key, stale);
         assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
-        breaker.check(&key).unwrap();
+        breaker.check(key.clone()).unwrap();
         // And the Basic 401 that follows the session success
         // is bounded in-process, never persisted.
         breaker.record(&key, 401);
         assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
-        breaker.check(&key).unwrap();
+        breaker.check(key.clone()).unwrap();
     }
 
     #[test]
@@ -1155,16 +1270,16 @@ mod tests {
         assert_eq!(trip_files(&dir).len(), 1);
         let breaker = persisting_breaker(&dir);
         let now = now_unix();
-        let generation = breaker.check_in_process(&key, now).unwrap();
+        let generation = breaker.check_in_process(&key, now, false).unwrap().0;
         let (path, until, decided_nanos) = breaker
             .read_persisted_trip(&dir, &key)
             .unwrap()
             .expect("persisted trip");
         breaker.record(&key, 200);
         breaker
-            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now)
+            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now, false)
             .unwrap();
-        breaker.check(&key).unwrap();
+        breaker.check(key.clone()).unwrap();
     }
 
     #[test]
@@ -1179,11 +1294,11 @@ mod tests {
         persisting_breaker(&dir).record(&key, 401);
         assert_eq!(trip_files(&dir).len(), 1);
         let breaker = persisting_breaker(&dir);
-        let clear = breaker.record_decision(&key, 200, now_unix_nanos());
-        breaker.check(&key).unwrap();
+        let clear = breaker.record_decision(&key, 200, now_unix_nanos(), None);
+        breaker.check(key.clone()).unwrap();
         breaker.apply_record_action(&key, clear);
         assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
-        breaker.check(&key).unwrap();
+        breaker.check(key.clone()).unwrap();
     }
 
     #[test]
@@ -1198,14 +1313,14 @@ mod tests {
         persisting_breaker(&dir).record(&key, 401);
         let breaker = persisting_breaker(&dir);
         let now = now_unix();
-        let generation = breaker.check_in_process(&key, now).unwrap();
+        let generation = breaker.check_in_process(&key, now, false).unwrap().0;
         let (path, until, decided_nanos) = breaker
             .read_persisted_trip(&dir, &key)
             .unwrap()
             .expect("persisted trip");
         breaker.record(&key, 401);
         let err = breaker
-            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now)
+            .apply_persisted_trip(&key, generation, until, decided_nanos, &path, now, false)
             .unwrap_err();
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
     }
@@ -1220,10 +1335,10 @@ mod tests {
         let key = basic_key("https://api.example.org/", "alice", "one");
         let breaker = persisting_breaker(&dir);
         let decided_at = now_unix_nanos();
-        let stale = breaker.record_decision(&key, 200, decided_at);
+        let stale = breaker.record_decision(&key, 200, decided_at, None);
         // The other process's trip, decided after the success.
         let other = persisting_breaker(&dir);
-        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000);
+        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000, None);
         other.apply_record_action(&key, action);
         assert_eq!(trip_files(&dir).len(), 1);
         breaker.apply_record_action(&key, stale);
@@ -1246,9 +1361,9 @@ mod tests {
         let key = basic_key("https://api.example.org/", "alice", "one");
         let breaker = persisting_breaker(&dir);
         let decided_at = now_unix_nanos();
-        let stale = breaker.record_decision(&key, 401, decided_at);
+        let stale = breaker.record_decision(&key, 401, decided_at, None);
         let other = persisting_breaker(&dir);
-        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000);
+        let action = other.record_decision(&key, 401, decided_at + 10_000_000_000, None);
         other.apply_record_action(&key, action);
         breaker.apply_record_action(&key, stale);
         let (_, until, _) = breaker
@@ -1273,7 +1388,7 @@ mod tests {
         let breaker = persisting_breaker(&dir);
         breaker.record(&key, 200);
         let now = now_unix();
-        let generation = breaker.check_in_process(&key, now).unwrap();
+        let generation = breaker.check_in_process(&key, now, false).unwrap().0;
         let path = dir.join("snapshot.json");
         // The newer trip installs first.
         let err = breaker
@@ -1284,12 +1399,21 @@ mod tests {
                 u64::MAX,
                 &path,
                 now,
+                false,
             )
             .unwrap_err();
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
         // The old snapshot applies second and still blocks.
         let err = breaker
-            .apply_persisted_trip(&key, generation, now + COOLDOWN.as_secs(), 0, &path, now)
+            .apply_persisted_trip(
+                &key,
+                generation,
+                now + COOLDOWN.as_secs(),
+                0,
+                &path,
+                now,
+                false,
+            )
             .unwrap_err();
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
     }
@@ -1306,9 +1430,9 @@ mod tests {
         let base = now_unix() * 1_000_000_000 + 100_000_000;
         // Success first, trip 1 ms later, clear lands last.
         let breaker = persisting_breaker(&dir);
-        let clear = breaker.record_decision(&key, 200, base);
+        let clear = breaker.record_decision(&key, 200, base, None);
         let other = persisting_breaker(&dir);
-        let trip = other.record_decision(&key, 401, base + 1_000_000);
+        let trip = other.record_decision(&key, 401, base + 1_000_000, None);
         other.apply_record_action(&key, trip);
         breaker.apply_record_action(&key, clear);
         assert_eq!(
@@ -1320,8 +1444,8 @@ mod tests {
         // the trip before the clear lands allows, and the
         // clear then deletes it.
         let breaker = persisting_breaker(&dir);
-        let clear = breaker.record_decision(&key, 200, base + 2_000_000);
-        breaker.check(&key).unwrap();
+        let clear = breaker.record_decision(&key, 200, base + 2_000_000, None);
+        breaker.check(key.clone()).unwrap();
         breaker.apply_record_action(&key, clear);
         assert!(trip_files(&dir).is_empty(), "{:?}", trip_files(&dir));
     }
@@ -1425,7 +1549,7 @@ mod tests {
         let key = basic_key("https://api.example.org/", "alice", "one");
         let breaker = persisting_breaker(&dir);
         let now = now_unix();
-        let generation = breaker.check_in_process(&key, now).unwrap();
+        let generation = breaker.check_in_process(&key, now, false).unwrap().0;
         breaker.record(&key, 200);
         let err = breaker
             .apply_persisted_trip(
@@ -1435,6 +1559,7 @@ mod tests {
                 u64::MAX,
                 &dir.join("snapshot.json"),
                 now,
+                false,
             )
             .unwrap_err();
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
@@ -1452,16 +1577,16 @@ mod tests {
         let dir = state.0.join("auth-breaker");
         let key = basic_key("https://api.example.org/", "alice", "one");
         let stale_writer = persisting_breaker(&dir);
-        let stale = stale_writer.record_decision(&key, 401, now_unix_nanos());
+        let stale = stale_writer.record_decision(&key, 401, now_unix_nanos(), None);
         let proving = persisting_breaker(&dir);
         proving.record(&key, 200);
         stale_writer.apply_record_action(&key, stale);
         assert_eq!(trip_files(&dir).len(), 1);
-        proving.check(&key).unwrap();
-        let err = persisting_breaker(&dir).check(&key).unwrap_err();
+        proving.check(key.clone()).unwrap();
+        let err = persisting_breaker(&dir).check(key.clone()).unwrap_err();
         assert!(err.context.contains("circuit breaker"), "{}", err.context);
         proving.record(&key, 200);
-        persisting_breaker(&dir).check(&key).unwrap();
+        persisting_breaker(&dir).check(key.clone()).unwrap();
     }
 
     #[test]
@@ -1478,5 +1603,129 @@ mod tests {
         // spec; under cfg(test) the home default is skipped.
         assert_eq!(state_dir(Some("relative"), Some(TEST_HOME)), None);
         assert_eq!(state_dir(None, None), None);
+    }
+
+    fn memory_breaker() -> AuthBreaker {
+        AuthBreaker {
+            inner: Mutex::new(HashMap::new()),
+            state_dir: None,
+        }
+    }
+
+    #[test]
+    fn recovery_probe_runs_past_the_bound_and_a_rejected_probe_stops() {
+        // Proven success, then the bound's worth of
+        // resource-specific 401s: an ordinary request is
+        // refused, the designated recovery request runs, and
+        // its 401 closes the exemption — the next recovery
+        // request is refused too, so a genuinely rejected
+        // credential stops after the one proving step.
+        let breaker = memory_breaker();
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        breaker.record(&key, 200);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+            breaker.record(&key, 401);
+        }
+        assert!(breaker.check(key.clone()).is_err());
+        let probe = breaker.check_recovery(key.clone()).unwrap();
+        breaker.record_admission(&probe, 401);
+        assert!(breaker.check_recovery(key.clone()).is_err());
+        assert!(breaker.check(key.clone()).is_err());
+        // A proven success reopens both.
+        breaker.record(&key, 200);
+        breaker.check(key.clone()).unwrap();
+        breaker.check_recovery(key.clone()).unwrap();
+    }
+
+    #[test]
+    fn recovery_success_resets_the_bound() {
+        let breaker = memory_breaker();
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        breaker.record(&key, 200);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS + 1 {
+            breaker.record(&key, 401);
+        }
+        let probe = breaker.check_recovery(key.clone()).unwrap();
+        breaker.record_admission(&probe, 200);
+        breaker.check(key.clone()).unwrap();
+    }
+
+    #[test]
+    fn recovery_never_bypasses_a_trip() {
+        // No proven success in this process: the first 401
+        // trips, and a recovery request is refused like any
+        // other — the exemption is only past the in-process
+        // bound after a proven success.
+        let breaker = memory_breaker();
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        breaker.record(&key, 401);
+        assert!(breaker.check_recovery(key.clone()).is_err());
+        assert!(breaker.check(key.clone()).is_err());
+    }
+
+    #[test]
+    fn stale_rejected_probe_does_not_close_the_exemption_a_success_reopened() {
+        // A recovery probe admitted past the bound is still
+        // in flight when another request proves the
+        // credential; the probe's 401 decided after that
+        // success is stale evidence. It counts toward the
+        // bound like any 401, but it must not close the
+        // recovery exemption for the next bound exhaustion.
+        let breaker = memory_breaker();
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        breaker.record(&key, 200);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+            breaker.record(&key, 401);
+        }
+        let probe = breaker.check_recovery(key.clone()).unwrap();
+        breaker.record(&key, 200);
+        breaker.record_admission(&probe, 401);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS - 1 {
+            breaker.record(&key, 401);
+        }
+        assert!(breaker.check(key.clone()).is_err());
+        breaker.check_recovery(key.clone()).unwrap();
+    }
+
+    #[test]
+    fn parallel_recovery_probes_all_run_and_rejected_probes_stop() {
+        // Probes admitted while the bound is exhausted and
+        // none has returned yet all run — parallel warm
+        // listings held by the server. When every one is
+        // rejected, the next recovery request stops.
+        let breaker = memory_breaker();
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        breaker.record(&key, 200);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS + 1 {
+            breaker.record(&key, 401);
+        }
+        let probes: Vec<_> = (0..4)
+            .map(|_| breaker.check_recovery(key.clone()).unwrap())
+            .collect();
+        for probe in &probes {
+            breaker.record_admission(probe, 401);
+        }
+        assert!(breaker.check_recovery(key.clone()).is_err());
+        assert!(breaker.check(key.clone()).is_err());
+    }
+
+    #[test]
+    fn recovery_never_bypasses_a_persisted_trip_decided_after_the_success() {
+        // Another process trips the credential after this
+        // process proved it: the persisted trip is newer
+        // evidence than the proven success, and a recovery
+        // request is refused like any other.
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-recovery-trip");
+        let dir = state.0.join("auth-breaker");
+        let key = basic_key("https://api.example.org/", "alice", "one");
+        let breaker = persisting_breaker(&dir);
+        breaker.record(&key, 200);
+        for _ in 0..MAX_CONSECUTIVE_401_AFTER_SUCCESS {
+            breaker.record(&key, 401);
+        }
+        persisting_breaker(&dir).record(&key, 401);
+        assert_eq!(trip_files(&dir).len(), 1);
+        assert!(breaker.check_recovery(key.clone()).is_err());
+        assert!(breaker.check(key.clone()).is_err());
     }
 }
