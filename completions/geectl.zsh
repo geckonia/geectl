@@ -192,7 +192,8 @@ _arguments "${_arguments_options[@]}" : \
 '--rev=[List the files as of this revision (default\: latest)\: a revision number or a srcmd5 (the source checksum of a revision, as \`remote package-log\` reports it in JSON)]:REV:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
-'--include-deleted[Include files from deleted revisions in the listing\: the files of a deleted package, for asking whether a project ever held it. Requires OBS credentials\: the deleted listing reads the authenticated source route]' \
+'(--expand)--include-deleted[Include files from deleted revisions in the listing\: the files of a deleted package, for asking whether a project ever held it. Requires OBS credentials\: the deleted listing reads the authenticated source route]' \
+'(--include-deleted)--expand[List the expanded files\: a link package lists as its resolved files instead of its \`_link\` entry. The JSON \`srcmd5\` is the expanded revision and \`link_lsrcmd5\` the unexpanded revision the expansion was computed from. A link that did not resolve fails the read; the plain listing keeps its \`link_error\` for diagnostics. An authenticated read, like the plain listing]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
@@ -7837,7 +7838,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
-'list-packages:List the packages of a project' \
+'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
@@ -9121,7 +9122,7 @@ _geectl__subcmd__remote_commands() {
 'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
-'list-packages:List the packages of a project' \
+'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
@@ -9293,7 +9294,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
-'list-packages:List the packages of a project' \
+'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \
 'list-projects:List the top-level projects on the instance' \
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \

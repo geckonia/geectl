@@ -110,9 +110,9 @@ use crate::obs::remote::{
 use crate::obs::{
     AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
     CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
-    DeleteProjectOptions, DevelGuardBypass, DevelRecord, DownloadMaster, DryRun, ExpandedLink,
-    FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
-    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
+    DeleteProjectOptions, DevelGuardBypass, DevelRecord, DirectoryListing, DownloadMaster, DryRun,
+    ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient,
+    Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
     ProjectMatch, ProjectMeta, PublishedVersion, ReleaseOptions, ReleaseTarget, Repository,
     RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
     SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
@@ -191,10 +191,21 @@ pub enum RemoteCommand {
         /// files of a deleted package, for asking whether a project
         /// ever held it. Requires OBS credentials: the deleted
         /// listing reads the authenticated source route.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "expand")]
         include_deleted: bool,
+        /// List the expanded files: a link package lists as its
+        /// resolved files instead of its `_link` entry. The JSON
+        /// `srcmd5` is the expanded revision and `link_lsrcmd5`
+        /// the unexpanded revision the expansion was computed
+        /// from. A link that did not resolve fails the read; the
+        /// plain listing keeps its `link_error` for diagnostics.
+        /// An authenticated read, like the plain listing.
+        #[arg(long, conflicts_with = "include_deleted")]
+        expand: bool,
     },
-    /// List the packages of a project.
+    /// List the packages of a project. An authenticated read: a
+    /// project that is not publicly visible lists as the
+    /// credentials see it.
     ListPackages {
         /// The project to list.
         project: String,
@@ -1371,9 +1382,14 @@ pub fn run_remote(
             package,
             rev,
             include_deleted,
+            expand,
         } => {
             let rev = rev.as_deref().map(RevisionSpec::parse).transpose()?;
-            let listing = client.list_files(&project, &package, rev.as_ref(), include_deleted)?;
+            let listing = if expand {
+                client.list_files_expanded(&project, &package, rev.as_ref())?
+            } else {
+                client.list_files(&project, &package, rev.as_ref(), include_deleted)?
+            };
             let payload = json!({
                 "project": project,
                 "package": package,
@@ -1384,7 +1400,10 @@ pub fn run_remote(
                     Some(RevisionSpec::Sha(sha)) => json!(sha),
                 },
                 "srcmd5": listing.srcmd5,
+                "link_lsrcmd5": listing.link_lsrcmd5,
+                "link_error": listing.link_error,
                 "include_deleted": include_deleted,
+                "expand": expand,
                 "files": listing
                     .entries
                     .iter()
@@ -1393,10 +1412,7 @@ pub fn run_remote(
             });
             Ok((
                 payload,
-                with_header(
-                    &format!("project: {project} package: {package}"),
-                    render_source_files(&listing.entries)?,
-                ),
+                render_list_files_text(&project, &package, &listing)?,
             ))
         }
         RemoteCommand::ListPackages { project } => {
@@ -6696,6 +6712,26 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 // and verification values (md5, srcmd5) live in the JSON payload only.
 // ---------------------------------------------------------------------
 
+/// The `list-files` text: the coordinate header, the link
+/// expansion error when the listing carries one (the plain
+/// listing of a broken link — the expanded read fails instead),
+/// then the file table. The error is server text, flattened to
+/// the one line it prints on.
+fn render_list_files_text(
+    project: &str,
+    package: &str,
+    listing: &DirectoryListing,
+) -> Result<String, GeectlError> {
+    let header = match &listing.link_error {
+        Some(error) => format!(
+            "project: {project} package: {package}\nlink_error: {}",
+            flatten_one_line(error)
+        ),
+        None => format!("project: {project} package: {package}"),
+    };
+    Ok(with_header(&header, render_source_files(&listing.entries)?))
+}
+
 fn render_source_files(files: &[SourceFile]) -> Result<String, GeectlError> {
     if files.is_empty() {
         return Ok("no files".to_string());
@@ -9100,6 +9136,7 @@ mod tests {
                 package,
                 rev: None,
                 include_deleted: false,
+                expand: false,
             } if project == "P" && package == "K"
         ));
         let parsed = parse(&["geectl", "remote", "list-files", "P", "K", "--rev", "12"]);
@@ -9216,6 +9253,15 @@ mod tests {
                 include_deleted: true,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn list_files_parses_expand() {
+        let parsed = parse(&["geectl", "remote", "list-files", "P", "K", "--expand"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::ListFiles { expand: true, .. }
         ));
     }
 
@@ -14681,6 +14727,7 @@ mod tests {
             ],
             linkinfo: None,
             link_error: None,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("0123456789abcdef0123456789abcdef".to_string()),
         };
@@ -14703,6 +14750,41 @@ mod tests {
         assert!(!text.contains("deadbeef"));
         assert!(!text.contains("0123456789abcdef0123456789abcdef"));
         assert_eq!(render_source_files(&[]).expect("table renders"), "no files");
+    }
+
+    #[test]
+    fn list_files_text_carries_the_link_error() {
+        // The plain listing of a broken link: the text names the
+        // expansion error the JSON carries, flattened to one line,
+        // above the file table.
+        let listing = DirectoryListing {
+            entries: vec![SourceFile {
+                name: "_link".to_string(),
+                size: None,
+                mtime: None,
+                md5: None,
+            }],
+            linkinfo: None,
+            link_error: Some("patch bad.patch\nfailed to apply".to_string()),
+            link_lsrcmd5: None,
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        let text = render_list_files_text("home:alice", "foo", &listing).expect("text renders");
+        assert!(
+            text.starts_with(
+                "project: home:alice package: foo\nlink_error: patch bad.patch failed to apply\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("_link"), "{text}");
+        // No error, no link_error line.
+        let clean = DirectoryListing {
+            link_error: None,
+            ..listing
+        };
+        let text = render_list_files_text("home:alice", "foo", &clean).expect("text renders");
+        assert!(!text.contains("link_error"), "{text}");
     }
 
     #[test]

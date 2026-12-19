@@ -6,16 +6,20 @@ use super::CrossInstanceCopyResult;
 use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DryRun;
+use super::ExpandedPin;
 use super::LinkOptions;
 use super::LinkRevision;
 use super::MaintenanceBranchOptions;
 use super::ObsClient;
+use super::check_expanded_listing;
 use super::common::map_maintenance_permission_denied;
+use super::is_md5;
 use super::maintenance::{
     GuardRoute, devel_write_guard_enabled, refuse_devel_project_target,
     refuse_maintained_product_target,
 };
 use super::parse_directory;
+use super::parse_directory_named;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
 use super::parse_package_names;
@@ -947,10 +951,9 @@ impl<'a> ObsClient<'a> {
     /// partial target behind, exactly like osc: the caller re-runs
     /// the copy to finish it. `_service:` files are never copied;
     /// the `_service` definition itself is, so the target's
-    /// services regenerate them. A `_link` file is never copied. If
-    /// the expanded listing carries a `_link` entry and nothing else
-    /// copyable, expansion yielded nothing to copy and the copy is
-    /// refused before the target package is created.
+    /// services regenerate them. A link that did not resolve
+    /// fails the expanded listing read, before the target package
+    /// is created.
     ///
     /// Downloads are pinned to the listing's `srcmd5`, so a file
     /// that changes on the source between the listing and the
@@ -1107,27 +1110,6 @@ impl<'a> ObsClient<'a> {
         let source_meta = self.package_meta(source_project, source_package)?;
         let listing =
             self.expanded_source_listing(source_project, source_package, &options.revision)?;
-        // The expanded listing must carry the resolved files: a
-        // `_link` entry with nothing else copyable means expansion
-        // yielded nothing to copy, and copying on would create an empty
-        // target package and report success with nothing copied. A
-        // `_link` entry alongside real files is fine — the link
-        // itself is skipped below while the files copy. Refuse
-        // before the target package is created, instead of leaving
-        // that behind.
-        let has_link = listing.entries.iter().any(|entry| entry.name == "_link");
-        let has_copyable = listing
-            .entries
-            .iter()
-            .any(|entry| entry.name != "_link" && !entry.name.starts_with("_service:"));
-        if has_link && !has_copyable {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot copy {source_project}/{source_package} across instances: the expanded source listing has no copyable files after excluding the `_link` entry and `_service:*` entries, so expansion yielded nothing to copy"
-                ),
-            ));
-        }
         // The target's files, read on the authenticated route: the
         // public route cannot see a private target package, and a
         // package the public route cannot see must not read as
@@ -1158,14 +1140,6 @@ impl<'a> ObsClient<'a> {
         let mut skipped = 0usize;
         let mut last_revision: Option<u64> = None;
         for entry in &listing.entries {
-            if entry.name == "_link" {
-                // A link file on the target would point at the
-                // source instance: the expanded listing carries the
-                // resolved files instead, so a _link entry here
-                // means expansion did not happen — skip it rather
-                // than copy a pointer across instances.
-                continue;
-            }
             if entry.name.starts_with("_service:") {
                 // Service-generated output: never copied. The
                 // _service definition itself is copied, so the
@@ -1218,21 +1192,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         revision: &Option<String>,
     ) -> Result<DirectoryListing, GeectlError> {
-        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
-        if let Some(revision) = revision {
-            query.push(("rev", revision.as_str()));
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "reading the source listing requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
-        let url = build_url(&self.base, &["source", project, package], &query);
-        let body = self.http.get_with(&url, &self.credentials)?;
-        parse_directory(&body)
+        self.expanded_directory_listing(project, package, revision.as_deref())
     }
 
     /// Download one source file as bytes, pinned to the listing's
@@ -2449,7 +2409,10 @@ impl<'a> ObsClient<'a> {
     /// a numeric revision has none). `at` pins the directory
     /// revision; `expand` asks for the expanded source. A failed
     /// directory read (expanding a broken link reads as a 400)
-    /// propagates: there is no revision to set.
+    /// propagates: there is no revision to set. An expanded
+    /// directory that answers without resolving its link — a link
+    /// error or a residual `_link` entry — propagates too: its
+    /// srcmd5 is not an expanded revision to pin.
     fn resolve_link_rev(
         &self,
         target_project: &str,
@@ -2467,6 +2430,19 @@ impl<'a> ObsClient<'a> {
             &query,
         );
         let directory = self.http.get_with(&url, &self.credentials)?;
+        if expand {
+            let (listing, name) = parse_directory_named(&directory)?;
+            // The pinned revision's kind is the caller's: it
+            // binds to either digest the listing evidences.
+            let pin = at.filter(|at| is_md5(at)).map(ExpandedPin::Revision);
+            check_expanded_listing(
+                target_project,
+                target_package,
+                &listing,
+                name.as_deref(),
+                pin,
+            )?;
+        }
         let (rev, vrev, srcmd5) = parse_directory_rev(&directory)?;
         // An expanded directory reports the revision number in
         // `rev` and the expanded content's md5 in `srcmd5`; the
@@ -4860,11 +4836,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_package_to_instance_never_copies_a_link_file() {
-        // A listing that still carries a `_link` entry — expansion
-        // did not happen — must not copy the pointer across
-        // instances. The listing carries no srcmd5 and no revision
-        // is requested, so the download carries no `rev` query.
+    fn copy_package_to_instance_refuses_a_residual_link_entry() {
+        // A listing that still carries a `_link` entry alongside
+        // real files — expansion did not resolve — fails the copy
+        // before anything is created or copied.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
@@ -4878,9 +4853,8 @@ mod tests {
                 "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec",
                 b"Name: foo\n",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
-        let http = cross_instance_target_missing(http);
         let (source, target) = cross_instance_clients(&http);
-        let result = source
+        let err = source
             .copy_package_to_instance(
                 &target,
                 "test:factory",
@@ -4890,25 +4864,12 @@ mod tests {
                 &CopyOptions::default(),
                 &DryRun::new(false),
             )
-            .unwrap();
-        assert_eq!(
-            result,
-            CrossInstanceCopyResult {
-                revision: Some(4),
-                copied_files: 1,
-                skipped_files: 0,
-            }
-        );
-        assert_eq!(
-            http.get_bytes_calls(),
-            vec![(
-                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec".to_string(),
-                true
-            )]
-        );
-        assert_eq!(http.put_bytes_calls().len(), 1);
+            .expect_err("a residual `_link` entry must fail the copy");
+        assert!(err.to_string().contains("_link"), "{err}");
+        assert!(http.put_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+        assert!(http.get_bytes_calls().is_empty());
     }
-
     #[test]
     fn copy_package_to_instance_pins_download_to_the_requested_revision_without_a_srcmd5() {
         // No srcmd5 on the listing: the requested revision pins the
@@ -6355,6 +6316,27 @@ mod tests {
     }
 
     #[test]
+    fn resolve_link_rev_rejects_an_unresolved_expanded_directory() {
+        // An expanded directory carrying a link error or a
+        // residual `_link` entry is not an expanded revision to
+        // pin, whatever srcmd5 it reports.
+        for body in [
+            "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"test:factory\" package=\"test-pkgA\" error=\"expansion failed\" /><entry name=\"foo.spec\" /></directory>",
+            "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" /><entry name=\"foo.spec\" /></directory>",
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest&expand=1",
+                body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .resolve_link_rev("test:factory", "test-pkgA", None, true)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}");
+        }
+    }
+
+    #[test]
     fn repair_link_repairs_via_previous_revision_without_lastworking() {
         let broken = "<directory name=\"test:factory/test-pkgA\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"120\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"ffffffffffffffffffffffffffffffff\" error=\"patch bad.patch failed to apply\"/></directory>";
         let prior = "<directory name=\"test:factory/test-pkgA\" rev=\"1\" vrev=\"1\" srcmd5=\"33333333333333333333333333333333\"><entry name=\"_link\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"test:factory\" package=\"test-pkgA\" srcmd5=\"55555555555555555555555555555555\" xsrcmd5=\"33333333333333333333333333333333\"/></directory>";
@@ -6990,7 +6972,7 @@ mod tests {
     #[test]
     fn set_link_rev_expanded_resolves_expanded_revision() {
         let link = "<link package=\"srcpkg\" />";
-        let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"_link\" size=\"23\" /></directory>";
+        let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"srcpkg.spec\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
@@ -7061,7 +7043,7 @@ mod tests {
     #[test]
     fn set_link_rev_expanded_updates_existing_revision() {
         let link = "<link package=\"srcpkg\" project=\"srcprj\" rev=\"7\" />";
-        let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"_link\" size=\"23\" /></directory>";
+        let directory = "<directory name=\"srcpkg\" rev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><linkinfo project=\"srcsrcprj\" package=\"srcsrcpkg\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"srcpkg.spec\" size=\"23\" /></directory>";
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/osctest/simple/_link",
