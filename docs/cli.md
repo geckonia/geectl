@@ -502,6 +502,12 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl prjconf validate <PROJECT>` — Validate a project's prjconf across its repositories.
 - `geectl prjconf clean <PROJECT>` — Clean a project's prjconf; key flags: --include-path-dependent
 
+## `plugin` — typed host operations for external executables
+
+- `geectl plugin list` — List `geectl-<name>` plugin executables on PATH.
+- `geectl plugin operations` — List the typed operations a plugin may call, with capability class and parameters.
+- `geectl plugin run <NAME> [--allow CAP]... [--env NAME]... -- [ARGS...]` — Run a plugin against typed host operations; credentials stay in the host, the grant defaults to read operations, write operations mutate only under `--live`, and every call is audited in the payload. Protocol and trust model: `docs/plugins.md`.
+
 ## Common tasks
 
 ```sh

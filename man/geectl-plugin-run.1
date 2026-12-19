@@ -1,0 +1,36 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-plugin-run 1  "geectl-plugin-run 0.4.4" 
+.SH NAME
+geectl\-plugin\-run \- Run a plugin executable with typed host operations. The plugin is `geectl\-<NAME>` on PATH unless `\-\-path` names the executable. Credentials stay in the host: the plugin calls typed operations over the protocol in `docs/plugins.md`, inside the `\-\-allow` grant (read operations by default), and write operations mutate only under the global `\-\-live`
+.SH SYNOPSIS
+\fBgeectl plugin run\fR [\fB\-\-path\fR] [\fB\-\-allow\fR] [\fB\-\-env\fR] [\fB\-\-timeout\-secs\fR] [\fB\-\-max\-calls\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fINAME\fR> [\fIARGS\fR] 
+.SH DESCRIPTION
+Run a plugin executable with typed host operations. The plugin is `geectl\-<NAME>` on PATH unless `\-\-path` names the executable. Credentials stay in the host: the plugin calls typed operations over the protocol in `docs/plugins.md`, inside the `\-\-allow` grant (read operations by default), and write operations mutate only under the global `\-\-live`
+.SH OPTIONS
+.TP
+\fB\-\-path\fR \fI<PATH>\fR
+The plugin executable, instead of the PATH lookup
+.TP
+\fB\-\-allow\fR \fI<CAPABILITY>\fR
+Grant a capability: `read`, `write`, or one exact operation name (see `plugin operations`). Repeatable. Without any `\-\-allow`, the grant is the read operations
+.TP
+\fB\-\-env\fR \fI<NAME>\fR
+Pass one environment variable through to the plugin by name. Repeatable. Credential\-shaped names are refused; the rest of the environment is an allowlist, never inherited
+.TP
+\fB\-\-timeout\-secs\fR \fI<TIMEOUT_SECS>\fR [default: 300]
+Wall\-clock bound on the run, in seconds
+.TP
+\fB\-\-max\-calls\fR \fI<MAX_CALLS>\fR [default: 256]
+Bound on typed calls in the run
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fINAME\fR>
+The plugin name: lowercase letters, digits, and hyphens. The executable is `geectl\-<NAME>` on PATH
+.TP
+[\fIARGS\fR]
+Arguments for the plugin, after `\-\-`
+.SH VERSION
+v0.4.4

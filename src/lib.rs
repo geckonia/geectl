@@ -22,6 +22,9 @@
 //! - [`cli`]: the clap CLI definition for every command group — the shipped
 //!   binary parses these types, and the `geectl-gen` generator builds the same
 //!   `Command` from them, so the generated assets can never drift from the CLI.
+//! - [`cli_plugin`]: the plugin host — external executables call typed
+//!   operations over a JSON-lines protocol; credentials stay in the host,
+//!   which enforces the capability grant, dry-run, and audit.
 //! - `env`: environment access — process-environment reads,
 //!   child-process commands, and thread spawns, with per-thread
 //!   pinned overrides under `cfg(test)` so tests never mutate
@@ -86,6 +89,7 @@ pub mod cli_local_build;
 pub mod cli_maintenance;
 pub mod cli_meta;
 pub mod cli_person;
+pub mod cli_plugin;
 pub mod cli_prjconf;
 pub mod cli_ptf;
 pub mod cli_pull_request;

@@ -218,6 +218,9 @@ fn run(
             geectl::cli_prjconf::run_prjconf(command, debug, cli.live, instance)
                 .map(CommandOutput::from)?
         }
+        Some(Command::Plugin { command }) => {
+            geectl::cli_plugin::run_plugin(command, debug, cli.live, instance)?
+        }
     };
     Ok((
         match format {

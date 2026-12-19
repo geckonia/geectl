@@ -6,8 +6,8 @@
 
 use crate::{
     cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_maintenance,
-    cli_meta, cli_person, cli_prjconf, cli_ptf, cli_pull_request, cli_remote, cli_request,
-    cli_service,
+    cli_meta, cli_person, cli_plugin, cli_prjconf, cli_ptf, cli_pull_request, cli_remote,
+    cli_request, cli_service,
 };
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
@@ -342,6 +342,14 @@ pub enum Command {
     Prjconf {
         #[command(subcommand)]
         command: cli_prjconf::PrjconfCommand,
+    },
+    /// Run external plugin executables against typed host
+    /// operations: the plugin never receives credentials and never
+    /// speaks raw OBS HTTP; the host enforces the capability
+    /// grant, dry-run, and audit. See `docs/plugins.md`.
+    Plugin {
+        #[command(subcommand)]
+        command: cli_plugin::PluginCommand,
     },
 }
 

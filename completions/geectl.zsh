@@ -4748,6 +4748,101 @@ esac
     ;;
 esac
 ;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_geectl__subcmd__plugin_commands" \
+"*::: :->plugin" \
+&& ret=0
+
+    case $state in
+    (plugin)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-plugin-command-$line[1]:"
+        case $line[1] in
+            (run)
+_arguments "${_arguments_options[@]}" : \
+'--path=[The plugin executable, instead of the PATH lookup]:PATH:_files' \
+'*--allow=[Grant a capability\: \`read\`, \`write\`, or one exact operation name (see \`plugin operations\`). Repeatable. Without any \`--allow\`, the grant is the read operations]:CAPABILITY:_default' \
+'*--env=[Pass one environment variable through to the plugin by name. Repeatable. Credential-shaped names are refused; the rest of the environment is an allowlist, never inherited]:NAME:_default' \
+'--timeout-secs=[Wall-clock bound on the run, in seconds]:TIMEOUT_SECS:_default' \
+'--max-calls=[Bound on typed calls in the run]:MAX_CALLS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':name -- The plugin name\: lowercase letters, digits, and hyphens. The executable is `geectl-<NAME>` on PATH:_default' \
+'*::args -- Arguments for the plugin, after `--`:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(operations)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_geectl__subcmd__plugin__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-plugin-help-command-$line[1]:"
+        case $line[1] in
+            (run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(operations)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__help_commands" \
@@ -5868,6 +5963,34 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+":: :_geectl__subcmd__help__subcmd__plugin_commands" \
+"*::: :->plugin" \
+&& ret=0
+
+    case $state in
+    (plugin)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-help-plugin-command-$line[1]:"
+        case $line[1] in
+            (run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(operations)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5914,6 +6037,7 @@ _geectl_commands() {
 'resolve:Stage the resolved files and continue a stopped rebase' \
 'push:Push the working copy'\''s branch to its origin\: the leaf that completes a rebase (\`update\`, then \`update --continue\`, then \`push\`). Lease-guarded\: a rebase rewrites commits the remote already has, so the push forces with a lease' \
 'prjconf:OBS only. Read, validate and clean a project'\''s prjconf' \
+'plugin:Run external plugin executables against typed host operations\: the plugin never receives credentials and never speaks raw OBS HTTP; the host enforces the capability grant, dry-run, and audit. See \`docs/plugins.md\`' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl commands' commands "$@"
@@ -6893,6 +7017,7 @@ _geectl__subcmd__help_commands() {
 'resolve:Stage the resolved files and continue a stopped rebase' \
 'push:Push the working copy'\''s branch to its origin\: the leaf that completes a rebase (\`update\`, then \`update --continue\`, then \`push\`). Lease-guarded\: a rebase rewrites commits the remote already has, so the push forces with a lease' \
 'prjconf:OBS only. Read, validate and clean a project'\''s prjconf' \
+'plugin:Run external plugin executables against typed host operations\: the plugin never receives credentials and never speaks raw OBS HTTP; the host enforces the capability grant, dry-run, and audit. See \`docs/plugins.md\`' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl help commands' commands "$@"
@@ -7512,6 +7637,30 @@ _geectl__subcmd__help__subcmd__person__subcmd__memberships_commands() {
 _geectl__subcmd__help__subcmd__person__subcmd__search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help person search commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__plugin_commands] )) ||
+_geectl__subcmd__help__subcmd__plugin_commands() {
+    local commands; commands=(
+'run:Run a plugin executable with typed host operations. The plugin is \`geectl-<NAME>\` on PATH unless \`--path\` names the executable. Credentials stay in the host\: the plugin calls typed operations over the protocol in \`docs/plugins.md\`, inside the \`--allow\` grant (read operations by default), and write operations mutate only under the global \`--live\`' \
+'list:List the plugin executables on PATH (\`geectl-<name>\`), the first match per name' \
+'operations:List the typed operations a plugin may call, with the capability class and parameter names of each' \
+    )
+    _describe -t commands 'geectl help plugin commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__plugin__subcmd__list_commands] )) ||
+_geectl__subcmd__help__subcmd__plugin__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help plugin list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__plugin__subcmd__operations_commands] )) ||
+_geectl__subcmd__help__subcmd__plugin__subcmd__operations_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help plugin operations commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__plugin__subcmd__run_commands] )) ||
+_geectl__subcmd__help__subcmd__plugin__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help plugin run commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__prjconf_commands] )) ||
 _geectl__subcmd__help__subcmd__prjconf_commands() {
@@ -8577,6 +8726,61 @@ _geectl__subcmd__person__subcmd__memberships_commands() {
 _geectl__subcmd__person__subcmd__search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl person search commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin_commands] )) ||
+_geectl__subcmd__plugin_commands() {
+    local commands; commands=(
+'run:Run a plugin executable with typed host operations. The plugin is \`geectl-<NAME>\` on PATH unless \`--path\` names the executable. Credentials stay in the host\: the plugin calls typed operations over the protocol in \`docs/plugins.md\`, inside the \`--allow\` grant (read operations by default), and write operations mutate only under the global \`--live\`' \
+'list:List the plugin executables on PATH (\`geectl-<name>\`), the first match per name' \
+'operations:List the typed operations a plugin may call, with the capability class and parameter names of each' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'geectl plugin commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__help_commands] )) ||
+_geectl__subcmd__plugin__subcmd__help_commands() {
+    local commands; commands=(
+'run:Run a plugin executable with typed host operations. The plugin is \`geectl-<NAME>\` on PATH unless \`--path\` names the executable. Credentials stay in the host\: the plugin calls typed operations over the protocol in \`docs/plugins.md\`, inside the \`--allow\` grant (read operations by default), and write operations mutate only under the global \`--live\`' \
+'list:List the plugin executables on PATH (\`geectl-<name>\`), the first match per name' \
+'operations:List the typed operations a plugin may call, with the capability class and parameter names of each' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'geectl plugin help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__help__subcmd__help_commands] )) ||
+_geectl__subcmd__plugin__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin help help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__help__subcmd__list_commands] )) ||
+_geectl__subcmd__plugin__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin help list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__help__subcmd__operations_commands] )) ||
+_geectl__subcmd__plugin__subcmd__help__subcmd__operations_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin help operations commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__help__subcmd__run_commands] )) ||
+_geectl__subcmd__plugin__subcmd__help__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin help run commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__list_commands] )) ||
+_geectl__subcmd__plugin__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__operations_commands] )) ||
+_geectl__subcmd__plugin__subcmd__operations_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin operations commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__plugin__subcmd__run_commands] )) ||
+_geectl__subcmd__plugin__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl plugin run commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__prjconf_commands] )) ||
 _geectl__subcmd__prjconf_commands() {
