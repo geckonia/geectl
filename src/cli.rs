@@ -296,6 +296,37 @@ pub enum Command {
     },
     /// Stage new files and worktree deletions.
     Addremove,
+
+    /// Import a local source RPM into a project: create the
+    /// package when absent, check it out under the current
+    /// directory, extract the payload, and stage it.
+    ImportSrcpkg {
+        /// The local source RPM path.
+        srpm: PathBuf,
+        /// The project to import into.
+        #[arg(long)]
+        project: String,
+        /// The package name. The SRPM name when omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// The package title. The SRPM summary when omitted.
+        #[arg(long)]
+        title: Option<String>,
+        /// The package description. The SRPM description when
+        /// omitted.
+        #[arg(long)]
+        description: Option<String>,
+        /// Replace differing files and stage deletions of
+        /// tracked files the SRPM does not carry.
+        #[arg(long)]
+        delete_old_files: bool,
+        /// Commit the staged import.
+        #[arg(long)]
+        commit: bool,
+        /// The commit message. Needs `--commit`.
+        #[arg(long, short)]
+        message: Option<String>,
+    },
     /// Commit the staged changes.
     Commit {
         /// The commit message.

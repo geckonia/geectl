@@ -10817,6 +10817,7 @@ fn top_help_lists_the_working_copy_leaves() {
         "add",
         "rm",
         "addremove",
+        "import-srcpkg",
         "commit",
         "pull",
         "resolve",
@@ -22890,4 +22891,757 @@ fn pull_request_cleanup_dry_run_plans_and_live_fails_closed_for_recorded_handle(
         ],
     );
     assert_pull_request_cleanup_polarity(&dir, &checkout);
+}
+
+/// A source RPM fixture for the import-srcpkg tests: package
+/// `foo` carrying `foo.spec`, written into `dir`.
+fn import_srcpkg_srpm(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut builder = rpm::PackageBuilder::new("foo", "1.0", "MIT", "src", "Foo summary");
+    builder
+        .with_file_contents(b"Name: foo\n".to_vec(), rpm::FileOptions::new("./foo.spec"))
+        .unwrap();
+    let srpm = dir.join("foo-1.0-1.src.rpm");
+    builder.build().unwrap().write_file(&srpm).unwrap();
+    srpm
+}
+
+/// A bare git origin with one commit on `main`, served over
+/// smart HTTP by `git http-backend` on 127.0.0.1: the scmsync
+/// clone target a git-backed checkout clones. Returns the clone
+/// URL. The server thread is not joined, like `serve_routes`.
+fn serve_git_origin(dir: &std::path::Path) -> String {
+    git_in(dir, &["init", "--bare", "-b", "main", "origin"]);
+    let origin = dir.join("origin");
+    git_in(&origin, &["config", "http.receivepack", "true"]);
+    git_in(dir, &["clone", "--quiet", "origin", "origin-work"]);
+    let work = dir.join("origin-work");
+    git_in(&work, &["config", "--local", "user.name", "geectl"]);
+    git_in(
+        &work,
+        &["config", "--local", "user.email", "geectl@localhost"],
+    );
+    std::fs::write(work.join("foo.spec"), "Name: foo\n").unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(
+        &work,
+        &["commit", "--quiet", "--no-verify", "-m", "initial"],
+    );
+    git_in(&work, &["push", "--quiet", "origin", "main"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let root = dir.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let root = root.clone();
+            std::thread::spawn(move || serve_git_http_backend(stream, &root));
+        }
+    });
+    format!("http://{addr}/origin")
+}
+
+/// One smart-HTTP git request, answered by `git http-backend`
+/// rooted at `root` with the CGI environment (all request
+/// headers as `HTTP_*`, so `Git-Protocol: version=2` reaches
+/// it). The response goes back with `Connection: close`.
+fn serve_git_http_backend(stream: std::net::TcpStream, root: &std::path::Path) {
+    use std::io::{BufReader, Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    // One handle for the whole connection: the reader is turned
+    // back into the stream for the response, so no second file
+    // descriptor (and no failing clone) per request.
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 65536 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head_text.lines();
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let mut content_length = 0usize;
+    let mut content_type = String::new();
+    let mut header_env: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim().to_string();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().unwrap_or(0);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.clone();
+        }
+        let env_name = format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_"));
+        header_env.push((env_name, value));
+    }
+    let mut body = vec![0u8; content_length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let mut stream = reader.into_inner();
+    // `git --exec-path` locates `git-http-backend` for this git
+    // installation.
+    let exec_path = Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let backend = std::path::PathBuf::from(exec_path).join("git-http-backend");
+    let mut cmd = Command::new(backend);
+    cmd.env("GIT_PROJECT_ROOT", root);
+    cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    cmd.env("PATH_INFO", &path);
+    cmd.env("QUERY_STRING", &query);
+    cmd.env("REQUEST_METHOD", &method);
+    cmd.env("REMOTE_ADDR", "127.0.0.1");
+    if !content_type.is_empty() {
+        cmd.env("CONTENT_TYPE", &content_type);
+    }
+    cmd.env("CONTENT_LENGTH", content_length.to_string());
+    for (name, value) in header_env {
+        cmd.env(name, value);
+    }
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let output = cmd.spawn().and_then(|mut child| {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body);
+        }
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+    let stdout = output.stdout;
+    let (headers, body) = match stdout.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => (&stdout[..pos], &stdout[pos + 4..]),
+        None => match stdout.windows(2).position(|w| w == b"\n\n") {
+            Some(pos) => (&stdout[..pos], &stdout[pos + 2..]),
+            None => (&stdout[..], &stdout[stdout.len()..]),
+        },
+    };
+    let headers_text = String::from_utf8_lossy(headers).into_owned();
+    let mut status = "200 OK".to_string();
+    let mut header_lines = Vec::new();
+    for line in headers_text.lines() {
+        if let Some(value) = line.strip_prefix("Status:") {
+            status = value.trim().to_string();
+        } else if !line.trim().is_empty() {
+            header_lines.push(line.to_string());
+        }
+    }
+    let mut response = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        response.push_str(&line);
+        response.push_str("\r\n");
+    }
+    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    response.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+#[test]
+fn import_srcpkg_dry_run_plans_and_refuses_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let run = |dir: &std::path::Path| {
+        geectl_isolated(dir)
+            .current_dir(dir)
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+            ])
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
+            .output()
+            .unwrap()
+    };
+    let out = run(dir.path());
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["title_description_applied"], false);
+    std::fs::create_dir_all(dir.path().join("home%3Atest").join("foo")).unwrap();
+    let out = run(dir.path());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checkout target already exists"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn import_srcpkg_live_refuses_a_git_backed_package_without_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let addr = serve_routes(&[
+        (
+            "/source/home:test/foo/_meta",
+            "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description><scmsync>https://example.org/foo.git</scmsync></package>",
+        ),
+        (
+            "/source/home:test",
+            "<directory><entry name=\"foo\"/></directory>",
+        ),
+    ]);
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--live",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("git-backed (scmsync)"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_live_resolves_gitea_auth_before_creating_the_package() {
+    // A misconfigured Gitea SSH key refuses before any server
+    // contact: resolving it after the package creation would
+    // leave an empty remote package behind for an import that
+    // never ran, even though a git-backed import is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/source/home:test", &[(200, "<directory/>")]),
+            (
+                "PUT",
+                "/source/home:test/foo/_meta",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+        ],
+    );
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--live",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_GITEA_SSH_KEY", dir.path().join("no-such-key"))
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot read SSH key"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(seen.is_empty(), "no request before auth resolves: {seen:?}");
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_refuses_an_empty_commit_message_before_any_mutation() {
+    // An empty --message is predictable from the arguments: it
+    // refuses up front, in both modes, not inside the commit
+    // after the package creation, checkout, and staging.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/source/home:test", &[(200, "<directory/>")]),
+            (
+                "PUT",
+                "/source/home:test/foo/_meta",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+        ],
+    );
+    for live in [false, true] {
+        let mut cmd = geectl_isolated(dir.path());
+        cmd.current_dir(dir.path())
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+                "--commit",
+                "--message",
+                "  ",
+            ])
+            .env("GEECTL_OBS_URL", format!("http://{addr}"))
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test");
+        if live {
+            cmd.arg("--live");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("non-empty --message"),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(seen.is_empty(), "no request before validation: {seen:?}");
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_live_cleans_the_clone_when_scmsync_appears_after_preflight() {
+    // The two discovery reads answer differently: the package
+    // is not git-backed at preflight and is git-backed at
+    // checkout, so the checkout clones it and the refusal
+    // removes the clone this run created. A retry then reaches
+    // the git-backed refusal again, not the existing-target
+    // refusal a leftover clone would cause.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let origin = serve_git_origin(dir.path());
+    let plain = "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description></package>";
+    let synced = format!(
+        "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description><scmsync>{origin}#main</scmsync></package>"
+    );
+    let (addr, _requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/source/home:test",
+                &[(200, "<directory><entry name=\"foo\"/></directory>")],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_meta",
+                &[(200, plain), (200, synced.as_str())],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_scmsync.obsinfo",
+                &[(404, "")],
+            ),
+        ],
+    );
+    let run = || {
+        geectl_isolated(dir.path())
+            .current_dir(dir.path())
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+                "--live",
+            ])
+            .env("GEECTL_OBS_URL", format!("http://{addr}"))
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
+            .output()
+            .unwrap()
+    };
+    for attempt in 1..=2 {
+        let out = run();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "attempt {attempt} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("git-backed (scmsync)"),
+            "attempt {attempt} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !dir.path().join("home%3Atest").join("foo").exists(),
+            "attempt {attempt} left the clone behind"
+        );
+    }
+}
+
+/// A live import-srcpkg --commit fixture: a new package whose
+/// spec Summary/description differ from any CLI values, with
+/// the OBS routes create/checkout/commit/meta-sync need.
+/// `spec_read` answers the meta sync's spec read.
+fn import_srcpkg_commit_fixture(
+    spec_read: (u16, &str),
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+) {
+    import_srcpkg_commit_fixture_final_meta(
+        spec_read,
+        (
+            200,
+            "<package name=\"foo\" project=\"home:test\"><title>Spec summary</title><description>Spec description.</description><url>https://example.com/foo</url></package>",
+        ),
+        false,
+    )
+}
+
+fn import_srcpkg_commit_fixture_final_meta(
+    spec_read: (u16, &str),
+    final_meta: (u16, &str),
+    existing: bool,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Spec summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nSpec description.\n";
+    let mut builder = rpm::PackageBuilder::new("foo", "1.0", "MIT", "src", "Spec summary");
+    builder.description("Spec description.");
+    builder
+        .with_file_contents(
+            spec.as_bytes().to_vec(),
+            rpm::FileOptions::new("./foo.spec"),
+        )
+        .unwrap();
+    let srpm = dir.path().join("foo-1.0-1.src.rpm");
+    builder.build().unwrap().write_file(&srpm).unwrap();
+    let empty_listing = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\"></directory>";
+    let spec_listing = "<directory name=\"foo\" rev=\"2\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" vrev=\"2\"><entry md5=\"5860bfcefa09769d8e2afccc019547ba\" mtime=\"1282047302\" name=\"foo.spec\" size=\"130\" /></directory>";
+    let cli_meta = "<package name=\"foo\" project=\"home:test\"><title>CLI title</title><description>CLI description</description></package>";
+    let project_listing = if existing {
+        "<directory count=\"1\"><entry name=\"foo\"/></directory>"
+    } else {
+        "<directory/>"
+    };
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/source/home:test", &[(200, project_listing)]),
+            (
+                "PUT",
+                "/source/home:test/foo/_meta",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_meta",
+                &[(200, cli_meta), (200, cli_meta), final_meta],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_scmsync.obsinfo",
+                &[(404, "")],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo",
+                &[
+                    (200, empty_listing),
+                    (200, empty_listing),
+                    (200, spec_listing),
+                ],
+            ),
+            ("GET", "/source/home:test/foo/foo.spec", &[spec_read]),
+            (
+                "POST",
+                "/source/home:test/foo",
+                &[(
+                    200,
+                    "<directory name=\"foo\" rev=\"2\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" vrev=\"2\"></directory>",
+                )],
+            ),
+            (
+                "PUT",
+                "/source/home:test/foo/foo.spec",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+            (
+                "GET",
+                "/search/request",
+                &[(200, "<collection matches=\"0\"></collection>")],
+            ),
+        ],
+    );
+    (dir, srpm, addr, requests)
+}
+
+fn run_import_srcpkg_commit(
+    dir: &std::path::Path,
+    srpm: &std::path::Path,
+    addr: std::net::SocketAddr,
+    extra: &[&str],
+) -> std::process::Output {
+    geectl_isolated(dir)
+        .current_dir(dir)
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--commit",
+            "--live",
+        ])
+        .args(extra)
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn import_srcpkg_commit_preserves_explicit_title_and_description() {
+    // A new package imported with --commit and explicit
+    // --title/--description differing from the spec: the
+    // commit's meta sync writes the spec values, then the
+    // explicit values are written back, so the final OBS meta
+    // and the JSON agree. The sync outcome is reported.
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Spec summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nSpec description.\n";
+    let (dir, srpm, addr, requests) = import_srcpkg_commit_fixture((200, spec));
+    let out = run_import_srcpkg_commit(
+        dir.path(),
+        &srpm,
+        addr,
+        &["--title", "CLI title", "--description", "CLI description"],
+    );
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(
+        out.status.success(),
+        "stderr: {} requests: {seen:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], true, "{value} requests: {seen:?}");
+    assert_eq!(value["committed"], true, "{value}");
+    assert_eq!(value["title"], "CLI title", "{value}");
+    assert_eq!(value["description"], "CLI description", "{value}");
+    assert_eq!(value["title_description_applied"], true, "{value}");
+    assert_eq!(value["meta_sync"]["outcome"], "synced", "{value}");
+    assert_eq!(value["metadata_error"], serde_json::Value::Null, "{value}");
+    // The final meta write carries the explicit values and
+    // keeps the URL the spec sync wrote.
+    let meta_puts: Vec<&str> = seen
+        .iter()
+        .filter(|(method, target, _)| {
+            method == "PUT" && target.starts_with("/source/home:test/foo/_meta")
+        })
+        .map(|(_, _, body)| body.as_str())
+        .collect();
+    let final_meta = meta_puts.last().expect("a final meta write");
+    assert!(
+        final_meta.contains("<title>CLI title</title>"),
+        "{final_meta}"
+    );
+    assert!(
+        final_meta.contains("<description>CLI description</description>"),
+        "{final_meta}"
+    );
+    assert!(
+        final_meta.contains("<url>https://example.com/foo</url>"),
+        "{final_meta}"
+    );
+}
+
+#[test]
+fn import_srcpkg_commit_synced_matching_meta_stays_applied() {
+    // No explicit overrides and the spec values match the
+    // creation values: the sync is a no-op, so the payload
+    // reports the matching values as final and applied.
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Spec summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nSpec description.\n";
+    let (dir, srpm, addr, _requests) = import_srcpkg_commit_fixture((200, spec));
+    let out = run_import_srcpkg_commit(dir.path(), &srpm, addr, &[]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], true, "{value}");
+    assert_eq!(value["meta_sync"]["outcome"], "synced", "{value}");
+    assert_eq!(value["title"], "Spec summary", "{value}");
+    assert_eq!(value["description"], "Spec description.", "{value}");
+    assert_eq!(value["title_description_applied"], true, "{value}");
+}
+
+#[test]
+fn import_srcpkg_commit_synced_differing_meta_reports_synced_values() {
+    // No explicit overrides and the spec values differ from
+    // the SRPM header values the package was created with:
+    // the sync overwrites them, so the payload reports the
+    // synced values as final and not applied.
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Other summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nOther description.\n";
+    let final_meta = "<package name=\"foo\" project=\"home:test\"><title>Other summary</title><description>Other description.</description><url>https://example.com/foo</url></package>";
+    let (dir, srpm, addr, _requests) =
+        import_srcpkg_commit_fixture_final_meta((200, spec), (200, final_meta), false);
+    let out = run_import_srcpkg_commit(dir.path(), &srpm, addr, &[]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], true, "{value}");
+    assert_eq!(value["meta_sync"]["outcome"], "synced", "{value}");
+    assert_eq!(value["title"], "Other summary", "{value}");
+    assert_eq!(value["description"], "Other description.", "{value}");
+    assert_eq!(value["title_description_applied"], false, "{value}");
+}
+
+#[test]
+fn import_srcpkg_commit_readback_failure_reports_metadata_error() {
+    // The sync lands but reading the final meta back fails:
+    // the payload reports null values, not applied, and the
+    // readback failure as the metadata error.
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Spec summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nSpec description.\n";
+    let (dir, srpm, addr, _requests) = import_srcpkg_commit_fixture_final_meta(
+        (200, spec),
+        (500, "<status code=\"error\"/>"),
+        false,
+    );
+    let out = run_import_srcpkg_commit(dir.path(), &srpm, addr, &[]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["meta_sync"]["outcome"], "synced", "{value}");
+    assert_eq!(value["title"], serde_json::Value::Null, "{value}");
+    assert_eq!(value["title_description_applied"], false, "{value}");
+    assert!(
+        value["metadata_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("reading synced package meta failed")),
+        "{value}"
+    );
+}
+
+#[test]
+fn import_srcpkg_existing_package_reports_no_creation_values() {
+    // The package already exists and no commit syncs meta:
+    // nothing was applied, so the payload reports null
+    // title/description rather than the SRPM values.
+    let spec = "Name: foo\nVersion: 1.0\nRelease: 1\nSummary: Spec summary\nLicense: MIT\nUrl: https://example.com/foo\n\n%description\nSpec description.\n";
+    let (dir, srpm, addr, _requests) = import_srcpkg_commit_fixture_final_meta(
+        (200, spec),
+        (
+            200,
+            "<package name=\"foo\" project=\"home:test\"><title>Spec summary</title><description>Spec description.</description></package>",
+        ),
+        true,
+    );
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--live",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], false, "{value}");
+    assert_eq!(value["title"], serde_json::Value::Null, "{value}");
+    assert_eq!(value["description"], serde_json::Value::Null, "{value}");
+    assert_eq!(value["title_description_applied"], false, "{value}");
+}
+
+#[test]
+fn import_srcpkg_commit_reports_a_failed_meta_sync() {
+    // The source commit lands and the meta sync then fails
+    // reading the spec back: the import still succeeds, the
+    // JSON reports the failed sync, and the creation
+    // title/description stand as the final meta.
+    let (dir, srpm, addr, requests) =
+        import_srcpkg_commit_fixture((500, "<status code=\"error\"/>"));
+    let out = run_import_srcpkg_commit(dir.path(), &srpm, addr, &[]);
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(
+        out.status.success(),
+        "stderr: {} requests: {seen:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["created"], true, "{value} requests: {seen:?}");
+    assert_eq!(value["committed"], true, "{value}");
+    assert_eq!(value["title"], "Spec summary", "{value}");
+    assert_eq!(value["description"], "Spec description.", "{value}");
+    assert_eq!(value["title_description_applied"], true, "{value}");
+    assert_eq!(value["meta_sync"]["outcome"], "failed", "{value}");
+    assert_eq!(value["metadata_error"], serde_json::Value::Null, "{value}");
 }

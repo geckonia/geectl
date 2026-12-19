@@ -4912,6 +4912,26 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(import-srcpkg)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The project to import into]:PROJECT:_default' \
+'--name=[The package name. The SRPM name when omitted]:NAME:_default' \
+'--title=[The package title. The SRPM summary when omitted]:TITLE:_default' \
+'--description=[The package description. The SRPM description when omitted]:DESCRIPTION:_default' \
+'-m+[The commit message. Needs \`--commit\`]:MESSAGE:_default' \
+'--message=[The commit message. Needs \`--commit\`]:MESSAGE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_SSH_KEY_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--delete-old-files[Replace differing files and stage deletions of tracked files the SRPM does not carry]' \
+'--commit[Commit the staged import]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':srpm -- The local source RPM path:_files' \
+&& ret=0
+;;
 (commit)
 _arguments "${_arguments_options[@]}" : \
 '-m+[The commit message]:MESSAGE:_default' \
@@ -6213,6 +6233,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(import-srcpkg)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (commit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6302,6 +6326,7 @@ _geectl_commands() {
 'add:Stage files for commit' \
 'rm:Remove files from the working copy' \
 'addremove:Stage new files and worktree deletions' \
+'import-srcpkg:Import a local source RPM into a project\: create the package when absent, check it out under the current directory, extract the payload, and stage it' \
 'commit:Commit the staged changes' \
 'pull:Pull a linked package to the link target'\''s latest revision' \
 'resolve:Stage the resolved files and continue a stopped rebase' \
@@ -7329,6 +7354,7 @@ _geectl__subcmd__help_commands() {
 'add:Stage files for commit' \
 'rm:Remove files from the working copy' \
 'addremove:Stage new files and worktree deletions' \
+'import-srcpkg:Import a local source RPM into a project\: create the package when absent, check it out under the current directory, extract the payload, and stage it' \
 'commit:Commit the staged changes' \
 'pull:Pull a linked package to the link target'\''s latest revision' \
 'resolve:Stage the resolved files and continue a stopped rebase' \
@@ -7833,6 +7859,11 @@ _geectl__subcmd__help__subcmd__gitea__subcmd__whoami_commands() {
 _geectl__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__import-srcpkg_commands] )) ||
+_geectl__subcmd__help__subcmd__import-srcpkg_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help import-srcpkg commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__local-build_commands] )) ||
 _geectl__subcmd__help__subcmd__local-build_commands() {
@@ -8804,6 +8835,11 @@ _geectl__subcmd__help__subcmd__update_commands() {
 _geectl__subcmd__help__subcmd__version_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help version commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__import-srcpkg_commands] )) ||
+_geectl__subcmd__import-srcpkg_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl import-srcpkg commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__local-build_commands] )) ||
 _geectl__subcmd__local-build_commands() {

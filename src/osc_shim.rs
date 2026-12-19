@@ -616,6 +616,33 @@ pub enum OscCommand {
         #[arg(short, long)]
         attribute: Option<String>,
     },
+
+    /// Import a local source RPM into a project.
+    #[command(name = "importsrcpkg")]
+    ImportSrcpkg {
+        /// The local source RPM path.
+        srpm: String,
+        /// The project to import into (osc's `-p` is a project
+        /// directory; the shim takes the project name).
+        #[arg(short = 'p', long = "project")]
+        project: Option<String>,
+        /// The package name.
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+        /// The package title.
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        /// The package description.
+        #[arg(short = 'd', long)]
+        description: Option<String>,
+        /// Replace differing files and delete tracked files
+        /// the SRPM does not carry.
+        #[arg(long = "delete-old-files")]
+        delete_old_files: bool,
+        /// Commit the staged import.
+        #[arg(short = 'c', long)]
+        commit: bool,
+    },
     /// File a maintenance incident request (alias: mr).
     #[command(alias = "mr")]
     MaintenanceRequest {
@@ -872,15 +899,13 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 *native_obs_package,
                 "native-package checkouts are not shimmed",
             )?;
-            let mut argv = vec!["checkout".to_string(), project.clone()];
-            if let Some(package) = package {
-                argv.push(package.clone());
-            }
-            if let Some(revision) = revision {
-                argv.push("--rev".to_string());
-                argv.push(revision.clone());
-            }
-            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            steps.push(OscStep::Run(checkout_argv(
+                project,
+                package.as_deref(),
+                revision.as_deref(),
+                live,
+                instance.clone(),
+            )));
         }
         OscCommand::Update {
             revision,
@@ -906,8 +931,7 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             )?;
             let mut argv = vec!["update".to_string()];
             if let Some(revision) = revision {
-                argv.push("--rev".to_string());
-                argv.push(revision.clone());
+                argv.push(flag_value("--rev", revision));
             }
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
         }
@@ -977,40 +1001,28 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 "meta and deleted log reads are not shimmed",
             )?;
             let (project, package) = wc_or_explicit(project, package, ctx, "log")?;
-            let mut argv = vec![
-                "remote".to_string(),
-                "package-log".to_string(),
-                project,
-                package,
-            ];
+            let mut argv = vec!["remote".to_string(), "package-log".to_string()];
             if let Some(revision) = revision {
-                argv.push("--range".to_string());
-                argv.push(revision.clone());
+                argv.push(flag_value("--range", revision));
             }
             if let Some(limit) = limit {
-                argv.push("--limit".to_string());
-                argv.push(limit.to_string());
+                argv.push(flag_value("--limit", &limit.to_string()));
             }
-            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            steps.push(OscStep::Run(geectl_argv_positionals(
+                argv,
+                vec![project, package],
+                live,
+                instance.clone(),
+            )));
         }
         OscCommand::Add { files, force } => {
             refuse_if(*force, "force-adding ignored files is not shimmed")?;
-            // Globals first, then `--`, then the paths: a file
-            // starting with `-` would otherwise parse as a flag on
-            // the second parse and surface as a shim bug.
-            let mut argv = vec!["add".to_string()];
-            if live {
-                argv.push("--live".to_string());
-            }
-            if let Some(alias) = instance.clone() {
-                argv.push("--instance".to_string());
-                argv.push(alias);
-            }
-            argv.push("--".to_string());
-            argv.extend(files.iter().cloned());
-            let mut full = vec![OsString::from("geectl")];
-            full.extend(argv.into_iter().map(OsString::from));
-            steps.push(OscStep::Run(full));
+            steps.push(OscStep::Run(geectl_argv_positionals(
+                vec!["add".to_string()],
+                files.clone(),
+                live,
+                instance.clone(),
+            )));
         }
         OscCommand::Commit {
             message,
@@ -1028,10 +1040,9 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 *force,
                 "osc -f allows an empty commit; geectl refuses a clean tree — stage a change first",
             )?;
-            // Empty text fails like an empty file does. The `=`
-            // form binds the value even when it starts with `-`.
+            // Empty text fails like an empty file does.
             let msg = resolve_message_ctx(ctx)?;
-            let mut argv = vec!["commit".to_string(), format!("--message={msg}")];
+            let mut argv = vec!["commit".to_string(), flag_value("--message", &msg)];
             if *no_service {
                 // osc skips the local source services; geectl's
                 // closest switch also skips `pre_checkin.sh`, which
@@ -1094,17 +1105,12 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             let mut argv = vec![
                 "request".to_string(),
                 "file".to_string(),
-                "--source-project".to_string(),
-                source_project,
-                "--source-package".to_string(),
-                source_package,
-                "--target-project".to_string(),
-                target_project,
-                "--target-package".to_string(),
-                target_package,
-                // `=` forms: a description may open with `- `.
-                format!("--description={msg}"),
-                format!("--changes-entry={msg}"),
+                flag_value("--source-project", &source_project),
+                flag_value("--source-package", &source_package),
+                flag_value("--target-project", &target_project),
+                flag_value("--target-package", &target_package),
+                flag_value("--description", &msg),
+                flag_value("--changes-entry", &msg),
             ];
             if !cleanup {
                 // Plain `osc sr` sends no sourceupdate at all: the
@@ -1135,21 +1141,22 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 "local log reads do not strip time; read the root's `.build.log` directly",
             )?;
             let project = wc_required(ctx, "lbl")?;
-            // The leaf takes the coordinates as flags now
-            // (`log SPEC [--repository --arch]`): the old
-            // positional spelling no longer parses.
+            // The leaf takes the coordinates as flags
+            // (`log SPEC [--repository --arch]`); the spec
+            // directory is the positional.
             let argv = vec![
                 "local-build".to_string(),
                 "log".to_string(),
-                ".".to_string(),
-                "--project".to_string(),
-                project,
-                "--repository".to_string(),
-                repository.clone(),
-                "--arch".to_string(),
-                arch.clone(),
+                flag_value("--project", &project),
+                flag_value("--repository", repository),
+                flag_value("--arch", arch),
             ];
-            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            steps.push(OscStep::Run(geectl_argv_positionals(
+                argv,
+                vec![".".to_string()],
+                live,
+                instance.clone(),
+            )));
         }
         OscCommand::RemoteBuildLog {
             positional,
@@ -1170,29 +1177,17 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             // merely looks like a URL keeps its coordinates and
             // fails at the leaf instead of silently dropping three
             // of them.
-            let mut argv = if package.is_empty() && repository.is_empty() && arch.is_empty() {
-                vec![
-                    "build".to_string(),
-                    "build-log".to_string(),
-                    project.clone(),
-                ]
+            let positionals = if package.is_empty() && repository.is_empty() && arch.is_empty() {
+                vec![project]
             } else {
-                vec![
-                    "build".to_string(),
-                    "build-log".to_string(),
-                    project,
-                    package,
-                    repository,
-                    arch,
-                ]
+                vec![project, package, repository, arch]
             };
+            let mut argv = vec!["build".to_string(), "build-log".to_string()];
             if let Some(flavor) = multibuild_package {
-                argv.push("--multibuild".to_string());
-                argv.push(flavor.clone());
+                argv.push(flag_value("--multibuild", flavor));
             }
             if let Some(offset) = offset {
-                argv.push("--start".to_string());
-                argv.push(offset.to_string());
+                argv.push(flag_value("--start", &offset.to_string()));
             }
             if *strip_time {
                 argv.push("--strip-time".to_string());
@@ -1203,7 +1198,12 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             if *lastsucceeded {
                 argv.push("--last-succeeded".to_string());
             }
-            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            steps.push(OscStep::Run(geectl_argv_positionals(
+                argv,
+                positionals,
+                live,
+                instance.clone(),
+            )));
         }
         OscCommand::MaintenanceBranch {
             package,
@@ -1241,20 +1241,16 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             let mut argv = vec![
                 "maintenance".to_string(),
                 "maintenance-branch".to_string(),
-                "--package".to_string(),
-                package,
+                flag_value("--package", &package),
             ];
             if let Some(target) = target_project {
-                argv.push("--target-project".to_string());
-                argv.push(target.to_string());
+                argv.push(flag_value("--target-project", target));
             }
             if let Some(attribute) = attribute {
-                argv.push("--attribute".to_string());
-                argv.push(attribute.clone());
+                argv.push(flag_value("--attribute", attribute));
             }
             if let Some(update) = update_project_attribute {
-                argv.push("--update-project-attribute".to_string());
-                argv.push(update.clone());
+                argv.push(flag_value("--update-project-attribute", update));
             }
             if *version {
                 argv.push("--version".to_string());
@@ -1296,6 +1292,65 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             steps.push(OscStep::Run(maintained_argv(
                 &package,
                 attribute,
+                live,
+                instance.clone(),
+            )));
+        }
+
+        OscCommand::ImportSrcpkg {
+            srpm,
+            project,
+            name,
+            title,
+            description,
+            delete_old_files,
+            commit,
+        } => {
+            if looks_like_url(srpm) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "osc importsrcpkg from a URL is not shimmed; download the SRPM and import the local file",
+                ));
+            }
+            let project = match project {
+                Some(project) => {
+                    if project.contains('/')
+                        || project.contains('\\')
+                        || project == "."
+                        || project == ".."
+                        || project.starts_with('~')
+                    {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "osc importsrcpkg -p takes a project directory in osc; the shim takes the project name: pass -p PROJECT",
+                        ));
+                    }
+                    project.clone()
+                }
+                None => wc_required(ctx, "importsrcpkg")?,
+            };
+            let mut argv = vec![
+                "import-srcpkg".to_string(),
+                flag_value("--project", &project),
+            ];
+            if let Some(name) = name {
+                argv.push(flag_value("--name", name));
+            }
+            if let Some(title) = title {
+                argv.push(flag_value("--title", title));
+            }
+            if let Some(description) = description {
+                argv.push(flag_value("--description", description));
+            }
+            if *delete_old_files {
+                argv.push("--delete-old-files".to_string());
+            }
+            if *commit {
+                argv.push("--commit".to_string());
+            }
+            steps.push(OscStep::Run(geectl_argv_positionals(
+                argv,
+                vec![srpm.clone()],
                 live,
                 instance.clone(),
             )));
@@ -1381,23 +1436,17 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                     "file-maintenance-incident".to_string(),
                 ]
             };
-            argv.push("--source-project".to_string());
-            argv.push(source_project.clone());
+            argv.push(flag_value("--source-project", &source_project));
             for package in &source_packages {
-                argv.push("--source-package".to_string());
-                argv.push(package.clone());
+                argv.push(flag_value("--source-package", package));
             }
-            argv.push("--target-project".to_string());
-            argv.push(target_project);
+            argv.push(flag_value("--target-project", &target_project));
             if let Some(release) = release_project {
-                argv.push("--release-project".to_string());
-                argv.push(release);
+                argv.push(flag_value("--release-project", &release));
             }
-            // `=` form: a description may open with `- `.
-            argv.push(format!("--description={description}"));
+            argv.push(flag_value("--description", &description));
             if let Some(old) = supersede {
-                argv.push("--supersede".to_string());
-                argv.push(old.clone());
+                argv.push(flag_value("--supersede", old));
             }
             // Auto-cleanup matches only the current user's own
             // tree: the login resolves from the authenticated
@@ -1957,12 +2006,10 @@ fn maintained_argv(
     let mut argv = vec![
         "maintenance".to_string(),
         "maintained-instances".to_string(),
-        "--package".to_string(),
-        package.to_string(),
+        flag_value("--package", package),
     ];
     if let Some(attribute) = attribute {
-        argv.push("--attribute".to_string());
-        argv.push(attribute.clone());
+        argv.push(flag_value("--attribute", attribute));
     }
     geectl_argv(argv, live, instance)
 }
@@ -1972,7 +2019,7 @@ fn maintained_argv(
 fn shim_commands_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::InvalidInput,
-        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr), request (rq); everything else runs as geectl itself",
+        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, importsrcpkg, maintenance-request (mr), request (rq); everything else runs as geectl itself",
     )
 }
 
@@ -2016,20 +2063,67 @@ fn wc_or_explicit(
     }
 }
 
+/// One `--flag=value` token. The `=` binds the value even when
+/// it starts with `-`, so a value the osc parse accepted (glued
+/// or after `--`) cannot re-read as a flag on the second parse.
+fn flag_value(flag: &str, value: &str) -> String {
+    format!("{flag}={value}")
+}
+
 /// Build a geectl argv: `geectl` first (clap parses argv[0] as the
 /// program), then the leaf args, then `--live` / `--instance` when
 /// set. Dry-run is the absence of `--live`, like plain geectl.
-fn geectl_argv(mut argv: Vec<String>, live: bool, instance: Option<String>) -> Vec<OsString> {
+fn geectl_argv(argv: Vec<String>, live: bool, instance: Option<String>) -> Vec<OsString> {
+    geectl_argv_positionals(argv, Vec::new(), live, instance)
+}
+
+/// Build a geectl argv for a leaf that takes positionals: leaf
+/// flags first, then the globals, then `--`, then the
+/// positionals. The separator preserves the positional boundary
+/// the osc parse accepted, so a dash-leading positional (an SRPM
+/// named `-foo.src.rpm`, a file named `-foo`) binds as a
+/// positional on the second parse instead of reading as a flag,
+/// and the appended globals still bind as globals.
+fn geectl_argv_positionals(
+    argv: Vec<String>,
+    positionals: Vec<String>,
+    live: bool,
+    instance: Option<String>,
+) -> Vec<OsString> {
     let mut full = vec![OsString::from("geectl")];
-    full.extend(argv.drain(..).map(OsString::from));
+    full.extend(argv.into_iter().map(OsString::from));
     if live {
         full.push(OsString::from("--live"));
     }
     if let Some(alias) = instance {
-        full.push(OsString::from("--instance"));
-        full.push(OsString::from(alias));
+        full.push(OsString::from(flag_value("--instance", &alias)));
+    }
+    if !positionals.is_empty() {
+        full.push(OsString::from("--"));
+        full.extend(positionals.into_iter().map(OsString::from));
     }
     full
+}
+
+/// The `checkout` step argv, shared by the `co` translation and
+/// the `mbranch -c` composition in the binary: one construction,
+/// so the positional binding cannot drift between them.
+pub fn checkout_argv(
+    project: &str,
+    package: Option<&str>,
+    revision: Option<&str>,
+    live: bool,
+    instance: Option<String>,
+) -> Vec<OsString> {
+    let mut argv = vec!["checkout".to_string()];
+    if let Some(revision) = revision {
+        argv.push(flag_value("--rev", revision));
+    }
+    let mut positionals = vec![project.to_string()];
+    if let Some(package) = package {
+        positionals.push(package.to_string());
+    }
+    geectl_argv_positionals(argv, positionals, live, instance)
 }
 
 #[cfg(test)]
@@ -2119,6 +2213,11 @@ mod tests {
             .collect()
     }
 
+    fn second_parse(argv: &[OsString]) -> crate::cli::Cli {
+        crate::cli::Cli::try_parse_from(argv.iter().map(|s| s.as_os_str()))
+            .unwrap_or_else(|e| panic!("second parse {argv:?}: {e}"))
+    }
+
     #[test]
     fn detects_the_osc_argv0() {
         assert!(is_osc_argv0(OsStr::new("osc")));
@@ -2154,11 +2253,11 @@ mod tests {
             [
                 "geectl",
                 "checkout",
+                "--rev=42",
+                "--live",
+                "--",
                 "openSUSE:Factory",
-                "foo",
-                "--rev",
-                "42",
-                "--live"
+                "foo"
             ]
         );
     }
@@ -2169,7 +2268,7 @@ mod tests {
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
         assert_eq!(
             to_std(run_step(&plan)),
-            ["geectl", "checkout", "openSUSE:Factory", "--live"]
+            ["geectl", "checkout", "--live", "--", "openSUSE:Factory"]
         );
     }
 
@@ -2189,7 +2288,7 @@ mod tests {
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
         assert_eq!(
             to_std(run_step(&plan)),
-            ["geectl", "update", "--rev", "7", "--live"]
+            ["geectl", "update", "--rev=7", "--live"]
         );
     }
 
@@ -2213,13 +2312,12 @@ mod tests {
                 "geectl",
                 "remote",
                 "package-log",
+                "--range=3",
+                "--limit=10",
+                "--live",
+                "--",
                 "P",
-                "Q",
-                "--range",
-                "3",
-                "--limit",
-                "10",
-                "--live"
+                "Q"
             ]
         );
         let cli = parse(&["osc", "log"]);
@@ -2297,14 +2395,10 @@ mod tests {
                 "geectl",
                 "request",
                 "file",
-                "--source-project",
-                "SP",
-                "--source-package",
-                "SPKG",
-                "--target-project",
-                "TP",
-                "--target-package",
-                "TPKG",
+                "--source-project=SP",
+                "--source-package=SPKG",
+                "--target-project=TP",
+                "--target-package=TPKG",
                 "--description=msg",
                 "--changes-entry=msg",
                 "--without-cleanup",
@@ -2337,11 +2431,10 @@ mod tests {
         let cli = parse(&["osc", "sr", "TP", "-m", "msg"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"WP".to_string()));
-        assert!(argv.contains(&"TP".to_string()));
+        assert!(argv.contains(&"--source-project=WP".to_string()));
+        assert!(argv.contains(&"--target-project=TP".to_string()));
         // The destination package defaults to the source package.
-        let pos = argv.iter().position(|a| a == "--target-package").unwrap();
-        assert_eq!(argv[pos + 1], "WQ");
+        assert!(argv.contains(&"--target-package=WQ".to_string()));
     }
 
     #[test]
@@ -2349,8 +2442,7 @@ mod tests {
         let cli = parse(&["osc", "sr", "SP", "SPKG", "TP", "-m", "msg"]);
         let plan = translate(&cli, &ctx_msg(&[], &no_wc, "msg")).unwrap();
         let argv = to_std(run_step(&plan));
-        let pos = argv.iter().position(|a| a == "--target-package").unwrap();
-        assert_eq!(argv[pos + 1], "SPKG");
+        assert!(argv.contains(&"--target-package=SPKG".to_string()));
     }
 
     #[test]
@@ -2401,14 +2493,12 @@ mod tests {
                 "geectl",
                 "local-build",
                 "log",
-                ".",
-                "--project",
-                "WP",
-                "--repository",
-                "standard",
-                "--arch",
-                "x86_64",
+                "--project=WP",
+                "--repository=standard",
+                "--arch=x86_64",
                 "--live",
+                "--",
+                ".",
             ]
         );
         let cli = parse(&["osc", "lbl", "standard", "x86_64"]);
@@ -2426,14 +2516,14 @@ mod tests {
                 "geectl",
                 "build",
                 "build-log",
+                "--start=-100",
+                "--strip-time",
+                "--live",
+                "--",
                 "P",
                 "Q",
                 "R",
                 "A",
-                "--start",
-                "-100",
-                "--strip-time",
-                "--live",
             ]
         );
     }
@@ -2465,14 +2555,14 @@ mod tests {
                 "geectl",
                 "build",
                 "build-log",
+                "--multibuild=flav",
+                "--last",
+                "--live",
+                "--",
                 "WP",
                 "WQ",
                 "R",
                 "A",
-                "--multibuild",
-                "flav",
-                "--last",
-                "--live",
             ]
         );
         let cli = parse(&["osc", "rbl", "R", "A", "--lastsucceeded"]);
@@ -2493,8 +2583,9 @@ mod tests {
                 "geectl",
                 "build",
                 "build-log",
-                "https://api.opensuse.org/build/P/R/A/Q/_log",
                 "--live",
+                "--",
+                "https://api.opensuse.org/build/P/R/A/Q/_log",
             ]
         );
     }
@@ -2507,8 +2598,9 @@ mod tests {
         let cli = parse(&["osc", "rbl", "https://x", "Q", "R", "A"]);
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
         let argv = to_std(run_step(&plan));
-        assert_eq!(argv[3], "https://x");
-        assert_eq!(argv[4], "Q");
+        let sep = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(argv[sep + 1], "https://x");
+        assert_eq!(argv[sep + 2], "Q");
     }
 
     #[test]
@@ -2543,14 +2635,10 @@ mod tests {
                 "geectl",
                 "maintenance",
                 "maintenance-branch",
-                "--package",
-                "foo",
-                "--target-project",
-                "T",
-                "--attribute",
-                "A",
-                "--update-project-attribute",
-                "U",
+                "--package=foo",
+                "--target-project=T",
+                "--attribute=A",
+                "--update-project-attribute=U",
                 "--live",
             ]
         );
@@ -2561,8 +2649,7 @@ mod tests {
         let cli = parse(&["osc", "mbranch", "foo", "TGT"]);
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
         let argv = to_std(run_step(&plan));
-        let pos = argv.iter().position(|a| a == "--target-project").unwrap();
-        assert_eq!(argv[pos + 1], "TGT");
+        assert!(argv.contains(&"--target-project=TGT".to_string()));
         // Both forms at once is ambiguous: pick one.
         let cli = parse(&["osc", "mbranch", "foo", "TGT", "--target-project", "U"]);
         let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
@@ -2590,8 +2677,7 @@ mod tests {
                 "geectl",
                 "maintenance",
                 "maintenance-branch",
-                "--package",
-                "foo",
+                "--package=foo",
                 "--live",
             ]
         );
@@ -2609,8 +2695,7 @@ mod tests {
                 "geectl",
                 "maintenance",
                 "maintenance-branch",
-                "--package",
-                "foo",
+                "--package=foo",
                 "--version",
             ]
         );
@@ -2628,8 +2713,7 @@ mod tests {
                 "geectl",
                 "maintenance",
                 "maintenance-branch",
-                "--package",
-                "foo",
+                "--package=foo",
                 "--version",
             ]
         );
@@ -2646,14 +2730,13 @@ mod tests {
                     "geectl",
                     "maintenance",
                     "maintained-instances",
-                    "--package",
-                    "foo",
+                    "--package=foo",
                     "--live",
                 ]
             );
             let cli = parse(&["osc", verb]);
             let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
-            assert!(to_std(run_step(&plan)).contains(&"WQ".to_string()));
+            assert!(to_std(run_step(&plan)).contains(&"--package=WQ".to_string()));
         }
     }
 
@@ -2679,16 +2762,11 @@ mod tests {
                 "geectl",
                 "request",
                 "file-maintenance-incident",
-                "--source-project",
-                "SP",
-                "--source-package",
-                "a",
-                "--source-package",
-                "b",
-                "--target-project",
-                "M",
-                "--release-project",
-                "RP",
+                "--source-project=SP",
+                "--source-package=a",
+                "--source-package=b",
+                "--target-project=M",
+                "--release-project=RP",
                 "--description=fix",
                 "--with-cleanup",
                 "--live",
@@ -2703,8 +2781,7 @@ mod tests {
         let cli = parse(&["osc", "mr", "SP", "a", "REL", "-m", "fix"]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        let rel = argv.iter().position(|a| a == "--release-project").unwrap();
-        assert_eq!(argv[rel + 1], "REL");
+        assert!(argv.contains(&"--release-project=REL".to_string()));
         // --incident suffixes the looked-up project.
         let cli = parse(&[
             "osc",
@@ -2719,8 +2796,7 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        let pos = argv.iter().position(|a| a == "--target-project").unwrap();
-        assert_eq!(argv[pos + 1], "M:7");
+        assert!(argv.contains(&"--target-project=M:7".to_string()));
         // --incident-project wins outright.
         let cli = parse(&[
             "osc",
@@ -2735,8 +2811,7 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        let pos = argv.iter().position(|a| a == "--target-project").unwrap();
-        assert_eq!(argv[pos + 1], "IP");
+        assert!(argv.contains(&"--target-project=IP".to_string()));
     }
 
     #[test]
@@ -2758,7 +2833,7 @@ mod tests {
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
         assert!(argv.contains(&"refile-maintenance-incident".to_string()));
-        assert!(argv.contains(&"42".to_string()));
+        assert!(argv.contains(&"--supersede=42".to_string()));
     }
 
     #[test]
@@ -2820,9 +2895,13 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        assert_eq!(argv.iter().filter(|a| *a == "--source-package").count(), 2);
-        let pos = argv.iter().position(|a| a == "--release-project").unwrap();
-        assert_eq!(argv[pos + 1], "RP");
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.starts_with("--source-package="))
+                .count(),
+            2
+        );
+        assert!(argv.contains(&"--release-project=RP".to_string()));
     }
 
     #[test]
@@ -2906,10 +2985,12 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        let count = argv.iter().filter(|a| *a == "--source-package").count();
+        let count = argv
+            .iter()
+            .filter(|a| a.starts_with("--source-package="))
+            .count();
         assert_eq!(count, 1);
-        let pos = argv.iter().position(|a| a == "--release-project").unwrap();
-        assert_eq!(argv[pos + 1], "RP");
+        assert!(argv.contains(&"--release-project=RP".to_string()));
     }
 
     #[test]
@@ -3026,6 +3107,235 @@ mod tests {
             to_std(run_step(&plan)),
             ["geectl", "add", "--live", "--", "-foo"]
         );
+    }
+
+    #[test]
+    fn importsrcpkg_translate() {
+        let cli = parse(&[
+            "osc",
+            "importsrcpkg",
+            "-p",
+            "P",
+            "-n",
+            "foo",
+            "-c",
+            "--delete-old-files",
+            "foo.src.rpm",
+        ]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "import-srcpkg",
+                "--project=P",
+                "--name=foo",
+                "--delete-old-files",
+                "--commit",
+                "--live",
+                "--",
+                "foo.src.rpm"
+            ]
+        );
+        let cli = parse(&[
+            "osc",
+            "importsrcpkg",
+            "-p",
+            "~/obs/home:user",
+            "foo.src.rpm",
+        ]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(
+            err.context.contains("pass -p PROJECT"),
+            "got: {}",
+            err.context
+        );
+        let cli = parse(&["osc", "importsrcpkg", "https://example.org/foo.src.rpm"]);
+        let err = translate(&cli, &ctx(&[], &some_wc)).unwrap_err();
+        assert!(err.context.contains("local file"), "got: {}", err.context);
+    }
+
+    #[test]
+    fn importsrcpkg_dash_leading_srpm_survives_the_second_parse() {
+        // The positional boundary the osc parse accepted after
+        // `--` must survive translation, with the appended
+        // `--live` and `--instance` globals still binding as
+        // globals, not as positionals.
+        let instances = vec![(
+            "factory".to_string(),
+            "https://api.opensuse.org".to_string(),
+        )];
+        let cli = parse(&[
+            "osc",
+            "-A",
+            "https://api.opensuse.org",
+            "importsrcpkg",
+            "-p",
+            "PROJECT",
+            "--",
+            "-foo.src.rpm",
+        ]);
+        let plan = translate(&cli, &ctx(&instances, &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        assert!(parsed.live);
+        assert_eq!(parsed.instance.as_deref(), Some("factory"));
+        match parsed.command {
+            Some(crate::cli::Command::ImportSrcpkg { srpm, project, .. }) => {
+                assert_eq!(srpm, std::path::PathBuf::from("-foo.src.rpm"));
+                assert_eq!(project, "PROJECT");
+            }
+            other => panic!("expected import-srcpkg, got {other:?}"),
+        }
+        // A path that is exactly `--` binds the same way.
+        let cli = parse(&["osc", "importsrcpkg", "-p", "PROJECT", "--", "--"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        match parsed.command {
+            Some(crate::cli::Command::ImportSrcpkg { srpm, .. }) => {
+                assert_eq!(srpm, std::path::PathBuf::from("--"));
+            }
+            other => panic!("expected import-srcpkg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dash_leading_values_survive_the_second_parse() {
+        // Every value the osc parse accepted (after `--` or in
+        // `--flag=value` form) keeps its binding in the emitted
+        // geectl argv: positionals travel after `--`, flag values
+        // in `--flag=value` form. A dash-leading value re-read as
+        // a flag would fail the second parse or, worse, bind as
+        // a different flag (`co -- --live P` checking out `P`
+        // live instead of naming project `--live`).
+        let cli = parse(&["osc", "--dry-run", "co", "--", "--live", "P"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        assert!(!parsed.live);
+        match parsed.command {
+            Some(crate::cli::Command::Checkout {
+                project, package, ..
+            }) => {
+                assert_eq!(project, "--live");
+                assert_eq!(package.as_deref(), Some("P"));
+            }
+            other => panic!("expected checkout, got {other:?}"),
+        }
+
+        let cli = parse(&["osc", "log", "--", "-P", "-Q"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        match parsed.command {
+            Some(crate::cli::Command::Remote {
+                command:
+                    crate::cli_remote::RemoteCommand::PackageLog {
+                        project, package, ..
+                    },
+            }) => {
+                assert_eq!(project, "-P");
+                assert_eq!(package, "-Q");
+            }
+            other => panic!("expected package-log, got {other:?}"),
+        }
+
+        let cli = parse(&["osc", "rbl", "--", "-P", "-Q", "-R", "-A"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        match parsed.command {
+            Some(crate::cli::Command::Build {
+                command:
+                    crate::cli_build::BuildCommand::BuildLog {
+                        project,
+                        package,
+                        repository,
+                        arch,
+                        ..
+                    },
+            }) => {
+                assert_eq!(project, "-P");
+                assert_eq!(package.as_deref(), Some("-Q"));
+                assert_eq!(repository.as_deref(), Some("-R"));
+                assert_eq!(arch.as_deref(), Some("-A"));
+            }
+            other => panic!("expected build-log, got {other:?}"),
+        }
+
+        // Flag values: each emitted token binds its value, and
+        // the whole argv still parses as geectl.
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["osc", "up", "--revision=-7"], &["--rev=-7"]),
+            (
+                &["osc", "sr", "-m", "x", "--", "-SP", "-SQ", "-TP", "-TQ"],
+                &[
+                    "--source-project=-SP",
+                    "--source-package=-SQ",
+                    "--target-project=-TP",
+                    "--target-package=-TQ",
+                ],
+            ),
+            (
+                &["osc", "lbl", "--", "-R", "-A"],
+                &["--repository=-R", "--arch=-A"],
+            ),
+            (
+                &["osc", "mbranch", "--attribute=-A", "--", "-foo", "-TGT"],
+                &["--package=-foo", "--target-project=-TGT", "--attribute=-A"],
+            ),
+            (
+                &["osc", "maintained", "--attribute=-A", "--", "-foo"],
+                &["--package=-foo", "--attribute=-A"],
+            ),
+            (
+                &[
+                    "osc",
+                    "importsrcpkg",
+                    "--project=-P",
+                    "--name=-n",
+                    "foo.src.rpm",
+                ],
+                &["--project=-P", "--name=-n"],
+            ),
+        ];
+        for (args, tokens) in cases {
+            let cli = parse(args);
+            let plan = translate(&cli, &ctx_msg(&[], &some_wc, "x")).unwrap();
+            let argv = to_std(run_step(&plan));
+            for token in *tokens {
+                assert!(argv.contains(&token.to_string()), "{args:?}: {argv:?}");
+            }
+            second_parse(run_step(&plan));
+        }
+
+        let mr_ctx = mr_ctx();
+        let cli = parse(&[
+            "osc",
+            "mr",
+            "-m",
+            "fix",
+            "--release-project=-RP",
+            "--",
+            "-SP",
+            "-a",
+        ]);
+        let plan = translate(&cli, &mr_ctx).unwrap();
+        let argv = to_std(run_step(&plan));
+        for token in [
+            "--source-project=-SP",
+            "--source-package=-a",
+            "--release-project=-RP",
+        ] {
+            assert!(argv.contains(&token.to_string()), "{argv:?}");
+        }
+        second_parse(run_step(&plan));
+
+        // The instance alias is a flag value too.
+        let instances = vec![(
+            "-factory".to_string(),
+            "https://api.opensuse.org".to_string(),
+        )];
+        let cli = parse(&["osc", "-A", "https://api.opensuse.org", "st"]);
+        let plan = translate(&cli, &ctx(&instances, &no_wc)).unwrap();
+        let parsed = second_parse(run_step(&plan));
+        assert_eq!(parsed.instance.as_deref(), Some("-factory"));
     }
 
     #[test]
@@ -3316,7 +3626,7 @@ mod tests {
         let plan = translate(&cli, &ctx(&instances, &no_wc)).unwrap();
         assert_eq!(
             to_std(run_step(&plan)),
-            ["geectl", "status", "--live", "--instance", "factory"]
+            ["geectl", "status", "--live", "--instance=factory"]
         );
     }
 

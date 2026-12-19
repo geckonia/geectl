@@ -447,6 +447,24 @@ pub(crate) fn windows_path_information(
     winapi_util::file::information(&file)
 }
 
+/// Like [`windows_path_information`], but the open names the
+/// reparse point itself (`FILE_FLAG_OPEN_REPARSE_POINT`), so a
+/// symlink identifies as the link, not its target — the
+/// identity a rename moves. A dangling link still opens.
+#[cfg(windows)]
+pub(crate) fn windows_link_information(
+    path: &Path,
+) -> std::io::Result<winapi_util::file::Information> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES (0x80), FILE_FLAG_BACKUP_SEMANTICS
+    // (0x02000000), FILE_FLAG_OPEN_REPARSE_POINT (0x00200000).
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)?;
+    winapi_util::file::information(&file)
+}
+
 /// Open `path` for the guarded bounded read: non-blocking on unix
 /// like [`open_file_nonblocking`], but without following a symlink
 /// — `O_NOFOLLOW` on unix, `FILE_FLAG_OPEN_REPARSE_POINT` on

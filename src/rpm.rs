@@ -20,7 +20,9 @@
 //! the reserved header bytes, and indexes the store with the
 //! entry's signed offset, so the bounds, the strictness, and the
 //! duplicate-tag and provides-degradation policies stay geectl's
-//! own.
+//! own. Every crate parse in geectl runs on bytes this pre-pass
+//! validated: the audit read below, and the whole-package read
+//! `read_package` the source-RPM import uses.
 //!
 //! The same module also carries the install-conflict join over the
 //! file lists `read_rpm` returns, following Factory installcheck
@@ -306,7 +308,30 @@ const MAX_HEADER_STORE_BYTES: u32 = 64 * 1024 * 1024;
 ///
 /// The buffer holds exactly lead + signature header (+ padding)
 /// + main header, in file order; the payload is never read.
-fn read_header_bytes(file: &mut File, path: &Path) -> Result<Vec<u8>, GeectlError> {
+///
+/// `buffer` says how the buffered copy may differ from the file.
+/// The audit read patches it (see `neutralise_encoding` and
+/// `sanitise_provides`): the audit needs lossy file names and a
+/// corrupt provides list degrading to empty, and it never checks
+/// a digest over the header. A whole-package read must not patch
+/// it: the header digests are computed over the header as
+/// written, so rewriting the declared encoding would mismatch
+/// every well-formed package that declares one, and a corrupt
+/// provides tag refuses instead of degrading. The bounds and
+/// strictness checks are the same either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderBuffer {
+    /// Patch the buffered copy for the audit's lenient reads.
+    Audit,
+    /// Keep the buffered copy byte-identical to the file.
+    Exact,
+}
+
+fn read_header_bytes(
+    file: &mut File,
+    path: &Path,
+    buffer: HeaderBuffer,
+) -> Result<Vec<u8>, GeectlError> {
     let mut buf = Vec::new();
     let mut used = 0usize;
     let mut lead = [0u8; 96];
@@ -319,8 +344,8 @@ fn read_header_bytes(file: &mut File, path: &Path) -> Result<Vec<u8>, GeectlErro
     // the old file-list reader counted it.
     buf.extend_from_slice(&lead);
     used += lead.len();
-    read_one_header(file, path, "signature", false, &mut buf, &mut used)?;
-    read_one_header(file, path, "main", true, &mut buf, &mut used)?;
+    read_one_header(file, path, "signature", false, buffer, &mut buf, &mut used)?;
+    read_one_header(file, path, "main", true, buffer, &mut buf, &mut used)?;
     Ok(buf)
 }
 
@@ -333,6 +358,7 @@ fn read_one_header(
     path: &Path,
     what: &str,
     main: bool,
+    buffer: HeaderBuffer,
     buf: &mut Vec<u8>,
     used: &mut usize,
 ) -> Result<(), GeectlError> {
@@ -393,8 +419,10 @@ fn read_one_header(
     buf.extend_from_slice(&store);
     *used += header_len;
     if main {
-        neutralise_encoding(buf, index_start, nindex, hsize);
-        sanitise_provides(buf, index_start, provides, hsize);
+        if buffer == HeaderBuffer::Audit {
+            neutralise_encoding(buf, index_start, nindex, hsize);
+            sanitise_provides(buf, index_start, provides, hsize);
+        }
     } else {
         // The signature section is padded to a multiple of 8 bytes
         // before the main header.
@@ -419,9 +447,11 @@ fn read_one_header(
 /// million-value bound, every offset inside the store, and — for
 /// the main header — no duplicated name, provides, or file-list
 /// tag, and no file-list string-array tag stored as a plain
-/// string. PROVIDENAME is excepted from that refusal: a
-/// non-array provides tag degrades to empty instead — see
-/// sanitise_provides. The count bound runs on the signature
+/// string. PROVIDENAME is excepted from that refusal in the
+/// audit read: a non-array provides tag degrades to empty there
+/// instead — see sanitise_provides. An exact read patches
+/// nothing, so the crate's eager validation refuses a corrupt
+/// provides tag. The count bound runs on the signature
 /// header too: the crate parses numeric entries eagerly and
 /// reserves the full count up front, so an unchecked count there
 /// would allocate before any read fails. An offset outside the
@@ -472,8 +502,8 @@ fn scan_index(
         // here with the tag-read wording. Other wrong types need
         // no pre-pass check: the crate's getters refuse them and
         // the tag reads report them the same way. PROVIDENAME is
-        // excepted: a non-array provides tag degrades to empty
-        // instead — see sanitise_provides.
+        // excepted: in the audit read a non-array provides tag
+        // degrades to empty instead — see sanitise_provides.
         if main
             && matches!(
                 tag,
@@ -783,6 +813,87 @@ fn main_name_is_valid_utf8(bytes: &[u8]) -> Option<bool> {
     Some(std::str::from_utf8(&store[offset as usize..offset as usize + nul]).is_ok())
 }
 
+/// Read a whole RPM package — headers and payload — for a caller
+/// that needs the payload files and the digests, the source-RPM
+/// import. The bounded header validation runs before the crate
+/// parses anything, and the crate parses the same validated
+/// bytes: the file is opened once, the lead and both headers are
+/// read and checked by `read_header_bytes`, the payload is read
+/// from the same handle under `max_payload_bytes`, and the
+/// metadata is parsed from the validated header bytes with that
+/// payload moved in — the package the caller checks digests and
+/// files on is built from exactly the bytes that were validated
+/// and bounded, never re-read. There
+/// is no second open for a swapped file to slip an unchecked
+/// header past the validation, and no `Package::open` path where
+/// the crate allocates from declared header sizes unchecked.
+///
+/// The buffered headers are exact, never patched the way the
+/// audit read patches them, so the header digests verify over
+/// the header as written. The payload bound is the caller's:
+/// the crate reads the payload whole, so an unbounded read would
+/// allocate the file's size before any of the caller's own
+/// payload limits could refuse it. Reading in chunks keeps the
+/// allocation at the bytes actually read, never a reservation
+/// from the declared cap or the file size.
+///
+/// An open or read failure is invalid input naming the path:
+/// the path is the caller's own input argument, unlike the
+/// audit read's downloaded files.
+pub(crate) fn read_package(
+    path: &Path,
+    max_payload_bytes: u64,
+) -> Result<rpm::Package, GeectlError> {
+    // A directory is never an RPM: opening one succeeds on unix
+    // and the lead read then fails, misreporting it as a
+    // truncated RPM.
+    if path.is_dir() {
+        return Err(invalid(format!(
+            "{}: is a directory, not an RPM file",
+            path.display()
+        )));
+    }
+    let mut file = File::open(path).map_err(|e| {
+        invalid(format!(
+            "cannot read {} as an RPM package: {e}",
+            path.display()
+        ))
+    })?;
+    let bytes = read_header_bytes(&mut file, path, HeaderBuffer::Exact)?;
+    let mut payload: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk).map_err(|e| {
+            invalid(format!(
+                "cannot read {} as an RPM package: {e}",
+                path.display()
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        if payload.len() as u64 + read as u64 > max_payload_bytes {
+            return Err(invalid(format!(
+                "{}: RPM payload is larger than {max_payload_bytes} bytes",
+                path.display()
+            )));
+        }
+        payload.extend_from_slice(&chunk[..read]);
+    }
+    // Parse the metadata from the validated header bytes and
+    // move the bounded payload in: the same package
+    // `rpm::Package::parse` would build from the concatenated
+    // file, without holding the payload twice.
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let metadata = rpm::PackageMetadata::parse(&mut cursor).map_err(|e| {
+        invalid(format!(
+            "cannot read {} as an RPM package: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(rpm::Package { metadata, payload })
+}
+
 /// Read one RPM file: the lead plus the signature and main headers.
 /// The payload is never read.
 pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
@@ -801,7 +912,7 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     // instead of reporting a local failure as "retry later".
     let mut file =
         File::open(path).map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
-    let bytes = read_header_bytes(&mut file, path)?;
+    let bytes = read_header_bytes(&mut file, path, HeaderBuffer::Audit)?;
     let mut cursor = Cursor::new(bytes.as_slice());
     let meta = rpm::PackageMetadata::parse(&mut cursor).map_err(|err| {
         // The pre-pass already refused every structural defect it
@@ -2245,6 +2356,29 @@ mod tests {
         let error = read_rpm(&dir).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(error.to_string().contains("is a directory"), "got: {error}");
+    }
+
+    #[test]
+    fn read_package_refuses_a_payload_past_the_cap() {
+        // The whole-package read bounds the stored payload while
+        // reading it: the fixture carries eight payload bytes, so
+        // a cap below that refuses and a cap at it parses the
+        // same validated bytes.
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("patched.rpm");
+        std::fs::write(&path, build_rpm("libfoo1", &["libfoo.so.1"], &[])).unwrap();
+        let error = read_package(&path, 4).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("RPM payload is larger than 4 bytes"),
+            "got: {error}"
+        );
+        let package = read_package(&path, 8).unwrap();
+        assert_eq!(package.payload.len(), 8);
+        assert_eq!(package.metadata.get_name().unwrap(), "libfoo1");
     }
 
     #[test]

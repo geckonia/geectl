@@ -1,6 +1,6 @@
 //! Working-copy CLI leaves (`geectl checkout`, `checkout-pr`,
 //! `update`, `status`, `diff`, `add`, `rm`, `addremove`, `commit`,
-//! `pull`, `resolve`, `push`, `adopt`).
+//! `pull`, `resolve`, `push`, `adopt`, `import-srcpkg`).
 //!
 //! Top-level leaves, not a group: the working copy is the agent's
 //! checkout, and the leaves read like verbs. Each leaf operates on
@@ -1611,6 +1611,455 @@ fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) 
     mutation_result(payload, header, result_line, dry_run, plan)
 }
 
+/// The `import-srcpkg` options.
+pub struct ImportSrcpkgOptions<'a> {
+    /// The local source RPM path.
+    pub srpm: &'a Path,
+    /// The project to import into.
+    pub project: &'a str,
+    /// The package name; the SRPM name when omitted.
+    pub name: Option<&'a str>,
+    /// The package title; the SRPM summary when omitted.
+    pub title: Option<&'a str>,
+    /// The package description; the SRPM description when omitted.
+    pub description: Option<&'a str>,
+    /// Replace differing files and stage deletions of tracked
+    /// files the SRPM does not carry.
+    pub delete_old_files: bool,
+    /// Commit the staged import.
+    pub commit: bool,
+    /// The commit message; a generated import message when omitted.
+    pub message: Option<&'a str>,
+}
+
+/// The git-backed refusal: the preflight and the post-checkout
+/// race defence refuse with one wording.
+fn import_srcpkg_git_backed_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        "import-srcpkg into a git-backed (scmsync) checkout is not supported: the package files live in the repository, import there with git",
+    )
+}
+
+/// Remove the checkout this run created at `target`. The caller
+/// verified the target did not exist before the run, so the
+/// removal preserves every pre-existing user file.
+fn remove_fresh_checkout(target: &Path) {
+    let _ = std::fs::remove_dir_all(target);
+}
+
+/// The tracked files an import renames by spelling alone: an
+/// imported name that is not tracked verbatim but folds to a
+/// tracked name (`Foo.spec` tracked, `foo.spec` imported). On a
+/// case-insensitive checkout the extraction overwrites the
+/// tracked file while the index keeps the old spelling, and
+/// the stale-file filter then removes the imported file as
+/// not carried by the SRPM.
+fn import_alias_renames(tracked: &[String], imported: &[String]) -> Vec<(String, String)> {
+    imported
+        .iter()
+        .filter(|name| !tracked.contains(name))
+        .filter_map(|name| {
+            tracked
+                .iter()
+                .find(|old| {
+                    working_copy::folded_file_name(old) == working_copy::folded_file_name(name)
+                })
+                .map(|old| (old.clone(), name.clone()))
+        })
+        .collect()
+}
+
+/// Extract the SRPM payload into the fresh checkout and stage
+/// it, staging deletions of tracked files the SRPM does not
+/// carry when `delete_old_files` holds. A spelling-only rename
+/// of a tracked file is staged explicitly before extraction
+/// (see `import_alias_renames`); without `delete_old_files` it
+/// refuses before anything is written, since the rename
+/// deletes the old spelling. Returns the extracted names and
+/// the staged deletions.
+fn stage_import_files(
+    wc: &WorkingCopy,
+    files: &[crate::import_srcpkg::SourceFile],
+    delete_old_files: bool,
+    dry_run: &DryRun,
+) -> Result<(Vec<String>, Vec<String>), GeectlError> {
+    let file_names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+    let tracked = working_copy::tracked_files(wc)?;
+    let renames = import_alias_renames(&tracked, &file_names);
+    if !delete_old_files && let Some((old, new)) = renames.first() {
+        return Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "{new:?} already exists as {old:?} (pass --delete-old-files to rename it to the SRPM spelling)"
+            ),
+        ));
+    }
+    for (old, new) in &renames {
+        working_copy::rename_tracked(wc, old, new, dry_run)?;
+    }
+    let extracted = crate::import_srcpkg::extract_source_files(&wc.root, files, delete_old_files)?;
+    working_copy::add(wc, &extracted, dry_run)?;
+    let mut deleted: Vec<String> = renames.iter().map(|(old, _)| old.clone()).collect();
+    if delete_old_files {
+        let keep: std::collections::BTreeSet<&str> =
+            file_names.iter().map(String::as_str).collect();
+        for entry in working_copy::status(wc)? {
+            if entry.code == StatusCode::Deleted && !deleted.contains(&entry.path) {
+                deleted.push(entry.path);
+            }
+        }
+        // Tracked files the SRPM does not carry are still on
+        // disk after extraction; remove and stage them.
+        let tracked = working_copy::tracked_files(wc)?;
+        let stale: Vec<String> = tracked
+            .into_iter()
+            .filter(|path| !keep.contains(path.as_str()))
+            .collect();
+        if !stale.is_empty() {
+            working_copy::rm(wc, &stale, dry_run)?;
+            deleted.extend(stale);
+        }
+    }
+    Ok((extracted, deleted))
+}
+
+/// Re-apply explicit `--title`/`--description` values after
+/// the import commit: the commit's meta sync writes the
+/// spec's Summary and description into the package meta, so
+/// an explicit value is written back over it, keeping the
+/// synced URL and every other meta field. Returns the final
+/// title and description. A failure is reported by the
+/// caller, never errored: the source commit already landed.
+fn reapply_explicit_meta(
+    client: &ObsClient<'_>,
+    project: &str,
+    package: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    dry_run: &DryRun,
+) -> Result<(String, String), GeectlError> {
+    let (body, mut meta) = client.read_package_meta(project, package)?;
+    if let Some(title) = title {
+        meta.title = Some(title.to_string());
+    }
+    if let Some(description) = description {
+        meta.description = Some(description.to_string());
+    }
+    client.set_package_meta_from_snapshot(
+        project,
+        package,
+        &meta,
+        dry_run,
+        DevelGuardBypass::from_flag(false),
+        &body,
+    )?;
+    Ok((
+        meta.title.unwrap_or_default(),
+        meta.description.unwrap_or_default(),
+    ))
+}
+
+/// Import a local source RPM into `project`: create the package
+/// when absent, check it out under the current directory,
+/// extract the payload into the checkout, stage it, and commit
+/// when asked. Dry-run reads and validates the SRPM and plans
+/// every step without touching the server or the disk.
+#[allow(clippy::too_many_arguments)]
+pub fn import_srcpkg(
+    options: &ImportSrcpkgOptions<'_>,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    if options.message.is_some() && !options.commit {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--message needs --commit",
+        ));
+    }
+    // An empty message aborts `git commit` on the git path and
+    // sends an empty comment on the OBS path: refuse it here,
+    // before the package creation, checkout, and staging a late
+    // refusal inside the commit would leave behind.
+    if options
+        .message
+        .is_some_and(|message| message.trim().is_empty())
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "commit needs a non-empty --message",
+        ));
+    }
+    let source = crate::import_srcpkg::read_source_package(options.srpm)?;
+    let package = options.name.unwrap_or(&source.name);
+    let title = options
+        .title
+        .or(source.summary.as_deref())
+        .unwrap_or(package);
+    let description = options
+        .description
+        .or(source.description.as_deref())
+        .unwrap_or("");
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    // The clients and the commit endpoint resolve before the
+    // plan and before any remote mutation, in both modes: a
+    // misconfigured Gitea token or SSH key refuses here, not
+    // after the package creation it would leave empty behind
+    // for an import that never ran.
+    let client = obs_client(&http, &endpoints, debug)?;
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
+    let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+    let obs_base = ObsClient::normalize_base(&obs_base)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let dir = current_dir()?;
+    let target = working_copy::checkout_target(&dir, options.project, package)?;
+    working_copy::refuse_existing_target(&target)?;
+    let file_names: Vec<String> = source.files.iter().map(|file| file.name.clone()).collect();
+    if !live {
+        dry_run.allow(&format!(
+            "create package {}/{} if absent",
+            options.project, package
+        ));
+        dry_run.allow(&format!(
+            "check out {}/{} into {}",
+            options.project,
+            package,
+            target.display()
+        ));
+        dry_run.allow(&format!(
+            "extract {} file(s) from {} and stage them",
+            file_names.len(),
+            options.srpm.display()
+        ));
+        if options.delete_old_files {
+            dry_run.allow("stage deletions of tracked files the SRPM does not carry");
+        }
+        if options.commit {
+            dry_run.allow(&format!("commit {}/{}", options.project, package));
+        }
+        let header = format!("project: {} package: {}", options.project, package);
+        let payload = json!({
+            "project": options.project,
+            "package": package,
+            "srpm": options.srpm.to_string_lossy(),
+            "title": title,
+            "description": description,
+            "url": source.url,
+            "dir": target.to_string_lossy(),
+            "files": file_names,
+            "created": false,
+            "title_description_applied": false,
+            "committed": false,
+            "meta_sync": {"outcome": "skipped", "reason": "dry-run"},
+            "metadata_error": null,
+        });
+        let result_line = format!(
+            "dry-run: would import {} into {}/{}",
+            options.srpm.display(),
+            options.project,
+            package
+        );
+        return Ok(mutation_result(
+            payload,
+            header,
+            result_line,
+            true,
+            plan_of(&dry_run),
+        ));
+    }
+    let existing = client.list_packages(options.project)?;
+    let created = !existing.iter().any(|name| name == package);
+    if !created && working_copy::package_is_git_backed(&client, options.project, package)? {
+        return Err(import_srcpkg_git_backed_error());
+    }
+    if created {
+        client.create_package(options.project, package, title, description, &dry_run)?;
+    }
+    let mut wc = working_copy::checkout(
+        &client,
+        options.project,
+        package,
+        None,
+        &dir,
+        auth.as_ref(),
+        &dry_run,
+    )?
+    .ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            "live checkout returned no working copy",
+        )
+    })?;
+    if wc.backend == Backend::Git {
+        // The package became git-backed between the preflight
+        // and the checkout, so the checkout cloned it. The
+        // target did not exist before this run (checked above),
+        // so removing the fresh clone preserves every
+        // pre-existing user file and lets a retry reach the
+        // preflight refusal.
+        remove_fresh_checkout(&target);
+        return Err(import_srcpkg_git_backed_error());
+    }
+    let (extracted, deleted) =
+        match stage_import_files(&wc, &source.files, options.delete_old_files, &dry_run) {
+            Ok(staged) => staged,
+            Err(error) => {
+                // Removing the fresh checkout lets the suggested
+                // --delete-old-files retry run.
+                remove_fresh_checkout(&target);
+                return Err(error);
+            }
+        };
+    let mut committed = false;
+    let mut meta_sync: Option<MetaSync> = None;
+    let mut metadata_error: Option<String> = None;
+    // The creation values are the final meta until a commit's
+    // meta sync overwrites them from the spec. For a package
+    // that already existed nothing was applied, so the final
+    // meta is unknown here and reported as null rather than
+    // echoing the SRPM/explicit values as if they landed.
+    let mut final_title = created.then(|| title.to_string());
+    let mut final_description = created.then(|| description.to_string());
+    let mut title_description_applied = created;
+    if options.commit {
+        let message = options.message.map(str::to_string).unwrap_or_else(|| {
+            format!(
+                "Import {package} from {}",
+                options
+                    .srpm
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| options.srpm.display().to_string())
+            )
+        });
+        let skips = working_copy::ServiceSkips {
+            local: false,
+            server: false,
+        };
+        let report = working_copy::commit(
+            &mut wc,
+            Some(&client),
+            &obs_base,
+            &endpoints.config,
+            &message,
+            skips,
+            true,
+            false,
+            auth.as_ref(),
+            &dry_run,
+            DevelGuardBypass::from_flag(false),
+        )?;
+        committed = report.is_some();
+        if let Some(report) = report {
+            // The sync outcome is part of the result: a failed
+            // sync after a landed commit is reported, not
+            // discarded.
+            title_description_applied = created && report.meta_sync != MetaSync::Synced;
+            if report.meta_sync == MetaSync::Synced {
+                // Derive the result from the final values: read
+                // the meta back. A no-op sync (spec values match
+                // the creation values) leaves them applied; a
+                // sync that changed them reports the synced
+                // values as final, not applied.
+                match client.read_package_meta(options.project, package) {
+                    Ok((_, meta)) => {
+                        // Empty and absent are one value: a
+                        // blank meta element reads back absent,
+                        // and an empty creation value is no
+                        // value either.
+                        let norm = |value: Option<String>| value.filter(|value| !value.is_empty());
+                        final_title = norm(meta.title);
+                        final_description = norm(meta.description);
+                        title_description_applied = created
+                            && final_title.as_deref() == (!title.is_empty()).then_some(title)
+                            && final_description.as_deref()
+                                == (!description.is_empty()).then_some(description);
+                    }
+                    Err(error) => {
+                        final_title = None;
+                        final_description = None;
+                        title_description_applied = false;
+                        metadata_error =
+                            Some(format!("reading synced package meta failed: {error}"));
+                    }
+                }
+            }
+            meta_sync = Some(report.meta_sync);
+            if options.title.is_some() || options.description.is_some() {
+                // Explicit values win over the spec sync.
+                match reapply_explicit_meta(
+                    &client,
+                    options.project,
+                    package,
+                    options.title,
+                    options.description,
+                    &dry_run,
+                ) {
+                    Ok((title, description)) => {
+                        final_title = (!title.is_empty()).then_some(title);
+                        final_description = (!description.is_empty()).then_some(description);
+                        title_description_applied = true;
+                        metadata_error = None;
+                    }
+                    Err(error) => {
+                        title_description_applied = false;
+                        metadata_error =
+                            Some(format!("explicit title/description not applied: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    let header = format!("project: {} package: {}", options.project, package);
+    let payload = json!({
+        "project": options.project,
+        "package": package,
+        "srpm": options.srpm.to_string_lossy(),
+        "title": final_title,
+        "description": final_description,
+        "url": source.url,
+        "dir": wc.root.to_string_lossy(),
+        "files": extracted,
+        "deleted": deleted,
+        "created": created,
+        "title_description_applied": title_description_applied,
+        "committed": committed,
+        "meta_sync": meta_sync
+            .as_ref()
+            .map(MetaSync::to_json)
+            .unwrap_or_else(|| json!({"outcome": "skipped", "reason": "not committed"})),
+        "metadata_error": metadata_error,
+    });
+    let mut result_line = format!(
+        "imported {} into {}/{} ({} file(s){}{})",
+        options.srpm.display(),
+        options.project,
+        package,
+        extracted.len(),
+        if created { ", package created" } else { "" },
+        if committed { ", committed" } else { "" },
+    );
+    match &meta_sync {
+        Some(MetaSync::Synced) => {
+            result_line.push_str("; package meta synced from spec");
+        }
+        Some(MetaSync::Skipped(reason)) => {
+            result_line.push_str(&format!("; package meta sync skipped: {reason}"));
+        }
+        Some(MetaSync::Failed(reason)) => {
+            result_line.push_str(&format!("; package meta sync failed: {reason}"));
+        }
+        None => {}
+    }
+    if let Some(error) = &metadata_error {
+        result_line.push_str(&format!("; package metadata error: {error}"));
+    }
+    Ok(mutation_result(payload, header, result_line, false, None))
+}
+
 /// Commit the staged changes. After the commit lands, the package
 /// meta is synced from the spec unless `no_meta_sync` holds (see
 /// `working_copy::commit`): the sync never fails the commit, its
@@ -2050,6 +2499,168 @@ mod tests {
             pr_head_repo: None,
             pr_head_branch: None,
         }
+    }
+
+    /// A git checkout at `root` with `core.ignorecase` set, as
+    /// a case-insensitive filesystem records it, carrying the
+    /// given tracked files in its base commit.
+    fn import_checkout(root: &Path, tracked: &[(&str, &str)]) -> WorkingCopy {
+        let git = |args: &[&str]| {
+            let out = crate::env::command("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "core.ignorecase", "true"]);
+        git(&["config", "user.name", "geectl"]);
+        git(&["config", "user.email", "geectl@localhost"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        for (name, content) in tracked {
+            std::fs::write(root.join(name), content).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&[
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]);
+        let mut wc = wc();
+        wc.root = root.to_path_buf();
+        wc
+    }
+
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        // Exact spellings, like the geectl git runner: a plain
+        // macOS git canonicalizes an NFD pathspec to NFC and
+        // then cannot find the NFD index entry.
+        let out = crate::env::command("git")
+            .arg("-c")
+            .arg("core.precomposeunicode=false")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn source_file(name: &str, content: &[u8]) -> crate::import_srcpkg::SourceFile {
+        crate::import_srcpkg::SourceFile {
+            name: name.to_string(),
+            content: content.to_vec(),
+            permissions: 0o644,
+        }
+    }
+
+    #[test]
+    fn import_stages_a_case_only_rename_instead_of_deleting_the_import() {
+        // The SRPM carries `foo.spec`, the checkout tracks
+        // `Foo.spec`: on a case-insensitive checkout the
+        // extraction overwrites the tracked file while the
+        // index keeps `Foo.spec`, and the stale filter would
+        // `git rm` the imported file. The rename is staged
+        // explicitly, so the staged tree carries the imported
+        // spelling and content.
+        let dir = TestTempDir::new("import-case-rename");
+        let wc = import_checkout(
+            &dir.0,
+            &[("Foo.spec", "old spec\n"), ("stale.txt", "stale\n")],
+        );
+        let files = vec![source_file("foo.spec", b"Name: foo\nVersion: 1\n")];
+        let dry_run = DryRun::new(false);
+        let (extracted, deleted) = stage_import_files(&wc, &files, true, &dry_run).unwrap();
+        assert_eq!(extracted, ["foo.spec"]);
+        assert!(deleted.contains(&"Foo.spec".to_string()), "{deleted:?}");
+        assert!(deleted.contains(&"stale.txt".to_string()), "{deleted:?}");
+        assert_eq!(working_copy::tracked_files(&wc).unwrap(), ["foo.spec"]);
+        assert_eq!(
+            git_out(&dir.0, &["show", ":foo.spec"]),
+            "Name: foo\nVersion: 1\n"
+        );
+        let staged = git_out(&dir.0, &["diff", "--cached", "--name-status"]);
+        assert!(staged.contains("D\tFoo.spec"), "{staged}");
+        assert!(staged.contains("A\tfoo.spec"), "{staged}");
+        assert_eq!(
+            std::fs::read(dir.0.join("foo.spec")).unwrap(),
+            b"Name: foo\nVersion: 1\n"
+        );
+    }
+
+    #[test]
+    fn import_refuses_a_case_only_rename_without_delete_old_files() {
+        // Without --delete-old-files the rename deletes the
+        // old spelling, so it refuses before writing: the
+        // tracked file keeps its content and spelling.
+        let dir = TestTempDir::new("import-case-refuse");
+        let wc = import_checkout(&dir.0, &[("Foo.spec", "old spec\n")]);
+        let files = vec![source_file("foo.spec", b"Name: foo\n")];
+        let dry_run = DryRun::new(false);
+        let err = stage_import_files(&wc, &files, false, &dry_run).unwrap_err();
+        assert!(err.to_string().contains("--delete-old-files"), "{err}");
+        assert_eq!(working_copy::tracked_files(&wc).unwrap(), ["Foo.spec"]);
+        assert_eq!(
+            std::fs::read(dir.0.join("Foo.spec")).unwrap(),
+            b"old spec\n"
+        );
+        assert_eq!(git_out(&dir.0, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn import_stages_a_normalization_only_rename() {
+        // The same alias through canonical equivalence: the
+        // checkout tracks the NFC spelling, the SRPM carries
+        // the NFD spelling, and a normalization-insensitive
+        // checkout holds one file for both.
+        let dir = TestTempDir::new("import-nfd-rename");
+        let tracked_name = "r\u{e9}sum\u{e9}.spec";
+        let imported_name = "re\u{301}sume\u{301}.spec";
+        let wc = import_checkout(&dir.0, &[(tracked_name, "old spec\n")]);
+        let files = vec![source_file(imported_name, b"Name: resume\n")];
+        let dry_run = DryRun::new(false);
+        let (_, deleted) = stage_import_files(&wc, &files, true, &dry_run).unwrap();
+        assert_eq!(deleted, [tracked_name]);
+        assert_eq!(working_copy::tracked_files(&wc).unwrap(), [imported_name]);
+        assert_eq!(
+            git_out(&dir.0, &["show", &format!(":{imported_name}")]),
+            "Name: resume\n"
+        );
+    }
+
+    #[test]
+    fn import_stages_a_case_fold_only_rename() {
+        // Lowercase keeps the final sigma and sigma spellings
+        // apart; case folding does not, and a case-insensitive
+        // checkout aliases them. The rename stages like the
+        // case-only one.
+        let dir = TestTempDir::new("import-sigma-rename");
+        let tracked_name = "\u{3c2}.spec";
+        let imported_name = "\u{3c3}.spec";
+        let wc = import_checkout(&dir.0, &[(tracked_name, "old spec\n")]);
+        let files = vec![source_file(imported_name, b"Name: sigma\n")];
+        let dry_run = DryRun::new(false);
+        let (_, deleted) = stage_import_files(&wc, &files, true, &dry_run).unwrap();
+        assert_eq!(deleted, [tracked_name]);
+        assert_eq!(working_copy::tracked_files(&wc).unwrap(), [imported_name]);
+        assert_eq!(
+            git_out(&dir.0, &["show", &format!(":{imported_name}")]),
+            "Name: sigma\n"
+        );
     }
 
     #[test]
