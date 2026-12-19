@@ -67,9 +67,14 @@ pub enum PrjconfCommand {
     /// is the default.
     ///
     /// The candidate is validated locally before any request: a
-    /// parse error or an unclosed `%if` refuses the set and
-    /// nothing is written. An unchanged candidate writes
-    /// nothing. An empty file deletes the config.
+    /// parse error, an unclosed `%if`, or a construct the local
+    /// gate does not model (a branch keyed on a conditionally
+    /// defined, redefined or undefined macro, on the
+    /// inherited-project environment, or on a
+    /// conditional/default expansion, and macro-expanded
+    /// content) refuses the set and nothing is written. An
+    /// unchanged candidate writes nothing. An empty file
+    /// deletes the config.
     Set {
         /// The project to set the prjconf of.
         project: String,
