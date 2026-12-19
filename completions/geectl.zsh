@@ -1690,6 +1690,37 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(file-set-bugowner)
+_arguments "${_arguments_options[@]}" : \
+'--target-project=[The project the bugowner is set on]:TARGET_PROJECT:_default' \
+'--target-package=[The package the bugowner is set on; omit for a project-level setting]:TARGET_PACKAGE:_default' \
+'--person=[The person set as bugowner]:PERSON:_default' \
+'--group=[The group set as bugowner]:GROUP:_default' \
+'--description=[The request description. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(file-multi-action)
+_arguments "${_arguments_options[@]}" : \
+'--description=[The request'\''s one description\: with a submit action, one headline of at most 160 characters, then \`- \` lines of at most 100 characters; 1000 characters in all. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
+'*--action-json=[One action as a JSON object; repeatable, at least two. See the leaf help for the per-type fields]:ACTION_JSON:_default' \
+'--accept-in-hours=[Auto-accept the request this many hours after filing. Only when every action is a delete, as \`file-delete\` does]:ACCEPT_IN_HOURS:_default' \
+'*--allow-missing-factory-dep=[Allow this new hard dependency to be missing from Factory on a submit action\: repeatable, as \`file\` does]:ALLOW_MISSING_FACTORY_DEP:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (file-maintenance-incident)
 _arguments "${_arguments_options[@]}" : \
 '--source-project=[The project the maintenance update comes from]:SOURCE_PROJECT:_default' \
@@ -1852,6 +1883,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (file-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(file-set-bugowner)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(file-multi-action)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5171,6 +5210,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(file-set-bugowner)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(file-multi-action)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (file-maintenance-incident)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -8105,6 +8152,8 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
+'file-set-bugowner:File a set-bugowner request\: set a person or a group as bugowner of a project or a package' \
+'file-multi-action:File one multi-action request\: several actions filed together under one description, accepted or declined as a whole. Each \`--action-json\` is one typed action object\: \`{"type"\:"submit","source_project"\:…,"source_package"\:…, "target_project"\:…,"target_package"\:…,"changes_entry"\:…}\` (optional \`cves\`, \`without_cleanup\`, \`source_rev\`), \`{"type"\:"delete","target_project"\:…,"package"\:…}\` (or \`repository\`, or \`"whole_project"\:true\`), \`{"type"\:"add_role","target_project"\:…,"person"\: {"name"\:…,"role"\:…}}\` (optional \`target_package\`, \`group\`), \`{"type"\:"set_bugowner","target_project"\:…, "person_name"\:…}\` (optional \`target_package\`, \`group_name\`), or \`{"type"\:"change_devel", "source_project"\:…,"source_package"\:…,"target_project"\:…, "target_package"\:…}\`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single-action filing runs. Maintenance-incident, maintenance-release, and release actions keep their dedicated leaves, which already file multi-action requests' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
 'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
@@ -8177,10 +8226,20 @@ _geectl__subcmd__help__subcmd__request__subcmd__file-maintenance-release_command
     local commands; commands=()
     _describe -t commands 'geectl help request file-maintenance-release commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__file-multi-action_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__file-multi-action_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request file-multi-action commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__file-release_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__file-release_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request file-release commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__file-set-bugowner_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__file-set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request file-set-bugowner commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands() {
@@ -9739,6 +9798,8 @@ _geectl__subcmd__request_commands() {
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
+'file-set-bugowner:File a set-bugowner request\: set a person or a group as bugowner of a project or a package' \
+'file-multi-action:File one multi-action request\: several actions filed together under one description, accepted or declined as a whole. Each \`--action-json\` is one typed action object\: \`{"type"\:"submit","source_project"\:…,"source_package"\:…, "target_project"\:…,"target_package"\:…,"changes_entry"\:…}\` (optional \`cves\`, \`without_cleanup\`, \`source_rev\`), \`{"type"\:"delete","target_project"\:…,"package"\:…}\` (or \`repository\`, or \`"whole_project"\:true\`), \`{"type"\:"add_role","target_project"\:…,"person"\: {"name"\:…,"role"\:…}}\` (optional \`target_package\`, \`group\`), \`{"type"\:"set_bugowner","target_project"\:…, "person_name"\:…}\` (optional \`target_package\`, \`group_name\`), or \`{"type"\:"change_devel", "source_project"\:…,"source_package"\:…,"target_project"\:…, "target_package"\:…}\`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single-action filing runs. Maintenance-incident, maintenance-release, and release actions keep their dedicated leaves, which already file multi-action requests' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
 'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
@@ -9812,10 +9873,20 @@ _geectl__subcmd__request__subcmd__file-maintenance-release_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request file-maintenance-release commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__file-multi-action_commands] )) ||
+_geectl__subcmd__request__subcmd__file-multi-action_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request file-multi-action commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__file-release_commands] )) ||
 _geectl__subcmd__request__subcmd__file-release_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request file-release commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__file-set-bugowner_commands] )) ||
+_geectl__subcmd__request__subcmd__file-set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request file-set-bugowner commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__request__subcmd__forward-check_commands() {
@@ -9847,6 +9918,8 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
+'file-set-bugowner:File a set-bugowner request\: set a person or a group as bugowner of a project or a package' \
+'file-multi-action:File one multi-action request\: several actions filed together under one description, accepted or declined as a whole. Each \`--action-json\` is one typed action object\: \`{"type"\:"submit","source_project"\:…,"source_package"\:…, "target_project"\:…,"target_package"\:…,"changes_entry"\:…}\` (optional \`cves\`, \`without_cleanup\`, \`source_rev\`), \`{"type"\:"delete","target_project"\:…,"package"\:…}\` (or \`repository\`, or \`"whole_project"\:true\`), \`{"type"\:"add_role","target_project"\:…,"person"\: {"name"\:…,"role"\:…}}\` (optional \`target_package\`, \`group\`), \`{"type"\:"set_bugowner","target_project"\:…, "person_name"\:…}\` (optional \`target_package\`, \`group_name\`), or \`{"type"\:"change_devel", "source_project"\:…,"source_package"\:…,"target_project"\:…, "target_package"\:…}\`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single-action filing runs. Maintenance-incident, maintenance-release, and release actions keep their dedicated leaves, which already file multi-action requests' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
 'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
@@ -9920,10 +9993,20 @@ _geectl__subcmd__request__subcmd__help__subcmd__file-maintenance-release_command
     local commands; commands=()
     _describe -t commands 'geectl request help file-maintenance-release commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__file-multi-action_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__file-multi-action_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help file-multi-action commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__file-release_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__file-release_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help file-release commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__file-set-bugowner_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__file-set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help file-set-bugowner commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands() {

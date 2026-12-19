@@ -709,6 +709,24 @@ impl SrPayload {
     /// unknown-login rendering never reaches the server for a
     /// submit; it only validates and plans.
     pub(crate) fn to_xml_for_filer(&self, filer_login: Option<&str>) -> String {
+        format!(
+            "<request>\n{}  <description>{}</description>\n</request>",
+            self.action_xml_for_filer(filer_login, None),
+            xml_escape(self.description.as_str()),
+        )
+    }
+
+    /// Render this payload's one `submit` action element, without
+    /// the request wrapper or the description: the shape a
+    /// multi-action request ([`CreateRequestPayload`]) embeds.
+    /// `source_rev` pins the source revision the action diffs
+    /// against its target; `None` leaves the pin to the filing
+    /// POST's `addrevision=1`, which freezes the current source.
+    pub(crate) fn action_xml_for_filer(
+        &self,
+        filer_login: Option<&str>,
+        source_rev: Option<&str>,
+    ) -> String {
         // `Update` renders no `<options>` element, except from the
         // filer's branch project for the target, where the explicit
         // value blocks the server's cleanup backfill (#738).
@@ -719,13 +737,16 @@ impl SrPayload {
                 other.as_str()
             ),
         };
+        let rev = match source_rev {
+            Some(rev) => format!(" rev=\"{}\"", xml_escape(rev)),
+            None => String::new(),
+        };
         format!(
-            "<request>\n  <action type=\"submit\">\n    <source project=\"{}\" package=\"{}\" />\n    <target project=\"{}\" package=\"{}\" />\n{options}  </action>\n  <description>{}</description>\n</request>",
+            "  <action type=\"submit\">\n    <source project=\"{}\" package=\"{}\"{rev} />\n    <target project=\"{}\" package=\"{}\" />\n{options}  </action>\n",
             xml_escape(&self.source_project),
             xml_escape(&self.source_package),
             xml_escape(&self.target_project),
             xml_escape(&self.target_package),
-            xml_escape(self.description.as_str()),
         )
     }
 
@@ -1704,12 +1725,21 @@ impl ChangeDevelPayload {
     /// is XML-escaped. No `<options>`: the server forbids them here.
     pub fn to_xml(&self) -> String {
         format!(
-            "<request>\n  <action type=\"change_devel\">\n    <source project=\"{}\" package=\"{}\" />\n    <target project=\"{}\" package=\"{}\" />\n  </action>\n  <description>{}</description>\n</request>",
+            "<request>\n{}  <description>{}</description>\n</request>",
+            self.action_xml(),
+            xml_escape(&self.description),
+        )
+    }
+
+    /// Render this payload's one `change_devel` action element,
+    /// without the request wrapper or the description.
+    pub(crate) fn action_xml(&self) -> String {
+        format!(
+            "  <action type=\"change_devel\">\n    <source project=\"{}\" package=\"{}\" />\n    <target project=\"{}\" package=\"{}\" />\n  </action>\n",
             xml_escape(&self.source_project),
             xml_escape(&self.source_package),
             xml_escape(&self.target_project),
             xml_escape(&self.target_package),
-            xml_escape(&self.description),
         )
     }
 
@@ -1884,7 +1914,17 @@ impl AddRolePayload {
     /// All text is XML-escaped. No `<options>`: the server forbids
     /// them here.
     pub fn to_xml(&self) -> String {
-        let mut out = String::from("<request>\n  <action type=\"add_role\">\n");
+        format!(
+            "<request>\n{}  <description>{}</description>\n</request>",
+            self.action_xml(),
+            xml_escape(&self.description),
+        )
+    }
+
+    /// Render this payload's one `add_role` action element,
+    /// without the request wrapper or the description.
+    pub(crate) fn action_xml(&self) -> String {
+        let mut out = String::from("  <action type=\"add_role\">\n");
         out.push_str(&format!(
             "    <target project=\"{}\"",
             xml_escape(&self.target_project)
@@ -1908,10 +1948,6 @@ impl AddRolePayload {
             ));
         }
         out.push_str("  </action>\n");
-        out.push_str(&format!(
-            "  <description>{}</description>\n</request>",
-            xml_escape(&self.description),
-        ));
         out
     }
 
@@ -2205,6 +2241,22 @@ impl DeletePayload {
     /// a whole-project delete), then the description, then the
     /// auto-accept time when one is set. All text is XML-escaped.
     pub fn to_xml(&self) -> String {
+        let accept_at = match &self.accept_at {
+            Some(accept_at) => format!("\n  <accept_at>{}</accept_at>", xml_escape(accept_at)),
+            None => String::new(),
+        };
+        format!(
+            "<request>\n{}  <description>{}</description>{}\n</request>",
+            self.action_xml(),
+            xml_escape(&self.description),
+            accept_at,
+        )
+    }
+
+    /// Render this payload's one `delete` action element, without
+    /// the request wrapper, the description, or the auto-accept
+    /// time (a request-level element).
+    pub(crate) fn action_xml(&self) -> String {
         let target_attrs = match &self.target {
             DeleteTarget::Package(package) => {
                 format!(" package=\"{}\"", xml_escape(package))
@@ -2214,16 +2266,10 @@ impl DeletePayload {
             }
             DeleteTarget::WholeProject => String::new(),
         };
-        let accept_at = match &self.accept_at {
-            Some(accept_at) => format!("\n  <accept_at>{}</accept_at>", xml_escape(accept_at)),
-            None => String::new(),
-        };
         format!(
-            "<request>\n  <action type=\"delete\">\n    <target project=\"{}\"{} />\n  </action>\n  <description>{}</description>{}\n</request>",
+            "  <action type=\"delete\">\n    <target project=\"{}\"{} />\n  </action>\n",
             xml_escape(&self.target_project),
             target_attrs,
-            xml_escape(&self.description),
-            accept_at,
         )
     }
 
@@ -2258,6 +2304,777 @@ impl DeletePayload {
         }
         Ok(())
     }
+}
+
+/// Set the bugowner of a project or a package by request: the
+/// `set_bugowner` action `osc createrequest` files. The person and
+/// the group carry a name only, no role — the bugowner role is the
+/// action itself. At least one of person and group is required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetBugownerPayload {
+    /// The project the bugowner is set on.
+    target_project: String,
+    /// The package the bugowner is set on; absent for a
+    /// project-level setting.
+    target_package: Option<String>,
+    /// The person set as bugowner, when named.
+    person_name: Option<String>,
+    /// The group set as bugowner, when named.
+    group_name: Option<String>,
+    /// The request description text.
+    description: String,
+}
+
+impl SetBugownerPayload {
+    /// Build and validate a payload. The target project (and
+    /// package, when named) and every named person or group must be
+    /// valid OBS names, at least one of person and group must be
+    /// named, and the description must be non-empty.
+    pub fn new(
+        target_project: &str,
+        target_package: Option<&str>,
+        person_name: Option<&str>,
+        group_name: Option<&str>,
+        description: &str,
+    ) -> Result<Self, GeectlError> {
+        let payload = SetBugownerPayload {
+            target_project: target_project.to_string(),
+            target_package: target_package.map(str::to_string),
+            person_name: person_name.map(str::to_string),
+            group_name: group_name.map(str::to_string),
+            description: description.to_string(),
+        };
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        Ok(payload)
+    }
+
+    /// The project the bugowner is set on.
+    pub fn target_project(&self) -> &str {
+        &self.target_project
+    }
+
+    /// The package the bugowner is set on; None for a
+    /// project-level setting.
+    pub fn target_package(&self) -> Option<&str> {
+        self.target_package.as_deref()
+    }
+
+    /// The person set as bugowner, when named.
+    pub fn person_name(&self) -> Option<&str> {
+        self.person_name.as_deref()
+    }
+
+    /// The group set as bugowner, when named.
+    pub fn group_name(&self) -> Option<&str> {
+        self.group_name.as_deref()
+    }
+
+    /// The request description text.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The semantic checks [`SetBugownerPayload::new`] runs.
+    pub fn validate_semantics(&self) -> Result<(), GeectlError> {
+        if !valid_obs_name(&self.target_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid OBS project name for target project: {:?}",
+                    self.target_project
+                ),
+            ));
+        }
+        if let Some(package) = &self.target_package
+            && !valid_obs_name(package)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name for target package: {package:?}"),
+            ));
+        }
+        for (label, name) in [("person", &self.person_name), ("group", &self.group_name)] {
+            if let Some(name) = name
+                && !valid_obs_name(name)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS name for {label}: {name:?}"),
+                ));
+            }
+        }
+        if self.person_name.is_none() && self.group_name.is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "set-bugowner payload must name a person or a group",
+            ));
+        }
+        if self.description.trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "set-bugowner description must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render the OBS request XML for this payload: one
+    /// `set_bugowner` action with its target and the person and/or
+    /// group set. All text is XML-escaped. No `<options>`: the
+    /// server forbids them here.
+    pub fn to_xml(&self) -> String {
+        format!(
+            "<request>\n{}  <description>{}</description>\n</request>",
+            self.action_xml(),
+            xml_escape(&self.description),
+        )
+    }
+
+    /// Render this payload's one `set_bugowner` action element,
+    /// without the request wrapper or the description.
+    pub(crate) fn action_xml(&self) -> String {
+        let mut out = String::from("  <action type=\"set_bugowner\">\n");
+        out.push_str(&format!(
+            "    <target project=\"{}\"",
+            xml_escape(&self.target_project)
+        ));
+        if let Some(package) = &self.target_package {
+            out.push_str(&format!(" package=\"{}\"", xml_escape(package)));
+        }
+        out.push_str(" />\n");
+        if let Some(name) = &self.person_name {
+            out.push_str(&format!("    <person name=\"{}\" />\n", xml_escape(name)));
+        }
+        if let Some(name) = &self.group_name {
+            out.push_str(&format!("    <group name=\"{}\" />\n", xml_escape(name)));
+        }
+        out.push_str("  </action>\n");
+        out
+    }
+
+    /// Verify the rendered XML is well-formed and carries exactly
+    /// one `set_bugowner` action with its target, plus the
+    /// description — and no `<options>` block.
+    pub fn validate_xml(&self) -> Result<(), GeectlError> {
+        let xml = self.to_xml();
+        check_well_formed(
+            &xml,
+            &[
+                "request/action",
+                "request/action/target",
+                "request/description",
+            ],
+        )?;
+        if action_types(&xml)? != ["set_bugowner"] {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "malformed set-bugowner XML: expected exactly one set_bugowner action",
+            ));
+        }
+        if xml.contains("<options>") {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "malformed set-bugowner XML: <options> is forbidden on this action type",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One action of a multi-action create request: the typed payload
+/// of a single-action filing, carried as one action of a request
+/// that files several together. Every variant's payload carries
+/// the request's one description — [`CreateRequestPayload::new`]
+/// refuses an action whose description differs, so the filed
+/// description is the one every action was validated against.
+///
+/// Maintenance-incident, maintenance-release, and release actions
+/// are not variants here: their payloads already file one
+/// multi-action request per filing through their dedicated leaves,
+/// and mixing them with other action types is not a shape this
+/// library files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRequestAction {
+    /// Submit one package: its own source, target, `.changes`
+    /// entry, and CVEs, so each action's diff is its pinned source
+    /// against its own target. `source_rev` names the reviewed
+    /// source revision: filing refuses when the source has moved
+    /// past it, so the diff filed is the diff reviewed and the
+    /// source validators judge the pinned source. `None` leaves
+    /// the pin to the filing POST's `addrevision=1`. The pin is
+    /// all-or-none across a request's
+    /// submit actions — `addrevision` is a request-level parameter,
+    /// so a mixed request would freeze some sources at filing and
+    /// others at a caller-named revision.
+    Submit {
+        /// The submit payload: source, target, description,
+        /// `.changes` entry, CVEs, and source update.
+        payload: SrPayload,
+        /// The pinned source revision, normalized (a revision
+        /// number or a source md5), when the caller named one.
+        source_rev: Option<String>,
+    },
+    /// Delete a package, a repository, or a whole project. The
+    /// payload's auto-accept time must be unset: it is a
+    /// request-level element, set on the multi-action payload.
+    Delete(DeletePayload),
+    /// Grant a person or a group a role on a project or a package.
+    AddRole(AddRolePayload),
+    /// Set the bugowner of a project or a package.
+    SetBugowner(SetBugownerPayload),
+    /// Change a package's devel project.
+    ChangeDevel(ChangeDevelPayload),
+}
+
+impl CreateRequestAction {
+    /// Build a submit action, validating the pinned source
+    /// revision when one is named: a revision number or a source
+    /// md5, never a git SHA — no OBS route accepts one as a source
+    /// revision.
+    pub fn submit(payload: SrPayload, source_rev: Option<&str>) -> Result<Self, GeectlError> {
+        let source_rev = match source_rev {
+            Some(rev) => match RevisionSpec::parse(rev)? {
+                RevisionSpec::Sha(_) => {
+                    return Err(RevisionSpec::sha_not_obs_revision(
+                        "pin the submit source by revision number or source md5",
+                    ));
+                }
+                spec => Some(spec.to_string()),
+            },
+            None => None,
+        };
+        Ok(CreateRequestAction::Submit {
+            payload,
+            source_rev,
+        })
+    }
+
+    /// The server's spelling of this action's type, as it appears
+    /// in `<action type="…">`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            CreateRequestAction::Submit { .. } => "submit",
+            CreateRequestAction::Delete(_) => "delete",
+            CreateRequestAction::AddRole(_) => "add_role",
+            CreateRequestAction::SetBugowner(_) => "set_bugowner",
+            CreateRequestAction::ChangeDevel(_) => "change_devel",
+        }
+    }
+
+    /// The description the action's payload carries: the
+    /// request's one description, checked by
+    /// [`CreateRequestPayload::new`].
+    pub fn description(&self) -> &str {
+        match self {
+            CreateRequestAction::Submit { payload, .. } => payload.description(),
+            CreateRequestAction::Delete(payload) => payload.description(),
+            CreateRequestAction::AddRole(payload) => payload.description(),
+            CreateRequestAction::SetBugowner(payload) => payload.description(),
+            CreateRequestAction::ChangeDevel(payload) => payload.description(),
+        }
+    }
+
+    /// One line naming the action and its coordinates: the plan,
+    /// text, and refusal rendering of the action.
+    pub fn describe(&self) -> String {
+        match self {
+            CreateRequestAction::Submit {
+                payload,
+                source_rev,
+            } => {
+                let rev = match source_rev {
+                    Some(rev) => format!(" rev {rev}"),
+                    None => String::new(),
+                };
+                format!(
+                    "submit {}/{}{rev} -> {}/{}",
+                    payload.source_project(),
+                    payload.source_package(),
+                    payload.target_project(),
+                    payload.target_package()
+                )
+            }
+            CreateRequestAction::Delete(payload) => match payload.target() {
+                DeleteTarget::Package(package) => {
+                    format!("delete {}/{package}", payload.target_project())
+                }
+                DeleteTarget::Repository(repository) => format!(
+                    "delete {} (repository {repository})",
+                    payload.target_project()
+                ),
+                DeleteTarget::WholeProject => {
+                    format!("delete {}", payload.target_project())
+                }
+            },
+            CreateRequestAction::AddRole(payload) => {
+                let mut grantees = Vec::new();
+                if let Some((name, role)) = payload.person() {
+                    grantees.push(format!("person {name} as {role}"));
+                }
+                if let Some((name, role)) = payload.group() {
+                    grantees.push(format!("group {name} as {role}"));
+                }
+                format!(
+                    "add_role {} on {}",
+                    grantees.join(" and "),
+                    target_coords(payload.target_project(), payload.target_package())
+                )
+            }
+            CreateRequestAction::SetBugowner(payload) => {
+                let mut grantees = Vec::new();
+                if let Some(name) = payload.person_name() {
+                    grantees.push(format!("person {name}"));
+                }
+                if let Some(name) = payload.group_name() {
+                    grantees.push(format!("group {name}"));
+                }
+                format!(
+                    "set_bugowner {} on {}",
+                    grantees.join(" and "),
+                    target_coords(payload.target_project(), payload.target_package())
+                )
+            }
+            CreateRequestAction::ChangeDevel(payload) => format!(
+                "change_devel {}/{} -> {}/{}",
+                payload.source_project(),
+                payload.source_package(),
+                payload.target_project(),
+                payload.target_package()
+            ),
+        }
+    }
+
+    /// The action payload's own semantic checks, run again on the
+    /// multi-action filing path.
+    pub fn validate_semantics(&self) -> Result<(), GeectlError> {
+        match self {
+            CreateRequestAction::Submit {
+                payload,
+                source_rev,
+            } => {
+                payload.validate_semantics()?;
+                if let Some(rev) = source_rev {
+                    // Re-check the pin: the variant's fields are
+                    // public, so a caller can build one the
+                    // constructor never validated.
+                    if let RevisionSpec::Sha(_) = RevisionSpec::parse(rev)? {
+                        return Err(RevisionSpec::sha_not_obs_revision(
+                            "pin the submit source by revision number or source md5",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            CreateRequestAction::Delete(payload) => payload.validate_semantics(),
+            CreateRequestAction::AddRole(payload) => payload.validate_semantics(),
+            CreateRequestAction::SetBugowner(payload) => payload.validate_semantics(),
+            CreateRequestAction::ChangeDevel(payload) => payload.validate_semantics(),
+        }
+    }
+
+    /// Render the action element for `filer_login`, the
+    /// authenticated user filing the request.
+    pub(crate) fn action_xml_for_filer(&self, filer_login: Option<&str>) -> String {
+        match self {
+            CreateRequestAction::Submit {
+                payload,
+                source_rev,
+            } => payload.action_xml_for_filer(filer_login, source_rev.as_deref()),
+            CreateRequestAction::Delete(payload) => payload.action_xml(),
+            CreateRequestAction::AddRole(payload) => payload.action_xml(),
+            CreateRequestAction::SetBugowner(payload) => payload.action_xml(),
+            CreateRequestAction::ChangeDevel(payload) => payload.action_xml(),
+        }
+    }
+
+    /// The identity keys a duplicate check keys on: two actions
+    /// sharing a key do the same thing twice in one request.
+    fn identity_keys(&self) -> Vec<String> {
+        match self {
+            CreateRequestAction::Submit { payload, .. } => vec![format!(
+                "submit {}/{} -> {}/{}",
+                payload.source_project(),
+                payload.source_package(),
+                payload.target_project(),
+                payload.target_package()
+            )],
+            CreateRequestAction::Delete(payload) => vec![match payload.target() {
+                DeleteTarget::Package(package) => {
+                    format!("delete {}/{package}", payload.target_project())
+                }
+                DeleteTarget::Repository(repository) => format!(
+                    "delete {} repository {repository}",
+                    payload.target_project()
+                ),
+                DeleteTarget::WholeProject => {
+                    format!("delete {}", payload.target_project())
+                }
+            }],
+            CreateRequestAction::AddRole(payload) => {
+                let target = target_coords(payload.target_project(), payload.target_package());
+                let mut keys = Vec::new();
+                if let Some((name, role)) = payload.person() {
+                    keys.push(format!("add_role person {name} as {role} on {target}"));
+                }
+                if let Some((name, role)) = payload.group() {
+                    keys.push(format!("add_role group {name} as {role} on {target}"));
+                }
+                keys
+            }
+            CreateRequestAction::SetBugowner(payload) => {
+                let target = target_coords(payload.target_project(), payload.target_package());
+                let mut keys = Vec::new();
+                if let Some(name) = payload.person_name() {
+                    keys.push(format!("set_bugowner person {name} on {target}"));
+                }
+                if let Some(name) = payload.group_name() {
+                    keys.push(format!("set_bugowner group {name} on {target}"));
+                }
+                keys
+            }
+            CreateRequestAction::ChangeDevel(payload) => vec![format!(
+                "change_devel {}/{}",
+                payload.target_project(),
+                payload.target_package()
+            )],
+        }
+    }
+
+    /// The project/package coordinates this action touches, as
+    /// source or target. A project-level target touches the
+    /// project with no package.
+    fn touched_coords(&self) -> Vec<(&str, Option<&str>)> {
+        match self {
+            CreateRequestAction::Submit { payload, .. } => vec![
+                (payload.source_project(), Some(payload.source_package())),
+                (payload.target_project(), Some(payload.target_package())),
+            ],
+            CreateRequestAction::Delete(payload) => match payload.target() {
+                DeleteTarget::Package(package) => {
+                    vec![(payload.target_project(), Some(package.as_str()))]
+                }
+                DeleteTarget::Repository(_) | DeleteTarget::WholeProject => {
+                    vec![(payload.target_project(), None)]
+                }
+            },
+            CreateRequestAction::AddRole(payload) => {
+                vec![(payload.target_project(), payload.target_package())]
+            }
+            CreateRequestAction::SetBugowner(payload) => {
+                vec![(payload.target_project(), payload.target_package())]
+            }
+            CreateRequestAction::ChangeDevel(payload) => vec![
+                (payload.source_project(), Some(payload.source_package())),
+                (payload.target_project(), Some(payload.target_package())),
+            ],
+        }
+    }
+}
+
+/// `project/package`, or the bare project when no package is named.
+fn target_coords(project: &str, package: Option<&str>) -> String {
+    match package {
+        Some(package) => format!("{project}/{package}"),
+        None => project.to_string(),
+    }
+}
+
+/// The validated multi-action create-request payload: several
+/// actions filed as one OBS request, under one description — the
+/// `osc createrequest` shape. Each action keeps its own target
+/// (and, for a submit, its own source pin, `.changes` entry, and
+/// CVEs), so each action's diff is its own source against its own
+/// target; the request is accepted or declined as a whole.
+///
+/// At least two actions are required: one action files through
+/// its dedicated single-action leaf, whose guards and output are
+/// shaped for it. Duplicate actions and a delete that another
+/// action in the same request also touches are refused at
+/// construction. The fields are private: a payload can only be
+/// built through [`CreateRequestPayload::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRequestPayload {
+    /// The request's one description text.
+    description: String,
+    /// The actions, in filing order.
+    actions: Vec<CreateRequestAction>,
+    /// The auto-accept time, when set. Only a request whose
+    /// actions are all deletes may set it, like `osc deletereq
+    /// --accept-in-hours`: auto-accepting a submit is not a shape
+    /// this library files.
+    accept_at: Option<String>,
+}
+
+impl CreateRequestPayload {
+    /// Build and validate a payload. See the type docs for the
+    /// shape rules; every action's payload must carry
+    /// `description` as its own description.
+    pub fn new(description: &str, actions: Vec<CreateRequestAction>) -> Result<Self, GeectlError> {
+        let payload = CreateRequestPayload {
+            description: description.to_string(),
+            actions,
+            accept_at: None,
+        };
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        Ok(payload)
+    }
+
+    /// Set the auto-accept time to `hours` from now (UTC), as
+    /// [`DeletePayload::with_accept_at_in_hours`] does. Refused
+    /// unless every action is a delete: auto-accepting a submit
+    /// or a role grant is not a shape this library files.
+    pub fn with_accept_at_in_hours(mut self, hours: u64) -> Result<Self, GeectlError> {
+        if !self
+            .actions
+            .iter()
+            .all(|action| matches!(action, CreateRequestAction::Delete(_)))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "auto-accept needs every action to be a delete: a multi-action request with another action waits for a human",
+            ));
+        }
+        self.accept_at = Some(accept_at_in_hours(hours)?);
+        self.validate_xml()?;
+        Ok(self)
+    }
+
+    /// The request's one description text.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The actions, in filing order.
+    pub fn actions(&self) -> &[CreateRequestAction] {
+        &self.actions
+    }
+
+    /// The auto-accept time, when one is set.
+    pub fn accept_at(&self) -> Option<&str> {
+        self.accept_at.as_deref()
+    }
+
+    /// Whether any action is a submit.
+    pub fn has_submit(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, CreateRequestAction::Submit { .. }))
+    }
+
+    /// The semantic checks [`CreateRequestPayload::new`] runs:
+    /// the shape rules on the type, plus every action's own
+    /// checks.
+    pub fn validate_semantics(&self) -> Result<(), GeectlError> {
+        if self.actions.len() < 2 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a multi-action request needs at least two actions: file one action through its dedicated leaf",
+            ));
+        }
+        if self.description.trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "multi-action request description must not be empty",
+            ));
+        }
+        if self.has_submit() {
+            validate_description_lengths(&self.description, "SR description")?;
+        }
+        let mut pinned: Option<bool> = None;
+        for (index, action) in self.actions.iter().enumerate() {
+            action.validate_semantics()?;
+            if action.description() != self.description {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "action {} ({}) carries a different description than the request: build every action with the request description",
+                        index + 1,
+                        action.describe()
+                    ),
+                ));
+            }
+            match action {
+                CreateRequestAction::Submit { source_rev, .. } => {
+                    let is_pinned = source_rev.is_some();
+                    match pinned {
+                        None => pinned = Some(is_pinned),
+                        Some(previous) if previous != is_pinned => {
+                            return Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                "submit actions pin their source revision all-or-none: addrevision is a request-level parameter, so a mixed request would freeze some sources at filing and others at a named revision",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                CreateRequestAction::Delete(payload) if payload.accept_at().is_some() => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "a delete action's auto-accept time is a request-level element: set it on the multi-action payload, not the delete payload",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for action in &self.actions {
+            for key in action.identity_keys() {
+                if seen.contains(&key) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("duplicate action in one request: {key}"),
+                    ));
+                }
+                seen.push(key);
+            }
+        }
+        for (index, action) in self.actions.iter().enumerate() {
+            let CreateRequestAction::Delete(payload) = action else {
+                continue;
+            };
+            for (other_index, other) in self.actions.iter().enumerate() {
+                if other_index == index {
+                    continue;
+                }
+                let conflicts = match payload.target() {
+                    DeleteTarget::WholeProject => other
+                        .touched_coords()
+                        .iter()
+                        .any(|(project, _)| *project == payload.target_project()),
+                    DeleteTarget::Package(package) => {
+                        other.touched_coords().iter().any(|(project, touched)| {
+                            *project == payload.target_project()
+                                && *touched == Some(package.as_str())
+                        })
+                    }
+                    DeleteTarget::Repository(_) => false,
+                };
+                if conflicts {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "action {} ({}) deletes what action {} ({}) also touches: file the delete separately",
+                            index + 1,
+                            action.describe(),
+                            other_index + 1,
+                            other.describe()
+                        ),
+                    ));
+                }
+            }
+        }
+        if self.accept_at.is_some()
+            && !self
+                .actions
+                .iter()
+                .all(|action| matches!(action, CreateRequestAction::Delete(_)))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "auto-accept needs every action to be a delete: a multi-action request with another action waits for a human",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render the OBS request XML: every action in order, then
+    /// the description, then the auto-accept time when set. All
+    /// text is XML-escaped. The no-login rendering; the filing
+    /// path renders with the authenticated user — see
+    /// [`CreateRequestPayload::to_xml_for_filer`].
+    pub fn to_xml(&self) -> String {
+        self.to_xml_for_filer(None)
+    }
+
+    /// Render the OBS request XML for `filer_login`, the
+    /// authenticated user filing it. The login decides a submit
+    /// action's `update` rendering only, exactly as for a
+    /// single-action submit (see [`SrPayload::to_xml_for_filer`]).
+    pub(crate) fn to_xml_for_filer(&self, filer_login: Option<&str>) -> String {
+        let mut out = String::from("<request>\n");
+        for action in &self.actions {
+            out.push_str(&action.action_xml_for_filer(filer_login));
+        }
+        out.push_str(&format!(
+            "  <description>{}</description>",
+            xml_escape(&self.description)
+        ));
+        if let Some(accept_at) = &self.accept_at {
+            out.push_str(&format!(
+                "\n  <accept_at>{}</accept_at>",
+                xml_escape(accept_at)
+            ));
+        }
+        out.push_str("\n</request>");
+        out
+    }
+
+    /// Verify the rendered XML is well-formed and carries exactly
+    /// the payload's actions, in order, plus the description —
+    /// and an `<accept_at>` exactly when an auto-accept time is
+    /// set.
+    pub fn validate_xml(&self) -> Result<(), GeectlError> {
+        let xml = self.to_xml();
+        let mut required = vec!["request/action", "request/description"];
+        if self.accept_at.is_some() {
+            required.push("request/accept_at");
+        }
+        check_well_formed(&xml, &required)?;
+        let expected: Vec<&str> = self.actions.iter().map(|a| a.type_name()).collect();
+        if action_types(&xml)? != expected {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "malformed multi-action XML: the rendered actions are not the payload's actions in order",
+            ));
+        }
+        let expected_accept = usize::from(self.accept_at.is_some());
+        if xml.matches("<accept_at>").count() != expected_accept
+            || xml.matches("</accept_at>").count() != expected_accept
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "malformed multi-action XML: <accept_at> does not match the opted-in auto-accept time",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The outcome of filing a multi-action request, in either mode:
+/// the new request id in live mode (`None` in dry-run, when
+/// nothing was filed), the open submit requests superseded with
+/// it, and the per-submit-action check outcomes in action order.
+/// The warnings and validator outcomes aggregate every submit
+/// action, so a dry-run plan and a live filing report the same
+/// shape.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreateRequestOutcome {
+    /// The new request id; `None` in dry-run.
+    pub id: Option<String>,
+    /// The ids superseded with the new request, in supersede
+    /// order. Empty in dry-run.
+    pub superseded: Vec<String>,
+    /// The source-freshness outcome of each submit action, in
+    /// action order. Empty in dry-run and when no action submits.
+    pub freshness: Vec<FreshnessOutcome>,
+    /// The change-devel coordinates of each submit action whose
+    /// target recorded no devel project, in action order.
+    pub no_recorded_devel: Vec<NoRecordedDevel>,
+    /// The other open submissions on the submit actions' target
+    /// packages, aggregated.
+    pub warnings: Vec<OpenSubmission>,
+    /// Why the warnings are partial, one line per skipped read.
+    pub warnings_skipped: Vec<String>,
+    /// The source-vs-base validator findings, aggregated over the
+    /// submit actions.
+    pub validator_findings: Vec<Finding>,
+    /// The validator rules that could not run, aggregated.
+    pub validator_skipped: Vec<String>,
+    /// The source link status of each submit action, in action
+    /// order.
+    pub link_statuses: Vec<Option<SourceLinkStatus>>,
 }
 
 /// The UTC timestamp `hours` from now, in whole-second ISO-8601
@@ -6601,50 +7418,7 @@ impl<'a> SrFiling<'a> {
     ) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
-        // A git-backed source cannot be recorded as a devel
-        // project by a change_devel request: the Factory
-        // maintainers decline it, and the authoritative record
-        // is the Factory git file. An input validation, so the
-        // refusal runs before the dry-run gate: a dry-run plan
-        // never prints "would file" for a filing the check
-        // refuses. Scoped to Factory targets: only there is the
-        // git file the record. Without credentials the
-        // git-backed status may be unknowable — the authenticated
-        // read fails closed without credentials — and the dry-run
-        // then fails closed instead of planning a filing the
-        // live run would refuse.
-        if payload.target_project == FACTORY_PROJECT {
-            match self
-                .obs
-                .package_git_backed_or_unknown(&payload.source_project, &payload.source_package)?
-            {
-                Some(true) => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to file change devel for {}/{} to {}/{}: the source package is git-backed (scmsync), so its devel record is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
-                            payload.source_project,
-                            payload.source_package,
-                            payload.target_project,
-                            payload.target_package
-                        ),
-                    ));
-                }
-                None if self.dry_run.enabled() => {
-                    return Err(GeectlError::new(
-                        ErrorKind::MissingCredentials,
-                        format!(
-                            "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined without credentials, so this dry-run cannot prove the live run would file it",
-                            payload.source_project,
-                            payload.source_package,
-                            payload.target_project,
-                            payload.target_package
-                        ),
-                    ));
-                }
-                _ => {}
-            }
-        }
+        self.check_change_devel_git_backed(payload)?;
         // The open change-devel check runs before the dry-run
         // branch, like the submit path's checks: a dry-run plan must
         // refuse a filing the live check would refuse. Without
@@ -6653,26 +7427,7 @@ impl<'a> SrFiling<'a> {
         let dedup_checked = self
             .dedup_check_or_skip_in_dry_run(
                 "open change-devel check skipped: no OBS credentials in dry-run; the live filing checks for an open change-devel request for the same target first",
-                || {
-                    // The match mirrors the server's change-devel identity
-                    // (`uniq_key`: target project and package only) — the source
-                    // is not part of it, so a request naming another new devel
-                    // for the same target blocks too, and the server would not
-                    // catch it (no cross-request duplicate check).
-                    self.check_no_open_action_request(
-                        &ActionTarget {
-                            action_type: "change_devel",
-                            source_project: None,
-                            source_package: None,
-                            target_project: &payload.target_project,
-                            target_package: Some(&payload.target_package),
-                            target_repository: None,
-                            shape: ActionShape::Any,
-                        },
-                        &format!("{}/{}", payload.target_project, payload.target_package),
-                        None,
-                    )
-                },
+                || self.check_no_open_change_devel(payload),
             )?
             .is_some();
         let allow_action = if dedup_checked {
@@ -6744,26 +7499,7 @@ impl<'a> SrFiling<'a> {
         let dedup_checked = self
             .dedup_check_or_skip_in_dry_run(
                 "open add-role check skipped: no OBS credentials in dry-run; the live filing checks for an open add-role request for the same target first",
-                || {
-                    // The dedup keys on the target alone, stricter than the
-                    // server: the server's add-role identity is target project
-                    // and package, person name, and role, and it runs no
-                    // cross-request duplicate check — a second grant on the same
-                    // target would pass the server.
-                    self.check_no_open_action_request(
-                        &ActionTarget {
-                            action_type: "add_role",
-                            source_project: None,
-                            source_package: None,
-                            target_project: &payload.target_project,
-                            target_package: payload.target_package.as_deref(),
-                            target_repository: None,
-                            shape: ActionShape::Any,
-                        },
-                        &target,
-                        None,
-                    )
-                },
+                || self.check_no_open_add_role(payload),
             )?
             .is_some();
         let allow_action = if dedup_checked {
@@ -6833,38 +7569,7 @@ impl<'a> SrFiling<'a> {
         let dedup_checked = self
             .dedup_check_or_skip_in_dry_run(
                 "open-delete check skipped: no OBS credentials in dry-run; the live filing checks for an open delete request for the same target first",
-                || {
-                    let (target_package, target_repository) = match &payload.target {
-                        DeleteTarget::Package(package) => (Some(package.as_str()), None),
-                        DeleteTarget::Repository(repository) => (None, Some(repository.as_str())),
-                        DeleteTarget::WholeProject => (None, None),
-                    };
-                    self.check_no_open_action_request(
-                        &ActionTarget {
-                            action_type: "delete",
-                            source_project: None,
-                            source_package: None,
-                            target_project: &payload.target_project,
-                            target_package,
-                            target_repository,
-                            shape: ActionShape::DeleteTarget {
-                                package: target_package,
-                                repository: target_repository,
-                            },
-                        },
-                        &target,
-                        None,
-                    )?;
-                    // The devel guard, package targets only: a package that is
-                    // the devel package of another package is refused, naming
-                    // the dependents — filing the request deletes it on accept.
-                    // Repository and whole-project targets carry no package to
-                    // resolve dependents from.
-                    if let DeleteTarget::Package(package) = &payload.target {
-                        refuse_delete_of_devel_package(self.obs, &payload.target_project, package)?;
-                    }
-                    Ok(())
-                },
+                || self.check_no_open_delete(payload),
             )?
             .is_some();
         let allow_action = if dedup_checked {
@@ -6889,6 +7594,592 @@ impl<'a> SrFiling<'a> {
             .obs
             .create_request_with_query(&xml, &[("cmd", "create")], "submit")?;
         Ok(Some(id))
+    }
+
+    /// File `payload` as a set-bugowner request: set a person or a
+    /// group as bugowner of a project or a package. Returns the
+    /// new OBS request id in live mode, or None in dry-run. An
+    /// open set-bugowner request already targeting the same
+    /// project (and package, when named) is refused (dedup); the
+    /// dedup keys on the target alone, like add-role.
+    pub fn file_set_bugowner(
+        &self,
+        payload: &SetBugownerPayload,
+    ) -> Result<Option<String>, GeectlError> {
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        let target = target_coords(payload.target_project(), payload.target_package());
+        let mut grantees = Vec::new();
+        if let Some(name) = payload.person_name() {
+            grantees.push(format!("person {name}"));
+        }
+        if let Some(name) = payload.group_name() {
+            grantees.push(format!("group {name}"));
+        }
+        let grantees = grantees.join(" and ");
+        // The open set-bugowner check runs before the dry-run
+        // branch, like the add-role check.
+        let dedup_checked = self
+            .dedup_check_or_skip_in_dry_run(
+                "open set-bugowner check skipped: no OBS credentials in dry-run; the live filing checks for an open set-bugowner request for the same target first",
+                || self.check_no_open_set_bugowner(payload),
+            )?
+            .is_some();
+        let allow_action = if dedup_checked {
+            format!("file set-bugowner request for {grantees} on {target}")
+        } else {
+            format!(
+                "file set-bugowner request for {grantees} on {target} (unverified: dry-run does not check for an open set-bugowner request for the same target)"
+            )
+        };
+        if !self.dry_run.allow(&allow_action) {
+            self.dry_run
+                .note("--- would-be set-bugowner request (dry-run) ---");
+            self.dry_run.note(&format!("target: {target}"));
+            if let Some(name) = payload.person_name() {
+                self.dry_run.note(&format!("person: {name}"));
+            }
+            if let Some(name) = payload.group_name() {
+                self.dry_run.note(&format!("group: {name}"));
+            }
+            self.dry_run
+                .note(&format!("description: {}", payload.description()));
+            self.dry_run.note(&payload.to_xml());
+            self.dry_run
+                .note("--- end of would-be set-bugowner request ---");
+            return Ok(None);
+        }
+        let xml = payload.to_xml();
+        let (id, _) =
+            self.obs
+                .create_request_with_query(&xml, &[("cmd", "create")], "set_bugowner")?;
+        Ok(Some(id))
+    }
+
+    /// File `payload` as one multi-action request: every action
+    /// files together under the one description, accepted or
+    /// declined as a whole. Each action runs the same guards its
+    /// single-action filing runs, before anything files: a submit
+    /// action is validated, cleanup-scoped, devel-verified, and —
+    /// dry-run and live alike — new-dependency and
+    /// source-validator checked, with the scmsync-target and
+    /// source-freshness checks live-only, exactly as
+    /// [`SrFiling::file`] runs them; a delete, add-role,
+    /// set-bugowner, or change-devel action runs its open-request
+    /// dedup (and, for a delete, the devel-package guard; for a
+    /// change-devel to Factory, the git-backed guard). A refusal
+    /// on any action refuses the whole filing: no partial request
+    /// is ever created.
+    ///
+    /// In live mode the filing supersedes the filer's own open
+    /// submit requests for each submit action's hop, file-first
+    /// like [`SrFiling::file`], and sweeps each hop for a foreign
+    /// duplicate that landed during the create. The create pins
+    /// every submit source (`addrevision=1`) unless every submit
+    /// action already pins its source revision.
+    pub fn file_create_request(
+        &self,
+        payload: &CreateRequestPayload,
+    ) -> Result<CreateRequestOutcome, GeectlError> {
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        let mut warnings: Vec<OpenSubmission> = Vec::new();
+        let mut warnings_skipped: Vec<String> = Vec::new();
+        let mut findings: Vec<Finding> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut link_statuses: Vec<Option<SourceLinkStatus>> = Vec::new();
+        let mut no_recorded_devel: Vec<NoRecordedDevel> = Vec::new();
+        let mut dedup_checked = true;
+        for action in payload.actions() {
+            match action {
+                CreateRequestAction::Submit {
+                    payload: sr,
+                    source_rev,
+                } => {
+                    sr.validate_semantics()?;
+                    sr.validate_xml()?;
+                    sr.check_cleanup_scope()?;
+                    if let Some(source_rev) = source_rev {
+                        self.check_pinned_source_rev(sr, source_rev)?;
+                    }
+                    let target_check = self.check_target(sr)?;
+                    let factory_record_check = if sr.target_project != FACTORY_PROJECT {
+                        Some(self.check_factory_record(sr)?)
+                    } else {
+                        None
+                    };
+                    let recorded = if sr.target_project == FACTORY_PROJECT
+                        && matches!(target_check, TargetDevelCheck::NoRecordedDevel)
+                    {
+                        Some(
+                            NoRecordedDevel::new(
+                                &sr.source_project,
+                                &sr.source_package,
+                                &sr.target_project,
+                                &sr.target_package,
+                            )
+                            .with_source_git_backed(
+                                self.obs
+                                    .package_git_backed_or_unknown(
+                                        &sr.source_project,
+                                        &sr.source_package,
+                                    )
+                                    .unwrap_or(None),
+                            ),
+                        )
+                    } else if matches!(
+                        factory_record_check,
+                        Some(TargetDevelCheck::NoRecordedDevel)
+                    ) {
+                        Some(
+                            NoRecordedDevel::new(
+                                &sr.target_project,
+                                &sr.target_package,
+                                FACTORY_PROJECT,
+                                &sr.target_package,
+                            )
+                            .with_source_git_backed(
+                                self.obs
+                                    .package_git_backed_or_unknown(
+                                        &sr.target_project,
+                                        &sr.target_package,
+                                    )
+                                    .unwrap_or(None),
+                            ),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(recorded) = recorded {
+                        no_recorded_devel.push(recorded);
+                    }
+                    if self.dry_run.enabled() {
+                        self.check_new_factory_dependencies(sr)?;
+                        self.check_source_validators(sr)?;
+                        findings.extend(self.validator_findings());
+                        for line in self.validator_skipped() {
+                            if !skipped.contains(&line) {
+                                skipped.push(line);
+                            }
+                        }
+                        link_statuses.push(self.source_link_status());
+                    }
+                    warnings.extend(self.open_submission_warnings_for(sr, &[]));
+                    for line in self.open_submission_warnings_skipped() {
+                        if !warnings_skipped.contains(&line) {
+                            warnings_skipped.push(line);
+                        }
+                    }
+                }
+                CreateRequestAction::Delete(delete) => {
+                    dedup_checked &= self
+                        .dedup_check_or_skip_in_dry_run(
+                            "open-delete check skipped: no OBS credentials in dry-run; the live filing checks for an open delete request for the same target first",
+                            || self.check_no_open_delete(delete),
+                        )?
+                        .is_some();
+                }
+                CreateRequestAction::AddRole(add_role) => {
+                    dedup_checked &= self
+                        .dedup_check_or_skip_in_dry_run(
+                            "open add-role check skipped: no OBS credentials in dry-run; the live filing checks for an open add-role request for the same target first",
+                            || self.check_no_open_add_role(add_role),
+                        )?
+                        .is_some();
+                }
+                CreateRequestAction::SetBugowner(set_bugowner) => {
+                    dedup_checked &= self
+                        .dedup_check_or_skip_in_dry_run(
+                            "open set-bugowner check skipped: no OBS credentials in dry-run; the live filing checks for an open set-bugowner request for the same target first",
+                            || self.check_no_open_set_bugowner(set_bugowner),
+                        )?
+                        .is_some();
+                }
+                CreateRequestAction::ChangeDevel(change_devel) => {
+                    self.check_change_devel_git_backed(change_devel)?;
+                    dedup_checked &= self
+                        .dedup_check_or_skip_in_dry_run(
+                            "open change-devel check skipped: no OBS credentials in dry-run; the live filing checks for an open change-devel request for the same target first",
+                            || self.check_no_open_change_devel(change_devel),
+                        )?
+                        .is_some();
+                }
+            }
+        }
+        *self.no_recorded_devel.borrow_mut() = no_recorded_devel.first().cloned();
+        *self.open_submission_warnings.borrow_mut() = warnings.clone();
+        *self.open_submission_warnings_skipped.borrow_mut() = warnings_skipped.clone();
+        let summaries = payload
+            .actions()
+            .iter()
+            .map(|action| action.describe())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let unverified = if payload.has_submit() {
+            " (unverified: dry-run does not check the scmsync target, source freshness, or open submit requests)"
+        } else if !dedup_checked {
+            " (unverified: dry-run does not check for open requests for the same targets)"
+        } else {
+            ""
+        };
+        if !self.dry_run.allow(&format!(
+            "file multi-action request with {} actions: {summaries}{unverified}",
+            payload.actions().len()
+        )) {
+            self.dry_run
+                .note("--- would-be multi-action request (dry-run) ---");
+            for (index, action) in payload.actions().iter().enumerate() {
+                self.dry_run
+                    .note(&format!("action {}: {}", index + 1, action.describe()));
+            }
+            self.dry_run
+                .note(&format!("description: {}", payload.description()));
+            // The plan shows what would be filed, so it renders
+            // with the filer's login like the live path does — see
+            // [`CreateRequestPayload::to_xml_for_filer`].
+            self.dry_run
+                .note(&payload.to_xml_for_filer(self.obs.credentials().username()));
+            for action in payload.actions() {
+                if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                    self.dry_run.note(&format!(
+                        "would: supersede the open submit request from {}/{} to {}/{} with the new request",
+                        sr.source_project,
+                        sr.source_package,
+                        sr.target_project,
+                        sr.target_package
+                    ));
+                }
+            }
+            for warning in &warnings {
+                self.dry_run
+                    .note(&format!("warning: {}", warning.describe()));
+            }
+            for finding in &findings {
+                self.dry_run.note(&finding.render());
+            }
+            for line in &skipped {
+                self.dry_run.note(line);
+            }
+            for status in link_statuses.iter().flatten() {
+                self.dry_run.note(&status.describe());
+            }
+            self.dry_run
+                .note("--- end of would-be multi-action request ---");
+            *self.validator_report.borrow_mut() =
+                ValidatorReport::new(findings.clone(), skipped.clone());
+            *self.link_status.borrow_mut() = link_statuses.first().cloned().flatten();
+            return Ok(CreateRequestOutcome {
+                id: None,
+                superseded: Vec::new(),
+                freshness: Vec::new(),
+                no_recorded_devel,
+                warnings,
+                warnings_skipped,
+                validator_findings: findings,
+                validator_skipped: skipped,
+                link_statuses,
+            });
+        }
+        // Live-only submit guards, per action, before the create:
+        // the scmsync target and the source freshness, as on the
+        // single-action path.
+        let mut freshness = Vec::new();
+        for action in payload.actions() {
+            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                self.check_scmsync_target(sr)?;
+                freshness.push(self.check_source_freshness(sr)?);
+            }
+        }
+        let mut supersede: Vec<String> = Vec::new();
+        for action in payload.actions() {
+            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                let open = self.obs.open_own_target_request_ids_for_target(
+                    &sr.source_project,
+                    &sr.source_package,
+                    &sr.target_project,
+                    &sr.target_package,
+                )?;
+                for id in open {
+                    if !supersede.contains(&id) {
+                        supersede.push(id);
+                    }
+                }
+            }
+        }
+        for action in payload.actions() {
+            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                self.check_new_factory_dependencies(sr)?;
+                self.check_source_validators(sr)?;
+                findings.extend(self.validator_findings());
+                for line in self.validator_skipped() {
+                    if !skipped.contains(&line) {
+                        skipped.push(line);
+                    }
+                }
+                link_statuses.push(self.source_link_status());
+            }
+        }
+        *self.validator_report.borrow_mut() =
+            ValidatorReport::new(findings.clone(), skipped.clone());
+        *self.link_status.borrow_mut() = link_statuses.first().cloned().flatten();
+        let any_pinned = payload.actions().iter().any(|action| {
+            matches!(
+                action,
+                CreateRequestAction::Submit {
+                    source_rev: Some(_),
+                    ..
+                }
+            )
+        });
+        let query: Vec<(&str, &str)> = if payload.has_submit() && !any_pinned {
+            vec![("cmd", "create"), ("addrevision", "1")]
+        } else {
+            vec![("cmd", "create")]
+        };
+        let xml = payload.to_xml_for_filer(self.obs.credentials().username());
+        let (id, filer) = self
+            .obs
+            .create_request_with_query(&xml, &query, "multi-action")?;
+        let mut foreign: Vec<String> = Vec::new();
+        for action in payload.actions() {
+            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                let target = Self::submit_hop_target(sr);
+                self.sweep_after_create(
+                    &target,
+                    &id,
+                    &filer,
+                    &mut supersede,
+                    &mut foreign,
+                    None,
+                    &SweepReport {
+                        kind: "multi-action request",
+                        open_noun: "submit requests",
+                        advice: "re-run the filing and the pre-create check supersedes the older open submit request",
+                        action_type: "submit",
+                    },
+                )?;
+            }
+        }
+        let superseded = self.supersede_all(&supersede, &id, "multi-action request")?;
+        let mut foreign_deduped: Vec<String> = Vec::new();
+        for foreign_id in foreign {
+            if !foreign_deduped.contains(&foreign_id) {
+                foreign_deduped.push(foreign_id);
+            }
+        }
+        let foreign = self.foreign_still_open(&foreign_deduped);
+        if !foreign.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::FiledForeignDuplicate,
+                format!(
+                    "filed multi-action request {id}: duplicates foreign open submit request(s) {} for the same hop; the duplicate stands — decline the new request or coordinate with the other filer",
+                    foreign.join(", ")
+                ),
+            ));
+        }
+        Ok(CreateRequestOutcome {
+            id: Some(id),
+            superseded,
+            freshness,
+            no_recorded_devel,
+            warnings,
+            warnings_skipped,
+            validator_findings: findings,
+            validator_skipped: skipped,
+            link_statuses,
+        })
+    }
+
+    /// Refuse a pinned submit action whose source has moved past
+    /// the pinned revision: the pin names the reviewed source, so
+    /// filing a moved source would file a diff nobody reviewed
+    /// and the source validators would judge the current source
+    /// instead of the pinned one. The expanded listing carries
+    /// both forms of the current revision — the revision number
+    /// and the expanded srcmd5 `addrevision` pins — and the pin
+    /// must match one of them. A dry-run without credentials
+    /// cannot read the source: the plan records the skip, like
+    /// the other dry-run credential skips.
+    fn check_pinned_source_rev(
+        &self,
+        payload: &SrPayload,
+        source_rev: &str,
+    ) -> Result<(), GeectlError> {
+        if self.dry_run.enabled() && !self.obs.has_auth() {
+            self.dry_run.note(&format!(
+                "pinned source revision check skipped for {}/{}: no OBS credentials in dry-run; the live filing verifies rev {source_rev} first",
+                payload.source_project, payload.source_package
+            ));
+            return Ok(());
+        }
+        let (_, (rev, _, srcmd5)) = self
+            .obs
+            .directory_listing_expanded(&payload.source_project, &payload.source_package)?;
+        let matches = rev.as_deref() == Some(source_rev)
+            || srcmd5
+                .as_deref()
+                .is_some_and(|md5| md5.eq_ignore_ascii_case(source_rev));
+        if matches {
+            return Ok(());
+        }
+        let current = match (&rev, &srcmd5) {
+            (Some(rev), Some(srcmd5)) => format!("rev {rev} ({srcmd5})"),
+            (Some(rev), None) => format!("rev {rev}"),
+            (None, Some(srcmd5)) => srcmd5.clone(),
+            (None, None) => "an unnamed revision".to_string(),
+        };
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to file submit for {}/{} pinned at rev {source_rev}: the source is now at {current}; review the current source and pin it, or drop the pin",
+                payload.source_project, payload.source_package
+            ),
+        ))
+    }
+
+    /// Refuse a change-devel filing to Factory from a git-backed
+    /// source: its devel record lives in the Factory git file, not
+    /// a change_devel request. Runs before the dry-run branch, so
+    /// a plan never prints "would file" for a refused filing;
+    /// without credentials the git-backed status may be
+    /// unknowable, and a dry-run then fails closed.
+    fn check_change_devel_git_backed(
+        &self,
+        payload: &ChangeDevelPayload,
+    ) -> Result<(), GeectlError> {
+        if payload.target_project == FACTORY_PROJECT {
+            match self
+                .obs
+                .package_git_backed_or_unknown(&payload.source_project, &payload.source_package)?
+            {
+                Some(true) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to file change devel for {}/{} to {}/{}: the source package is git-backed (scmsync), so its devel record is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
+                            payload.source_project,
+                            payload.source_package,
+                            payload.target_project,
+                            payload.target_package
+                        ),
+                    ));
+                }
+                None if self.dry_run.enabled() => {
+                    return Err(GeectlError::new(
+                        ErrorKind::MissingCredentials,
+                        format!(
+                            "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined without credentials, so this dry-run cannot prove the live run would file it",
+                            payload.source_project,
+                            payload.source_package,
+                            payload.target_project,
+                            payload.target_package
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse when an open change-devel request already targets
+    /// the payload's target. The match mirrors the server's
+    /// change-devel identity (`uniq_key`: target project and
+    /// package only) — the source is not part of it.
+    fn check_no_open_change_devel(&self, payload: &ChangeDevelPayload) -> Result<(), GeectlError> {
+        self.check_no_open_action_request(
+            &ActionTarget {
+                action_type: "change_devel",
+                source_project: None,
+                source_package: None,
+                target_project: &payload.target_project,
+                target_package: Some(&payload.target_package),
+                target_repository: None,
+                shape: ActionShape::Any,
+            },
+            &format!("{}/{}", payload.target_project, payload.target_package),
+            None,
+        )
+    }
+
+    /// Refuse when an open add-role request already targets the
+    /// payload's target. The dedup keys on the target alone,
+    /// stricter than the server's add-role identity.
+    fn check_no_open_add_role(&self, payload: &AddRolePayload) -> Result<(), GeectlError> {
+        let target = target_coords(&payload.target_project, payload.target_package.as_deref());
+        self.check_no_open_action_request(
+            &ActionTarget {
+                action_type: "add_role",
+                source_project: None,
+                source_package: None,
+                target_project: &payload.target_project,
+                target_package: payload.target_package.as_deref(),
+                target_repository: None,
+                shape: ActionShape::Any,
+            },
+            &target,
+            None,
+        )
+    }
+
+    /// Refuse when an open set-bugowner request already targets
+    /// the payload's target, keyed on the target alone like
+    /// add-role.
+    fn check_no_open_set_bugowner(&self, payload: &SetBugownerPayload) -> Result<(), GeectlError> {
+        let target = target_coords(payload.target_project(), payload.target_package());
+        self.check_no_open_action_request(
+            &ActionTarget {
+                action_type: "set_bugowner",
+                source_project: None,
+                source_package: None,
+                target_project: payload.target_project(),
+                target_package: payload.target_package(),
+                target_repository: None,
+                shape: ActionShape::Any,
+            },
+            &target,
+            None,
+        )
+    }
+
+    /// Refuse when an open delete request already targets the
+    /// payload's target, and — for a package target — when the
+    /// package is the devel package of another package.
+    fn check_no_open_delete(&self, payload: &DeletePayload) -> Result<(), GeectlError> {
+        let target = match &payload.target {
+            DeleteTarget::Package(package) => {
+                format!("{}/{package}", payload.target_project)
+            }
+            DeleteTarget::Repository(repository) => {
+                format!("{} (repository {repository})", payload.target_project)
+            }
+            DeleteTarget::WholeProject => payload.target_project.clone(),
+        };
+        let (target_package, target_repository) = match &payload.target {
+            DeleteTarget::Package(package) => (Some(package.as_str()), None),
+            DeleteTarget::Repository(repository) => (None, Some(repository.as_str())),
+            DeleteTarget::WholeProject => (None, None),
+        };
+        self.check_no_open_action_request(
+            &ActionTarget {
+                action_type: "delete",
+                source_project: None,
+                source_package: None,
+                target_project: &payload.target_project,
+                target_package,
+                target_repository,
+                shape: ActionShape::DeleteTarget {
+                    package: target_package,
+                    repository: target_repository,
+                },
+            },
+            &target,
+            None,
+        )?;
+        if let DeleteTarget::Package(package) = &payload.target {
+            refuse_delete_of_devel_package(self.obs, &payload.target_project, package)?;
+        }
+        Ok(())
     }
 
     /// Refuse when an open request already matches `target` exactly.
@@ -23664,6 +24955,710 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
+    }
+
+    #[test]
+    fn create_request_payload_renders_every_action_in_order() {
+        let description = "Update foo and bar";
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "home:alice:branches:devel:tools",
+                        "foo",
+                        "devel:tools",
+                        "foo",
+                        description,
+                        "- Update to version 2.0.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    Some("42"),
+                )
+                .unwrap(),
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "home:alice:branches:devel:tools",
+                        "bar",
+                        "devel:tools",
+                        "bar",
+                        description,
+                        "- Update to version 3.0.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    Some("7"),
+                )
+                .unwrap(),
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "devel:tools",
+                        Some("foo"),
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let xml = payload.to_xml();
+        assert_eq!(
+            action_types(&xml).unwrap(),
+            ["submit", "submit", "add_role"]
+        );
+        assert!(
+            xml.contains(
+                "<source project=\"home:alice:branches:devel:tools\" package=\"foo\" rev=\"42\" />"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<source project=\"home:alice:branches:devel:tools\" package=\"bar\" rev=\"7\" />"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<target project=\"devel:tools\" package=\"bar\" />"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn create_request_payload_refuses_one_action_and_mixed_source_rev_pins() {
+        let description = "Update foo";
+        let one = CreateRequestPayload::new(
+            description,
+            vec![CreateRequestAction::AddRole(
+                AddRolePayload::new(
+                    "devel:tools",
+                    None,
+                    Some(("alice", "maintainer")),
+                    None,
+                    description,
+                )
+                .unwrap(),
+            )],
+        );
+        assert!(one.is_err());
+        let mixed = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "home:alice",
+                        "foo",
+                        "devel:tools",
+                        "foo",
+                        description,
+                        "- Update.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    Some("42"),
+                )
+                .unwrap(),
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "home:alice",
+                        "bar",
+                        "devel:tools",
+                        "bar",
+                        description,
+                        "- Update.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    None,
+                )
+                .unwrap(),
+            ],
+        );
+        assert!(mixed.is_err());
+    }
+
+    #[test]
+    fn create_request_payload_refuses_duplicates_conflicts_and_mismatched_descriptions() {
+        let description = "Update foo";
+        let submit = |description: &str| {
+            CreateRequestAction::submit(
+                SrPayload::new(
+                    "home:alice",
+                    "foo",
+                    "devel:tools",
+                    "foo",
+                    description,
+                    "- Update.\n",
+                    &[],
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+        // The same hop twice in one request.
+        assert!(
+            CreateRequestPayload::new(description, vec![submit(description), submit(description)])
+                .is_err()
+        );
+        // An action built with another description.
+        assert!(
+            CreateRequestPayload::new(
+                description,
+                vec![
+                    submit(description),
+                    CreateRequestAction::AddRole(
+                        AddRolePayload::new(
+                            "devel:tools",
+                            None,
+                            Some(("alice", "maintainer")),
+                            None,
+                            "Another description",
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .is_err()
+        );
+        // A delete of the package another action submits to.
+        assert!(
+            CreateRequestPayload::new(
+                description,
+                vec![
+                    submit(description),
+                    CreateRequestAction::Delete(
+                        DeletePayload::new(
+                            "devel:tools",
+                            DeleteTarget::Package("foo".to_string()),
+                            description,
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .is_err()
+        );
+        // Auto-accept without a delete action.
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                submit(description),
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "devel:tools",
+                        None,
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(payload.with_accept_at_in_hours(48).is_err());
+    }
+
+    #[test]
+    fn set_bugowner_payload_renders_person_group_and_target() {
+        let payload = SetBugownerPayload::new(
+            "openSUSE:Factory",
+            Some("foo"),
+            Some("alice"),
+            Some("factory-maintainers"),
+            "Set the bugowner of foo",
+        )
+        .unwrap();
+        assert_eq!(
+            payload.to_xml(),
+            "<request>\n  <action type=\"set_bugowner\">\n    <target project=\"openSUSE:Factory\" package=\"foo\" />\n    <person name=\"alice\" />\n    <group name=\"factory-maintainers\" />\n  </action>\n  <description>Set the bugowner of foo</description>\n</request>"
+        );
+        assert!(SetBugownerPayload::new("openSUSE:Factory", None, None, None, "Set it").is_err());
+    }
+
+    fn multi_role_payload() -> CreateRequestPayload {
+        let description = "Grant alice the maintainer role on foo and set the bugowner";
+        CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "openSUSE:Factory",
+                        Some("foo"),
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+                CreateRequestAction::SetBugowner(
+                    SetBugownerPayload::new(
+                        "openSUSE:Factory",
+                        Some("foo"),
+                        Some("alice"),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    }
+
+    const SET_BUGOWNER_SEARCH_URL: &str = "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27set_bugowner%27%20and%20action%5Btarget%2F%40project%3D%27openSUSE%3AFactory%27%20and%20target%2F%40package%3D%27foo%27%5D";
+
+    #[test]
+    fn file_create_request_live_files_every_action_in_one_post() {
+        let http = FakeHttp::new()
+            .with_get(
+                ADD_ROLE_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                SET_BUGOWNER_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&multi_role_payload()).unwrap();
+        assert_eq!(outcome.id.as_deref(), Some("1400001"));
+        assert!(outcome.superseded.is_empty());
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            action_types(&posts[0].1).unwrap(),
+            ["add_role", "set_bugowner"]
+        );
+    }
+
+    #[test]
+    fn file_create_request_dry_run_plans_and_posts_nothing() {
+        let http = FakeHttp::new()
+            .with_get(
+                ADD_ROLE_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                SET_BUGOWNER_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&multi_role_payload()).unwrap();
+        assert_eq!(outcome.id, None);
+        assert!(http.post_calls().is_empty());
+        let plan = dry.plan().join("\n");
+        assert!(
+            plan.contains("would: file multi-action request with 2 actions"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("action 1: add_role person alice as maintainer on openSUSE:Factory/foo"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("action 2: set_bugowner person alice on openSUSE:Factory/foo"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn file_create_request_refuses_the_whole_filing_on_one_open_action() {
+        // The second action's dedup refuses: no partial request
+        // is created for the first action either.
+        let http = FakeHttp::new()
+            .with_get(ADD_ROLE_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_get(
+                SET_BUGOWNER_SEARCH_URL,
+                "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"set_bugowner\"><target project=\"openSUSE:Factory\" package=\"foo\" /><person name=\"bob\" /></action><state name=\"review\" /></request></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .file_create_request(&multi_role_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn create_request_payload_refuses_auto_accept_with_a_submit_action() {
+        let err = multi_submit_payload()
+            .with_accept_at_in_hours(1)
+            .expect_err("auto-accept with submit actions must be refused");
+        assert!(
+            err.context.contains("every action to be a delete"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn file_create_request_refuses_a_pinned_source_that_moved() {
+        // Both submits pin rev 42; foo's source is now at rev 43.
+        let description = "Fix a crash";
+        let submit = |package: &str| {
+            CreateRequestAction::submit(
+                SrPayload::new(
+                    "home:alice:branches:devel:tools",
+                    package,
+                    "devel:tools",
+                    package,
+                    description,
+                    "- Fix a crash (boo#123456)\n",
+                    &[],
+                )
+                .unwrap(),
+                Some("42"),
+            )
+            .unwrap()
+        };
+        let payload =
+            CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo?expand=1",
+            "<directory rev=\"43\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .file_create_request(&payload)
+            .expect_err("a moved pinned source must be refused");
+        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
+        assert!(err.context.contains("rev 43"), "{}", err.context);
+    }
+
+    #[test]
+    fn create_request_payload_all_delete_auto_accept_renders_accept_at() {
+        let description = "Delete foo and bar";
+        let delete = |package: &str| {
+            CreateRequestAction::Delete(
+                DeletePayload::new(
+                    "devel:tools",
+                    DeleteTarget::Package(package.to_string()),
+                    description,
+                )
+                .unwrap(),
+            )
+        };
+        let payload = CreateRequestPayload::new(description, vec![delete("foo"), delete("bar")])
+            .unwrap()
+            .with_accept_at_in_hours(2)
+            .unwrap();
+        let xml = payload.to_xml();
+        assert_eq!(action_types(&xml).unwrap(), ["delete", "delete"]);
+        assert!(xml.contains("<accept_at>"), "{xml}");
+    }
+
+    #[test]
+    fn create_request_payload_submit_and_change_devel_same_target_builds() {
+        let description = "Move foo to devel:tools";
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "home:alice",
+                        "foo",
+                        "devel:tools",
+                        "foo",
+                        description,
+                        "- Move.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    None,
+                )
+                .unwrap(),
+                CreateRequestAction::ChangeDevel(
+                    ChangeDevelPayload::new(
+                        "devel:tools",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            action_types(&payload.to_xml()).unwrap(),
+            ["submit", "change_devel"]
+        );
+    }
+
+    #[test]
+    fn file_set_bugowner_live_returns_id() {
+        let http = FakeHttp::new()
+            .with_get(
+                SET_BUGOWNER_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = SetBugownerPayload::new(
+            "openSUSE:Factory",
+            Some("foo"),
+            Some("alice"),
+            None,
+            "Set the bugowner of foo",
+        )
+        .unwrap();
+        assert_eq!(
+            filing.file_set_bugowner(&payload).unwrap(),
+            Some("1400001".to_string())
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    fn multi_submit_payload() -> CreateRequestPayload {
+        let description = "Fix a crash in foo and bar";
+        let submit = |package: &str| {
+            CreateRequestAction::submit(
+                SrPayload::new(
+                    "home:alice:branches:devel:tools",
+                    package,
+                    "devel:tools",
+                    package,
+                    description,
+                    "- Fix a crash (boo#123456)\n",
+                    &[],
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+        CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap()
+    }
+
+    fn multi_submit_http() -> FakeHttp {
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let mut http = FakeHttp::new();
+        for package in ["foo", "bar"] {
+            http = with_filing_spec_versions(
+                http,
+                "home:alice:branches:devel:tools",
+                package,
+                "2.0",
+                "devel:tools",
+                package,
+                "1.0",
+            );
+            http = with_factory_meta_recording_target(http, "devel:tools", package);
+            let search_url = probe_obs
+                .search_url_for_target(
+                    "home:alice:branches:devel:tools",
+                    package,
+                    "devel:tools",
+                    package,
+                )
+                .unwrap();
+            http = http.with_get(&search_url, "<collection matches=\"0\"></collection>");
+        }
+        http.with_get(
+            "https://api.opensuse.org/source/devel:tools/_meta",
+            "<project name=\"devel:tools\"><title>Devel tools</title></project>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+    }
+
+    #[test]
+    fn file_create_request_live_files_two_submits_pinned_together() {
+        let http = multi_submit_http();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&multi_submit_payload()).unwrap();
+        assert_eq!(outcome.id.as_deref(), Some("1400001"));
+        assert_eq!(outcome.freshness.len(), 2);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
+        assert_eq!(action_types(&posts[0].1).unwrap(), ["submit", "submit"]);
+        assert!(posts[0].1.contains("package=\"foo\""), "{}", posts[0].1);
+        assert!(posts[0].1.contains("package=\"bar\""), "{}", posts[0].1);
+    }
+
+    #[test]
+    fn file_create_request_dry_run_plans_two_submits_and_posts_nothing() {
+        let http = multi_submit_http();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&multi_submit_payload()).unwrap();
+        assert_eq!(outcome.id, None);
+        assert!(http.post_calls().is_empty());
+        let plan = dry.plan().join("\n");
+        assert!(
+            plan.contains(
+                "action 1: submit home:alice:branches:devel:tools/foo -> devel:tools/foo"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "action 2: submit home:alice:branches:devel:tools/bar -> devel:tools/bar"
+            ),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn file_create_request_dry_run_preview_matches_live_xml_without_cleanup_from_another_users_branch()
+     {
+        // The dry-run plan shows what would be filed: a
+        // `without_cleanup` submit from another user's branch
+        // project renders no `<options>` live (the filer is
+        // scarabeus_iv, the branch is bob's), so the preview
+        // must omit it too, byte for byte.
+        let description = "Fix a crash in foo and bar";
+        let submit = |package: &str| {
+            CreateRequestAction::submit(
+                SrPayload::new(
+                    "home:bob:branches:devel:tools",
+                    package,
+                    "devel:tools",
+                    package,
+                    description,
+                    "- Fix a crash (boo#123456)\n",
+                    &[],
+                )
+                .unwrap()
+                .without_cleanup(),
+                None,
+            )
+            .unwrap()
+        };
+        let payload =
+            CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap();
+        let http_for = || {
+            let probe = FakeHttp::new();
+            let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+            let mut http = FakeHttp::new();
+            for package in ["foo", "bar"] {
+                http = with_filing_spec_versions(
+                    http,
+                    "home:bob:branches:devel:tools",
+                    package,
+                    "2.0",
+                    "devel:tools",
+                    package,
+                    "1.0",
+                );
+                http = with_factory_meta_recording_target(http, "devel:tools", package);
+                let search_url = probe_obs
+                    .search_url_for_target(
+                        "home:bob:branches:devel:tools",
+                        package,
+                        "devel:tools",
+                        package,
+                    )
+                    .unwrap();
+                http = http.with_get(&search_url, "<collection matches=\"0\"></collection>");
+            }
+            http.with_get(
+                "https://api.opensuse.org/source/devel:tools/_meta",
+                "<project name=\"devel:tools\"><title>Devel tools</title></project>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        };
+        let dry_http = http_for();
+        let obs = ObsClient::with_credentials(&dry_http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&payload).unwrap();
+        assert_eq!(outcome.id, None);
+        assert!(dry_http.post_calls().is_empty());
+        let plan = dry.plan();
+        let preview = plan
+            .iter()
+            .find_map(|line| line.strip_prefix("[dry-run] <request>"))
+            .map(|rest| format!("<request>{rest}"))
+            .expect("the dry-run plan carries the would-be request XML");
+        let live_http = http_for();
+        let obs = ObsClient::with_credentials(&live_http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let outcome = filing.file_create_request(&payload).unwrap();
+        assert_eq!(outcome.id.as_deref(), Some("1400001"));
+        let posts = live_http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert!(!posts[0].1.contains("sourceupdate"), "{}", posts[0].1);
+        assert_eq!(preview, posts[0].1);
+    }
+
+    #[test]
+    fn file_create_request_refuses_a_submit_cleanup_from_a_non_home_source() {
+        let description = "Update foo";
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::submit(
+                    SrPayload::new(
+                        "devel:tools",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                        description,
+                        "- Update.\n",
+                        &[],
+                    )
+                    .unwrap(),
+                    None,
+                )
+                .unwrap(),
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "devel:tools",
+                        None,
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.file_create_request(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("cleanup"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
