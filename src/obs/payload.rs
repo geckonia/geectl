@@ -6634,16 +6634,12 @@ impl<'a> SrFiling<'a> {
                         continue;
                     }
                     let remaining: Vec<&str> = ids[index..].iter().map(String::as_str).collect();
-                    return Err(GeectlError::new(
-                        err.kind(),
-                        format!(
-                            "filed {kind} {new_id} but could not supersede {old_id}: {}; {kind}s {} still need superseding — supersede them manually with the new id",
-                            err.context,
-                            remaining.join(", ")
-                        ),
-                    )
-                    .with_status_opt(err.status())
-.with_retry_after_signal(err.retry_after_signal()));
+                    let context = format!(
+                        "filed {kind} {new_id} but could not supersede {old_id}: {}; {kind}s {} still need superseding — supersede them manually with the new id",
+                        err.context,
+                        remaining.join(", ")
+                    );
+                    return Err(err.with_context(context));
                 }
             }
         }
@@ -6702,9 +6698,7 @@ impl<'a> SrFiling<'a> {
                 foreign.join(", ")
             ));
         }
-        GeectlError::new(err.kind(), message)
-            .with_status_opt(err.status())
-            .with_retry_after_signal(err.retry_after_signal())
+        err.with_context(message)
     }
 
     /// Re-verify each foreign id at report time: a request that

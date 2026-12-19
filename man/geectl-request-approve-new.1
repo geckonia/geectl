@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-request-approve-new 1  "geectl-request-approve-new 0.4.4" 
 .SH NAME
-geectl\-request\-approve\-new \- Accept every request in `new` state targeting a project (and a package, with `\-\-package`), with a comment as the message left with each accept. A mutation: dry\-run is the default and lists the requests a live run would accept; `\-\-live` accepts them. A refused accept is reported in the result and the rest still run; a credential failure or a rate limit stops the run
+geectl\-request\-approve\-new \- Accept every request in `new` state targeting a project (and a package, with `\-\-package`), with a comment as the message left with each accept. A mutation: dry\-run is the default and lists the requests a live run would accept; `\-\-live` accepts them. A refused accept is reported in the result and the rest still run; an uncertain outcome, a credential failure, or a rate limit stops the run
 .SH SYNOPSIS
 \fBgeectl request approve\-new\fR [\fB\-\-package\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> 
 .SH DESCRIPTION
-Accept every request in `new` state targeting a project (and a package, with `\-\-package`), with a comment as the message left with each accept. A mutation: dry\-run is the default and lists the requests a live run would accept; `\-\-live` accepts them. A refused accept is reported in the result and the rest still run; a credential failure or a rate limit stops the run
+Accept every request in `new` state targeting a project (and a package, with `\-\-package`), with a comment as the message left with each accept. A mutation: dry\-run is the default and lists the requests a live run would accept; `\-\-live` accepts them. A refused accept is reported in the result and the rest still run; an uncertain outcome, a credential failure, or a rate limit stops the run
 .SH OPTIONS
 .TP
 \fB\-\-package\fR \fI<PACKAGE>\fR
