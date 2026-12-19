@@ -17,6 +17,15 @@
 use crate::error::{ErrorKind, GeectlError};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+/// The most encoding layers a credential check peels. A value still
+/// carrying encoded layers past the cap is not proven benign, so
+/// every peeling check fails closed there — the value redacts, the
+/// name counts as credential-bearing, the authority strips whole —
+/// instead of peeling to a fixed point, which costs a full scan per
+/// layer on a nested encoding (`%252525...`) a server can craft in
+/// a few kilobytes.
+pub(crate) const MAX_ENCODED_LAYERS: usize = 8;
+
 /// Bytes percent-encoding encodes in a path segment: everything
 /// non-alphanumeric except `-_.~:` — the OBS `project:package` separator
 /// is legal in a segment, and `/` is always encoded, never a second element.
@@ -528,7 +537,12 @@ fn strip_scp_like_user(url: &str) -> String {
     // `head_is_opaque_scheme_address`); the strip itself stays
     // decode-aware, so an encoded separator (`%40`) strips the
     // same way a literal one does.
-    let (decoded, _) = fully_decode_with_spans(head);
+    let (decoded, _, over_cap) = fully_decode_with_spans(head);
+    if over_cap {
+        // Still encoded past the layer cap: the head is not proven
+        // free of userinfo, so it redacts whole.
+        return format!("[redacted]{}", &url[head_end..]);
+    }
     let Some(at) = decoded.iter().rposition(|&byte| byte == b'@') else {
         return url.to_string();
     };
@@ -599,13 +613,18 @@ fn strip_single_slash_scheme_user(url: &str) -> String {
         // decoded space, so an encoded separator (`%40`) or an
         // encoded colon (`%3A`) counts the same way a literal
         // one does.
-        let (decoded, _) = fully_decode_with_spans(segment);
-        let Some(at) = decoded.iter().rposition(|&byte| byte == b'@') else {
-            return url.to_string();
-        };
-        if !decoded[..at].contains(&b':') {
-            return url.to_string();
+        let (decoded, _, over_cap) = fully_decode_with_spans(segment);
+        if !over_cap {
+            let Some(at) = decoded.iter().rposition(|&byte| byte == b'@') else {
+                return url.to_string();
+            };
+            if !decoded[..at].contains(&b':') {
+                return url.to_string();
+            }
         }
+        // Past the layer cap the segment is not proven free of a
+        // `user:pass@` spelling: fall through to the strip, which
+        // empties an over-cap authority.
     }
     match strip_userinfo_from_authority(segment) {
         Some(host) => {
@@ -952,7 +971,17 @@ fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
         // The token starts after the last hard delimiter decoded
         // before the colon, so an encoded `/` bounds it like a
         // literal one (`a%2Fb:c@host` redacts from `b`).
-        let (decoded, spans) = fully_decode_with_spans(token);
+        let (decoded, spans, over_cap) = fully_decode_with_spans(token);
+        if over_cap {
+            // Still encoded past the layer cap: the token is not
+            // proven free of a password colon, so the whole token
+            // span redacts.
+            let end = text[token_start..]
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
+                .map(|i| token_start + i)
+                .unwrap_or(text.len());
+            return Some((token_start, end));
+        }
         let Some(colon) = decoded.iter().position(|&byte| byte == b':') else {
             continue;
         };
@@ -1068,7 +1097,7 @@ fn sanitize_nested_path(url: &str) -> String {
 /// Redact any `/`-separated segment that percent-decodes to a
 /// credentialed URL, wholesale. Shared by the path and the fragment:
 /// both carry nested URLs the outer authority strip never sees.
-/// The check peels every encoding layer, like the display and
+/// The check peels encoding layers up to the cap, like the display and
 /// query paths already do: a doubly encoded segment decodes once
 /// to a still-encoded credentialed URL (`%253A` -> `%3A`), so a
 /// single-layer check misses it and the password survives into
@@ -1200,13 +1229,25 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
 /// form decodes to the same nested URL minus the password, so the
 /// segment keeps its shape and username; a segment that decodes to
 /// a credential-free URL passes through unchanged. Decoding peels
-/// one layer at a time, so a doubly encoded segment is reduced
-/// layer by layer until the credential is gone.
+/// one layer at a time up to the cap, so a doubly encoded segment
+/// is reduced layer by layer until the credential is gone; a
+/// segment still encoded past the cap redacts whole.
 fn strip_passwords_from_segments(path: &str) -> String {
+    strip_passwords_from_segments_at(path, 0)
+}
+
+fn strip_passwords_from_segments_at(path: &str, depth: usize) -> String {
     let mut out = String::with_capacity(path.len());
     for (index, segment) in path.split('/').enumerate() {
         if index > 0 {
             out.push('/');
+        }
+        if depth >= MAX_ENCODED_LAYERS && percent_decode(segment) != segment {
+            // Still encoded past the layer cap: not proven benign,
+            // so the segment redacts whole instead of recursing
+            // one layer at a time to a fixed point.
+            out.push_str("[redacted]");
+            continue;
         }
         if percent_decode(segment) != segment && decodes_to_credential_url(segment) {
             let decoded = percent_decode(segment);
@@ -1214,11 +1255,10 @@ fn strip_passwords_from_segments(path: &str) -> String {
             // itself still an encoded credentialed segment (a doubly
             // encoded input decodes one layer at a time, and the
             // display sanitizer never sees a segment without URL
-            // structure), reduce it as a segment as well. Each
-            // layer peeled shortens the value or reaches a fixed
-            // point, so this terminates.
+            // structure), reduce it as a segment as well. The
+            // recursion depth is the layer count, capped above.
             let stripped = sanitize_url_for_display(&decoded);
-            let stripped = strip_passwords_from_segments(&stripped);
+            let stripped = strip_passwords_from_segments_at(&stripped, depth + 1);
             out.push_str(&encode_path_segment(&stripped));
             continue;
         }
@@ -1364,8 +1404,9 @@ fn strip_scp_like_password(url: &str) -> String {
     // form.
     {
         let head = &url[..head_end];
-        let (decoded, _) = fully_decode_with_spans(head);
-        if let Some(at) = decoded.iter().rposition(|&byte| byte == b'@')
+        let (decoded, _, over_cap) = fully_decode_with_spans(head);
+        if !over_cap
+            && let Some(at) = decoded.iter().rposition(|&byte| byte == b'@')
             && head_is_opaque_scheme_address(head, &decoded, at, head_end < url.len())
         {
             return url.to_string();
@@ -1595,17 +1636,24 @@ fn span_has_encoded_credential(span: &str, authority_end: usize) -> bool {
 /// (`//user:pass@host/repo`, `user:pass@host/repo`). Both forms
 /// redact the same way — the whole value, at the diagnostic
 /// boundary only; the request itself is never modified.
-/// True when `value` percent-decodes — one layer at a time,
-/// until no `%XX` sequence remains — to a credentialed URL. A
-/// doubly encoded value decodes once to a still-encoded
-/// credentialed URL, so a single decode misses it; a layer that
-/// finds a valid `%XX` shortens the value, and a layer with none
-/// is a fixed point (an invalid sequence decodes to U+FFFD, which
-/// holds no `%XX` to peel), so the walk terminates.
+/// True when `value` percent-decodes — one layer at a time, up
+/// to the layer cap — to a credentialed URL. A doubly encoded
+/// value decodes once to a still-encoded credentialed URL, so a
+/// single decode misses it; a value still peelable past the cap
+/// counts as a credential, since it is not proven benign.
 fn decodes_to_credential_url(segment: &str) -> bool {
+    decodes_to_credential_url_at(segment, 0)
+}
+
+fn decodes_to_credential_url_at(segment: &str, depth: usize) -> bool {
+    if depth >= MAX_ENCODED_LAYERS {
+        // Nested pair values recurse here; past the cap the value
+        // is not proven benign and counts as a credential.
+        return percent_decode(segment) != segment;
+    }
     let mut current = segment.to_string();
-    loop {
-        if value_decodes_to_credential_url(&current) {
+    for _ in 0..MAX_ENCODED_LAYERS {
+        if value_decodes_to_credential_url(&current, depth) {
             return true;
         }
         let decoded = percent_decode(&current);
@@ -1614,9 +1662,11 @@ fn decodes_to_credential_url(segment: &str) -> bool {
         }
         current = decoded;
     }
+    // Still peelable past the cap: fail closed.
+    percent_decode(&current) != current
 }
 
-fn value_decodes_to_credential_url(value: &str) -> bool {
+fn value_decodes_to_credential_url(value: &str, depth: usize) -> bool {
     let decoded = percent_decode(value);
     // A `scheme://` URL whose authority carries userinfo.
     if let Some(scheme_end) = decoded.find("://") {
@@ -1651,7 +1701,7 @@ fn value_decodes_to_credential_url(value: &str) -> bool {
     // query value), so it terminates.
     if (decoded.contains("://") || decoded.starts_with("//"))
         && url_has_pair(&decoded, |name, value| {
-            is_encoded_credential_name(name) || decodes_to_credential_url(value)
+            is_encoded_credential_name(name) || decodes_to_credential_url_at(value, depth + 1)
         })
     {
         return true;
@@ -1781,13 +1831,9 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
 /// percent-encoded (`%74oken`, doubly `%2574oken`), and the literal
 /// comparison misses it, so the secret under it leaks verbatim
 /// through both sanitizers (OCR GO verdict geectl-1255-a7c9576.json,
-/// MEDIUM). Decoding peels one layer at a time until a fixed
-/// point; each layer that changes the name strictly shortens it
-/// once the name is valid UTF-8 - a `%XX` sequence becomes one
-/// byte, and only `%25` can mint a new `%`. The first decode may
-/// expand raw invalid bytes to U+FFFD, but only once: its output
-/// is valid UTF-8, so every later changing layer shortens, and
-/// the walk terminates. A name that decodes to no
+/// MEDIUM). Decoding peels one layer at a time up to the cap; a
+/// name still peelable past the cap counts as credential-bearing.
+/// A name that decodes to no
 /// credential stem (`%63ontent` -> `content`) still passes
 /// through unchanged. Used at every URL pair-name check, so the
 /// query redactor, the fragment sanitizers, the free-text `//`
@@ -1797,7 +1843,7 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
 /// layer to peel.
 fn is_encoded_credential_name(name: &str) -> bool {
     let mut current = name.to_string();
-    loop {
+    for _ in 0..MAX_ENCODED_LAYERS {
         if is_credential_name(&current) {
             return true;
         }
@@ -1807,6 +1853,8 @@ fn is_encoded_credential_name(name: &str) -> bool {
         }
         current = decoded;
     }
+    // Still peelable past the cap: fail closed.
+    is_credential_name(&current) || percent_decode(&current) != current
 }
 
 /// Build a request URL from a base, path segments, and query pairs,
@@ -2005,21 +2053,20 @@ fn hex_digit_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// Decode `%XX` sequences one layer at a time until no valid sequence
-/// remains, tracking for each decoded byte the raw byte span it came
+/// Decode `%XX` sequences one layer at a time, up to the layer
+/// cap, tracking for each decoded byte the raw byte span it came
 /// from, so a separator found in decoded space maps back to the raw
 /// string: `%40` decodes to `@` with span (0, 3), `%2540` decodes
 /// once to `%40` and again to `@` with span (0, 5). Byte-level, not
 /// `percent_decode`: only ASCII `@` (0x40) and `:` (0x3A) are ever
 /// searched for, and a decoded byte is never re-interpreted as
-/// UTF-8 — a malformed sequence stays literal, as there. A layer
-/// that decodes anything strictly shortens the value, and a layer
-/// with none is a fixed point, so the walk terminates, like
-/// `decodes_to_credential_url`.
-fn fully_decode_with_spans(value: &str) -> (Vec<u8>, Vec<(usize, usize)>) {
+/// UTF-8 — a malformed sequence stays literal, as there. The
+/// third return value reports a value still holding encoded
+/// layers past the cap; callers fail closed on it.
+fn fully_decode_with_spans(value: &str) -> (Vec<u8>, Vec<(usize, usize)>, bool) {
     let mut bytes = value.as_bytes().to_vec();
     let mut spans: Vec<(usize, usize)> = (0..bytes.len()).map(|i| (i, i + 1)).collect();
-    loop {
+    for _ in 0..MAX_ENCODED_LAYERS {
         let mut next = Vec::with_capacity(bytes.len());
         let mut next_spans = Vec::with_capacity(bytes.len());
         let mut decoded_any = false;
@@ -2041,11 +2088,19 @@ fn fully_decode_with_spans(value: &str) -> (Vec<u8>, Vec<(usize, usize)>) {
             i += 1;
         }
         if !decoded_any {
-            return (bytes, spans);
+            return (bytes, spans, false);
         }
         bytes = next;
         spans = next_spans;
     }
+    // Past the cap the value may still hold encoded layers: the
+    // caller fails closed instead of trusting the partial decode.
+    let over_cap = bytes.windows(3).any(|window| {
+        window[0] == b'%'
+            && hex_digit_value(window[1]).is_some()
+            && hex_digit_value(window[2]).is_some()
+    });
+    (bytes, spans, over_cap)
 }
 
 /// The raw byte index where the host starts in `authority` — just
@@ -2062,7 +2117,12 @@ fn authority_host_start(authority: &str) -> Option<usize> {
     if let Some(at) = authority.rfind('@') {
         return Some(at + 1);
     }
-    let (decoded, spans) = fully_decode_with_spans(authority);
+    let (decoded, spans, over_cap) = fully_decode_with_spans(authority);
+    if over_cap {
+        // Still encoded past the layer cap: no host is proven, so
+        // the whole authority strips.
+        return Some(authority.len());
+    }
     decoded
         .iter()
         .rposition(|&byte| byte == b'@')
@@ -2220,7 +2280,12 @@ fn strip_password_from_authority(authority: &str) -> Option<String> {
     }
     // No literal `@`: the separator is encoded, so the split runs
     // in decoded space.
-    let (decoded, spans) = fully_decode_with_spans(authority);
+    let (decoded, spans, over_cap) = fully_decode_with_spans(authority);
+    if over_cap {
+        // Still encoded past the layer cap: no part of the
+        // authority is proven safe to keep.
+        return Some(String::new());
+    }
     let at = decoded.iter().rposition(|&byte| byte == b'@')?;
     let scheme_end = decoded[..at]
         .windows(3)
@@ -2244,26 +2309,37 @@ fn strip_password_from_authority(authority: &str) -> Option<String> {
 }
 
 /// The raw byte end of an encoded `@` starting at `start` in `text`,
-/// or `None` when no encoded `@` starts there: the maximal run of
-/// `%` and hex digits from `start` is decoded layer by layer, and
-/// when its first decoded byte is `@` the span of that byte is the
-/// separator. A `%` that starts no encoded `@` (`100% off`, `%4G`)
-/// is not a separator.
+/// or `None` when no encoded `@` starts there: the first decoded
+/// byte of the run at `start` is `@`, through however many nested
+/// layers spell it, up to the cap. A `%` that starts no encoded
+/// `@` (`100% off`, `%4G`) is not a separator.
 fn encoded_at_separator(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes[start] != b'%' {
         return None;
     }
-    let mut end = start;
-    while end < bytes.len() && (bytes[end] == b'%' || bytes[end].is_ascii_hexdigit()) {
-        end += 1;
+    // Only the first decoded byte matters, and a nested encoding
+    // of it spells one `%25` per layer before the final hex pair
+    // (`%40`, `%2540`, `%252540`), so the walk reads one hex pair
+    // per layer instead of decoding the whole run at every `%`.
+    let mut pair = start + 1;
+    for _ in 0..MAX_ENCODED_LAYERS {
+        let (Some(hi), Some(lo)) = (
+            bytes.get(pair).and_then(|b| hex_digit_value(*b)),
+            bytes.get(pair + 1).and_then(|b| hex_digit_value(*b)),
+        ) else {
+            return None;
+        };
+        match hi * 16 + lo {
+            b'@' => return Some(pair + 2),
+            b'%' => pair += 2,
+            _ => return None,
+        }
     }
-    let (decoded, spans) = fully_decode_with_spans(&text[start..end]);
-    if decoded.first() == Some(&b'@') {
-        Some(start + spans[0].1)
-    } else {
-        None
-    }
+    // Still nested past the layer cap: a candidate separator, so
+    // the token check fails closed on the over-cap token instead
+    // of passing the value through.
+    Some(start + 1)
 }
 
 /// Byte-level twin of `is_hard_delimiter`, for decoded bytes: a
@@ -4295,6 +4371,35 @@ mod tests {
         assert!(!is_bare_authority("api.opensuse.org:80x"));
         assert!(!is_bare_authority("api.opensuse.org:99999"));
         assert!(!is_bare_authority("[::1]:abc"));
+    }
+
+    #[test]
+    fn nested_encoding_peeling_is_bounded_and_fails_closed() {
+        // A deeply nested encoding redacts in bounded time: peeling
+        // stops at the layer cap and the value fails closed there
+        // instead of costing a scan per layer.
+        let mut nested = "https%3A%2F%2Fuser%3AMARKERpw%40host.example%2Fx".to_string();
+        for _ in 0..2000 {
+            nested = nested.replace('%', "%25");
+        }
+        let start = std::time::Instant::now();
+        let redacted =
+            redact_credentials_in_text(&format!("see https://host.example/r/{nested} end"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        let displayed = sanitize_url_for_display(&format!("https://host.example/r/{nested}"));
+        assert!(!displayed.contains("MARKER"), "{displayed}");
+        // A nested-encoded authority past the cap strips whole.
+        let mut authority = "user%3AMARKERpw%40host.example".to_string();
+        for _ in 0..100 {
+            authority = authority.replace('%', "%25");
+        }
+        let redacted = redact_credentials_in_text(&format!("see https://{authority}/x end"));
+        assert!(!redacted.contains("MARKER"), "{redacted}");
     }
 
     #[test]
