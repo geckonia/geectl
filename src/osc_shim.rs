@@ -82,68 +82,14 @@ pub fn branch_targets(text: &str) -> Result<(String, String), GeectlError> {
 }
 
 /// The startup line for the debug channel in osc mode: the shim
-/// name and version plus the arguments as invoked (skipping argv[0]).
-/// No secret-valued flag exists today; a future one must be masked
-/// here, by construction, before it reaches this line. `-A` /
-/// `--apiurl` values are redacted: a URL can carry userinfo.
+/// name and version plus the arguments as invoked (skipping
+/// argv[0]), secret-valued arguments masked
+/// ([`crate::debug::mask_argv`]): `-A` / `--apiurl` values and any
+/// credential-named flag value never reach stderr.
 pub fn startup_line_osc(argv: &[String]) -> String {
     let mut parts = vec!["osc".to_string(), env!("CARGO_PKG_VERSION").to_string()];
-    let mut mask_next = false;
-    for arg in argv.iter().skip(1) {
-        if mask_next {
-            parts.push("<apiurl>".to_string());
-            mask_next = false;
-        } else if arg == "-A" || arg == "--apiurl" {
-            parts.push(arg.clone());
-            mask_next = true;
-        } else if let Some(_rest) = arg.strip_prefix("-A") {
-            // Attached short values (`-A<url>`, `-A=<url>`): clap
-            // accepts the glued form, so the redactor must too.
-            parts.push("-A <apiurl>".to_string());
-        } else if let Some((flag, _value)) = arg.split_once('=') {
-            if flag == "--apiurl" {
-                parts.push("--apiurl=<apiurl>".to_string());
-            } else if has_userinfo(arg) {
-                parts.push("<url>".to_string());
-            } else {
-                parts.push(arg.clone());
-            }
-        } else if has_userinfo(arg) {
-            // Bundled shorts (`-qA<url>`) smuggle a URL past the
-            // flag-name checks: redact any value carrying userinfo.
-            parts.push("<url>".to_string());
-        } else {
-            parts.push(arg.clone());
-        }
-    }
-    if mask_next {
-        parts.push("<apiurl>".to_string());
-    }
+    parts.extend(crate::debug::mask_argv(&argv[1.min(argv.len())..]));
     parts.join(" ")
-}
-
-/// True when the value looks like a URL carrying userinfo
-/// (`scheme://user...@host...`): the debug line must never print
-/// those bytes, whatever flag smuggled them in. An encoded
-/// separator (`%40`) counts: the authority is decoded before the
-/// check, so an encoded userinfo cannot smuggle its password into
-/// the line.
-fn has_userinfo(value: &str) -> bool {
-    // A `--flag=<url>` value carries its flag prefix: check the
-    // value after `=`, so a single-slash scheme still reads. Only
-    // a leading `--flag` prefix is stripped — a bare URL with a
-    // query pair (`?token=x`) keeps its `=`, so its userinfo
-    // still reads. The check itself is the shared one: a `://`
-    // in the query or fragment is not the scheme delimiter, so a
-    // query-supplied delimiter cannot hide the original userinfo
-    // (plusky CR on #1255).
-    let value = match value.split_once('=') {
-        Some((flag, rest)) if flag.starts_with("--") && !flag.contains(['/', '?', '#', ':']) => {
-            rest
-        }
-        _ => value,
-    };
-    crate::url::url_text_has_userinfo(value)
 }
 
 /// One translated step: the geectl argv to parse and run (argv[0]

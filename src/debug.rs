@@ -230,6 +230,103 @@ pub fn url_host_normalized(url: &str) -> String {
     host
 }
 
+/// True when the value looks like a URL carrying userinfo
+/// (`scheme://user...@host...`): a debug line must never print
+/// those bytes, whatever flag smuggled them in. An encoded
+/// separator (`%40`) counts: the authority is decoded before the
+/// check, so an encoded userinfo cannot smuggle its password into
+/// the line.
+fn has_userinfo(value: &str) -> bool {
+    crate::url::url_text_has_userinfo(value)
+}
+
+/// One argv value with its credentials masked: a userinfo-bearing
+/// URL collapses to `<url>` (the authority itself is the secret
+/// carrier), anything else keeps its shape with credential query
+/// values redacted.
+fn mask_arg_value(value: &str) -> String {
+    if has_userinfo(value) {
+        "<url>".to_string()
+    } else {
+        crate::url::redact_credentials_in_text(value)
+    }
+}
+
+/// Argv (without argv[0]) with every secret-valued argument masked,
+/// for the debug startup line. A long flag whose name is
+/// credential-bearing (`--scm-token`, `--api-key`, `--password`,
+/// any future one — the name check is the shared
+/// `crate::url::is_credential_name`, not a list of today's flags)
+/// masks its value in both the separate and `=` forms; `-A` /
+/// `--apiurl` mask whole (a URL can carry userinfo); every other
+/// value still passes through [`mask_arg_value`], so a credentialed
+/// URL or credential query pair never prints its secret whatever
+/// flag or positional carried it. A credential-flag-shaped
+/// argument masks its neighbour even after `--`: over-redacting a
+/// positional that spells a secret flag is the safe direction.
+pub fn mask_argv(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut mask_next: Option<&'static str> = None;
+    for arg in args {
+        if let Some(marker) = mask_next.take() {
+            out.push(marker.to_string());
+            continue;
+        }
+        if arg == "--" {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "-A" || arg == "--apiurl" {
+            out.push(arg.clone());
+            mask_next = Some("<apiurl>");
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-A")
+            && !rest.is_empty()
+            && !arg.starts_with("--")
+        {
+            // Attached short values (`-A<url>`, `-A=<url>`): clap
+            // accepts the glued form, so the masker must too.
+            out.push("-A <apiurl>".to_string());
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            if name == "apiurl" {
+                out.push("--apiurl=<apiurl>".to_string());
+                continue;
+            }
+            if crate::url::is_credential_name(name) {
+                match value {
+                    Some(_) => out.push(format!("--{name}=[redacted]")),
+                    None => {
+                        out.push(arg.clone());
+                        mask_next = Some("[redacted]");
+                    }
+                }
+                continue;
+            }
+            if let Some(value) = value {
+                out.push(format!("--{name}={}", mask_arg_value(value)));
+                continue;
+            }
+            out.push(arg.clone());
+            continue;
+        }
+        out.push(mask_arg_value(arg));
+    }
+    if let Some(marker) = mask_next {
+        // A trailing secret flag with no value still masks, so the
+        // line never ends on a dangling flag a reader could mistake
+        // for a value that printed.
+        out.push(marker.to_string());
+    }
+    out
+}
+
 /// True when `name` is the `Authorization` header (any case or
 /// separator spelling): its value is `scheme credentials`, so the
 /// whole rest of the line is the credential, not just the first
