@@ -82,6 +82,7 @@ use super::DryRun;
 use super::ObsClient;
 use super::Owner;
 use super::parse_status_ok;
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::is_terminal_safe;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -2821,7 +2822,9 @@ impl ObsClient<'_> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot read a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot read a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(&self.base, &["source", project, "_config"], &[]);
@@ -2841,7 +2844,9 @@ impl ObsClient<'_> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot write a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot write a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(&self.base, &["source", project, "_config"], &[]);
@@ -3048,7 +3053,9 @@ impl ObsClient<'_> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot validate a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot validate a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let meta = self.project_meta(project)?;

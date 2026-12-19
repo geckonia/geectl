@@ -80,7 +80,7 @@ use fs2::FileExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::auth::{Credentials, split_api_url};
+use crate::auth::{OBS_CREDENTIALS_HINT, split_api_url};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::{self, Config};
@@ -1166,7 +1166,7 @@ impl<'a> LocalBuild<'a> {
         self.obs.ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
             )
         })
     }
@@ -2438,10 +2438,7 @@ impl<'a> LocalBuild<'a> {
     ) -> Result<Vec<String>, GeectlError> {
         // No client means no username, so no own-home
         // exemption: the trust check runs fail-closed.
-        let username = match self.obs.map(|obs| obs.credentials()) {
-            Some(Credentials::Basic { username, .. }) => Some(username.as_str()),
-            _ => None,
-        };
+        let username = self.obs.and_then(|obs| obs.credentials().username());
         let own_home = username.map(|u| format!("home:{u}"));
         let mut foreign: Vec<String> = Vec::new();
         for dep in &info.bdeps {
@@ -2476,8 +2473,8 @@ impl<'a> LocalBuild<'a> {
             ));
             return Ok(foreign);
         }
-        // With non-Basic credentials the caller's own home: is
-        // unknown: a Bearer token carries no username, and the OBS
+        // With username-less credentials the caller's own home:
+        // is unknown: a Bearer token carries no username, and the OBS
         // API has no whoami endpoint to resolve one from, so the
         // projects cannot be told apart from a foreign home: — say
         // so, instead of telling the user to pass the broad flag
@@ -2486,7 +2483,7 @@ impl<'a> LocalBuild<'a> {
             return Err(GeectlError::new(
                 ErrorKind::UntrustedProject,
                 format!(
-                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only Basic username/password credentials carry a username), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password so the caller's own home: is recognized",
+                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only username/password or username + SSH key credentials carry a username), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password or SSH key so the caller's own home: is recognized",
                     foreign.join(", ")
                 ),
             ));
@@ -10653,7 +10650,7 @@ impl<'a> LocalBuild<'a> {
             let obs = self.obs.ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                    format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
                 )
             })?;
             let base_view = self.base_package_files(obs, &project, &package)?;
@@ -15156,6 +15153,7 @@ mod tests {
         /// The base `.changes` file: the two older entries, no new one.
         const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
         use super::*;
+        use crate::auth::Credentials;
         use std::os::unix::fs::PermissionsExt;
 
         fn write_script(path: &Path, body: &str) {

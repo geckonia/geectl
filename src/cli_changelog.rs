@@ -2166,7 +2166,7 @@ mod tests {
         let err = resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
             Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "OBS accepts Basic credentials or a Bearer <redacted>; an SSH key cannot authenticate it",
+                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
             ))
         })
         .unwrap_err();

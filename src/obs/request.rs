@@ -33,6 +33,7 @@ use super::tag_has_duplicate_attr;
 use super::{
     expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
 };
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::branch_marker::parse_branch_marker;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
@@ -3226,7 +3227,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "checking for open submit requests requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -3261,7 +3264,7 @@ impl<'a> ObsClient<'a> {
         let Some(username) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "checking for open submit requests requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                "checking for open submit requests requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
             ));
         };
         let url = self.search_url_for_target(
@@ -3367,7 +3370,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "checking for open requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "checking for open requests requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -3457,7 +3462,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "checking for open requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "checking for open requests requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -3608,7 +3615,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot file a {kind} request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot file a {kind} request without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -3658,7 +3665,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot supersede a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot supersede a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -3709,7 +3718,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "searching for requests involving a package requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "searching for requests involving a package requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -4991,7 +5002,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot read a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot read a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -5402,7 +5415,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot change a submit request's state without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot change a submit request's state without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "changestate"), ("newstate", state_name)];
@@ -5628,7 +5643,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot add a review to a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot add a review to a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "addreview")];
@@ -5739,7 +5756,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot change the state of a review on a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot change the state of a review on a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut query: Vec<(&str, &str)> =
@@ -5786,7 +5805,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot list a submit request's comments without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot list a submit request's comments without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(&self.base, &["comments", "request", &id.to_string()], &[]);
@@ -5836,7 +5857,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot comment on a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot comment on a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let parent_string;
@@ -5880,7 +5903,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot read a submit request's diff without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot read a submit request's diff without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "diff")];
@@ -5920,7 +5945,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot search submit requests without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot search submit requests without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let limit_param = search.limit_value().map(|limit| limit.to_string());

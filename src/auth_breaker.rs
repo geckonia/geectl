@@ -28,15 +28,18 @@
 //! never the secret.
 //!
 //! Only a 401 on a request that presented the credential
-//! (Basic or Bearer) trips. A 403 is a permission denial with
-//! accepted credentials and a 407 is the proxy refusing its
-//! own credentials; neither counts. A 401 on a
-//! session-cookie request counts nothing either: the password
-//! was not presented, and the one Basic retry decides. A 2xx
-//! on a session-cookie request proves the session for this
-//! login, so it marks the credential proven like any other
-//! 2xx: a download-on-demand binary that then refuses both
-//! the cookie and the Basic retry does not trip the breaker
+//! (Basic, Bearer, or a signed Signature header) trips. A 403
+//! is a permission denial with accepted credentials and a 407
+//! is the proxy refusing its own credentials; neither counts.
+//! A 401 on a session-cookie request counts nothing either:
+//! the credential was not presented, and the one credential
+//! retry decides. The unsigned first attempt of a Signature
+//! credential counts nothing for the same reason: its 401 is
+//! the challenge, and the signed retry decides. A 2xx on a
+//! session-cookie request proves the session for this login,
+//! so it marks the credential proven like any other 2xx: a
+//! download-on-demand binary that then refuses both the
+//! cookie and the credential retry does not trip the breaker
 //! before the warm listing can run.
 //!
 //! A credential that already proved itself in this process
@@ -100,7 +103,9 @@ use fs2::FileExt;
 use sha2::Digest;
 
 use crate::auth::{
-    Credentials, open_file_nofollow_nonblocking, validate_basic, validate_bearer_token,
+    Credentials, MAX_SECRET_FILE_BYTES, open_file_nofollow_nonblocking,
+    read_bounded_file_production, validate_basic, validate_bearer_token,
+    validate_signature_username,
 };
 use crate::config::{ensure_dir_0700, home_dir, secure_write};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
@@ -150,7 +155,7 @@ impl std::fmt::Debug for BreakerKey {
 impl BreakerKey {
     /// The key for a credentialed request to `url`, or `None`
     /// when the request carries no credential to protect
-    /// (none, or an SSH key the HTTP layer refuses anyway) or
+    /// (none, or a git SSH key the HTTP layer refuses anyway) or
     /// the URL cannot name an origin — such a request keeps
     /// its existing behaviour and the transport layer reports
     /// any URL problem as it did before. The credential is
@@ -169,6 +174,29 @@ impl BreakerKey {
             Credentials::Bearer { token } => {
                 let token = validate_bearer_token(token)?;
                 ("bearer", None, token)
+            }
+            Credentials::Signature { username, key } => {
+                // The key itself is the identity, hashed like a
+                // password: a key regenerated in place at the
+                // same path probes at once. A fingerprint names
+                // the key directly. An unreadable key file falls
+                // back to its description; signing then fails
+                // with its own diagnosis.
+                let username = validate_signature_username(username)?;
+                let identity = match key {
+                    crate::auth::SignatureKey::Fingerprint(fingerprint) => fingerprint.clone(),
+                    crate::auth::SignatureKey::File(path) => {
+                        // Bounded regular-file read, like every
+                        // secret read: a FIFO, device, or oversize
+                        // file at the path refuses instead of
+                        // blocking or allocating without bound.
+                        match read_bounded_file_production(path, MAX_SECRET_FILE_BYTES) {
+                            Ok((_, content)) => hex(&sha2::Sha256::digest(&content)),
+                            Err(_) => key.describe(),
+                        }
+                    }
+                };
+                ("signature", Some(username), identity)
             }
         };
         let Ok(parsed) = url::Url::parse(url) else {

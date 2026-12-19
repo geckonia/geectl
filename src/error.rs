@@ -81,15 +81,15 @@ pub enum ErrorKind {
     ConfigError,
     /// No credentials are configured for the operation: a distinct,
     /// actionable state — the caller sets them (an API key, a
-    /// username/password pair, or a token) and retries — not a
-    /// malformed configuration, which stays `ConfigError`. The
-    /// boundary is the credential's shape, not its presence: a
-    /// configured credential that cannot authenticate this arm
-    /// is `MissingCredentials` — Basic credentials for Gitea,
-    /// or an SSH key alone for an http(s) origin — while a
-    /// credential of the right shape that names no user stays
-    /// `ConfigError`: an OBS call needs a username, and a
-    /// Bearer token carries none.
+    /// username/password pair, a username + SSH key, or a token)
+    /// and retries — not a malformed configuration, which stays
+    /// `ConfigError`. The boundary is the credential's shape, not
+    /// its presence: a configured credential that cannot
+    /// authenticate this arm is `MissingCredentials` — Basic
+    /// credentials for Gitea, or a git SSH key alone for an
+    /// http(s) origin — while a credential of the right shape
+    /// that names no user stays `ConfigError`: an OBS call needs
+    /// a username, and a token carries none.
     MissingCredentials,
     /// The server answered 429: it is throttling requests, not
     /// failing — a retry after a wait may succeed, unlike a

@@ -6,7 +6,7 @@
 //! backends, with a unified status ([`PullRequestStatus`]). This module
 //! carries the handle, the shapes, and the status mappings.
 
-use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
@@ -4433,7 +4433,7 @@ impl<'a> PullRequestClient<'a> {
             Some(user) => ReviewTarget::new(Some(user), None, None, None),
             None => Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot approve or request changes on a submit request without a review target or an OBS username — an API token carries no username (pass a target, or unset the OBS API key first and set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                "cannot approve or request changes on a submit request without a review target or an OBS username — an API token carries no username (pass a target, or unset the OBS API key first and set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
             )),
         }
     }
@@ -4569,15 +4569,13 @@ struct GiteaMergeHeadInputs {
 }
 
 /// Whether the OBS arm carries credentials that can act: a Basic
-/// pair or a Bearer token. A constructed client always carries
-/// one — credential-less resolution and construction refuse with
-/// `MissingCredentials`, reads included — so this is the
-/// defence-in-depth check before filing, forwarding, or cleanup.
+/// pair, a Bearer token, or a username + SSH key. A constructed
+/// client always carries one — credential-less resolution and
+/// construction refuse with `MissingCredentials`, reads included
+/// — so this is the defence-in-depth check before filing,
+/// forwarding, or cleanup.
 fn obs_ready(obs: &ObsClient) -> bool {
-    matches!(
-        obs.credentials(),
-        Credentials::Basic { .. } | Credentials::Bearer { .. }
-    )
+    obs.has_auth()
 }
 
 /// The OBS packages synced from a Gitea repo and branch, verified:

@@ -18,6 +18,7 @@ use super::tag_attr;
 use super::tag_attr_names;
 use super::valid_obs_filename;
 use super::validate_repository_settings;
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
@@ -1006,9 +1007,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                format!(
-                    "cannot {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-                ),
+                format!("cannot {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         Ok(())
@@ -1577,7 +1576,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot {verb} a repository for package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot {verb} a repository for package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -1725,7 +1724,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot read project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot read project meta without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
@@ -1747,7 +1746,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot read package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot read package meta without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -1797,7 +1796,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot add a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot add a role on project {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -1879,7 +1878,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot add a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot add a role on package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -1988,7 +1987,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot remove a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot remove a role on project {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -2090,7 +2089,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot remove a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot remove a role on package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
