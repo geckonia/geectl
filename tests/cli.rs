@@ -10798,6 +10798,7 @@ fn top_help_lists_the_working_copy_leaves() {
         "add",
         "rm",
         "addremove",
+        "import-srcpkg",
         "commit",
         "pull",
         "resolve",
@@ -22821,4 +22822,431 @@ fn pull_request_cleanup_dry_run_plans_and_live_fails_closed_for_recorded_handle(
         ],
     );
     assert_pull_request_cleanup_polarity(&dir, &checkout);
+}
+
+/// A source RPM fixture for the import-srcpkg tests: package
+/// `foo` carrying `foo.spec`, written into `dir`.
+fn import_srcpkg_srpm(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut builder = rpm::PackageBuilder::new("foo", "1.0", "MIT", "src", "Foo summary");
+    builder
+        .with_file_contents(b"Name: foo\n".to_vec(), rpm::FileOptions::new("./foo.spec"))
+        .unwrap();
+    let srpm = dir.join("foo-1.0-1.src.rpm");
+    builder.build().unwrap().write_file(&srpm).unwrap();
+    srpm
+}
+
+/// A bare git origin with one commit on `main`, served over
+/// smart HTTP by `git http-backend` on 127.0.0.1: the scmsync
+/// clone target a git-backed checkout clones. Returns the clone
+/// URL. The server thread is not joined, like `serve_routes`.
+fn serve_git_origin(dir: &std::path::Path) -> String {
+    git_in(dir, &["init", "--bare", "-b", "main", "origin"]);
+    let origin = dir.join("origin");
+    git_in(&origin, &["config", "http.receivepack", "true"]);
+    git_in(dir, &["clone", "--quiet", "origin", "origin-work"]);
+    let work = dir.join("origin-work");
+    git_in(&work, &["config", "--local", "user.name", "geectl"]);
+    git_in(
+        &work,
+        &["config", "--local", "user.email", "geectl@localhost"],
+    );
+    std::fs::write(work.join("foo.spec"), "Name: foo\n").unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(
+        &work,
+        &["commit", "--quiet", "--no-verify", "-m", "initial"],
+    );
+    git_in(&work, &["push", "--quiet", "origin", "main"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let root = dir.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let root = root.clone();
+            std::thread::spawn(move || serve_git_http_backend(stream, &root));
+        }
+    });
+    format!("http://{addr}/origin")
+}
+
+/// One smart-HTTP git request, answered by `git http-backend`
+/// rooted at `root` with the CGI environment (all request
+/// headers as `HTTP_*`, so `Git-Protocol: version=2` reaches
+/// it). The response goes back with `Connection: close`.
+fn serve_git_http_backend(stream: std::net::TcpStream, root: &std::path::Path) {
+    use std::io::{BufReader, Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    // One handle for the whole connection: the reader is turned
+    // back into the stream for the response, so no second file
+    // descriptor (and no failing clone) per request.
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 65536 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head_text.lines();
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let mut content_length = 0usize;
+    let mut content_type = String::new();
+    let mut header_env: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim().to_string();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().unwrap_or(0);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.clone();
+        }
+        let env_name = format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_"));
+        header_env.push((env_name, value));
+    }
+    let mut body = vec![0u8; content_length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let mut stream = reader.into_inner();
+    // `git --exec-path` locates `git-http-backend` for this git
+    // installation.
+    let exec_path = Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let backend = std::path::PathBuf::from(exec_path).join("git-http-backend");
+    let mut cmd = Command::new(backend);
+    cmd.env("GIT_PROJECT_ROOT", root);
+    cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    cmd.env("PATH_INFO", &path);
+    cmd.env("QUERY_STRING", &query);
+    cmd.env("REQUEST_METHOD", &method);
+    cmd.env("REMOTE_ADDR", "127.0.0.1");
+    if !content_type.is_empty() {
+        cmd.env("CONTENT_TYPE", &content_type);
+    }
+    cmd.env("CONTENT_LENGTH", content_length.to_string());
+    for (name, value) in header_env {
+        cmd.env(name, value);
+    }
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let output = cmd.spawn().and_then(|mut child| {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body);
+        }
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+    let stdout = output.stdout;
+    let (headers, body) = match stdout.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => (&stdout[..pos], &stdout[pos + 4..]),
+        None => match stdout.windows(2).position(|w| w == b"\n\n") {
+            Some(pos) => (&stdout[..pos], &stdout[pos + 2..]),
+            None => (&stdout[..], &stdout[stdout.len()..]),
+        },
+    };
+    let headers_text = String::from_utf8_lossy(headers).into_owned();
+    let mut status = "200 OK".to_string();
+    let mut header_lines = Vec::new();
+    for line in headers_text.lines() {
+        if let Some(value) = line.strip_prefix("Status:") {
+            status = value.trim().to_string();
+        } else if !line.trim().is_empty() {
+            header_lines.push(line.to_string());
+        }
+    }
+    let mut response = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        response.push_str(&line);
+        response.push_str("\r\n");
+    }
+    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    response.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+#[test]
+fn import_srcpkg_dry_run_plans_and_refuses_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let run = |dir: &std::path::Path| {
+        geectl_isolated(dir)
+            .current_dir(dir)
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+            ])
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
+            .output()
+            .unwrap()
+    };
+    let out = run(dir.path());
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["title_description_applied"], false);
+    std::fs::create_dir_all(dir.path().join("home%3Atest").join("foo")).unwrap();
+    let out = run(dir.path());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checkout target already exists"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn import_srcpkg_live_refuses_a_git_backed_package_without_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let addr = serve_routes(&[
+        (
+            "/source/home:test/foo/_meta",
+            "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description><scmsync>https://example.org/foo.git</scmsync></package>",
+        ),
+        (
+            "/source/home:test",
+            "<directory><entry name=\"foo\"/></directory>",
+        ),
+    ]);
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--live",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("git-backed (scmsync)"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_live_resolves_gitea_auth_before_creating_the_package() {
+    // A misconfigured Gitea SSH key refuses before any server
+    // contact: resolving it after the package creation would
+    // leave an empty remote package behind for an import that
+    // never ran, even though a git-backed import is refused.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/source/home:test", &[(200, "<directory/>")]),
+            (
+                "PUT",
+                "/source/home:test/foo/_meta",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+        ],
+    );
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "import-srcpkg",
+            srpm.to_str().unwrap(),
+            "--project",
+            "home:test",
+            "--live",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_GITEA_SSH_KEY", dir.path().join("no-such-key"))
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot read SSH key"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(seen.is_empty(), "no request before auth resolves: {seen:?}");
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_refuses_an_empty_commit_message_before_any_mutation() {
+    // An empty --message is predictable from the arguments: it
+    // refuses up front, in both modes, not inside the commit
+    // after the package creation, checkout, and staging.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/source/home:test", &[(200, "<directory/>")]),
+            (
+                "PUT",
+                "/source/home:test/foo/_meta",
+                &[(200, "<status code=\"ok\"/>")],
+            ),
+        ],
+    );
+    for live in [false, true] {
+        let mut cmd = geectl_isolated(dir.path());
+        cmd.current_dir(dir.path())
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+                "--commit",
+                "--message",
+                "  ",
+            ])
+            .env("GEECTL_OBS_URL", format!("http://{addr}"))
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test");
+        if live {
+            cmd.arg("--live");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("non-empty --message"),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let seen: Vec<_> = requests.try_iter().collect();
+    assert!(seen.is_empty(), "no request before validation: {seen:?}");
+    assert!(!dir.path().join("home%3Atest").exists());
+}
+
+#[test]
+fn import_srcpkg_live_cleans_the_clone_when_scmsync_appears_after_preflight() {
+    // The two discovery reads answer differently: the package
+    // is not git-backed at preflight and is git-backed at
+    // checkout, so the checkout clones it and the refusal
+    // removes the clone this run created. A retry then reaches
+    // the git-backed refusal again, not the existing-target
+    // refusal a leftover clone would cause.
+    let dir = tempfile::tempdir().unwrap();
+    let srpm = import_srcpkg_srpm(dir.path());
+    let origin = serve_git_origin(dir.path());
+    let plain = "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description></package>";
+    let synced = format!(
+        "<package name=\"foo\" project=\"home:test\"><title>Foo</title><description>Foo</description><scmsync>{origin}#main</scmsync></package>"
+    );
+    let (addr, _requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/source/home:test",
+                &[(200, "<directory><entry name=\"foo\"/></directory>")],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_meta",
+                &[(200, plain), (200, synced.as_str())],
+            ),
+            (
+                "GET",
+                "/source/home:test/foo/_scmsync.obsinfo",
+                &[(404, "")],
+            ),
+        ],
+    );
+    let run = || {
+        geectl_isolated(dir.path())
+            .current_dir(dir.path())
+            .args([
+                "import-srcpkg",
+                srpm.to_str().unwrap(),
+                "--project",
+                "home:test",
+                "--live",
+            ])
+            .env("GEECTL_OBS_URL", format!("http://{addr}"))
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
+            .output()
+            .unwrap()
+    };
+    for attempt in 1..=2 {
+        let out = run();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "attempt {attempt} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("git-backed (scmsync)"),
+            "attempt {attempt} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !dir.path().join("home%3Atest").join("foo").exists(),
+            "attempt {attempt} left the clone behind"
+        );
+    }
 }

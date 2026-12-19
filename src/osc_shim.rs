@@ -658,6 +658,33 @@ pub enum OscCommand {
         #[arg(short, long)]
         attribute: Option<String>,
     },
+
+    /// Import a local source RPM into a project.
+    #[command(name = "importsrcpkg")]
+    ImportSrcpkg {
+        /// The local source RPM path.
+        srpm: String,
+        /// The project to import into (osc's `-p` is a project
+        /// directory; the shim takes the project name).
+        #[arg(short = 'p', long = "project")]
+        project: Option<String>,
+        /// The package name.
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+        /// The package title.
+        #[arg(short = 't', long)]
+        title: Option<String>,
+        /// The package description.
+        #[arg(short = 'd', long)]
+        description: Option<String>,
+        /// Replace differing files and delete tracked files
+        /// the SRPM does not carry.
+        #[arg(long = "delete-old-files")]
+        delete_old_files: bool,
+        /// Commit the staged import.
+        #[arg(short = 'c', long)]
+        commit: bool,
+    },
     /// File a maintenance incident request (alias: mr).
     #[command(alias = "mr")]
     MaintenanceRequest {
@@ -1195,6 +1222,63 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 instance.clone(),
             )));
         }
+
+        OscCommand::ImportSrcpkg {
+            srpm,
+            project,
+            name,
+            title,
+            description,
+            delete_old_files,
+            commit,
+        } => {
+            if looks_like_url(srpm) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "osc importsrcpkg from a URL is not shimmed; download the SRPM and import the local file",
+                ));
+            }
+            let project = match project {
+                Some(project) => {
+                    if project.contains('/')
+                        || project.contains('\\')
+                        || project == "."
+                        || project == ".."
+                        || project.starts_with('~')
+                    {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "osc importsrcpkg -p takes a project directory in osc; the shim takes the project name: pass -p PROJECT",
+                        ));
+                    }
+                    project.clone()
+                }
+                None => wc_required(ctx, "importsrcpkg")?,
+            };
+            let mut argv = vec![
+                "import-srcpkg".to_string(),
+                srpm.clone(),
+                "--project".to_string(),
+                project,
+            ];
+            if let Some(name) = name {
+                argv.push("--name".to_string());
+                argv.push(name.clone());
+            }
+            if let Some(title) = title {
+                argv.push(format!("--title={title}"));
+            }
+            if let Some(description) = description {
+                argv.push(format!("--description={description}"));
+            }
+            if *delete_old_files {
+                argv.push("--delete-old-files".to_string());
+            }
+            if *commit {
+                argv.push("--commit".to_string());
+            }
+            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+        }
         OscCommand::MaintenanceRequest {
             positional,
             message,
@@ -1699,7 +1783,7 @@ fn maintained_argv(
 fn shim_commands_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::InvalidInput,
-        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr); everything else runs as geectl itself",
+        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, importsrcpkg, maintenance-request (mr); everything else runs as geectl itself",
     )
 }
 
@@ -2752,6 +2836,53 @@ mod tests {
             to_std(run_step(&plan)),
             ["geectl", "add", "--live", "--", "-foo"]
         );
+    }
+
+    #[test]
+    fn importsrcpkg_translate() {
+        let cli = parse(&[
+            "osc",
+            "importsrcpkg",
+            "-p",
+            "P",
+            "-n",
+            "foo",
+            "-c",
+            "--delete-old-files",
+            "foo.src.rpm",
+        ]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "import-srcpkg",
+                "foo.src.rpm",
+                "--project",
+                "P",
+                "--name",
+                "foo",
+                "--delete-old-files",
+                "--commit",
+                "--live"
+            ]
+        );
+        let cli = parse(&[
+            "osc",
+            "importsrcpkg",
+            "-p",
+            "~/obs/home:user",
+            "foo.src.rpm",
+        ]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(
+            err.context.contains("pass -p PROJECT"),
+            "got: {}",
+            err.context
+        );
+        let cli = parse(&["osc", "importsrcpkg", "https://example.org/foo.src.rpm"]);
+        let err = translate(&cli, &ctx(&[], &some_wc)).unwrap_err();
+        assert!(err.context.contains("local file"), "got: {}", err.context);
     }
 
     #[test]

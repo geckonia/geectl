@@ -1,6 +1,6 @@
 //! Working-copy CLI leaves (`geectl checkout`, `checkout-pr`,
 //! `update`, `status`, `diff`, `add`, `rm`, `addremove`, `commit`,
-//! `pull`, `resolve`, `push`, `adopt`).
+//! `pull`, `resolve`, `push`, `adopt`, `import-srcpkg`).
 //!
 //! Top-level leaves, not a group: the working copy is the agent's
 //! checkout, and the leaves read like verbs. Each leaf operates on
@@ -1477,6 +1477,277 @@ fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) 
         )
     };
     mutation_result(payload, header, result_line, dry_run, plan)
+}
+
+/// The `import-srcpkg` options.
+pub struct ImportSrcpkgOptions<'a> {
+    /// The local source RPM path.
+    pub srpm: &'a Path,
+    /// The project to import into.
+    pub project: &'a str,
+    /// The package name; the SRPM name when omitted.
+    pub name: Option<&'a str>,
+    /// The package title; the SRPM summary when omitted.
+    pub title: Option<&'a str>,
+    /// The package description; the SRPM description when omitted.
+    pub description: Option<&'a str>,
+    /// Replace differing files and stage deletions of tracked
+    /// files the SRPM does not carry.
+    pub delete_old_files: bool,
+    /// Commit the staged import.
+    pub commit: bool,
+    /// The commit message; a generated import message when omitted.
+    pub message: Option<&'a str>,
+}
+
+/// The git-backed refusal: the preflight and the post-checkout
+/// race defence refuse with one wording.
+fn import_srcpkg_git_backed_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        "import-srcpkg into a git-backed (scmsync) checkout is not supported: the package files live in the repository, import there with git",
+    )
+}
+
+/// Remove the checkout this run created at `target`. The caller
+/// verified the target did not exist before the run, so the
+/// removal preserves every pre-existing user file.
+fn remove_fresh_checkout(target: &Path) {
+    let _ = std::fs::remove_dir_all(target);
+}
+
+/// Import a local source RPM into `project`: create the package
+/// when absent, check it out under the current directory,
+/// extract the payload into the checkout, stage it, and commit
+/// when asked. Dry-run reads and validates the SRPM and plans
+/// every step without touching the server or the disk.
+#[allow(clippy::too_many_arguments)]
+pub fn import_srcpkg(
+    options: &ImportSrcpkgOptions<'_>,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    if options.message.is_some() && !options.commit {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--message needs --commit",
+        ));
+    }
+    // An empty message aborts `git commit` on the git path and
+    // sends an empty comment on the OBS path: refuse it here,
+    // before the package creation, checkout, and staging a late
+    // refusal inside the commit would leave behind.
+    if options
+        .message
+        .is_some_and(|message| message.trim().is_empty())
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "commit needs a non-empty --message",
+        ));
+    }
+    let source = crate::import_srcpkg::read_source_package(options.srpm)?;
+    let package = options.name.unwrap_or(&source.name);
+    let title = options
+        .title
+        .or(source.summary.as_deref())
+        .unwrap_or(package);
+    let description = options
+        .description
+        .or(source.description.as_deref())
+        .unwrap_or("");
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    // The clients and the commit endpoint resolve before the
+    // plan and before any remote mutation, in both modes: a
+    // misconfigured Gitea token or SSH key refuses here, not
+    // after the package creation it would leave empty behind
+    // for an import that never ran.
+    let client = obs_client(&http, &endpoints, debug)?;
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
+    let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+    let obs_base = ObsClient::normalize_base(&obs_base)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let dir = current_dir()?;
+    let target = working_copy::checkout_target(&dir, options.project, package)?;
+    working_copy::refuse_existing_target(&target)?;
+    let file_names: Vec<String> = source.files.iter().map(|file| file.name.clone()).collect();
+    if !live {
+        dry_run.allow(&format!(
+            "create package {}/{} if absent",
+            options.project, package
+        ));
+        dry_run.allow(&format!(
+            "check out {}/{} into {}",
+            options.project,
+            package,
+            target.display()
+        ));
+        dry_run.allow(&format!(
+            "extract {} file(s) from {} and stage them",
+            file_names.len(),
+            options.srpm.display()
+        ));
+        if options.delete_old_files {
+            dry_run.allow("stage deletions of tracked files the SRPM does not carry");
+        }
+        if options.commit {
+            dry_run.allow(&format!("commit {}/{}", options.project, package));
+        }
+        let header = format!("project: {} package: {}", options.project, package);
+        let payload = json!({
+            "project": options.project,
+            "package": package,
+            "srpm": options.srpm.to_string_lossy(),
+            "title": title,
+            "description": description,
+            "url": source.url,
+            "dir": target.to_string_lossy(),
+            "files": file_names,
+            "created": false,
+            "title_description_applied": false,
+            "committed": false,
+        });
+        let result_line = format!(
+            "dry-run: would import {} into {}/{}",
+            options.srpm.display(),
+            options.project,
+            package
+        );
+        return Ok(mutation_result(
+            payload,
+            header,
+            result_line,
+            true,
+            plan_of(&dry_run),
+        ));
+    }
+    let existing = client.list_packages(options.project)?;
+    let created = !existing.iter().any(|name| name == package);
+    if !created && working_copy::package_is_git_backed(&client, options.project, package)? {
+        return Err(import_srcpkg_git_backed_error());
+    }
+    if created {
+        client.create_package(options.project, package, title, description, &dry_run)?;
+    }
+    let mut wc = working_copy::checkout(
+        &client,
+        options.project,
+        package,
+        None,
+        &dir,
+        auth.as_ref(),
+        &dry_run,
+    )?
+    .ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            "live checkout returned no working copy",
+        )
+    })?;
+    if wc.backend == Backend::Git {
+        // The package became git-backed between the preflight
+        // and the checkout, so the checkout cloned it. The
+        // target did not exist before this run (checked above),
+        // so removing the fresh clone preserves every
+        // pre-existing user file and lets a retry reach the
+        // preflight refusal.
+        remove_fresh_checkout(&target);
+        return Err(import_srcpkg_git_backed_error());
+    }
+    let extracted = match crate::import_srcpkg::extract_source_files(
+        &wc.root,
+        &source.files,
+        options.delete_old_files,
+    ) {
+        Ok(extracted) => extracted,
+        Err(error) => {
+            // Removing the fresh checkout lets the suggested
+            // --delete-old-files retry run.
+            remove_fresh_checkout(&target);
+            return Err(error);
+        }
+    };
+    working_copy::add(&wc, &extracted, &dry_run)?;
+    let mut deleted: Vec<String> = Vec::new();
+    if options.delete_old_files {
+        let keep: std::collections::BTreeSet<&str> =
+            file_names.iter().map(String::as_str).collect();
+        for entry in working_copy::status(&wc)? {
+            if entry.code == StatusCode::Deleted {
+                deleted.push(entry.path);
+            }
+        }
+        // Tracked files the SRPM does not carry are still on
+        // disk after extraction; remove and stage them.
+        let tracked = working_copy::tracked_files(&wc)?;
+        let stale: Vec<String> = tracked
+            .into_iter()
+            .filter(|path| !keep.contains(path.as_str()))
+            .collect();
+        if !stale.is_empty() {
+            working_copy::rm(&wc, &stale, &dry_run)?;
+            deleted.extend(stale);
+        }
+    }
+    let mut committed = false;
+    if options.commit {
+        let message = options.message.map(str::to_string).unwrap_or_else(|| {
+            format!(
+                "Import {package} from {}",
+                options
+                    .srpm
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| options.srpm.display().to_string())
+            )
+        });
+        let skips = working_copy::ServiceSkips {
+            local: false,
+            server: false,
+        };
+        working_copy::commit(
+            &mut wc,
+            Some(&client),
+            &obs_base,
+            &endpoints.config,
+            &message,
+            skips,
+            true,
+            false,
+            auth.as_ref(),
+            &dry_run,
+            DevelGuardBypass::from_flag(false),
+        )?;
+        committed = true;
+    }
+    let header = format!("project: {} package: {}", options.project, package);
+    let payload = json!({
+        "project": options.project,
+        "package": package,
+        "srpm": options.srpm.to_string_lossy(),
+        "title": title,
+        "description": description,
+        "url": source.url,
+        "dir": wc.root.to_string_lossy(),
+        "files": extracted,
+        "deleted": deleted,
+        "created": created,
+        "title_description_applied": created,
+        "committed": committed,
+    });
+    let result_line = format!(
+        "imported {} into {}/{} ({} file(s){}{})",
+        options.srpm.display(),
+        options.project,
+        package,
+        extracted.len(),
+        if created { ", package created" } else { "" },
+        if committed { ", committed" } else { "" },
+    );
+    Ok(mutation_result(payload, header, result_line, false, None))
 }
 
 /// Commit the staged changes. After the commit lands, the package

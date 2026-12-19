@@ -58,6 +58,9 @@ _geectl() {
             geectl,help)
                 cmd="geectl__subcmd__help"
                 ;;
+            geectl,import-srcpkg)
+                cmd="geectl__subcmd__import__subcmd__srcpkg"
+                ;;
             geectl,local-build)
                 cmd="geectl__subcmd__local__subcmd__build"
                 ;;
@@ -585,6 +588,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help,help)
                 cmd="geectl__subcmd__help__subcmd__help"
+                ;;
+            geectl__subcmd__help,import-srcpkg)
+                cmd="geectl__subcmd__help__subcmd__import__subcmd__srcpkg"
                 ;;
             geectl__subcmd__help,local-build)
                 cmd="geectl__subcmd__help__subcmd__local__subcmd__build"
@@ -2156,7 +2162,7 @@ _geectl() {
 
     case "${cmd}" in
         geectl)
-            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build check local-build maintenance ptf service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build check local-build maintenance ptf service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove import-srcpkg commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5508,7 +5514,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help)
-            opts="version config remote request branch build check local-build maintenance ptf service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="version config remote request branch build check local-build maintenance ptf service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove import-srcpkg commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6628,6 +6634,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__import__subcmd__srcpkg)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8818,6 +8838,52 @@ _geectl() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__import__subcmd__srcpkg)
+            opts="-m -h --project --name --title --description --delete-old-files --commit --message --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --title)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --description)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --message)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -m)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

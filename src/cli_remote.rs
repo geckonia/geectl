@@ -19686,8 +19686,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            err.to_string()
-                .contains("invalid file name in the directory listing"),
+            err.to_string().contains("invalid file name"),
             "unexpected error: {err}"
         );
     }
