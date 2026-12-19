@@ -314,12 +314,12 @@ fn lossy_argv(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
 }
 
 /// The startup line for the debug channel: `geectl <version>` plus
-/// the arguments as invoked (skipping argv[0], the binary path).
-/// There is no secret-valued flag today; a future one must be masked
-/// here, by construction, before it reaches this line.
+/// the arguments as invoked (skipping argv[0], the binary path),
+/// secret-valued arguments masked ([`geectl::debug::mask_argv`]):
+/// a `--scm-token` value never reaches stderr.
 fn startup_line(argv: &[String]) -> String {
     let mut parts = vec!["geectl".to_string(), env!("CARGO_PKG_VERSION").to_string()];
-    parts.extend(argv.iter().skip(1).cloned());
+    parts.extend(geectl::debug::mask_argv(&argv[1.min(argv.len())..]));
     parts.join(" ")
 }
 
@@ -1961,6 +1961,69 @@ remediation: record the devel project first: geectl request file-change-devel"
             ]),
             format!("geectl {} --debug version", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn startup_line_masks_secret_flag_values() {
+        let line = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            startup_line(&owned)
+        };
+        // Separate and `=` forms of a secret-valued flag.
+        let masked = line(&[
+            "geectl",
+            "--debug",
+            "remote",
+            "create-token",
+            "--scm-token",
+            "ghp-fake-secret",
+        ]);
+        assert!(!masked.contains("ghp-fake-secret"), "{masked}");
+        assert!(masked.contains("--scm-token [redacted]"), "{masked}");
+        let masked = line(&[
+            "geectl",
+            "remote",
+            "create-token",
+            "--scm-token=ghp-fake-secret",
+        ]);
+        assert!(!masked.contains("ghp-fake-secret"), "{masked}");
+        assert!(masked.contains("--scm-token=[redacted]"), "{masked}");
+        // A trailing secret flag with no value still masks.
+        let masked = line(&["geectl", "remote", "create-token", "--scm-token"]);
+        assert!(masked.ends_with("--scm-token [redacted]"), "{masked}");
+        // Any credential-named flag masks by construction, not a
+        // hardcoded list of today's flags.
+        let masked = line(&["geectl", "x", "--api-key", "key-fake", "--password=pw-fake"]);
+        assert!(!masked.contains("key-fake"), "{masked}");
+        assert!(!masked.contains("pw-fake"), "{masked}");
+        // A URL value carrying userinfo or a credential query pair
+        // never prints its secret, whatever flag carried it.
+        let masked = line(&[
+            "geectl",
+            "remote",
+            "create-package",
+            "--scmsync",
+            "https://alice:pw-fake@github.com/o/r#main",
+        ]);
+        assert!(!masked.contains("pw-fake"), "{masked}");
+        let masked = line(&["geectl", "x", "--url=https://h.example/?token=tok-fake"]);
+        assert!(!masked.contains("tok-fake"), "{masked}");
+        // `--apiurl` masks whole, like the osc shim.
+        let masked = line(&[
+            "geectl",
+            "config",
+            "import-oscrc",
+            "--apiurl",
+            "https://h.example",
+        ]);
+        assert!(masked.contains("--apiurl <apiurl>"), "{masked}");
+        // Even after `--`, a positional spelling a secret flag
+        // masks its neighbour: over-redaction is the safe side.
+        let masked = line(&["geectl", "x", "--", "--scm-token", "ghp-fake-secret"]);
+        assert!(!masked.contains("ghp-fake-secret"), "{masked}");
+        // Non-secret arguments pass through unchanged.
+        let masked = line(&["geectl", "--debug", "remote", "list-tokens"]);
+        assert!(masked.ends_with("--debug remote list-tokens"), "{masked}");
     }
 
     #[test]
