@@ -200,6 +200,14 @@ pub enum PrjconfFindingKind {
     /// A `FromScratch:` that is not the first content line, or a
     /// stray `%endif` / `%elif` / `%else`.
     ParseError,
+    /// A `prjconf set` candidate construct the local gate does
+    /// not model: a branch keyed on a conditionally defined,
+    /// redefined or undefined macro, on the inherited-project
+    /// environment, or on a conditional/default expansion, an
+    /// affixed header macro reference, and macro-expanded
+    /// content. The candidate refuses
+    /// unevaluated rather than passing on a partial judgement.
+    UnsupportedCandidate,
 }
 
 /// The severity of a prjconf finding. Errors refuse a cleanup;
@@ -226,6 +234,7 @@ impl PrjconfFindingKind {
             PrjconfFindingKind::DeadBranch => "dead_branch",
             PrjconfFindingKind::UnclosedIf => "unclosed_if",
             PrjconfFindingKind::ParseError => "parse_error",
+            PrjconfFindingKind::UnsupportedCandidate => "unsupported_candidate",
         }
     }
 }
@@ -301,6 +310,22 @@ pub struct PrjconfCleanResult {
     pub cleaned: String,
     pub findings: Vec<PrjconfFinding>,
     pub skipped: Vec<PrjconfSkipped>,
+}
+
+/// The result of setting one project's prjconf to a candidate
+/// text. `config` is the candidate: written when `applied`,
+/// would-be-written in a dry run, and already current when
+/// `changed` is false. `findings` are the candidate's local
+/// evaluation findings; error findings refuse the set before any
+/// write, so a returned result carries warnings at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrjconfSetResult {
+    pub project: String,
+    pub applied: bool,
+    /// Whether the candidate differs from the current config.
+    pub changed: bool,
+    pub config: String,
+    pub findings: Vec<PrjconfFinding>,
 }
 
 /// The result of injecting the rpmcrab stanza into one project's
@@ -1419,10 +1444,12 @@ fn evaluate_buildconfig(
         if trimmed.starts_with('#') {
             continue;
         }
-        if is_injected_buildconfig_line(line) {
+        if !in_macros_section && is_injected_buildconfig_line(line) {
             // A server header line: it defines a macro, but it is
             // not content of the config (a `FromScratch:` after it is
-            // still the first content line).
+            // still the first content line). Inside a `Macros:`
+            // section the same shape is macro content and defines
+            // nothing.
             apply_macro_def_line(line, &mut macros, true);
             continue;
         }
@@ -2517,7 +2544,7 @@ fn map_buildconfig_to_own(
     let mut own_end = bc_lines.len();
     let mut in_macros = false;
     for (idx, line) in bc_lines.iter().enumerate() {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("macros:") {
             in_macros = true;
             continue;
@@ -2558,12 +2585,23 @@ fn map_buildconfig_to_own(
             (0, bc_lines.len())
         }
     };
-    let section: Vec<(usize, &str)> = bc_lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(off, line)| (start + off + 1, *line))
-        .filter(|(_, line)| !is_injected_buildconfig_line(line))
-        .collect();
+    // Injected header lines drop out of the section; the same
+    // shape inside a `Macros:` section is own content and stays.
+    let mut section: Vec<(usize, &str)> = Vec::new();
+    let mut in_macros = false;
+    for (off, line) in bc_lines[start..end].iter().enumerate() {
+        let trimmed = line.trim();
+        if in_macros {
+            if trimmed.eq_ignore_ascii_case(":macros") {
+                in_macros = false;
+            }
+        } else if trimmed.eq_ignore_ascii_case("macros:") {
+            in_macros = true;
+        } else if is_injected_buildconfig_line(line) {
+            continue;
+        }
+        section.push((start + off + 1, *line));
+    }
     let expected = expected_own_section_lines(own_config);
     // Try the section as-is; when the config holds a `:macros` line
     // the server flushes a `Macros:` ... `:Macros` block before the
@@ -2808,6 +2846,982 @@ fn append_rpmcrab_lines(config: &str, lines: &[&str]) -> String {
     out
 }
 
+/// The architectures the candidate gate evaluates: one
+/// representative of each `$std_macros` family plus the common
+/// OBS architectures, so a branch keyed on `%{ix86}`, `%{arm}` or
+/// `%{_target_cpu}` is active in at least one evaluation.
+const CANDIDATE_ARCHITECTURES: &[&str] = &[
+    "x86_64",
+    "i586",
+    "aarch64",
+    "armv5b",
+    "armv5tel",
+    "armv6l",
+    "armv7l",
+    "armv8l",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "s390",
+    "s390x",
+    "riscv32",
+    "riscv64",
+    "mips",
+    "mips64",
+    "mipsel",
+    "mips64el",
+    "sparc",
+    "sparc64",
+    "alpha",
+    "loongarch64",
+];
+
+/// The most architecture/repository combinations the candidate
+/// gate evaluates. A candidate naming more refuses unevaluated
+/// rather than passing on a partial judgement.
+const MAX_CANDIDATE_ENVIRONMENTS: usize = 512;
+
+/// A name a candidate can key a branch on: an architecture in an
+/// `%ifarch` list or `_target_cpu` comparison, or a repository
+/// in an `_repository` comparison. Macro references, other
+/// expression syntax and the header macros themselves are not
+/// names.
+fn candidate_name(token: &str) -> bool {
+    !matches!(
+        token,
+        "_repository"
+            | "_target_cpu"
+            | "_target_os"
+            | "_project"
+            | "_is_this_project"
+            | "_is_in_project"
+    ) && token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c))
+}
+
+/// Add `token` to a candidate name list, once. False past
+/// `MAX_CANDIDATE_ENVIRONMENTS` names: the gate refuses rather
+/// than judging a partial set.
+fn push_candidate_name(names: &mut Vec<String>, seen: &mut HashSet<String>, token: &str) -> bool {
+    if candidate_name(token) && seen.insert(token.to_string()) {
+        names.push(token.to_string());
+    }
+    names.len() <= MAX_CANDIDATE_ENVIRONMENTS
+}
+
+/// The candidate's logical lines outside `Macros:` sections,
+/// comments and blanks, with their candidate line numbers: the
+/// only lines that can key a branch, define a macro for one, or
+/// carry content.
+fn candidate_lines(config: &str) -> Vec<(usize, String)> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut in_macros_section = false;
+    for logical in logical_lines(config) {
+        let trimmed = logical.text.trim();
+        if in_macros_section {
+            if trimmed.eq_ignore_ascii_case(":macros") {
+                in_macros_section = false;
+            }
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("macros:") {
+            in_macros_section = true;
+            continue;
+        }
+        // A provenance marker is not an ordinary comment here:
+        // the evaluator reads it as a section boundary, so the
+        // unsupported scan must see it.
+        if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("### from ")) {
+            continue;
+        }
+        lines.push((logical.first, trimmed.to_string()));
+    }
+    lines
+}
+
+/// The macro a `Distmacro: %define name value` line defines, as
+/// `(name, value)`: the one definition form that does not start
+/// with `%`. Mirrors `process_line`'s `distmacro` arm exactly.
+fn distmacro_definition(line: &str) -> Option<(&str, &str)> {
+    let (first, rest) = split_first_word(line);
+    if !first.eq_ignore_ascii_case("distmacro:") {
+        return None;
+    }
+    let def = rest.strip_prefix("%define ")?;
+    Some(split_first_word(def))
+}
+
+/// The value of a `Target:` / `Changetarget:` line, when the
+/// line is one: the evaluator redefines `_target_cpu` from its
+/// first `-`-separated part.
+fn target_definition_value(line: &str) -> Option<&str> {
+    let (first, after) = split_first_word(line);
+    let keyword = first.strip_suffix(':')?;
+    (keyword.eq_ignore_ascii_case("target") || keyword.eq_ignore_ascii_case("changetarget"))
+        .then_some(after)
+}
+
+/// The macro table candidate branch names are expanded against:
+/// the standard macros, the header macros as placeholders that
+/// survive expansion (so an `_repository` / `_target_cpu`
+/// comparison is still recognisable after it), and every macro
+/// the candidate defines, wherever the definition sits. A branch
+/// keyed on `%{myarch}` therefore names the architecture the
+/// candidate defines it as. A branch keyed on a macro whose
+/// value can vary (conditionally defined, redefined, undefined)
+/// never reaches this table: `candidate_unsupported_findings`
+/// refuses it first, so a definition here is the macro's one
+/// unconditional value.
+fn candidate_macro_table(lines: &[(usize, String)]) -> MacroTable {
+    let mut table = std_macros("x86_64");
+    for name in [
+        "_repository",
+        "_target_cpu",
+        "_target_os",
+        "_project",
+        "_is_in_project",
+    ] {
+        table.defs.insert(name.to_string(), name.to_string());
+    }
+    table
+        .defs
+        .insert("_is_this_project".to_string(), "1".to_string());
+    for (_, line) in lines {
+        if let Some((name, value)) = distmacro_definition(line) {
+            let def_line = format!("%define {name} {value}");
+            apply_macro_def_line(&def_line, &mut table, true);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix('%') else {
+            continue;
+        };
+        let (word, expr) = split_first_word(rest);
+        match word {
+            "define" | "global" => {
+                apply_macro_def_line(line, &mut table, true);
+            }
+            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos"
+            | "else" | "endif" | "undef" => {}
+            _ if !expr.is_empty()
+                && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                apply_macro_def_line(line, &mut table, true);
+            }
+            _ => {}
+        }
+    }
+    table
+}
+
+/// Expand a candidate conditional against `candidate_macro_table`,
+/// falling back to the raw text when a referenced macro is
+/// undefined: the literal names in it still count.
+fn expand_candidate_expr(expr: &str, table: &MacroTable) -> String {
+    table.steps.set(0);
+    table.expanded_bytes.set(0);
+    expand_macros(expr, table, 0).unwrap_or_else(|_| expr.to_string())
+}
+
+/// The architecture/repository combinations a candidate is
+/// judged in: the representative architectures, every
+/// architecture named in an `%ifarch` / `%ifnarch` / `%elifarch`
+/// list or `_target_cpu` comparison, crossed with `standard`
+/// and every repository named in an `_repository` comparison.
+/// The fixed header values (`linux`, the project when it is
+/// name-shaped, and a `Target:` / `Changetarget:` cpu) and one
+/// unnamed name the candidate never mentions are candidates in
+/// both dimensions, and every candidate name also judges the
+/// diagonal combination where architecture and repository are
+/// that name: a branch active only when two header dimensions
+/// are equal, or a header equals a fixed value in the other
+/// dimension, is judged in that combination. Names behind
+/// candidate-defined macros count as the names they expand to.
+/// `None` past `MAX_CANDIDATE_ENVIRONMENTS` combinations.
+fn candidate_environments(project: &str, config: &str) -> Option<Vec<(String, String)>> {
+    let lines = candidate_lines(config);
+    let table = candidate_macro_table(&lines);
+    let mut archs: Vec<String> = CANDIDATE_ARCHITECTURES
+        .iter()
+        .map(|arch| arch.to_string())
+        .collect();
+    let mut arch_seen: HashSet<String> = archs.iter().cloned().collect();
+    let mut repositories = vec!["standard".to_string()];
+    let mut repository_seen: HashSet<String> = repositories.iter().cloned().collect();
+    // Fixed header values are candidates in both dimensions:
+    // `_target_os` is `linux`, `_project` is the project, and a
+    // `Target:` / `Changetarget:` fixes `_target_cpu` to its
+    // cpu part, so each can equal the other dimension.
+    for value in ["linux", project] {
+        if !push_candidate_name(&mut archs, &mut arch_seen, value)
+            || !push_candidate_name(&mut repositories, &mut repository_seen, value)
+        {
+            return None;
+        }
+    }
+    for (_, line) in &lines {
+        if let Some(value) = target_definition_value(line) {
+            let expanded = value
+                .split_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+                .map(|token| expand_candidate_expr(token, &table))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cpu = expanded.split('-').next().unwrap_or("").trim();
+            if !push_candidate_name(&mut archs, &mut arch_seen, cpu)
+                || !push_candidate_name(&mut repositories, &mut repository_seen, cpu)
+            {
+                return None;
+            }
+        }
+    }
+    for (_, line) in &lines {
+        let Some(rest) = line.strip_prefix('%') else {
+            continue;
+        };
+        let (word, expr) = split_first_word(rest);
+        match word {
+            "ifarch" | "ifnarch" | "elifarch" => {
+                // The evaluator matches the architecture against
+                // every expanded token, comment words included,
+                // so every token names a candidate architecture.
+                let expanded = expand_candidate_expr(expr, &table);
+                for token in expanded.split_whitespace() {
+                    if !push_candidate_name(&mut archs, &mut arch_seen, token) {
+                        return None;
+                    }
+                }
+            }
+            "ifos" | "ifnos" | "elifos" => {
+                // The list matches `_target_os`, whose value a
+                // candidate definition can tie to either
+                // dimension, so every token is a candidate in
+                // both.
+                let expanded = expand_candidate_expr(expr, &table);
+                for token in expanded.split_whitespace() {
+                    if !push_candidate_name(&mut archs, &mut arch_seen, token)
+                        || !push_candidate_name(&mut repositories, &mut repository_seen, token)
+                    {
+                        return None;
+                    }
+                }
+            }
+            "if" | "elif" => {
+                let expanded = expand_candidate_expr(expr, &table);
+                let names_repository = expanded.contains("_repository");
+                let names_arch = expanded.contains("_target_cpu");
+                if !names_repository && !names_arch {
+                    continue;
+                }
+                // Every name-shaped token in the condition is a
+                // repository/architecture the branch can be
+                // active in: the comparison value, quoted or
+                // bare. A token from another clause names a
+                // repository/architecture that can exist, so
+                // judging it is sound.
+                for token in
+                    expanded.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+".contains(c)))
+                {
+                    if names_arch && !push_candidate_name(&mut archs, &mut arch_seen, token) {
+                        return None;
+                    }
+                    if names_repository
+                        && !push_candidate_name(&mut repositories, &mut repository_seen, token)
+                    {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // The unnamed name, shared by both dimensions: a name the
+    // candidate never mentions, so a branch excluding every
+    // named architecture/repository is active only here, and a
+    // branch keyed on the dimensions being equal is judged on
+    // the diagonal.
+    let mut unnamed = "geectl-unnamed".to_string();
+    while config.contains(&unnamed) || unnamed == project {
+        unnamed.push_str("-x");
+    }
+    push_candidate_name(&mut archs, &mut arch_seen, &unnamed);
+    push_candidate_name(&mut repositories, &mut repository_seen, &unnamed);
+    // The cross product plus the diagonal combinations not
+    // already in it (a name candidate in one dimension only).
+    let diagonal = archs
+        .iter()
+        .filter(|a| !repository_seen.contains(*a))
+        .count()
+        + repositories
+            .iter()
+            .filter(|r| !arch_seen.contains(*r))
+            .count();
+    if archs.len() * repositories.len() + diagonal > MAX_CANDIDATE_ENVIRONMENTS {
+        return None;
+    }
+    let mut environments = Vec::with_capacity(archs.len() * repositories.len() + diagonal);
+    for arch in &archs {
+        for repository in &repositories {
+            environments.push((arch.clone(), repository.clone()));
+        }
+    }
+    for name in &archs {
+        if !repository_seen.contains(name) {
+            environments.push((name.clone(), name.clone()));
+        }
+    }
+    for name in &repositories {
+        if !arch_seen.contains(name) {
+            environments.push((name.clone(), name.clone()));
+        }
+    }
+    Some(environments)
+}
+
+/// One macro definition site in a candidate: the defined name
+/// (a parameterised definition's base name), its raw value, the
+/// candidate line, and whether it sits inside a conditional.
+struct CandidateDefinition {
+    name: String,
+    value: String,
+    line: usize,
+    conditional: bool,
+    parameterised: bool,
+    /// A `Target:` / `Changetarget:` definition of
+    /// `_target_cpu`: its value is a target string, not the
+    /// cpu value itself.
+    target: bool,
+}
+
+/// One macro reference in a candidate text: the referenced
+/// name, whether the reference is a plain `%name` / `%{name}`,
+/// and its byte span in the text. A conditional
+/// (`%{?name:...}`, `%{!?name:...}`), default
+/// (`%{name:-...}`), parameterised (`%{name args}`) or
+/// otherwise non-plain braced form is not plain: its value
+/// depends on definedness or call-site semantics the candidate
+/// gate does not model. `%%` is an escaped percent, no
+/// reference. Nested references are all reported.
+#[derive(Clone)]
+struct MacroReference {
+    name: String,
+    plain: bool,
+    start: usize,
+    end: usize,
+}
+
+fn macro_references(text: &str) -> Vec<MacroReference> {
+    let mut references = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let Some(pct) = text[i..].find('%') else {
+            break;
+        };
+        let start = i + pct;
+        let rest = &text[start..];
+        if rest.starts_with("%%") {
+            i = start + 2;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("%{") {
+            let Some(close) = find_brace_close(tail) else {
+                break;
+            };
+            let inner = &tail[..close];
+            let body = inner
+                .strip_prefix("!?")
+                .or_else(|| inner.strip_prefix('?'))
+                .unwrap_or(inner);
+            let name: String = body
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                let plain = inner == name;
+                references.push(MacroReference {
+                    name,
+                    plain,
+                    start,
+                    end: start + 2 + close + 1,
+                });
+            }
+            // Continue inside the braces so nested references
+            // count too.
+            i = start + 2;
+            continue;
+        }
+        let name: String = rest[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            i = start + 1;
+            continue;
+        }
+        let end = start + 1 + name.len();
+        references.push(MacroReference {
+            name,
+            plain: true,
+            start,
+            end,
+        });
+        i = end;
+    }
+    references
+}
+
+/// The references in `text` that are not nested inside another
+/// reference: a nested reference's form is decided by the
+/// reference enclosing it, which the gate already judges.
+fn top_level_references(text: &str) -> Vec<MacroReference> {
+    let references = macro_references(text);
+    references
+        .iter()
+        .filter(|reference| {
+            !references
+                .iter()
+                .any(|other| other.start < reference.start && reference.end <= other.end)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `reference` stands as the whole operand/token in a
+/// branch text: a whole whitespace-separated token in a list
+/// branch (`%ifarch` / `%ifos` family), or a whole operand in
+/// a `%if` expression, bare between operators or as the whole
+/// quoted string. Anything embedded in a larger string or
+/// token is affixed.
+fn reference_is_whole_operand(text: &str, reference: &MacroReference, list: bool) -> bool {
+    let before = text[..reference.start].chars().next_back();
+    let after = text[reference.end..].chars().next();
+    if list {
+        return before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace);
+    }
+    let delimiter = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "()!&|=<>".contains(c));
+    if delimiter(before) && delimiter(after) {
+        return true;
+    }
+    // The whole quoted string: matching quotes around the
+    // reference, themselves between delimiters.
+    if let (Some(quote), Some(close)) = (before, after)
+        && (quote == '"' || quote == '\'')
+        && close == quote
+    {
+        let before_quote = text[..reference.start - quote.len_utf8()]
+            .chars()
+            .next_back();
+        let after_quote = text[reference.end + close.len_utf8()..].chars().next();
+        return delimiter(before_quote) && delimiter(after_quote);
+    }
+    false
+}
+
+/// The macro a definition value is exactly a plain reference
+/// to, bare or as the whole quoted string: the value carries
+/// that macro's value unchanged.
+fn exact_reference_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    let references = top_level_references(value);
+    let [reference] = references.as_slice() else {
+        return None;
+    };
+    if !reference.plain {
+        return None;
+    }
+    if reference.start == 0 && reference.end == value.len() {
+        return Some(reference.name.clone());
+    }
+    let mut chars = value.chars();
+    if let (Some(quote), Some(close)) = (chars.next(), value.chars().next_back())
+        && (quote == '"' || quote == '\'')
+        && close == quote
+        && reference.start == quote.len_utf8()
+        && reference.end == value.len() - close.len_utf8()
+    {
+        return Some(reference.name.clone());
+    }
+    None
+}
+
+/// The header macros: the section values the candidate gate
+/// enumerates or fixes. A reference to one embedded in a
+/// larger string/token is affixed: its equality with a literal
+/// names a combination the environment enumeration does not
+/// construct, so it refuses unsupported.
+const HEADER_MACROS: &[&str] = &["_repository", "_target_cpu", "_target_os", "_project"];
+
+/// The header macros whose value varies between the candidate's
+/// own section and a downstream project inheriting it. The gate
+/// evaluates the own section only, so a branch keyed on one of
+/// these is judged in an environment the candidate also runs
+/// outside of.
+const INHERITED_ENV_MACROS: &[&str] = &[
+    "_is_this_project",
+    "_is_in_project",
+    "_obs_feature_exclude_cpu_constraints",
+];
+
+/// The candidate constructs the local gate refuses unsupported
+/// instead of modelling: macro semantics it cannot prove from
+/// the candidate alone.
+///
+/// The gate judges branch activation and content position. A
+/// construct refuses when it can move either judgement:
+///
+/// * a branch (`%if` family, including the implicit
+///   `_target_os` of `%ifos`) keyed on a macro that is
+///   conditionally defined, redefined, `%undef`d or
+///   parameterised — directly or through another definition's
+///   value — or defined only after the branch, when the value
+///   at the branch is the predefined or inherited one the
+///   candidate table does not carry;
+/// * an affixed header reference: a header macro
+///   (`HEADER_MACROS`), or a macro whose value is exactly one,
+///   embedded in a larger string/token in a branch or in the
+///   value of a macro a branch keys on, instead of standing as
+///   the whole operand/token or the whole value; a header
+///   reference in a `Target:` / `Changetarget:` value a branch
+///   keys on counts as affixed, as the value is a target
+///   string, not the cpu itself;
+/// * a branch keyed on an inherited-environment macro
+///   (`INHERITED_ENV_MACROS`), directly or through a value;
+/// * a non-plain macro reference (conditional, default,
+///   parameterised) in a branch or in the value of a macro a
+///   branch keys on: it resolves definedness the gate cannot
+///   see into one deterministic branch;
+/// * macro-expanded content: a bare macro-reference line, or a
+///   macro reference in keyword position, whose expansion
+///   decides what content the line is; and a server provenance
+///   marker (`### from ...`) spelled in the candidate, which
+///   the evaluator would read as a section boundary.
+///
+/// A construct that cannot move the judgement stays supported:
+/// a conditionally defined macro used only as a directive
+/// token, a conditional expansion in a token, and every
+/// unconditional single definition a branch keys on (its value
+/// names the combinations `candidate_environments` judges).
+/// `Target:` / `Changetarget:` count as definitions of
+/// `_target_cpu`, as the evaluator applies them.
+fn candidate_unsupported_findings(project: &str, config: &str) -> Vec<PrjconfFinding> {
+    let lines = candidate_lines(config);
+    let mut definitions: Vec<CandidateDefinition> = Vec::new();
+    let mut undefined_names: HashSet<String> = HashSet::new();
+    // Branch reference sites: (candidate line, referenced name,
+    // plain, affixed in its operand/token). The conditional
+    // line is the judgement the reference can move.
+    let mut branch_references: Vec<(usize, String, bool, bool)> = Vec::new();
+    let mut findings: Vec<PrjconfFinding> = Vec::new();
+    let report = |line: usize, message: String, findings: &mut Vec<PrjconfFinding>| {
+        if findings
+            .iter()
+            .any(|f: &PrjconfFinding| f.line == Some(line) && f.message == message)
+        {
+            return;
+        }
+        findings.push(PrjconfFinding {
+            kind: PrjconfFindingKind::UnsupportedCandidate,
+            removed_by_default_clean: false,
+            token: None,
+            severity: PrjconfSeverity::Error,
+            repository: None,
+            project: project.to_string(),
+            line: Some(line),
+            message,
+        });
+    };
+
+    let mut depth = 0usize;
+    for (number, line) in &lines {
+        let number = *number;
+        if let Some((name, value)) = distmacro_definition(line) {
+            definitions.push(CandidateDefinition {
+                name: name.split('(').next().unwrap_or(name).to_string(),
+                value: value.to_string(),
+                line: number,
+                conditional: depth > 0,
+                parameterised: name.contains('('),
+                target: false,
+            });
+            continue;
+        }
+        let Some(rest) = line.strip_prefix('%') else {
+            if line.starts_with("### from ") {
+                // The evaluator reads this as a server section
+                // marker and resets content tracking; in a
+                // candidate it is config text, so the gate
+                // cannot judge the lines after it as a section.
+                report(
+                    number,
+                    format!(
+                        "server provenance marker at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            let (first, _) = split_first_word(line);
+            if let Some(after) = target_definition_value(line) {
+                definitions.push(CandidateDefinition {
+                    name: "_target_cpu".to_string(),
+                    value: after.to_string(),
+                    line: number,
+                    conditional: depth > 0,
+                    parameterised: false,
+                    target: true,
+                });
+                continue;
+            }
+            if first.contains('%') {
+                report(
+                    number,
+                    format!(
+                        "macro reference in keyword position at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+            continue;
+        };
+        let (word, after) = split_first_word(rest);
+        match word {
+            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos" => {
+                if after.contains("%(") {
+                    report(
+                        number,
+                        format!(
+                            "shell expansion in a branch at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                        ),
+                        &mut findings,
+                    );
+                }
+                let list = word != "if" && word != "elif";
+                let top_starts: HashSet<usize> = top_level_references(after)
+                    .iter()
+                    .map(|reference| reference.start)
+                    .collect();
+                // Nested references still key the branch through
+                // the reference enclosing them; only a top-level
+                // reference can be affixed in its operand.
+                for reference in macro_references(after) {
+                    let affixed = top_starts.contains(&reference.start)
+                        && !reference_is_whole_operand(after, &reference, list);
+                    branch_references.push((number, reference.name, reference.plain, affixed));
+                }
+                if matches!(word, "ifos" | "ifnos" | "elifos") {
+                    branch_references.push((number, "_target_os".to_string(), true, false));
+                }
+                if matches!(word, "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos") {
+                    depth += 1;
+                }
+            }
+            "else" => {}
+            "endif" => {
+                depth = depth.saturating_sub(1);
+            }
+            // Not conditionals: the server ignores the line.
+            "elifnarch" | "elifnos" => {}
+            "define" | "global" => {
+                let (name, value) = split_first_word(after);
+                if !name.is_empty() {
+                    definitions.push(CandidateDefinition {
+                        name: name.split('(').next().unwrap_or(name).to_string(),
+                        value: value.to_string(),
+                        line: number,
+                        conditional: depth > 0,
+                        parameterised: name.contains('('),
+                        target: false,
+                    });
+                }
+            }
+            "undef" => {
+                let (name, _) = split_first_word(after);
+                if !name.is_empty() {
+                    undefined_names.insert(name.to_string());
+                }
+            }
+            _ if !after.is_empty()
+                && !word.is_empty()
+                && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                // `%name value` defines macro `name`.
+                definitions.push(CandidateDefinition {
+                    name: word.to_string(),
+                    value: after.to_string(),
+                    line: number,
+                    conditional: depth > 0,
+                    parameterised: false,
+                    target: false,
+                });
+            }
+            _ => {
+                // A bare macro reference (or a macro in keyword
+                // position): its expansion is the line's content.
+                report(
+                    number,
+                    format!(
+                        "macro-expanded content at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+        }
+    }
+
+    // A name whose value can vary: defined more than once,
+    // defined inside a conditional, `%undef`d, or parameterised.
+    let mut unstable: HashSet<&str> = HashSet::new();
+    let mut definition_count: HashMap<&str, usize> = HashMap::new();
+    for definition in &definitions {
+        *definition_count.entry(&definition.name).or_insert(0) += 1;
+        if definition.conditional || definition.parameterised {
+            unstable.insert(&definition.name);
+        }
+    }
+    for (name, count) in &definition_count {
+        if *count > 1 {
+            unstable.insert(name);
+        }
+    }
+    for name in &undefined_names {
+        unstable.insert(name);
+    }
+
+    let definition_by_name: HashMap<&str, &CandidateDefinition> = definitions
+        .iter()
+        .map(|definition| (definition.name.as_str(), definition))
+        .collect();
+
+    // The macros carrying a header value unchanged: the header
+    // macros, and every stable macro whose value is exactly a
+    // reference to one of them. Affixing one in a branch or in
+    // a keyed definition's value refuses.
+    let mut header_valued: HashSet<String> =
+        HEADER_MACROS.iter().map(|name| name.to_string()).collect();
+    loop {
+        let mut grew = false;
+        for definition in &definitions {
+            if definition.target
+                || unstable.contains(definition.name.as_str())
+                || header_valued.contains(&definition.name)
+            {
+                continue;
+            }
+            if let Some(referenced) = exact_reference_name(&definition.value)
+                && header_valued.contains(&referenced)
+            {
+                header_valued.insert(definition.name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (branch_line, name, plain, affixed) in &branch_references {
+        if *plain && *affixed && header_valued.contains(name) {
+            report(
+                *branch_line,
+                format!(
+                    "affixed header macro reference `{name}` at line {branch_line} is unsupported in a prjconf candidate branch; refusing to evaluate it locally"
+                ),
+                &mut findings,
+            );
+        }
+    }
+
+    // Walk every branch reference through the values of the
+    // macros it reaches. The conditional line stays the site a
+    // finding names, however deep the value chain runs.
+    for (branch_line, name, plain, _) in &branch_references {
+        let mut stack: Vec<(String, bool, usize)> = vec![(name.clone(), *plain, *branch_line)];
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some((name, plain, site)) = stack.pop() {
+            if !plain {
+                report(
+                    site,
+                    format!(
+                        "non-plain macro reference `%{{{name}...}}` at line {site} is unsupported in a prjconf candidate branch; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+            if INHERITED_ENV_MACROS.contains(&name.as_str()) {
+                report(
+                    site,
+                    format!(
+                        "branch keyed on inherited-environment macro `{name}` at line {site} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            if unstable.contains(name.as_str()) {
+                report(
+                    site,
+                    format!(
+                        "branch keyed on conditionally defined, redefined or undefined macro `{name}` at line {site} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(definition) = definition_by_name.get(name.as_str()) else {
+                continue;
+            };
+            // A definition after the branch changes the value
+            // only for later branches; the candidate table
+            // carries the defined value, not the predefined or
+            // inherited value at this branch. A `Target:` after
+            // the branch is exempt: the table does not carry
+            // its value, and the branch judges on the
+            // architecture dimension.
+            if definition.line > *branch_line && !definition.target {
+                report(
+                    *branch_line,
+                    format!(
+                        "branch keyed on macro `{name}` at line {branch_line} before its definition at line {} is unsupported in a prjconf candidate; refusing to evaluate it locally",
+                        definition.line
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            // A header reference embedded in the value of a
+            // macro a branch keys on is affixed, unless the
+            // value is exactly that reference. A `Target:`
+            // value is a target string, so any header
+            // reference in it is affixed for a branch after it.
+            if definition.target {
+                if definition.line < *branch_line {
+                    for reference in top_level_references(&definition.value) {
+                        if reference.plain && header_valued.contains(&reference.name) {
+                            report(
+                                definition.line,
+                                format!(
+                                    "affixed header macro reference `{}` at line {} is unsupported in a prjconf candidate branch; refusing to evaluate it locally",
+                                    reference.name, definition.line
+                                ),
+                                &mut findings,
+                            );
+                        }
+                    }
+                }
+            } else if exact_reference_name(&definition.value).is_none() {
+                for reference in top_level_references(&definition.value) {
+                    if reference.plain && header_valued.contains(&reference.name) {
+                        report(
+                            definition.line,
+                            format!(
+                                "affixed header macro reference `{}` at line {} is unsupported in a prjconf candidate branch; refusing to evaluate it locally",
+                                reference.name, definition.line
+                            ),
+                            &mut findings,
+                        );
+                    }
+                }
+            }
+            if definition.value.contains("%(") {
+                report(
+                    definition.line,
+                    format!(
+                        "shell expansion in the value of macro `{name}` at line {} is unsupported in a prjconf candidate branch; refusing to evaluate it locally",
+                        definition.line
+                    ),
+                    &mut findings,
+                );
+            }
+            for reference in macro_references(&definition.value) {
+                stack.push((reference.name, reference.plain, definition.line));
+            }
+        }
+    }
+
+    findings.sort_by_key(|f| f.line.unwrap_or(0));
+    findings
+}
+
+/// Evaluate a candidate own config locally, as the whole
+/// buildconfig of one repository: the `prjconf set` gate. The
+/// candidate has no repository context, so it is judged in every
+/// architecture/repository combination it can be active in
+/// (`candidate_environments`): a `FromScratch:` misplaced only
+/// on another architecture, or only in another repository, is a
+/// parse error here, while mutually exclusive branches stay
+/// valid because each combination is evaluated separately. The
+/// synthetic header mirrors the server's own-section markers, so
+/// `FromScratch:` position, stray `%endif` and unclosed `%if`
+/// judge exactly as `validate` judges them. A construct the
+/// gate does not model (`candidate_unsupported_findings`)
+/// refuses unsupported before any evaluation. Findings carry
+/// the candidate's own line numbers, no repository (the
+/// candidate has no repository context), and are reported
+/// once, however many combinations produce them.
+fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding> {
+    let unsupported = candidate_unsupported_findings(project, config);
+    if !unsupported.is_empty() {
+        return unsupported;
+    }
+    let Some(environments) = candidate_environments(project, config) else {
+        return vec![PrjconfFinding {
+            kind: PrjconfFindingKind::UnsupportedCandidate,
+            removed_by_default_clean: false,
+            token: None,
+            severity: PrjconfSeverity::Error,
+            repository: None,
+            project: project.to_string(),
+            line: None,
+            message: format!(
+                "prjconf candidate names more than {MAX_CANDIDATE_ENVIRONMENTS} architecture/repository combinations; refusing to evaluate it locally"
+            ),
+        }];
+    };
+    // The header is four lines in every environment.
+    let line_map: HashMap<usize, usize> = (1..=config.lines().count())
+        .map(|line| (4 + line, line))
+        .collect();
+    let mut findings: Vec<PrjconfFinding> = Vec::new();
+    let mut seen: HashSet<(PrjconfFindingKind, Option<usize>, String)> = HashSet::new();
+    for (arch, repository) in &environments {
+        let header = format!(
+            "### from {project}\n%define _repository {repository}\n%define _project {project}\n%define _is_this_project 1\n"
+        );
+        let buildconfig = format!("{header}{config}");
+        // Only the path-independent kinds judge a candidate: a
+        // dead branch, duplicate or shadowed avoid in these
+        // synthetic evaluations says nothing about the project's
+        // repositories — that is `validate`'s cross-repository
+        // judgement.
+        for mut finding in evaluate_buildconfig(&buildconfig, arch, repository, project, &line_map)
+            .findings
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    PrjconfFindingKind::ParseError
+                        | PrjconfFindingKind::UnclosedIf
+                        | PrjconfFindingKind::UnknownKeyword
+                )
+            })
+        {
+            // The evaluation repository is synthetic: it never
+            // surfaces in a candidate finding.
+            finding.repository = None;
+            if seen.insert((finding.kind, finding.line, finding.message.clone())) {
+                findings.push(finding);
+            }
+        }
+    }
+    findings
+}
+
 impl ObsClient<'_> {
     /// Read a project's raw prjconf (`GET /source/<project>/_config`).
     /// An absent config reads as an empty string, not a 404.
@@ -2862,6 +3876,84 @@ impl ObsClient<'_> {
                 ),
             ))
         }
+    }
+
+    /// Set a project's prjconf to `config`
+    /// (`PUT /source/<project>/_config`): the validated write
+    /// behind `prjconf set`. Dry-run by default; `--live` applies
+    /// the write. An empty `config` deletes the config.
+    ///
+    /// The candidate is evaluated locally before any request, in
+    /// every architecture/repository combination it can be
+    /// active in: a candidate with error findings (a parse error,
+    /// an unclosed `%if`, or a construct the local gate does not
+    /// model — a branch keyed on a conditionally defined,
+    /// redefined or undefined macro, on the inherited-project
+    /// environment, or on a conditional/default expansion, an
+    /// affixed header macro reference, and macro-expanded
+    /// content) refuses with `ValidationFailed`
+    /// and nothing is written, in dry-run as in live. Warning
+    /// findings ride the result. The current config is read
+    /// first: an unchanged
+    /// candidate writes nothing, and a live write re-reads just
+    /// before the PUT and refuses when the config changed in
+    /// between, so an edit in between is never silently
+    /// overwritten. Shares `project_config`'s credential gate and
+    /// name check.
+    pub fn set_project_config(
+        &self,
+        project: &str,
+        config: &str,
+        dry_run: &DryRun,
+    ) -> Result<PrjconfSetResult, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        let findings = evaluate_candidate_config(project, config);
+        if findings
+            .iter()
+            .any(|f| f.severity == PrjconfSeverity::Error)
+        {
+            let refusal = if findings
+                .iter()
+                .any(|f| f.kind == PrjconfFindingKind::UnsupportedCandidate)
+            {
+                "prjconf candidate uses constructs the local gate does not support; refusing to set"
+            } else {
+                "prjconf candidate has parse errors; refusing to set"
+            };
+            return Err(GeectlError::new(
+                ErrorKind::ValidationFailed,
+                format!("{refusal}\n{}", format_prjconf_report(&findings, &[])),
+            ));
+        }
+        let current = self.project_config(project)?;
+        let changed = current != config;
+        let applied = if !changed {
+            false
+        } else if dry_run.allow(&format!("put config for {project}")) {
+            let reread = self.project_config(project)?;
+            if reread != current {
+                return Err(GeectlError::new(
+                    ErrorKind::ValidationFailed,
+                    "project config changed since it was read; refusing to set",
+                ));
+            }
+            self.put_project_config(project, config)?;
+            true
+        } else {
+            false
+        };
+        Ok(PrjconfSetResult {
+            project: project.to_string(),
+            applied,
+            changed,
+            config: config.to_string(),
+            findings,
+        })
     }
 
     /// Validate a project's prjconf across its repositories: every
@@ -4440,6 +5532,27 @@ mod tests {
     }
 
     #[test]
+    fn map_buildconfig_to_own_keeps_a_header_shaped_define_inside_macros() {
+        // A `%define _repository` line inside the own `Macros:`
+        // section is own content, not an injected server header:
+        // it stays in the section and maps to its own line.
+        let own = "Macros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let buildconfig = "### from home:test\n%define _repository standard\n%define _project home:test\n%define _is_this_project 1\nMacros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let map = map_buildconfig_to_own(buildconfig, own, "home:test").expect("maps");
+        assert_eq!(map.get(&5), Some(&1));
+        assert_eq!(map.get(&6), Some(&2));
+        assert_eq!(map.get(&8), Some(&4));
+        // The flushed block the server emits before the own lines
+        // can carry the same shape; it strips as one block and the
+        // own lines still map.
+        let flushed = "### from home:test\n%define _repository standard\n%define _project home:test\n%define _is_this_project 1\n\nMacros:\n%define _repository flushed9\n:Macros\n\nMacros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let map = map_buildconfig_to_own(flushed, own, "home:test").expect("maps");
+        assert_eq!(map.get(&10), Some(&1));
+        assert_eq!(map.get(&11), Some(&2));
+        assert_eq!(map.get(&13), Some(&4));
+    }
+
+    #[test]
     fn map_buildconfig_to_own_handles_a_relocated_macros_section() {
         // The server's layout for a config holding an unclosed
         // `macros:` section: the section is relocated to the trailing
@@ -5409,6 +6522,739 @@ mod tests {
     /// constants that build it, so a drift from the home stanza
     /// fails here.
     const RPMCRAB_STANZA: &str = "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.\n# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,\n# so when a branched package BuildRequires either of them, the solver picks\n# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for\n# all package builds in this project.\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat";
+
+    #[test]
+    fn set_project_config_live_puts_the_candidate() {
+        let http = inject_http("Prefer: foo\n").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let candidate = "Prefer: foo\nPrefer: bar\n";
+        let result = client
+            .set_project_config("home:test", candidate, &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(result.changed);
+        assert_eq!(result.config, candidate);
+        assert!(result.findings.is_empty());
+        assert_eq!(http.put_calls().len(), 1);
+        assert_eq!(http.put_calls()[0].1, candidate);
+    }
+
+    #[test]
+    fn set_project_config_dry_run_writes_nothing() {
+        let http = inject_http("Prefer: foo\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let result = client
+            .set_project_config("home:test", "Prefer: bar\n", &dry)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(result.changed);
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: put config for home:test".to_string()]
+        );
+    }
+
+    #[test]
+    fn set_project_config_unchanged_writes_nothing() {
+        let http = inject_http("Prefer: foo\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config("home:test", "Prefer: foo\n", &live)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(!result.changed);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_config_refuses_a_parse_error_candidate() {
+        // A stray %endif and an unclosed %if refuse before any
+        // request: no GET, no PUT, in dry-run as in live.
+        for candidate in [
+            "Prefer: foo\n%endif\n",
+            "%if 1\nPrefer: foo\n",
+            "Prefer: foo\nFromScratch:\n",
+            "%if 0\n%endif\n%endif\n",
+        ] {
+            let http = FakeHttp::new();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let live = DryRun::new(false);
+            let err = client
+                .set_project_config("home:test", candidate, &live)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ValidationFailed, "{candidate:?}");
+            assert!(http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_project_config_refuses_fromscratch_misplaced_on_another_arch_or_repository() {
+        // The candidate gate has no repository context, so it
+        // judges every architecture/repository combination the
+        // candidate can be active in: a `FromScratch:` misplaced
+        // only on aarch64, or only in another repository, refuses
+        // in dry-run as in live, before any request.
+        for candidate in [
+            "Prefer: foo\n%ifarch aarch64\nFromScratch:\n%endif\n",
+            "%ifarch aarch64\nPrefer: foo\n%endif\nFromScratch:\n",
+            "Prefer: foo\n%ifnarch x86_64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch x86_64\nPrefer: bar\n%else\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch x86_64\nPrefer: bar\n%elifarch aarch64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch custom9\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch aarch64\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n%endif\n",
+            "Prefer: foo\n%ifnarch x86_64 i586 aarch64 armv5b armv5tel armv6l armv7l armv8l ppc ppc64 ppc64le s390 s390x riscv32 riscv64 mips mips64 mipsel mips64el sparc sparc64 alpha loongarch64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" != \"standard\" && \"%{_repository}\" != \"images\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if %{_repository} == images\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"standard\"\nPrefer: bar\n%elif \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "%ifarch %{arm}\nPrefer: foo\n%endif\nFromScratch:\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"armv6l\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "%define myarch custom9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myrepo images\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"_hidden\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\nDistmacro: %define myarch custom9\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // A header-shaped definition inside a `Macros:` section
+            // is macro content, not a server header: it does not
+            // override the synthetic repository/project, so the
+            // misplaced `FromScratch:` still judges.
+            "Macros:\n%define _repository other9\n:macros\nPrefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "Macros:\n%define _project other9\n:macros\nPrefer: foo\n%if \"%{_project}\" == \"home:test\"\nFromScratch:\n%endif\n",
+        ] {
+            for dry in [true, false] {
+                let http = FakeHttp::new();
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let mode = DryRun::new(dry);
+                let err = client
+                    .set_project_config("home:test", candidate, &mode)
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::ValidationFailed,
+                    "{candidate:?} dry={dry}"
+                );
+                assert!(http.get_calls().is_empty(), "{candidate:?} dry={dry}");
+                assert!(http.put_calls().is_empty(), "{candidate:?} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_project_config_accepts_mutually_exclusive_fromscratch_branches() {
+        // A `FromScratch:` that is the first content line in every
+        // architecture/repository combination where it is active
+        // is valid, even when another branch carries content.
+        for candidate in [
+            "%ifarch x86_64\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "%ifarch x86_64\nFromScratch:\n%else\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%ifarch x86_64\nPrefer: foo\n%endif\n%ifarch aarch64\nFromScratch:\n%endif\n",
+            "%if \"%{_repository}\" == \"standard\"\nPrefer: foo\n%endif\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "%if 0\nPrefer: foo\n%endif\nFromScratch:\n",
+            "FromScratch:\n%ifarch aarch64\nPrefer: foo\n%endif\n",
+            "%ifarch aarch64\nPrefer: foo\n%else\n%ifarch x86_64\nFromScratch:\n%endif\n%endif\n",
+            "%ifarch aarch64\n%if \"%{_repository}\" == \"images\"\nPrefer: foo\n%endif\n%endif\n%ifarch x86_64\n%if \"%{_repository}\" == \"standard\"\nFromScratch:\n%endif\n%endif\n",
+            "Macros:\n%ifarch custom9\nFromScratch:\n:macros\nPrefer: foo\n",
+            "# %ifarch custom9\nFromScratch:\nPrefer: foo\n",
+            "%if \"%{_target_cpu}\" == \"custom9\"\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "%define myarch custom9\n%ifarch %{myarch}\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "Distmacro: %define myarch custom9\n%ifarch %{myarch}\nPrefer: foo\n%endif\n",
+        ] {
+            let http = inject_http("");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(true);
+            let result = client
+                .set_project_config("home:test", candidate, &dry)
+                .expect(candidate);
+            assert!(result.changed, "{candidate:?}");
+            assert!(!result.applied, "{candidate:?}");
+            assert!(
+                result.findings.is_empty(),
+                "{candidate:?}: {:?}",
+                result.findings
+            );
+            assert!(http.put_calls().is_empty(), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn set_project_config_unknown_keyword_on_another_arch_warns_but_writes() {
+        let http = inject_http("").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config(
+                "home:test",
+                "%ifarch aarch64\nBoguskeyword: foo\n%endif\n",
+                &live,
+            )
+            .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
+        assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
+        assert_eq!(result.findings[0].line, Some(2));
+        assert_eq!(result.findings[0].repository, None);
+    }
+
+    #[test]
+    fn evaluate_candidate_config_refuses_past_the_environment_cap() {
+        // A candidate naming more combinations than the gate
+        // evaluates refuses rather than passing on a partial
+        // judgement.
+        let archs: Vec<String> = (0..600).map(|i| format!("arch{i}")).collect();
+        let candidate = format!("%ifarch {}\nPrefer: foo\n%endif\n", archs.join(" "));
+        let findings = evaluate_candidate_config("home:test", &candidate);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, PrjconfFindingKind::UnsupportedCandidate);
+        assert_eq!(findings[0].severity, PrjconfSeverity::Error);
+    }
+
+    #[test]
+    fn set_project_config_refuses_unsupported_candidate_constructs() {
+        // The candidate gate judges a narrow subset locally and
+        // refuses the rest unsupported rather than modelling macro
+        // semantics it cannot prove: a macro whose value depends on
+        // the branch (conditionally defined, redefined or
+        // undefined), a branch keyed on the inherited-project
+        // environment, a conditional/default expansion, and
+        // macro-expanded content. Each candidate below is
+        // misplaced-`FromScratch:` in some combination the gate
+        // does not evaluate; all refuse before any request, in
+        // dry-run as in live.
+        for candidate in [
+            // Conditionally defined repository macro: the
+            // `images` value never becomes a candidate repository.
+            "%ifarch aarch64\nPrefer: foo\n%define myrepo images\n%else\n%define myrepo other\n%endif\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            // Conditionally defined architecture macro, mirrored.
+            "%if \"%{_repository}\" == \"images\"\nPrefer: foo\n%define myarch custom9\n%else\n%define myarch other9\n%endif\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // The inherited (downstream) environment:
+            // `_is_this_project` is absent there.
+            "Prefer: foo\n%if 0%{?_is_this_project} == 0\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if 0%{?_is_in_project} == 0\nFromScratch:\n%endif\n",
+            // Macro-expanded content: a bare macro line, its
+            // braced form, and a macro in keyword position.
+            "%define evil Prefer: foo\n%evil\nFromScratch:\n",
+            "%define evil Prefer: foo\n%{evil}\nFromScratch:\n",
+            "%define fs FromScratch\nPrefer: foo\n%{fs}:\n",
+            // Conditionally defined through `Distmacro:`.
+            "%ifarch aarch64\nDistmacro: %define myarch custom9\n%else\nDistmacro: %define myarch other9\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // Redefined and conditionally undefined macros.
+            "%define myarch custom9\n%define myarch other9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myarch custom9\n%ifarch aarch64\n%undef myarch\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // Conditional/default expansion of a macro the
+            // candidate does not define: its value is inherited.
+            "Prefer: foo\n%ifarch %{?parentarch:custom9}\nFromScratch:\n%endif\n",
+            "%define myrepo %{?parent:images}%{!?parent:other}\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            // Shorthand and parameterised definitions, a
+            // definition after the branch, a conditional
+            // `_target_os` behind `%ifos`, an inherited value
+            // reaching `_target_cpu` through `Target:`, shell
+            // expansion in a branch, and a server provenance
+            // marker spelled in the candidate.
+            "%ifarch aarch64\n%myarch custom9\n%else\n%myarch other9\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myarch(x) custom9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n%define myarch custom9\n",
+            "%ifarch aarch64\n%define _target_os windows\n%else\n%define _target_os linux\n%endif\nPrefer: foo\n%ifos windows\nFromScratch:\n%endif\n",
+            "%define cpu %{?_is_this_project:other9}%{!?_is_this_project:custom9}\nTarget: %{cpu}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%(echo custom9)\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n### from other\nFromScratch:\n",
+            // A branch macro whose value reaches a conditionally
+            // defined macro through another definition.
+            "%ifarch aarch64\n%define inner images\n%else\n%define inner other\n%endif\n%define myrepo %{inner}\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+        ] {
+            for dry in [true, false] {
+                let http = FakeHttp::new();
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let mode = DryRun::new(dry);
+                let err = client
+                    .set_project_config("home:test", candidate, &mode)
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::ValidationFailed,
+                    "{candidate:?} dry={dry}"
+                );
+                assert!(
+                    err.context.contains("unsupported_candidate"),
+                    "{candidate:?} dry={dry}: {}",
+                    err.context
+                );
+                assert!(http.get_calls().is_empty(), "{candidate:?} dry={dry}");
+                assert!(http.put_calls().is_empty(), "{candidate:?} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_project_config_accepts_macros_outside_branch_judgement() {
+        // Constructs the gate does not need to model stay
+        // supported when they cannot move a branch or content:
+        // a conditionally defined macro used only as a directive
+        // token, and a conditional expansion in a token.
+        for candidate in [
+            "%ifarch aarch64\n%define flavor foo\n%else\n%define flavor bar\n%endif\nPrefer: %{flavor}\n",
+            "Prefer: %{?parent:foo}\n",
+            "Distmacro: %define flavor foo\nPrefer: %{flavor}\n",
+            "Macros:\n### from other\n:macros\nPrefer: foo\n",
+        ] {
+            let http = inject_http("");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(true);
+            let result = client
+                .set_project_config("home:test", candidate, &dry)
+                .expect(candidate);
+            assert!(result.changed, "{candidate:?}");
+            assert!(
+                result.findings.is_empty(),
+                "{candidate:?}: {:?}",
+                result.findings
+            );
+            assert!(http.put_calls().is_empty(), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn evaluate_candidate_config_reports_each_finding_once_across_environments() {
+        let findings = evaluate_candidate_config("home:test", "Boguskeyword: foo\n%endif\n");
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        // Candidate findings carry no repository: the candidate
+        // has no repository context, so a synthetic evaluation
+        // repository never surfaces.
+        assert!(
+            findings.iter().all(|f| f.repository.is_none()),
+            "{findings:?}"
+        );
+        let findings = evaluate_candidate_config(
+            "home:test",
+            "%if \"%{_repository}\" != \"standard\"\nBoguskeyword: foo\n%endif\n",
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].repository, None);
+    }
+
+    #[test]
+    fn evaluate_candidate_config_judges_cross_dimension_header_equality() {
+        // A branch active only when two header dimensions are
+        // equal, or a header equals a fixed value (`linux`, the
+        // project, a `Target:` cpu) in the other dimension, is
+        // judged in that combination: the misplaced
+        // `FromScratch:` refuses as a parse error, exactly as the
+        // named real combination evaluates. An affixed header
+        // reference refuses unsupported instead. The
+        // separate-dimension idiom stays judged.
+        let judged: &[(&str, &str, &str, &str)] = &[
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifarch %{_repository}\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_os}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "linux",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_os}\" == \"%{_target_cpu}\"\nFromScratch:\n%endif\n",
+                "linux",
+                "standard",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifos %{_repository}\nFromScratch:\n%endif\n",
+                "x86_64",
+                "linux",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifarch %{_target_os}\nFromScratch:\n%endif\n",
+                "linux",
+                "standard",
+            ),
+            (
+                "custom9",
+                "Prefer: foo\n%ifarch %{_project}\nFromScratch:\n%endif\n",
+                "custom9",
+                "standard",
+            ),
+            (
+                "custom9",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_project}\" && \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+                "custom9",
+                "images",
+            ),
+            (
+                "custom9",
+                "Prefer: foo\n%if \"%{_repository}\" == \"%{_project}\" && \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Target: custom9-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Changetarget: custom9-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Target: %{arm64}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "aarch64",
+            ),
+            (
+                "home:test",
+                "%define a %{_repository}\n%define b %{_target_cpu}\nPrefer: foo\n%if \"%{a}\" == \"%{b}\"\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\" && \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+                "images",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifarch %{_repository}\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n%endif\n",
+                "images",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_target_os}\" && \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+                "linux",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_repository}\" == \"%{_target_os}\" && \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "linux",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_repository}\" == \"images\" && \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define _target_os %{_repository}\nPrefer: foo\n%if \"%{_target_os}\" == \"images\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifos windows\nPrefer: bar\n%elifos %{_repository}\nFromScratch:\n%endif\n",
+                "x86_64",
+                "linux",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifarch x86_64 # custom9\nFromScratch:\n%endif\n",
+                "custom9",
+                "standard",
+            ),
+            (
+                "home:test",
+                "%define _repository %{_target_cpu}\nPrefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+                "images",
+                "standard",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifnarch %{_repository}\nFromScratch:\n%endif\n",
+                "aarch64",
+                "standard",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifnos %{_repository}\nFromScratch:\n%endif\n",
+                "x86_64",
+                "standard",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if 0\nPrefer: bar\n%elif \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if %{_target_cpu} == %{_repository}\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "%define a \"%{_repository}\"\nPrefer: foo\n%if %{a} == \"images\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Distmacro: %define a %{_repository}\nPrefer: foo\n%if \"%{a}\" == \"%{_target_cpu}\"\nFromScratch:\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "%define _target_cpu %{_repository}\nPrefer: foo\n%if \"%{_target_cpu}\" == \"images\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define c custom9\nTarget: %{c}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "custom9",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\nTarget: other9-linux\n",
+                "custom9",
+                "custom9",
+            ),
+            (
+                "standard",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_project}\" && \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+                "standard",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}\" == \"%{_repository}\" && \"%{_repository}\" == \"standard\"\nFromScratch:\n%endif\n",
+                "standard",
+                "standard",
+            ),
+            (
+                "home:test",
+                "%define _target_os custom9\nPrefer: foo\n%ifos custom9\n%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%endif\n%endif\n",
+                "custom9",
+                "custom9",
+            ),
+        ];
+        let unsupported: &[(&str, &str, &str, &str)] = &[
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_repository}x\" == \"imagesx\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"x%{_repository}\" == \"ximages\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_cpu}x\" == \"aarch64x\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "standard",
+            ),
+            (
+                "home:test",
+                "%define a x%{_repository}\nPrefer: foo\n%if \"%{a}\" == \"ximages\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define a %{_repository}\nPrefer: foo\n%if \"%{a}x\" == \"imagesx\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define a %{_repository}\n%define b x%{a}\nPrefer: foo\n%if \"%{b}\" == \"ximages\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%ifarch %{_repository}x\nFromScratch:\n%endif\n",
+                "imagesx",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_repository} %{_target_cpu}\" == \"images aarch64\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Target: %{_repository}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"images\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define c %{_repository}\nTarget: %{c}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"images\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_os}x\" == \"linuxx\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "standard",
+            ),
+            (
+                "linux",
+                "Prefer: foo\n%if \"%{_project}x\" == \"linuxx\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "standard",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n%define _repository custom9\n",
+                "x86_64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if \"%{_target_os}\" == \"linux\"\nFromScratch:\n%endif\n%define _target_os windows\n",
+                "x86_64",
+                "standard",
+            ),
+            (
+                "home:test",
+                "%define a %{_repository}\nPrefer: foo\n%ifarch %{a}x\nFromScratch:\n%endif\n",
+                "imagesx",
+                "images",
+            ),
+            (
+                "home:test",
+                "%define a %{_repository}-%{_target_cpu}\nPrefer: foo\n%if \"%{a}\" == \"images-aarch64\"\nFromScratch:\n%endif\n",
+                "aarch64",
+                "images",
+            ),
+            (
+                "home:test",
+                "Prefer: foo\n%if 0\nPrefer: bar\n%elif \"%{_repository}x\" == \"imagesx\"\nFromScratch:\n%endif\n",
+                "x86_64",
+                "images",
+            ),
+        ];
+        for (cases, kind) in [
+            (judged, PrjconfFindingKind::ParseError),
+            (unsupported, PrjconfFindingKind::UnsupportedCandidate),
+        ] {
+            for (project, candidate, arch, repository) in cases {
+                // The named real combination misplaces the
+                // `FromScratch:`.
+                let header = format!(
+                    "### from {project}\n%define _repository {repository}\n%define _project {project}\n%define _is_this_project 1\n"
+                );
+                let buildconfig = format!("{header}{candidate}");
+                let line_map: HashMap<usize, usize> = (1..=candidate.lines().count())
+                    .map(|line| (4 + line, line))
+                    .collect();
+                let outcome =
+                    evaluate_buildconfig(&buildconfig, arch, repository, project, &line_map);
+                assert!(
+                    has_finding(&outcome, PrjconfFindingKind::ParseError),
+                    "real {arch}/{repository}: {candidate:?}: {:?}",
+                    outcome.findings
+                );
+                let findings = evaluate_candidate_config(project, candidate);
+                assert!(
+                    findings.iter().any(|f| f.kind == kind),
+                    "{candidate:?}: {findings:?}"
+                );
+            }
+        }
+        // The separate-dimension idiom and whole-operand header
+        // equality stay judged and clean when the
+        // `FromScratch:` is first content in its branch.
+        for candidate in [
+            "%if \"%{_repository}\" == \"images\" && \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%if \"%{_target_cpu}\" == \"aarch64\" && \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%ifarch %{_repository}\nFromScratch:\n%else\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%if \"%{_target_cpu}\" == \"%{_repository}\"\nFromScratch:\n%else\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%define a x%{_repository}\nPrefer: %{a}\n",
+            "Prefer: %{_repository}x\n",
+            "%ifos windows\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "%ifarch %{_project}\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+        ] {
+            let findings = evaluate_candidate_config("home:test", candidate);
+            assert!(findings.is_empty(), "{candidate:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn set_project_config_unknown_keyword_warns_but_writes() {
+        let http = inject_http("").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config("home:test", "Boguskeyword: foo\n", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
+        assert_eq!(result.findings[0].line, Some(1));
+        assert_eq!(result.findings[0].repository, None);
+    }
+
+    #[test]
+    fn set_project_config_refuses_when_config_changed_since_read() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:test/_config",
+                &["Prefer: foo\n", "Prefer: other\n"],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:test/_config",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let err = client
+            .set_project_config("home:test", "Prefer: bar\n", &live)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_config_without_credentials_fails_closed() {
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("set without credentials must fail at construction");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.put_calls().is_empty());
+    }
 
     fn inject_http(own: &str) -> FakeHttp {
         FakeHttp::new().with_get("https://api.opensuse.org/source/home:test/_config", own)

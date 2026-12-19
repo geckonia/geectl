@@ -208,6 +208,9 @@ _geectl() {
             geectl__subcmd__build,dependson)
                 cmd="geectl__subcmd__build__subcmd__dependson"
                 ;;
+            geectl__subcmd__build,display)
+                cmd="geectl__subcmd__build__subcmd__display"
+                ;;
             geectl__subcmd__build,download-binary)
                 cmd="geectl__subcmd__build__subcmd__download__subcmd__binary"
                 ;;
@@ -279,6 +282,9 @@ _geectl() {
                 ;;
             geectl__subcmd__build__subcmd__help,dependson)
                 cmd="geectl__subcmd__build__subcmd__help__subcmd__dependson"
+                ;;
+            geectl__subcmd__build__subcmd__help,display)
+                cmd="geectl__subcmd__build__subcmd__help__subcmd__display"
                 ;;
             geectl__subcmd__build__subcmd__help,download-binary)
                 cmd="geectl__subcmd__build__subcmd__help__subcmd__download__subcmd__binary"
@@ -697,6 +703,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__build,dependson)
                 cmd="geectl__subcmd__help__subcmd__build__subcmd__dependson"
                 ;;
+            geectl__subcmd__help__subcmd__build,display)
+                cmd="geectl__subcmd__help__subcmd__build__subcmd__display"
+                ;;
             geectl__subcmd__help__subcmd__build,download-binary)
                 cmd="geectl__subcmd__help__subcmd__build__subcmd__download__subcmd__binary"
                 ;;
@@ -897,6 +906,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__prjconf,clean)
                 cmd="geectl__subcmd__help__subcmd__prjconf__subcmd__clean"
+                ;;
+            geectl__subcmd__help__subcmd__prjconf,set)
+                cmd="geectl__subcmd__help__subcmd__prjconf__subcmd__set"
                 ;;
             geectl__subcmd__help__subcmd__prjconf,show)
                 cmd="geectl__subcmd__help__subcmd__prjconf__subcmd__show"
@@ -1393,6 +1405,9 @@ _geectl() {
             geectl__subcmd__prjconf,help)
                 cmd="geectl__subcmd__prjconf__subcmd__help"
                 ;;
+            geectl__subcmd__prjconf,set)
+                cmd="geectl__subcmd__prjconf__subcmd__set"
+                ;;
             geectl__subcmd__prjconf,show)
                 cmd="geectl__subcmd__prjconf__subcmd__show"
                 ;;
@@ -1404,6 +1419,9 @@ _geectl() {
                 ;;
             geectl__subcmd__prjconf__subcmd__help,help)
                 cmd="geectl__subcmd__prjconf__subcmd__help__subcmd__help"
+                ;;
+            geectl__subcmd__prjconf__subcmd__help,set)
+                cmd="geectl__subcmd__prjconf__subcmd__help__subcmd__set"
                 ;;
             geectl__subcmd__prjconf__subcmd__help,show)
                 cmd="geectl__subcmd__prjconf__subcmd__help__subcmd__show"
@@ -2859,7 +2877,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build)
-            opts="-h --format --debug --debug-body --live --instance --help results wait-for-results verdict build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames help"
+            opts="-h --format --debug --debug-body --live --instance --help results wait-for-results verdict display build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3118,6 +3136,32 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__build__subcmd__display)
+            opts="-h --revision --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --revision)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__build__subcmd__download__subcmd__binary)
             opts="-h --output --all --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -3167,7 +3211,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__help)
-            opts="results wait-for-results verdict build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames help"
+            opts="results wait-for-results verdict display build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3293,6 +3337,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__help__subcmd__dependson)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__build__subcmd__help__subcmd__display)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5705,7 +5763,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__build)
-            opts="results wait-for-results verdict build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames"
+            opts="results wait-for-results verdict display build-log build-status job-status rebuild-package restart-build abort-build wipe-binaries buildinfo buildconfig build-history job-history list-binaries download-binary fileinfo dependson whatdependson whatdependson-substring check-constraints list-repositories check-sonames"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5831,6 +5889,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__build__subcmd__dependson)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__build__subcmd__display)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -6951,7 +7023,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__prjconf)
-            opts="show validate clean"
+            opts="show set validate clean"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6965,6 +7037,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__prjconf__subcmd__clean)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__prjconf__subcmd__set)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9957,7 +10043,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__prjconf)
-            opts="-h --format --debug --debug-body --live --instance --help show validate clean help"
+            opts="-h --format --debug --debug-body --live --instance --help show set validate clean help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10001,7 +10087,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__prjconf__subcmd__help)
-            opts="show validate clean help"
+            opts="show set validate clean help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10042,6 +10128,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__prjconf__subcmd__help__subcmd__set)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__prjconf__subcmd__help__subcmd__show)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -10063,6 +10163,32 @@ _geectl() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__prjconf__subcmd__set)
+            opts="-h --from-file --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --from-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

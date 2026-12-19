@@ -2295,6 +2295,20 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to judge:_default' \
 && ret=0
 ;;
+(display)
+_arguments "${_arguments_options[@]}" : \
+'--revision=[The unexpanded source srcmd5 to bind rows to]:REVISION:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package is in:_default' \
+':package -- The package to read the display for:_default' \
+&& ret=0
+;;
 (build-log)
 _arguments "${_arguments_options[@]}" : \
 '--start=[Start reading at this byte offset; a negative offset reads from the end of the log]:START:_default' \
@@ -2634,6 +2648,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verdict)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(display)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4745,6 +4763,19 @@ _arguments "${_arguments_options[@]}" : \
 ':project -- The project to read the prjconf of:_default' \
 && ret=0
 ;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+'--from-file=[The file holding the new prjconf; \`-\` reads stdin]:FROM_FILE:_files' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':project -- The project to set the prjconf of:_default' \
+&& ret=0
+;;
 (validate)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -4783,6 +4814,10 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:geectl-prjconf-help-command-$line[1]:"
         case $line[1] in
             (show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5319,6 +5354,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (verdict)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(display)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5926,6 +5965,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (validate)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6160,6 +6203,7 @@ _geectl__subcmd__build_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -6229,6 +6273,11 @@ _geectl__subcmd__build__subcmd__dependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build dependson commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__display_commands] )) ||
+_geectl__subcmd__build__subcmd__display_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build display commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__download-binary_commands] )) ||
 _geectl__subcmd__build__subcmd__download-binary_commands() {
     local commands; commands=()
@@ -6245,6 +6294,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -6313,6 +6363,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__check-sonames_commands() {
 _geectl__subcmd__build__subcmd__help__subcmd__dependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help dependson commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__display_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__display_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help display commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__download-binary_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__download-binary_commands() {
@@ -7060,6 +7115,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
 'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change'\''s failure; with \`--require-all\` every judged cell must be green from the current sources, or a judged pre-existing, before the verdict is GREEN. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
+'display:Read the revision-bound build display for a package at one unexpanded source revision\: one row per repository/architecture/flavor cell, each state proven for the revision or reported unbound/\`unknown\`. A credential failure stops the read and exits non-zero' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -7127,6 +7183,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__check-sonames_commands() {
 _geectl__subcmd__help__subcmd__build__subcmd__dependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build dependson commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__display_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__display_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build display commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__download-binary_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__download-binary_commands() {
@@ -7587,6 +7648,7 @@ _geectl__subcmd__help__subcmd__person__subcmd__search_commands() {
 _geectl__subcmd__help__subcmd__prjconf_commands() {
     local commands; commands=(
 'show:Show a project'\''s raw prjconf' \
+'set:Set a project'\''s prjconf from a file. A mutation\: dry-run is the default' \
 'validate:Validate a project'\''s prjconf across its repositories. Exits 24 when error findings exist' \
 'clean:Clean a project'\''s prjconf. A mutation\: dry-run is the default. Shares validate'\''s credential gate and 32-repository bound' \
     )
@@ -7596,6 +7658,11 @@ _geectl__subcmd__help__subcmd__prjconf_commands() {
 _geectl__subcmd__help__subcmd__prjconf__subcmd__clean_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help prjconf clean commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__prjconf__subcmd__set_commands] )) ||
+_geectl__subcmd__help__subcmd__prjconf__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help prjconf set commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__prjconf__subcmd__show_commands] )) ||
 _geectl__subcmd__help__subcmd__prjconf__subcmd__show_commands() {
@@ -8670,6 +8737,7 @@ _geectl__subcmd__person__subcmd__search_commands() {
 _geectl__subcmd__prjconf_commands() {
     local commands; commands=(
 'show:Show a project'\''s raw prjconf' \
+'set:Set a project'\''s prjconf from a file. A mutation\: dry-run is the default' \
 'validate:Validate a project'\''s prjconf across its repositories. Exits 24 when error findings exist' \
 'clean:Clean a project'\''s prjconf. A mutation\: dry-run is the default. Shares validate'\''s credential gate and 32-repository bound' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -8685,6 +8753,7 @@ _geectl__subcmd__prjconf__subcmd__clean_commands() {
 _geectl__subcmd__prjconf__subcmd__help_commands() {
     local commands; commands=(
 'show:Show a project'\''s raw prjconf' \
+'set:Set a project'\''s prjconf from a file. A mutation\: dry-run is the default' \
 'validate:Validate a project'\''s prjconf across its repositories. Exits 24 when error findings exist' \
 'clean:Clean a project'\''s prjconf. A mutation\: dry-run is the default. Shares validate'\''s credential gate and 32-repository bound' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -8701,6 +8770,11 @@ _geectl__subcmd__prjconf__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'geectl prjconf help help commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__prjconf__subcmd__help__subcmd__set_commands] )) ||
+_geectl__subcmd__prjconf__subcmd__help__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl prjconf help set commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__prjconf__subcmd__help__subcmd__show_commands] )) ||
 _geectl__subcmd__prjconf__subcmd__help__subcmd__show_commands() {
     local commands; commands=()
@@ -8710,6 +8784,11 @@ _geectl__subcmd__prjconf__subcmd__help__subcmd__show_commands() {
 _geectl__subcmd__prjconf__subcmd__help__subcmd__validate_commands() {
     local commands; commands=()
     _describe -t commands 'geectl prjconf help validate commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__prjconf__subcmd__set_commands] )) ||
+_geectl__subcmd__prjconf__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl prjconf set commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__prjconf__subcmd__show_commands] )) ||
 _geectl__subcmd__prjconf__subcmd__show_commands() {

@@ -1,4 +1,4 @@
-//! `prjconf` — the project-config command group: read, validate and
+//! `prjconf` — the project-config command group: read, set, validate and
 //! clean a project's prjconf (`_config`).
 //!
 //! A project's prjconf is the file the scheduler reads to decide what
@@ -44,12 +44,15 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
-    DryRun, ObsClient, PrjconfCleanResult, PrjconfFinding, PrjconfSeverity, PrjconfSkipped,
-    PrjconfValidation, format_prjconf_report, prjconf_finding_line, prjconf_skipped_line,
+    DryRun, ObsClient, PrjconfCleanResult, PrjconfFinding, PrjconfSetResult, PrjconfSeverity,
+    PrjconfSkipped, PrjconfValidation, format_prjconf_report, prjconf_finding_line,
+    prjconf_skipped_line,
 };
 use crate::table::with_header;
 use clap::Subcommand;
 use serde_json::{Value, json};
+use std::io::Read;
+use std::path::PathBuf;
 
 /// The `prjconf` subcommands. Names are the library operation names
 /// in kebab-case, grouped under the top-level noun.
@@ -59,6 +62,26 @@ pub enum PrjconfCommand {
     Show {
         /// The project to read the prjconf of.
         project: String,
+    },
+    /// Set a project's prjconf from a file. A mutation: dry-run
+    /// is the default.
+    ///
+    /// The candidate is validated locally before any request: a
+    /// parse error, an unclosed `%if`, or a construct the local
+    /// gate does not model (a branch keyed on a conditionally
+    /// defined, redefined or undefined macro, on the
+    /// inherited-project environment, or on a
+    /// conditional/default expansion, an affixed header macro
+    /// reference, and macro-expanded content) refuses the set
+    /// and nothing is written. An
+    /// unchanged candidate writes nothing. An empty file
+    /// deletes the config.
+    Set {
+        /// The project to set the prjconf of.
+        project: String,
+        /// The file holding the new prjconf; `-` reads stdin.
+        #[arg(long)]
+        from_file: PathBuf,
     },
     /// Validate a project's prjconf across its repositories.
     /// Exits 24 when error findings exist.
@@ -115,6 +138,12 @@ pub fn run_prjconf(
                 "config": config,
             });
             Ok((payload, with_header(&format!("project: {project}"), config)))
+        }
+        PrjconfCommand::Set { project, from_file } => {
+            let config = read_candidate(&from_file)?;
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let result = client.set_project_config(&project, &config, &dry_run)?;
+            Ok((set_json(&result), render_set(&result, live)))
         }
         PrjconfCommand::Validate { project } => {
             let validation = client.validate_project_config(&project)?;
@@ -194,6 +223,60 @@ fn validation_json(validation: &PrjconfValidation) -> Value {
         "skipped": validation.skipped.iter().map(skipped_json).collect::<Vec<_>>(),
         "verdict": if validation.findings.iter().any(|f| f.severity == PrjconfSeverity::Error) { "fail" } else { "pass" },
     })
+}
+
+/// Read the `set` candidate: the `--from-file` path, or stdin
+/// for `-`. A candidate that is not UTF-8 is invalid input: a
+/// prjconf is text.
+fn read_candidate(path: &PathBuf) -> Result<String, GeectlError> {
+    let bytes = if path.as_os_str() == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes).map_err(|e| {
+            GeectlError::new(ErrorKind::InvalidInput, format!("cannot read stdin: {e}"))
+        })?;
+        bytes
+    } else {
+        std::fs::read(path).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("cannot read {}: {e}", path.display()),
+            )
+        })?
+    };
+    String::from_utf8(bytes).map_err(|_| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "prjconf candidate is not UTF-8 text",
+        )
+    })
+}
+
+fn set_json(result: &PrjconfSetResult) -> Value {
+    json!({
+        "project": result.project,
+        "applied": result.applied,
+        "changed": result.changed,
+        "config": result.config,
+        "findings": result.findings.iter().map(finding_json).collect::<Vec<_>>(),
+    })
+}
+
+fn render_set(result: &PrjconfSetResult, live: bool) -> String {
+    let mut text = format!("project: {}", result.project);
+    if !result.changed {
+        text.push_str("\nunchanged: candidate matches the current config");
+    } else if live {
+        text.push_str("\napplied: config written");
+    } else {
+        text.push_str(&format!(
+            "\ndry-run: would put config for {}",
+            result.project
+        ));
+    }
+    for finding in &result.findings {
+        text.push_str(&format!("\n{}", finding_line(finding)));
+    }
+    text
 }
 
 fn clean_json(result: &PrjconfCleanResult) -> Value {
