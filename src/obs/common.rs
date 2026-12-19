@@ -53,8 +53,12 @@ pub const SUPPORTED_PRODUCTS: &[&str] = &[
 /// (the URL and status) is kept, so the failure stays diagnosable;
 /// only the fallback route is added. Any other error passes through
 /// unchanged: only a permission denial has a `:Update` route to name.
+/// An ambiguous mutation error passes through too, whatever its
+/// kind: it may already have applied, so it is not a definitive
+/// denial and the fallback route must not invite a blind retry —
+/// its may-have-applied signal and status ride unchanged.
 pub(crate) fn map_maintenance_permission_denied(err: GeectlError, action: &str) -> GeectlError {
-    if err.kind() != ErrorKind::AuthFailed {
+    if err.kind() != ErrorKind::AuthFailed || err.may_have_applied() || err.creation_proven() {
         return err;
     }
     let mut message = format!("permission denied {action}");
@@ -62,7 +66,7 @@ pub(crate) fn map_maintenance_permission_denied(err: GeectlError, action: &str) 
         message.push_str(&format!(" ({})", err.context));
     }
     message.push_str("; branch the package from the :Update project instead");
-    GeectlError::new(ErrorKind::AuthFailed, message)
+    err.with_context(message)
 }
 
 /// True when `name` is an OBS attribute name in `NAMESPACE:NAME`
@@ -1721,6 +1725,28 @@ mod tests {
             mapped.context,
             "https://api.opensuse.org/source/foo returned 404",
         );
+    }
+
+    #[test]
+    fn map_maintenance_permission_denied_preserves_status_and_proven_creation() {
+        // A definitive denial keeps its status through the
+        // remap; a creation-proven error passes through
+        // untouched, like an ambiguous one.
+        let err = GeectlError::new(
+            ErrorKind::AuthFailed,
+            "https://api.opensuse.org/source?cmd=branch returned 403",
+        )
+        .with_status(403);
+        let mapped = map_maintenance_permission_denied(err, "branching maintained package foo");
+        assert_eq!(mapped.status(), Some(403));
+        assert!(mapped.context.contains(":Update project instead"));
+        let err = GeectlError::new(ErrorKind::AuthFailed, "already created")
+            .with_status(503)
+            .with_creation_proven();
+        let mapped = map_maintenance_permission_denied(err, "branching maintained package foo");
+        assert_eq!(mapped.context, "already created");
+        assert_eq!(mapped.status(), Some(503));
+        assert!(mapped.creation_proven());
     }
 
     #[test]

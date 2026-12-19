@@ -1911,7 +1911,13 @@ impl UreqClient {
     /// breaker before the warm listing can run. The unsigned
     /// first attempt of a Signature credential records
     /// nothing for the same reason as a cookie 401: its 401
-    /// is the challenge, and the signed retry decides.
+    /// is the challenge, and the signed retry decides. A
+    /// signed attempt answered with a fresh challenge records
+    /// nothing either: callers consume the challenge and
+    /// retry before recording, so only the final rejection
+    /// counts — a realm rotation is not a credential refusal,
+    /// and a non-401 retry outcome must not leave a trip the
+    /// challenge recorded behind.
     fn breaker_record(
         &self,
         admission: Option<&BreakerAdmission>,
@@ -2205,7 +2211,6 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop the refused cookie even when the
                         // one credential retry is already spent
@@ -2246,6 +2251,7 @@ impl UreqClient {
                         }
                         continue;
                     }
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if let Some(refusal) =
                         Self::signature_challenge_refusal(&applied, method, status, url)
                     {
@@ -2594,7 +2600,6 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop even when the retry is spent, as
                         // in the retry executor.
@@ -2623,6 +2628,7 @@ impl UreqClient {
                         );
                         continue;
                     }
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if let Some(refusal) =
                         Self::signature_challenge_refusal(&applied, method, status, url)
                     {
@@ -2837,7 +2843,6 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         self.drop_session_cookie(&applied);
                         if !cookie_retry_used {
@@ -2852,6 +2857,7 @@ impl UreqClient {
                         signature_retry_used = true;
                         continue;
                     }
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if let Some(refusal) =
                         Self::signature_challenge_refusal(&applied, "GET", status, url)
                     {
@@ -9158,12 +9164,16 @@ pub(crate) mod tests {
     /// A 401 carrying the OBS Signature challenge, with an
     /// optional `Set-Cookie`.
     fn signature_challenge_response(set_cookie: Option<&str>) -> String {
+        signature_challenge_response_realm("Use your OBS account", set_cookie)
+    }
+
+    fn signature_challenge_response_realm(realm: &str, set_cookie: Option<&str>) -> String {
         let cookie = match set_cookie {
             Some(value) => format!("Set-Cookie: {value}\r\n"),
             None => String::new(),
         };
         format!(
-            "HTTP/1.1 401 Error\r\nWWW-Authenticate: Signature realm=\"Use your OBS account\",headers=\"(created)\"\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n{cookie}Connection: close\r\n\r\nok"
+            "HTTP/1.1 401 Error\r\nWWW-Authenticate: Signature realm=\"{realm}\",headers=\"(created)\"\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n{cookie}Connection: close\r\n\r\nok"
         )
     }
 
@@ -9378,6 +9388,110 @@ pub(crate) mod tests {
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(request_header(&requests[0], "authorization"), None);
         assert_signed(&requests[1]);
+    }
+
+    #[test]
+    fn signature_new_realm_challenge_does_not_trip_the_breaker() {
+        let state = crate::obs::test_support::TestTempDir::new("signature-realm-breaker");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let dir = crate::obs::test_support::TestTempDir::new("signature-realm-breaker-key");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            // First challenge: the realm is cached, but the
+            // signed retry's 404 leaves the credential unproven.
+            signature_challenge_response_realm("realm-one", None),
+            session_response(404, None),
+            // The proactive signed request is challenged with a
+            // new realm; consuming that challenge is not a
+            // credential rejection, and the signed retry's 404
+            // must not leave a breaker trip behind.
+            signature_challenge_response_realm("realm-two", None),
+            session_response(404, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.get_with(&url, &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let err = client.get_with(&url, &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        // The next request reaches the server instead of being
+        // refused locally by a trip the challenge recorded.
+        client.get_with(&url, &credentials).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_signed(&requests[2]);
+        assert_signed(&requests[3]);
+        assert_signed(&requests[4]);
+    }
+
+    #[test]
+    fn signature_new_realm_challenge_on_post_does_not_trip_the_breaker() {
+        // The single-attempt executor orders challenge
+        // consumption before breaker recording like the retry
+        // executor: a realm rotation on a proactive signed POST
+        // is not a credential rejection.
+        let state = crate::obs::test_support::TestTempDir::new("signature-realm-post-breaker");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let dir = crate::obs::test_support::TestTempDir::new("signature-realm-post-key");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            signature_challenge_response_realm("realm-one", None),
+            session_response(404, None),
+            signature_challenge_response_realm("realm-two", None),
+            session_response(404, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.post(&url, "<request/>", &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let err = client.post(&url, "<request/>", &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        client.post(&url, "<request/>", &credentials).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_signed(&requests[2]);
+        assert_signed(&requests[4]);
+    }
+
+    #[test]
+    fn signature_new_realm_challenge_on_mirror_does_not_trip_the_breaker() {
+        // The mirror hop orders challenge consumption before
+        // breaker recording like the other executors.
+        let state = crate::obs::test_support::TestTempDir::new("signature-realm-mirror-breaker");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let dir = crate::obs::test_support::TestTempDir::new("signature-realm-mirror-key");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            signature_challenge_response_realm("realm-one", None),
+            session_response(404, None),
+            signature_challenge_response_realm("realm-two", None),
+            session_response(404, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        for name in ["one.bin", "two.bin"] {
+            let err = client
+                .get_to_file_mirror(&url, &credentials, &dir.0.join(name), 1024)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound);
+        }
+        let written = client
+            .get_to_file_mirror(&url, &credentials, &dir.0.join("three.bin"), 1024)
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(server.requests().len(), 5);
     }
 
     #[test]
