@@ -1159,11 +1159,20 @@ _geectl() {
             geectl__subcmd__help__subcmd__request,add-review)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__add__subcmd__review"
                 ;;
+            geectl__subcmd__help__subcmd__request,approve-new)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__approve__subcmd__new"
+                ;;
             geectl__subcmd__help__subcmd__request,change-review-state)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__change__subcmd__review__subcmd__state"
                 ;;
             geectl__subcmd__help__subcmd__request,change-state)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__help__subcmd__request,checkout)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__checkout"
+                ;;
+            geectl__subcmd__help__subcmd__request,clone)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__clone"
                 ;;
             geectl__subcmd__help__subcmd__request,decline)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__decline"
@@ -1213,6 +1222,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__request,open-submissions)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__open__subcmd__submissions"
                 ;;
+            geectl__subcmd__help__subcmd__request,prioritize)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__prioritize"
+                ;;
             geectl__subcmd__help__subcmd__request,refile)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__refile"
                 ;;
@@ -1225,6 +1237,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__request,search)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__search"
                 ;;
+            geectl__subcmd__help__subcmd__request,set-incident)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__set__subcmd__incident"
+                ;;
             geectl__subcmd__help__subcmd__request,show)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__show"
                 ;;
@@ -1233,6 +1248,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__request,try-change-state)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__try__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__help__subcmd__request,wipe)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__wipe"
                 ;;
             geectl__subcmd__help__subcmd__service,list)
                 cmd="geectl__subcmd__help__subcmd__service__subcmd__list"
@@ -1933,11 +1951,20 @@ _geectl() {
             geectl__subcmd__request,add-review)
                 cmd="geectl__subcmd__request__subcmd__add__subcmd__review"
                 ;;
+            geectl__subcmd__request,approve-new)
+                cmd="geectl__subcmd__request__subcmd__approve__subcmd__new"
+                ;;
             geectl__subcmd__request,change-review-state)
                 cmd="geectl__subcmd__request__subcmd__change__subcmd__review__subcmd__state"
                 ;;
             geectl__subcmd__request,change-state)
                 cmd="geectl__subcmd__request__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__request,checkout)
+                cmd="geectl__subcmd__request__subcmd__checkout"
+                ;;
+            geectl__subcmd__request,clone)
+                cmd="geectl__subcmd__request__subcmd__clone"
                 ;;
             geectl__subcmd__request,decline)
                 cmd="geectl__subcmd__request__subcmd__decline"
@@ -1990,6 +2017,9 @@ _geectl() {
             geectl__subcmd__request,open-submissions)
                 cmd="geectl__subcmd__request__subcmd__open__subcmd__submissions"
                 ;;
+            geectl__subcmd__request,prioritize)
+                cmd="geectl__subcmd__request__subcmd__prioritize"
+                ;;
             geectl__subcmd__request,refile)
                 cmd="geectl__subcmd__request__subcmd__refile"
                 ;;
@@ -2002,6 +2032,9 @@ _geectl() {
             geectl__subcmd__request,search)
                 cmd="geectl__subcmd__request__subcmd__search"
                 ;;
+            geectl__subcmd__request,set-incident)
+                cmd="geectl__subcmd__request__subcmd__set__subcmd__incident"
+                ;;
             geectl__subcmd__request,show)
                 cmd="geectl__subcmd__request__subcmd__show"
                 ;;
@@ -2010,6 +2043,9 @@ _geectl() {
                 ;;
             geectl__subcmd__request,try-change-state)
                 cmd="geectl__subcmd__request__subcmd__try__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__request,wipe)
+                cmd="geectl__subcmd__request__subcmd__wipe"
                 ;;
             geectl__subcmd__request__subcmd__help,accept)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__accept"
@@ -2020,11 +2056,20 @@ _geectl() {
             geectl__subcmd__request__subcmd__help,add-review)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__add__subcmd__review"
                 ;;
+            geectl__subcmd__request__subcmd__help,approve-new)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__approve__subcmd__new"
+                ;;
             geectl__subcmd__request__subcmd__help,change-review-state)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__change__subcmd__review__subcmd__state"
                 ;;
             geectl__subcmd__request__subcmd__help,change-state)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__request__subcmd__help,checkout)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__checkout"
+                ;;
+            geectl__subcmd__request__subcmd__help,clone)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__clone"
                 ;;
             geectl__subcmd__request__subcmd__help,decline)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__decline"
@@ -2077,6 +2122,9 @@ _geectl() {
             geectl__subcmd__request__subcmd__help,open-submissions)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__open__subcmd__submissions"
                 ;;
+            geectl__subcmd__request__subcmd__help,prioritize)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__prioritize"
+                ;;
             geectl__subcmd__request__subcmd__help,refile)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__refile"
                 ;;
@@ -2089,6 +2137,9 @@ _geectl() {
             geectl__subcmd__request__subcmd__help,search)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__search"
                 ;;
+            geectl__subcmd__request__subcmd__help,set-incident)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__set__subcmd__incident"
+                ;;
             geectl__subcmd__request__subcmd__help,show)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__show"
                 ;;
@@ -2097,6 +2148,9 @@ _geectl() {
                 ;;
             geectl__subcmd__request__subcmd__help,try-change-state)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__try__subcmd__change__subcmd__state"
+                ;;
+            geectl__subcmd__request__subcmd__help,wipe)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__wipe"
                 ;;
             geectl__subcmd__service,help)
                 cmd="geectl__subcmd__service__subcmd__help"
@@ -8225,7 +8279,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request)
-            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release"
+            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede prioritize wipe set-incident clone checkout approve-new file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8280,6 +8334,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__help__subcmd__request__subcmd__approve__subcmd__new)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__help__subcmd__request__subcmd__change__subcmd__review__subcmd__state)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -8295,6 +8363,34 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request__subcmd__change__subcmd__state)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__request__subcmd__checkout)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__request__subcmd__clone)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8532,6 +8628,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__help__subcmd__request__subcmd__prioritize)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__help__subcmd__request__subcmd__refile)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -8588,6 +8698,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__help__subcmd__request__subcmd__set__subcmd__incident)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__help__subcmd__request__subcmd__show)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -8617,6 +8741,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request__subcmd__try__subcmd__change__subcmd__state)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__request__subcmd__wipe)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -13789,7 +13927,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request)
-            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
+            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede prioritize wipe set-incident clone checkout approve-new file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13920,6 +14058,36 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__approve__subcmd__new)
+            opts="-h --package --comment --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --comment)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__change__subcmd__review__subcmd__state)
             opts="-h --user --group --project --package --comment --format --debug --debug-body --live --instance --help new accepted declined"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -13964,6 +14132,54 @@ _geectl() {
             ;;
         geectl__subcmd__request__subcmd__change__subcmd__state)
             opts="-h --comment --force --format --debug --debug-body --live --instance --help new review accepted declined revoked"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --comment)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__checkout)
+            opts="-h --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__clone)
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14461,7 +14677,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help)
-            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
+            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede prioritize wipe set-incident clone checkout approve-new file-add-role file-change-devel file-delete file-set-bugowner file-multi-action file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14516,6 +14732,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__help__subcmd__approve__subcmd__new)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__help__subcmd__change__subcmd__review__subcmd__state)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -14531,6 +14761,34 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help__subcmd__change__subcmd__state)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__help__subcmd__checkout)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__help__subcmd__clone)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -14782,6 +15040,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__help__subcmd__prioritize)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__help__subcmd__refile)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -14838,6 +15110,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__help__subcmd__set__subcmd__incident)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__help__subcmd__show)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -14867,6 +15153,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help__subcmd__try__subcmd__change__subcmd__state)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__help__subcmd__wipe)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -14978,6 +15278,32 @@ _geectl() {
                     return 0
                     ;;
                 --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__prioritize)
+            opts="-h --comment --format --debug --debug-body --live --instance --help critical important moderate low"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -15212,6 +15538,32 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__set__subcmd__incident)
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --comment)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__show)
             opts="-h --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -15258,6 +15610,32 @@ _geectl() {
             ;;
         geectl__subcmd__request__subcmd__try__subcmd__change__subcmd__state)
             opts="-h --comment --force --format --debug --debug-body --live --instance --help new review accepted declined revoked"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --comment)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__wipe)
+            opts="-h --confirm-wipe --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

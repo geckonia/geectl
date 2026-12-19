@@ -4050,7 +4050,10 @@ pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
 /// both URLs: the generic exists error would hide the cause.
 /// Anything that is not a readable working copy keeps the
 /// generic refusal.
-fn refuse_existing_checkout_target(obs_base: &str, target: &Path) -> Result<(), GeectlError> {
+pub(crate) fn refuse_existing_checkout_target(
+    obs_base: &str,
+    target: &Path,
+) -> Result<(), GeectlError> {
     if target.exists() {
         if let Ok(existing) = open_read(target) {
             existing.check_apiurl(obs_base)?;
@@ -4197,6 +4200,61 @@ pub fn checkout(
             Err(err)
         }
     }
+}
+
+/// Validate a checkout before anything is written: target
+/// existence, scmsync discovery, revision-kind/backend match,
+/// clone URL shape, git pin agreement, and the OBS-native
+/// file plan. A request
+/// checkout preflights every source this way, so a knowable
+/// refusal on a later source cannot leave an earlier checkout
+/// behind blocking the retry.
+pub fn preflight_checkout(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    rev: Option<&RevisionSpec>,
+    dir: &Path,
+) -> Result<PathBuf, GeectlError> {
+    let target = checkout_target(dir, project, package)?;
+    refuse_existing_checkout_target(&client.base, &target)?;
+    let scmsync = discover_scmsync(client, project, package)?;
+    match (rev, &scmsync) {
+        (Some(RevisionSpec::Sha(_)), None) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "checkout --rev with a git SHA is not supported for an OBS-native package: pin an OBS revision number or srcmd5",
+            ));
+        }
+        (Some(RevisionSpec::Rev(_) | RevisionSpec::Md5(_)), Some(_)) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "checkout --rev is not supported for a git-backed package: pin a git SHA",
+            ));
+        }
+        _ => {}
+    }
+    match &scmsync {
+        Some((url, obsinfo_body)) => {
+            http_clone_url("scmsync URL", url)?;
+            let fragment = split_scmsync_url(url).1;
+            if fragment.is_some_and(looks_like_commit_sha) {
+                refuse_unlanded_pin(client, project, package, url, obsinfo_body.as_deref())?;
+            }
+            let pin = match rev {
+                Some(RevisionSpec::Sha(sha)) => Some(sha.as_str()),
+                _ => None,
+            };
+            refuse_pin_disagreement(
+                pin,
+                fragment.filter(|fragment| looks_like_commit_sha(fragment)),
+            )?;
+        }
+        None => {
+            checkout_file_plan(client, project, package, rev)?;
+        }
+    }
+    Ok(target)
 }
 
 /// One package a project checkout wrote: the package name, the
@@ -4547,6 +4605,12 @@ fn checkout_file_plan(
             }
         }
     }
+    // The resolved names are validated here, in the plan every
+    // caller shares: a preflight or dry-run that only read the
+    // plan refuses the same invalid or case-colliding names the
+    // live checkout refuses, before anything is written.
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    check_file_names(&names)?;
     Ok((rev_number, srcmd5, files))
 }
 
@@ -4560,18 +4624,18 @@ fn checkout_obs(
     dir: &Path,
 ) -> Result<WorkingCopy, GeectlError> {
     let target = checkout_target(dir, project, package)?;
+    // The plan validates the file names, so an invalid or
+    // case-colliding listing refuses before the target exists.
     let (rev_number, srcmd5, files) = checkout_file_plan(client, project, package, rev)?;
-    // The downloads are pinned per file: a revision landing
-    // between the listing and a download is recorded under the
-    // older rev otherwise.
-    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
-    check_file_names(&names)?;
     std::fs::create_dir_all(&target).map_err(|e| {
         GeectlError::new(
             ErrorKind::InternalError,
             format!("failed to create {}: {e}", target.display()),
         )
     })?;
+    // The downloads are pinned per file: a revision landing
+    // between the listing and a download is recorded under the
+    // older rev otherwise.
     for file in &files {
         download_verified(
             client,
@@ -4958,6 +5022,35 @@ fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, 
     }
 }
 
+/// Refuse an explicit `--rev` pin that disagrees with the
+/// scmsync URL's pinned commit: the record keeps the URL's
+/// fragment, so a differing pin would leave it naming a SHA
+/// the head no longer holds. A `--rev` naming the commit the
+/// URL's pin abbreviates is the same checkout.
+fn refuse_pin_disagreement(pin: Option<&str>, pinned_sha: Option<&str>) -> Result<(), GeectlError> {
+    if let (Some(pin), Some(url_sha)) = (pin, pinned_sha)
+        && !pin.starts_with(url_sha)
+    {
+        // A `--rev` naming the URL's pin must parse: an
+        // abbreviated pin cannot be passed back as `--rev`,
+        // and neither can a 64-hex SHA-256 pin — the `--rev`
+        // parse accepts a 40-hex SHA only — so the remedy is
+        // to drop `--rev` instead.
+        let remedy = if looks_like_full_sha1(url_sha) {
+            format!("pass --rev {url_sha} or no --rev")
+        } else {
+            "pass no --rev to take the URL's pin".to_string()
+        };
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; {remedy}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The git-backed checkout: clone the scmsync repository. The
 /// clone's HEAD is the base. The scmsync URL and the branch it
 /// tracks are recorded, so the checkout remembers which branch
@@ -5005,35 +5098,7 @@ fn checkout_git(
     // branch exists. Pinned updates follow the obsinfo revision
     // regardless of the recorded branch.
     let pinned_sha = branch.filter(|branch| looks_like_commit_sha(branch));
-    // An explicit `--rev` wins over the URL's pin, but the record
-    // keeps the URL's fragment: a differing pin would leave the
-    // recorded scmsync URL naming a SHA the head no longer holds,
-    // and later refuse_pinned diagnostics would name the stale
-    // SHA. Refuse a differing pin up front; a matching one is
-    // the same checkout.
-    // A `--rev` naming the commit the URL's pin abbreviates is
-    // the same checkout: the pin matches when the full `--rev`
-    // SHA starts with the URL's fragment.
-    if let (Some(pin), Some(url_sha)) = (pin, pinned_sha)
-        && !pin.starts_with(url_sha)
-    {
-        // A `--rev` naming the URL's pin must parse: an
-        // abbreviated pin cannot be passed back as `--rev`,
-        // and neither can a 64-hex SHA-256 pin — the `--rev`
-        // parse accepts a 40-hex SHA only — so the remedy is
-        // to drop `--rev` instead.
-        let remedy = if looks_like_full_sha1(url_sha) {
-            format!("pass --rev {url_sha} or no --rev")
-        } else {
-            "pass no --rev to take the URL's pin".to_string()
-        };
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; {remedy}"
-            ),
-        ));
-    }
+    refuse_pin_disagreement(pin, pinned_sha)?;
     let tracked_branch = scmsync_tracked_branch(url);
     let mut head = clone_git(
         "scmsync URL",
