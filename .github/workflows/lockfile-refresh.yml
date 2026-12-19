@@ -63,7 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.100.1"
-      - uses: geckonia/shared-ci-actions/lockfile-refresh@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/lockfile-refresh@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           token-name: LOCKFILE_REFRESH_PAT
