@@ -18,7 +18,7 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// At most this many payload files: a source package carries a
@@ -216,116 +216,354 @@ fn validate_source_file_name(name: &str, dirname: &str) -> Result<(), GeectlErro
 /// `overwrite`; an identical file keeps its content but
 /// still takes the SRPM permissions, so a mode-only change
 /// (644 -> 755) is imported and staged. Every file
-/// is checked before any is written, so a refusal writes
-/// nothing. Returns the names written or already identical.
+/// is checked before any is written, so a validation refusal
+/// writes nothing. A destination absent at validation is
+/// created exclusively, so one that appears in between
+/// refuses instead of being replaced; an existing
+/// destination is compared and, with `overwrite`, truncated
+/// through the same validated no-follow handle, never
+/// reopened by path. Returns the names written or already
+/// identical.
 pub fn extract_source_files(
     dir: &Path,
     files: &[SourceFile],
     overwrite: bool,
 ) -> Result<Vec<String>, GeectlError> {
+    let existed = validate_destinations(dir, files, overwrite)?;
+    write_source_files(dir, files, &existed, overwrite)
+}
+
+/// Check every destination before any is written: a
+/// non-regular destination (a directory, a symlink, a FIFO,
+/// a device) refuses before it is read, and without
+/// `overwrite` an existing file with different content
+/// refuses. Returns, per file, whether the destination
+/// existed at validation — the write phase creates an absent
+/// destination exclusively and replaces an existing one
+/// through its validated handle, so the two cases must not
+/// blur.
+fn validate_destinations(
+    dir: &Path,
+    files: &[SourceFile],
+    overwrite: bool,
+) -> Result<Vec<bool>, GeectlError> {
+    let mut existed = Vec::with_capacity(files.len());
     for file in files {
         validate_source_file_name(&file.name, "")?;
         let dest = dir.join(&file.name);
-        if let Ok(meta) = dest.symlink_metadata() {
-            if meta.file_type().is_dir() || meta.file_type().is_symlink() {
-                return Err(invalid(format!(
-                    "cannot extract {:?}: a directory or symlink is in the way",
-                    file.name
-                )));
-            }
-            if !overwrite {
-                let existing = std::fs::read(&dest).map_err(|e| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!("cannot read {}: {e}", dest.display()),
-                    )
-                })?;
-                if existing != file.content {
-                    return Err(GeectlError::new(
-                        ErrorKind::AlreadyExists,
-                        format!(
-                            "{:?} already exists with different content (pass --delete-old-files to replace the package files)",
-                            file.name
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    let mut names = Vec::new();
-    for file in files {
-        let dest = dir.join(&file.name);
-        if dest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            // Verify and chmod through one open handle: the
-            // no-follow non-blocking open refuses a swapped-in
-            // link and cannot block on a FIFO, the type check
-            // refuses a non-file, and the content compared is
-            // the content of the file the chmod lands on.
-            let mut handle = crate::auth::open_file_nofollow_nonblocking(&dest).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot open {}: {e}", dest.display()),
-                )
-            })?;
-            if !handle
-                .metadata()
-                .map_err(|e| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!("cannot stat {}: {e}", dest.display()),
-                    )
-                })?
-                .is_file()
-            {
-                return Err(invalid(format!(
-                    "cannot extract {:?}: not a regular file",
-                    file.name
-                )));
-            }
-            use std::io::Read;
-            let mut existing = Vec::new();
-            handle.read_to_end(&mut existing).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot read {}: {e}", dest.display()),
-                )
-            })?;
-            if existing == file.content {
-                apply_permissions(&handle, &dest, file)?;
-                names.push(file.name.clone());
+        let meta = match dest.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existed.push(false);
                 continue;
             }
-            if !overwrite {
+            Err(e) => {
                 return Err(GeectlError::new(
-                    ErrorKind::AlreadyExists,
-                    format!(
-                        "{:?} already exists with different content (pass --delete-old-files to replace the package files)",
-                        file.name
-                    ),
+                    ErrorKind::InternalError,
+                    format!("cannot stat {}: {e}", dest.display()),
                 ));
             }
+        };
+        if !meta.is_file() {
+            return Err(not_regular_destination(file));
         }
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&dest)
-            .map_err(|e| {
+        if overwrite {
+            existed.push(true);
+            continue;
+        }
+        // Compare through a no-follow non-blocking handle: a
+        // destination swapped after the metadata check refuses
+        // at the open or the type check, before any read can
+        // follow a link or block on a FIFO.
+        let mut handle = match open_destination(&dest, DestinationAccess::Read) {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                existed.push(false);
+                continue;
+            }
+            Err(e) => return Err(destination_open_error(&dest, file, &e)),
+        };
+        let existing_len = validate_destination_handle(&handle, &dest, file)?;
+        if !handle_matches(&mut handle, &dest, &file.content, existing_len)? {
+            return Err(different_existing_destination(file));
+        }
+        existed.push(true);
+    }
+    Ok(existed)
+}
+
+/// Write every file after [`validate_destinations`]: an
+/// absent destination is created with `create_new`, an
+/// existing one is replaced through its validated handle.
+fn write_source_files(
+    dir: &Path,
+    files: &[SourceFile],
+    existed: &[bool],
+    overwrite: bool,
+) -> Result<Vec<String>, GeectlError> {
+    let mut names = Vec::with_capacity(files.len());
+    for (file, &existed) in files.iter().zip(existed) {
+        let dest = dir.join(&file.name);
+        if existed {
+            replace_destination(&dest, file, overwrite)?;
+        } else {
+            create_destination(&dest, file)?;
+        }
+        names.push(file.name.clone());
+    }
+    Ok(names)
+}
+
+/// Create a destination that was absent at validation,
+/// exclusively: a file that appeared in between fails the
+/// creation and keeps its contents, whatever they are and
+/// whether or not `overwrite` is set — it was never
+/// validated as a file this import may replace, and a retry
+/// validates it as an existing destination.
+fn create_destination(dest: &Path, file: &SourceFile) -> Result<(), GeectlError> {
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                GeectlError::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "{:?} appeared during extraction; refusing to replace it",
+                        file.name
+                    ),
+                )
+            } else {
                 GeectlError::new(
                     ErrorKind::InternalError,
                     format!("cannot write {}: {e}", dest.display()),
                 )
-            })?;
-        out.write_all(&file.content).map_err(|e| {
+            }
+        })?;
+    out.write_all(&file.content).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot write {}: {e}", dest.display()),
+        )
+    })?;
+    apply_permissions(&out, dest, file)
+}
+
+/// Replace a destination that existed at validation. The
+/// no-follow non-blocking handle is validated as a regular
+/// file before it is read, and replacement truncates that
+/// same handle — the path is never reopened, so a
+/// destination swapped after validation cannot redirect the
+/// write through a symlink or block it on a FIFO.
+fn replace_destination(dest: &Path, file: &SourceFile, overwrite: bool) -> Result<(), GeectlError> {
+    match open_destination(dest, DestinationAccess::ReadWrite) {
+        Ok(mut handle) => {
+            let existing_len = validate_destination_handle(&handle, dest, file)?;
+            if handle_matches(&mut handle, dest, &file.content, existing_len)? {
+                return apply_permissions(&handle, dest, file);
+            }
+            if !overwrite {
+                return Err(different_existing_destination(file));
+            }
+            truncate_and_write(&mut handle, dest, file)
+        }
+        // Deleted since validation: create it exclusively, as
+        // an absent destination; one that reappears in between
+        // refuses in `create_destination`.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_destination(dest, file),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            replace_destination_access_denied(dest, file, overwrite, &e)
+        }
+        Err(e) => Err(destination_open_error(dest, file, &e)),
+    }
+}
+
+/// Replacement when the read-write open is denied: a
+/// read-only destination still compares (identical content
+/// takes the SRPM permissions through the read handle, and
+/// different content refuses without `overwrite`), and a
+/// write-only destination still replaces under `overwrite`
+/// through a validated write handle. Neither fallback
+/// truncates a file that was not validated regular on the
+/// handle being written.
+fn replace_destination_access_denied(
+    dest: &Path,
+    file: &SourceFile,
+    overwrite: bool,
+    denied: &std::io::Error,
+) -> Result<(), GeectlError> {
+    match open_destination(dest, DestinationAccess::Read) {
+        Ok(mut handle) => {
+            let existing_len = validate_destination_handle(&handle, dest, file)?;
+            if handle_matches(&mut handle, dest, &file.content, existing_len)? {
+                return apply_permissions(&handle, dest, file);
+            }
+            if !overwrite {
+                return Err(different_existing_destination(file));
+            }
+            write_only_destination(dest, file)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_destination(dest, file),
+        Err(_) if overwrite && dest.symlink_metadata().is_ok_and(|meta| meta.is_file()) => {
+            write_only_destination(dest, file)
+        }
+        Err(_) => Err(destination_open_error(dest, file, denied)),
+    }
+}
+
+/// Replace through a write-only handle, validated regular
+/// before it is truncated. Only reached under `overwrite`,
+/// where the content comparison does not gate the write.
+fn write_only_destination(dest: &Path, file: &SourceFile) -> Result<(), GeectlError> {
+    match open_destination(dest, DestinationAccess::Write) {
+        Ok(mut handle) => {
+            validate_destination_handle(&handle, dest, file)?;
+            truncate_and_write(&mut handle, dest, file)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_destination(dest, file),
+        Err(e) => Err(destination_open_error(dest, file, &e)),
+    }
+}
+
+/// Truncate the validated handle and write the SRPM content
+/// through it, then apply the SRPM permissions.
+fn truncate_and_write(
+    handle: &mut std::fs::File,
+    dest: &Path,
+    file: &SourceFile,
+) -> Result<(), GeectlError> {
+    let write_error = |e: std::io::Error| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot write {}: {e}", dest.display()),
+        )
+    };
+    handle.set_len(0).map_err(write_error)?;
+    handle.seek(SeekFrom::Start(0)).map_err(write_error)?;
+    handle.write_all(&file.content).map_err(write_error)?;
+    apply_permissions(handle, dest, file)
+}
+
+/// The access a destination handle is opened with.
+enum DestinationAccess {
+    Read,
+    ReadWrite,
+    Write,
+}
+
+/// Open a destination without following a symlink and
+/// without blocking on a FIFO: `O_NOFOLLOW | O_NONBLOCK` on
+/// unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows (the link
+/// itself opens and the type check refuses it). Other
+/// platforms open plainly and the type check refuses a link
+/// where the platform reports one.
+fn open_destination(dest: &Path, access: DestinationAccess) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    match access {
+        DestinationAccess::Read => {
+            options.read(true);
+        }
+        DestinationAccess::ReadWrite => {
+            options.read(true).write(true);
+        }
+        DestinationAccess::Write => {
+            options.write(true);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x00200000): open the
+        // link itself, not its target.
+        options.custom_flags(0x0020_0000);
+    }
+    options.open(dest)
+}
+
+/// Refuse a destination handle that is not a regular file,
+/// before it is read or truncated; returns its length for
+/// the content comparison.
+fn validate_destination_handle(
+    handle: &std::fs::File,
+    dest: &Path,
+    file: &SourceFile,
+) -> Result<u64, GeectlError> {
+    let meta = handle.metadata().map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot stat {}: {e}", dest.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(not_regular_destination(file));
+    }
+    Ok(meta.len())
+}
+
+/// Whether the validated handle's content is exactly
+/// `content`. A length mismatch is different content without
+/// reading; an equal length reads at most that many bytes,
+/// so a destination larger than the SRPM file is never
+/// buffered whole.
+fn handle_matches(
+    handle: &mut std::fs::File,
+    dest: &Path,
+    content: &[u8],
+    existing_len: u64,
+) -> Result<bool, GeectlError> {
+    if existing_len != content.len() as u64 {
+        return Ok(false);
+    }
+    let mut existing = Vec::new();
+    Read::by_ref(handle)
+        .take(content.len() as u64)
+        .read_to_end(&mut existing)
+        .map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
-                format!("cannot write {}: {e}", dest.display()),
+                format!("cannot read {}: {e}", dest.display()),
             )
         })?;
-        apply_permissions(&out, &dest, file)?;
-        names.push(file.name.clone());
+    Ok(existing == content)
+}
+
+/// Classify a failed destination open: a destination that
+/// is not a regular file — a symlink the no-follow open
+/// refused, a directory, a FIFO with no reader — is invalid
+/// input, not an internal error. The metadata check only
+/// classifies; the handle checks are what refuse the write.
+fn destination_open_error(dest: &Path, file: &SourceFile, error: &std::io::Error) -> GeectlError {
+    if dest.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+        not_regular_destination(file)
+    } else {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot open {}: {error}", dest.display()),
+        )
     }
-    Ok(names)
+}
+
+fn not_regular_destination(file: &SourceFile) -> GeectlError {
+    invalid(format!(
+        "cannot extract {:?}: not a regular file",
+        file.name
+    ))
+}
+
+fn different_existing_destination(file: &SourceFile) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "{:?} already exists with different content (pass --delete-old-files to replace the package files)",
+            file.name
+        ),
+    )
 }
 
 /// Apply the SRPM permissions to an extracted file. A zero
@@ -646,6 +884,186 @@ mod tests {
             std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o644
         );
+    }
+
+    #[test]
+    fn extract_creates_absent_files() {
+        let dir = test_dir();
+        let files = vec![
+            SourceFile {
+                name: "foo.spec".to_string(),
+                content: b"Name: foo\n".to_vec(),
+                permissions: 0o644,
+            },
+            SourceFile {
+                name: "foo-1.0.tar.gz".to_string(),
+                content: b"tarball".to_vec(),
+                permissions: 0o644,
+            },
+        ];
+        let names = extract_source_files(&dir, &files, false).unwrap();
+        assert_eq!(names, ["foo.spec", "foo-1.0.tar.gz"]);
+        assert_eq!(std::fs::read(dir.join("foo.spec")).unwrap(), b"Name: foo\n");
+        assert_eq!(
+            std::fs::read(dir.join("foo-1.0.tar.gz")).unwrap(),
+            b"tarball"
+        );
+    }
+
+    #[test]
+    fn extract_overwrite_truncates_a_longer_existing_file() {
+        let dir = test_dir();
+        std::fs::write(dir.join("foo.spec"), b"old content, much longer").unwrap();
+        let files = vec![SourceFile {
+            name: "foo.spec".to_string(),
+            content: b"new".to_vec(),
+            permissions: 0o644,
+        }];
+        let names = extract_source_files(&dir, &files, true).unwrap();
+        assert_eq!(names, ["foo.spec"]);
+        assert_eq!(std::fs::read(dir.join("foo.spec")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn extract_refuses_a_directory_in_the_way() {
+        for overwrite in [false, true] {
+            let dir = test_dir();
+            std::fs::create_dir(dir.join("foo.spec")).unwrap();
+            let files = vec![SourceFile {
+                name: "foo.spec".to_string(),
+                content: b"new".to_vec(),
+                permissions: 0o644,
+            }];
+            let err = extract_source_files(&dir, &files, overwrite).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+            assert!(dir.join("foo.spec").is_dir());
+        }
+    }
+
+    #[test]
+    fn appearing_destination_between_validation_and_creation_stays_intact() {
+        // The destination was absent at validation, so creation
+        // is exclusive: a file that appears in between refuses
+        // and keeps its contents, with overwrite on or off and
+        // whatever its contents are.
+        for overwrite in [false, true] {
+            for appearing in [&b"appearing"[..], b"new"] {
+                let dir = test_dir();
+                let files = vec![SourceFile {
+                    name: "foo.spec".to_string(),
+                    content: b"new".to_vec(),
+                    permissions: 0o644,
+                }];
+                let existed = validate_destinations(&dir, &files, overwrite).unwrap();
+                assert_eq!(existed, [false]);
+                std::fs::write(dir.join("foo.spec"), appearing).unwrap();
+                let err = write_source_files(&dir, &files, &existed, overwrite).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+                assert_eq!(std::fs::read(dir.join("foo.spec")).unwrap(), appearing);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swapped_destination_between_validation_and_write_is_refused() {
+        // The destination existed as a regular file at
+        // validation and was swapped for a symlink or a FIFO
+        // before the write: the no-follow handle refuses both
+        // before any read or truncate, and the symlink target
+        // stays intact.
+        for swap in ["symlink", "fifo"] {
+            let dir = test_dir();
+            let dest = dir.join("foo.spec");
+            std::fs::write(&dest, b"old").unwrap();
+            let victim = dir.join("victim");
+            std::fs::write(&victim, b"victim content").unwrap();
+            let files = vec![SourceFile {
+                name: "foo.spec".to_string(),
+                content: b"new".to_vec(),
+                permissions: 0o644,
+            }];
+            let existed = validate_destinations(&dir, &files, true).unwrap();
+            assert_eq!(existed, [true]);
+            std::fs::remove_file(&dest).unwrap();
+            if swap == "symlink" {
+                std::os::unix::fs::symlink(&victim, &dest).unwrap();
+            } else {
+                let status = crate::env::command("mkfifo")
+                    .arg(&dest)
+                    .status()
+                    .expect("mkfifo must be available to create the test FIFO");
+                assert!(status.success(), "mkfifo must create the test FIFO");
+            }
+            let err = write_source_files(&dir, &files, &existed, true).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{swap}: {err}");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"victim content");
+            assert!(!dest.symlink_metadata().unwrap().is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_read_only_identical_and_write_only_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+        // A read-only file with identical content takes the
+        // SRPM permissions without a write open.
+        let dir = test_dir();
+        let dest = dir.join("run.sh");
+        std::fs::write(&dest, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let files = vec![SourceFile {
+            name: "run.sh".to_string(),
+            content: b"#!/bin/sh\n".to_vec(),
+            permissions: 0o755,
+        }];
+        extract_source_files(&dir, &files, false).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // A write-only file with different content replaces
+        // under overwrite through the write handle.
+        let dir = test_dir();
+        let dest = dir.join("foo.spec");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let files = vec![SourceFile {
+            name: "foo.spec".to_string(),
+            content: b"new".to_vec(),
+            permissions: 0o644,
+        }];
+        extract_source_files(&dir, &files, true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_a_fifo_in_the_way() {
+        // A FIFO destination must refuse before any read or
+        // write open can block on it, with overwrite on or off.
+        // If either path blocked, this test would hang rather
+        // than fail — that is the signal.
+        for overwrite in [false, true] {
+            let dir = test_dir();
+            let dest = dir.join("foo.spec");
+            let status = crate::env::command("mkfifo")
+                .arg(&dest)
+                .status()
+                .expect("mkfifo must be available to create the test FIFO");
+            assert!(status.success(), "mkfifo must create the test FIFO");
+            let files = vec![SourceFile {
+                name: "foo.spec".to_string(),
+                content: b"new".to_vec(),
+                permissions: 0o644,
+            }];
+            let err = extract_source_files(&dir, &files, overwrite).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        }
     }
 
     #[cfg(unix)]
