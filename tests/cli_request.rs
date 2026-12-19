@@ -1006,6 +1006,76 @@ fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in
     );
 }
 
+/// A dry-run `request file-multi-action` whose submit action
+/// targets a devel project the Factory package does not record
+/// files nothing: the dedicated field stays empty, and the remedy
+/// rides both the JSON plan and the text, as on `request file`.
+#[test]
+fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan() {
+    let (obs_addr, _seen) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let multi_args = [
+        "request",
+        "file-multi-action",
+        "--description",
+        "Submit foo",
+        "--action-json",
+        r#"{"type":"submit","source_project":"home:alice:branches:devel:languages:python","source_package":"foo","target_project":"devel:languages:python","target_package":"foo","changes_entry":"- Fix CVE-2026-12345.\n","cves":["CVE-2026-12345"]}"#,
+        "--action-json",
+        r#"{"type":"add_role","target_project":"devel:languages:python","target_package":"foo","person":{"name":"alice","role":"maintainer"}}"#,
+    ];
+    let out = geectl_isolated(&dir)
+        .args(multi_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["no_recorded_devel_remediations"], json!([]));
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert!(
+        plan.iter().any(|line| line.as_str()
+            == Some("[dry-run] remediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live")),
+        "plan: {plan:?}"
+    );
+    // Text mode carries the same command as its own line.
+    let out = geectl_isolated(&dir)
+        .args(["--format", "text"])
+        .args(multi_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "dry-run: would file multi-action request with 2 actions\naction 1: submit home:alice:branches:devel:languages:python/foo -> devel:languages:python/foo\naction 2: add_role person alice as maintainer on devel:languages:python/foo\nremediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
+    );
+}
+
 /// A routing stub HTTP server: answers each request with the body
 /// of the first route whose needle the request target contains,
 /// recording every request target. Unmatched requests get a 404, so

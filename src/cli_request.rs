@@ -75,13 +75,15 @@ use crate::obs::forward_check::{clean_text, valid_ymd_date, ymd_days_ago};
 use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
-    AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
-    DeletePayload, DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
+    AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep,
+    CreateRequestAction, CreateRequestOutcome, CreateRequestPayload, CveId, DeletePayload,
+    DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
     MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
     ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
     RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
-    RequestStateInfo, ReviewState, ReviewTarget, SourceLinkStatus, SrFiling, SrPayload,
+    RequestStateInfo, ReviewState, ReviewTarget, SetBugownerPayload, SourceLinkStatus, SrFiling,
+    SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
@@ -521,6 +523,68 @@ pub enum RequestCommand {
         /// is computed at filing time; 0 means accept immediately.
         #[arg(long)]
         accept_in_hours: Option<u64>,
+    },
+    /// File a set-bugowner request: set a person or a group as
+    /// bugowner of a project or a package.
+    FileSetBugowner {
+        /// The project the bugowner is set on.
+        #[arg(long)]
+        target_project: String,
+        /// The package the bugowner is set on; omit for a
+        /// project-level setting.
+        #[arg(long)]
+        target_package: Option<String>,
+        /// The person set as bugowner.
+        #[arg(long)]
+        person: Option<String>,
+        /// The group set as bugowner.
+        #[arg(long)]
+        group: Option<String>,
+        /// The request description. Values starting with `-` are
+        /// taken literally: a description may open with a `- ` bullet.
+        #[arg(long, allow_hyphen_values = true)]
+        description: String,
+    },
+    /// File one multi-action request: several actions filed
+    /// together under one description, accepted or declined as a
+    /// whole. Each `--action-json` is one typed action object:
+    /// `{"type":"submit","source_project":…,"source_package":…,
+    /// "target_project":…,"target_package":…,"changes_entry":…}`
+    /// (optional `cves`, `without_cleanup`, `source_rev`),
+    /// `{"type":"delete","target_project":…,"package":…}` (or
+    /// `repository`, or `"whole_project":true`),
+    /// `{"type":"add_role","target_project":…,"person":
+    /// {"name":…,"role":…}}` (optional `target_package`, `group`),
+    /// `{"type":"set_bugowner","target_project":…,
+    /// "person_name":…}` (optional `target_package`,
+    /// `group_name`), or `{"type":"change_devel",
+    /// "source_project":…,"source_package":…,"target_project":…,
+    /// "target_package":…}`. At least two actions are required;
+    /// one action files through its dedicated leaf. Every action
+    /// runs the same guards its single-action filing runs.
+    /// Maintenance-incident, maintenance-release, and release
+    /// actions keep their dedicated leaves, which already file
+    /// multi-action requests.
+    FileMultiAction {
+        /// The request's one description: with a submit action,
+        /// one headline of at most 160 characters, then `- ` lines
+        /// of at most 100 characters; 1000 characters in all.
+        /// Values starting with `-` are taken literally: a
+        /// description may open with a `- ` bullet.
+        #[arg(long, allow_hyphen_values = true)]
+        description: String,
+        /// One action as a JSON object; repeatable, at least two.
+        /// See the leaf help for the per-type fields.
+        #[arg(long = "action-json", required = true)]
+        action_json: Vec<String>,
+        /// Auto-accept the request this many hours after filing.
+        /// Only when every action is a delete, as `file-delete` does.
+        #[arg(long)]
+        accept_in_hours: Option<u64>,
+        /// Allow this new hard dependency to be missing from
+        /// Factory on a submit action: repeatable, as `file` does.
+        #[arg(long)]
+        allow_missing_factory_dep: Vec<String>,
     },
     /// File a maintenance incident request: ask the maintenance team
     /// to start a maintenance incident from a maintenance update.
@@ -1265,6 +1329,67 @@ pub fn run_with_reviewer_groups(
         RequestCommand::Refile { file, supersede } => {
             file_request(debug, live, instance, &file, Some(&supersede))
         }
+        RequestCommand::FileSetBugowner {
+            target_project,
+            target_package,
+            person,
+            group,
+            description,
+        } => {
+            let target = match &target_package {
+                Some(package) => format!("{target_project}/{package}"),
+                None => target_project.clone(),
+            };
+            let mut grantees = Vec::new();
+            if let Some(name) = &person {
+                grantees.push(format!("person {name}"));
+            }
+            if let Some(name) = &group {
+                grantees.push(format!("group {name}"));
+            }
+            let grantees = grantees.join(" and ");
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the payload builds
+                // after the client resolves.
+                let payload = SetBugownerPayload::new(
+                    &target_project,
+                    target_package.as_deref(),
+                    person.as_deref(),
+                    group.as_deref(),
+                    &description,
+                )?;
+                let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
+                    .with_debug(debug.clone());
+                let id = filing.file_set_bugowner(&payload)?;
+                let filed = filed_payload(&id, &dry_run, |id| {
+                    json!({
+                        "id": id.map(request_id_json).unwrap_or(Value::Null),
+                        "target_project": target_project,
+                        "target_package": target_package,
+                        "person_name": person,
+                        "group_name": group,
+                        "description": description,
+                    })
+                });
+                let text = file_set_bugowner_text(id.as_deref(), &target, &grantees);
+                Ok((filed, text))
+            })
+        }
+        RequestCommand::FileMultiAction {
+            description,
+            action_json,
+            accept_in_hours,
+            allow_missing_factory_dep,
+        } => file_multi_action(
+            debug,
+            live,
+            instance,
+            &description,
+            &action_json,
+            accept_in_hours,
+            &allow_missing_factory_dep,
+        ),
         RequestCommand::FileMaintenanceIncident { incident } => {
             file_maintenance_incident(debug, live, instance, &incident, None)
         }
@@ -1523,6 +1648,18 @@ fn file_delete_text(id: Option<&str>, target: &str, accept_in_hours: Option<u64>
     match id {
         Some(id) => format!("filed delete request {id} for {target}{accept_text}"),
         None => format!("dry-run: would file delete request for {target}{accept_text}"),
+    }
+}
+
+/// The filing text for `file-set-bugowner`: the filed (or
+/// would-file) request id, the grantees, and the target. The
+/// description is long free text and stays JSON-only.
+fn file_set_bugowner_text(id: Option<&str>, target: &str, grantees: &str) -> String {
+    match id {
+        Some(id) => format!("filed set-bugowner request {id} for {grantees} on {target}"),
+        None => {
+            format!("dry-run: would file set-bugowner request for {grantees} on {target}")
+        }
     }
 }
 
@@ -2225,6 +2362,528 @@ fn file_request_text(
         }
     }
     text
+}
+
+/// File one multi-action request: parse each `--action-json`
+/// object into its typed action payload (every action built with
+/// the one description), then file them together. The filing
+/// wires the same Gitea client, freshness resolver, validator
+/// registry, and missing-dep allowances as `file`, so a submit
+/// action is guarded exactly as a single-action submit is.
+fn file_multi_action(
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    description: &str,
+    action_json: &[String],
+    accept_in_hours: Option<u64>,
+    allow_missing_factory_dep: &[String],
+) -> Result<(Value, String), GeectlError> {
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    with_client(debug, instance, |client| {
+        // Auth precedes validation: the actions parse after the
+        // client resolves, like every other filing leaf.
+        let mut actions = Vec::new();
+        for (index, text) in action_json.iter().enumerate() {
+            actions.push(parse_create_request_action(index + 1, text, description)?);
+        }
+        let mut payload = CreateRequestPayload::new(description, actions)?;
+        if let Some(hours) = accept_in_hours {
+            payload = payload.with_accept_at_in_hours(hours)?;
+        }
+        let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+        let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance) {
+            Ok(client) => (Some(client), None),
+            Err(err) => {
+                debug.emit(&format!(
+                    "decision: no Gitea client for the open-submission warnings: {err}"
+                ));
+                (None, Some(err))
+            }
+        };
+        let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
+        let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
+            .with_debug(debug.clone())
+            .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+            .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
+            .with_gitea_client_error(gitea_error)
+            .with_allowed_missing_factory_deps(allow_missing_factory_dep);
+        let outcome = filing.file_create_request(&payload)?;
+        let remediations: Vec<String> = outcome
+            .no_recorded_devel
+            .iter()
+            .map(|data| no_devel_remediation_line(data, live))
+            .collect();
+        let json_remediations: Vec<String> = if live {
+            outcome
+                .no_recorded_devel
+                .iter()
+                .map(|data| no_devel_remediation_value(data, live))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut filed = filed_payload(&outcome.id, &dry_run, |id| {
+            file_multi_action_json(id, &payload, &outcome, accept_in_hours, &json_remediations)
+        });
+        let mut text = file_multi_action_text(&payload, &outcome, accept_in_hours);
+        // The remediation rides the text in either mode, like
+        // `file`: after a live filing the devel is recorded next,
+        // in dry-run before the filing.
+        for line in &remediations {
+            text.push_str(&format!("\n{line}"));
+        }
+        if !live
+            && let Value::Object(map) = &mut filed
+            && let Some(Value::Array(plan)) = map.get_mut("plan")
+        {
+            // In dry-run the remediation also rides the plan, like
+            // `file`: the dedicated JSON field stays empty.
+            for line in &remediations {
+                plan.push(Value::String(format!("[dry-run] {line}")));
+            }
+        }
+        Ok((filed, text))
+    })
+}
+
+/// The filed JSON for `file-multi-action`: the filed (or
+/// would-file) request id, the superseded ids (null in dry-run),
+/// the one description, every action typed as `request show`
+/// renders it plus its filing fields, the per-submit freshness
+/// outcomes, and the aggregated warnings and validator outcomes.
+fn file_multi_action_json(
+    id: Option<&str>,
+    payload: &CreateRequestPayload,
+    outcome: &CreateRequestOutcome,
+    accept_in_hours: Option<u64>,
+    remediations: &[String],
+) -> Value {
+    let superseded = if outcome.id.is_some() {
+        Value::Array(
+            outcome
+                .superseded
+                .iter()
+                .map(|id| request_id_json(id))
+                .collect(),
+        )
+    } else {
+        Value::Null
+    };
+    json!({
+        "id": id.map(request_id_json).unwrap_or(Value::Null),
+        "superseded": superseded,
+        "description": payload.description(),
+        "actions": payload.actions().iter().map(create_request_action_json).collect::<Vec<_>>(),
+        "accept_in_hours": accept_in_hours,
+        "freshness": outcome.freshness.iter().map(|freshness| freshness.as_str()).collect::<Vec<_>>(),
+        "no_recorded_devel_remediations": remediations,
+        "warnings": Value::Array(
+            outcome.warnings.iter().map(open_submission_json).collect(),
+        ),
+        "warnings_skipped": outcome.warnings_skipped,
+        "validator_findings": Value::Array(
+            outcome.validator_findings.iter().map(validator_finding_json).collect(),
+        ),
+        "validator_skipped": validator_skipped_json(&outcome.validator_skipped),
+        "link_statuses": outcome.link_statuses.iter().map(|status| source_link_status_json(status.as_ref())).collect::<Vec<_>>(),
+    })
+}
+
+/// One multi-action action as JSON: the `request show` action
+/// fields, plus the filing fields a submit carries (its
+/// `.changes` entry, CVEs, cleanup choice, and pinned source
+/// revision).
+fn create_request_action_json(action: &CreateRequestAction) -> Value {
+    match action {
+        CreateRequestAction::Submit {
+            payload,
+            source_rev,
+        } => json!({
+            "type": "submit",
+            "source_project": payload.source_project(),
+            "source_package": payload.source_package(),
+            "source_rev": source_rev,
+            "target_project": payload.target_project(),
+            "target_package": payload.target_package(),
+            "changes_entry": payload.changes_entry(),
+            "cve": payload.cves().iter().map(CveId::as_str).collect::<Vec<_>>(),
+            "sourceupdate": payload.source_update().as_str(),
+        }),
+        CreateRequestAction::Delete(payload) => {
+            let (package, repository) = match payload.target() {
+                DeleteTarget::Package(package) => (Some(package.as_str()), None),
+                DeleteTarget::Repository(repository) => (None, Some(repository.as_str())),
+                DeleteTarget::WholeProject => (None, None),
+            };
+            json!({
+                "type": "delete",
+                "target_project": payload.target_project(),
+                "target_package": package,
+                "target_repository": repository,
+            })
+        }
+        CreateRequestAction::AddRole(payload) => json!({
+            "type": "add_role",
+            "target_project": payload.target_project(),
+            "target_package": payload.target_package(),
+            "person": payload.person().map(|(name, role)| json!({ "name": name, "role": role })),
+            "group": payload.group().map(|(name, role)| json!({ "name": name, "role": role })),
+        }),
+        CreateRequestAction::SetBugowner(payload) => json!({
+            "type": "set_bugowner",
+            "target_project": payload.target_project(),
+            "target_package": payload.target_package(),
+            "person_name": payload.person_name(),
+            "group_name": payload.group_name(),
+        }),
+        CreateRequestAction::ChangeDevel(payload) => json!({
+            "type": "change_devel",
+            "source_project": payload.source_project(),
+            "source_package": payload.source_package(),
+            "target_project": payload.target_project(),
+            "target_package": payload.target_package(),
+        }),
+    }
+}
+
+/// The filing text for `file-multi-action`: the filed (or
+/// would-file) request id and action count, one line per action,
+/// the superseded ids when any, and — live only, like `file` —
+/// the warnings and validator outcomes. The description and the
+/// `.changes` entries are long free text and stay JSON-only.
+fn file_multi_action_text(
+    payload: &CreateRequestPayload,
+    outcome: &CreateRequestOutcome,
+    accept_in_hours: Option<u64>,
+) -> String {
+    let count = payload.actions().len();
+    let superseded = if outcome.superseded.is_empty() {
+        String::new()
+    } else {
+        format!(", superseded {}", outcome.superseded.join(", "))
+    };
+    let accept = match accept_in_hours {
+        Some(hours) => format!(" (auto-accept in {hours}h)"),
+        None => String::new(),
+    };
+    let freshness = if outcome
+        .freshness
+        .contains(&FreshnessOutcome::SkippedNoToken)
+    {
+        " (freshness check skipped: no Gitea token configured)"
+    } else if outcome
+        .freshness
+        .contains(&FreshnessOutcome::SkippedNoClient)
+    {
+        " (freshness check skipped: no Gitea client configured)"
+    } else {
+        ""
+    };
+    let mut text = match &outcome.id {
+        Some(id) => format!(
+            "filed multi-action request {id} with {count} actions{superseded}{accept}{freshness}"
+        ),
+        None => format!("dry-run: would file multi-action request with {count} actions{accept}"),
+    };
+    for (index, action) in payload.actions().iter().enumerate() {
+        text.push_str(&format!("\naction {}: {}", index + 1, action.describe()));
+    }
+    if outcome.id.is_some() {
+        for warning in &outcome.warnings {
+            text.push_str(&format!("\nwarning: {}", warning.describe()));
+        }
+        for skipped in &outcome.warnings_skipped {
+            text.push_str(&format!("\nwarning: {skipped}"));
+        }
+        for finding in &outcome.validator_findings {
+            text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
+        }
+        for skipped in &outcome.validator_skipped {
+            text.push_str(&format!("\n{}", flatten_one_line(skipped)));
+        }
+    }
+    text
+}
+
+/// Parse one `--action-json` object into its typed action, built
+/// with the request's one `description`. Unknown types, unknown
+/// fields, missing fields, and wrongly typed fields are refused
+/// naming the action number and the field: a misspelled field
+/// must never file a different action than the caller named.
+fn parse_create_request_action(
+    index: usize,
+    text: &str,
+    description: &str,
+) -> Result<CreateRequestAction, GeectlError> {
+    let invalid = |message: String| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: {message}"),
+        )
+    };
+    let value: Value = serde_json::from_str(text)
+        .map_err(|err| invalid(format!("--action-json is not a JSON object: {err}")))?;
+    let Value::Object(object) = value else {
+        return Err(invalid("--action-json is not a JSON object".to_string()));
+    };
+    let action_type = action_json_string(&object, index, "type")?;
+    let check_keys = |allowed: &[&str]| -> Result<(), GeectlError> {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(invalid(format!(
+                    "unknown field {key:?} for a {action_type} action"
+                )));
+            }
+        }
+        Ok(())
+    };
+    match action_type.as_str() {
+        "submit" => {
+            check_keys(&[
+                "type",
+                "source_project",
+                "source_package",
+                "target_project",
+                "target_package",
+                "changes_entry",
+                "cves",
+                "without_cleanup",
+                "source_rev",
+            ])?;
+            let source_package = action_json_string(&object, index, "source_package")?;
+            let target_package = action_json_opt_string(&object, index, "target_package")?
+                .unwrap_or_else(|| source_package.clone());
+            let mut cves = Vec::new();
+            for value in action_json_opt_string_array(&object, index, "cves")? {
+                cves.push(CveId::parse(&value).map_err(|err| invalid(err.context))?);
+            }
+            let mut payload = SrPayload::new(
+                &action_json_string(&object, index, "source_project")?,
+                &source_package,
+                &action_json_string(&object, index, "target_project")?,
+                &target_package,
+                description,
+                &action_json_string(&object, index, "changes_entry")?,
+                &cves,
+            )
+            .map_err(|err| invalid(err.context))?;
+            if action_json_opt_bool(&object, index, "without_cleanup")? {
+                payload = payload.without_cleanup();
+            }
+            CreateRequestAction::submit(
+                payload,
+                action_json_opt_string(&object, index, "source_rev")?.as_deref(),
+            )
+            .map_err(|err| invalid(err.context))
+        }
+        "delete" => {
+            check_keys(&[
+                "type",
+                "target_project",
+                "package",
+                "repository",
+                "whole_project",
+            ])?;
+            let package = action_json_opt_string(&object, index, "package")?;
+            let repository = action_json_opt_string(&object, index, "repository")?;
+            let whole_project = action_json_opt_bool(&object, index, "whole_project")?;
+            let target = match (package, repository, whole_project) {
+                (Some(package), None, false) => DeleteTarget::Package(package),
+                (None, Some(repository), false) => DeleteTarget::Repository(repository),
+                (None, None, true) => DeleteTarget::WholeProject,
+                _ => {
+                    return Err(invalid(
+                        "a delete action names exactly one of \"package\", \"repository\", or \"whole_project\": true"
+                            .to_string(),
+                    ));
+                }
+            };
+            Ok(CreateRequestAction::Delete(
+                DeletePayload::new(
+                    &action_json_string(&object, index, "target_project")?,
+                    target,
+                    description,
+                )
+                .map_err(|err| invalid(err.context))?,
+            ))
+        }
+        "add_role" => {
+            check_keys(&[
+                "type",
+                "target_project",
+                "target_package",
+                "person",
+                "group",
+            ])?;
+            let person = action_json_opt_grantee(&object, index, "person")?;
+            let group = action_json_opt_grantee(&object, index, "group")?;
+            Ok(CreateRequestAction::AddRole(
+                AddRolePayload::new(
+                    &action_json_string(&object, index, "target_project")?,
+                    action_json_opt_string(&object, index, "target_package")?.as_deref(),
+                    person
+                        .as_ref()
+                        .map(|(name, role)| (name.as_str(), role.as_str())),
+                    group
+                        .as_ref()
+                        .map(|(name, role)| (name.as_str(), role.as_str())),
+                    description,
+                )
+                .map_err(|err| invalid(err.context))?,
+            ))
+        }
+        "set_bugowner" => {
+            check_keys(&[
+                "type",
+                "target_project",
+                "target_package",
+                "person_name",
+                "group_name",
+            ])?;
+            Ok(CreateRequestAction::SetBugowner(
+                SetBugownerPayload::new(
+                    &action_json_string(&object, index, "target_project")?,
+                    action_json_opt_string(&object, index, "target_package")?.as_deref(),
+                    action_json_opt_string(&object, index, "person_name")?.as_deref(),
+                    action_json_opt_string(&object, index, "group_name")?.as_deref(),
+                    description,
+                )
+                .map_err(|err| invalid(err.context))?,
+            ))
+        }
+        "change_devel" => {
+            check_keys(&[
+                "type",
+                "source_project",
+                "source_package",
+                "target_project",
+                "target_package",
+            ])?;
+            Ok(CreateRequestAction::ChangeDevel(
+                ChangeDevelPayload::new(
+                    &action_json_string(&object, index, "source_project")?,
+                    &action_json_string(&object, index, "source_package")?,
+                    &action_json_string(&object, index, "target_project")?,
+                    &action_json_string(&object, index, "target_package")?,
+                    description,
+                )
+                .map_err(|err| invalid(err.context))?,
+            ))
+        }
+        other => Err(invalid(format!(
+            "unknown action type {other:?}: submit, delete, add_role, set_bugowner, and change_devel file together; maintenance-incident, maintenance-release, and release keep their dedicated leaves"
+        ))),
+    }
+}
+
+/// A required string field of an `--action-json` object.
+fn action_json_string(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    field: &str,
+) -> Result<String, GeectlError> {
+    match object.get(field) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: field {field:?} must be a string"),
+        )),
+        None => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: missing field {field:?}"),
+        )),
+    }
+}
+
+/// An optional string field of an `--action-json` object; an
+/// explicit `null` reads as absent.
+fn action_json_opt_string(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    field: &str,
+) -> Result<Option<String>, GeectlError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: field {field:?} must be a string"),
+        )),
+    }
+}
+
+/// An optional boolean field of an `--action-json` object,
+/// defaulting to false.
+fn action_json_opt_bool(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    field: &str,
+) -> Result<bool, GeectlError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: field {field:?} must be a boolean"),
+        )),
+    }
+}
+
+/// An optional string-array field of an `--action-json` object,
+/// defaulting to empty.
+fn action_json_opt_string_array(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    field: &str,
+) -> Result<Vec<String>, GeectlError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::String(value) => Ok(value.clone()),
+                _ => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("action {index}: field {field:?} must be an array of strings"),
+                )),
+            })
+            .collect(),
+        Some(_) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: field {field:?} must be an array of strings"),
+        )),
+    }
+}
+
+/// An optional `{"name": …, "role": …}` grantee field of an
+/// `--action-json` add-role action.
+fn action_json_opt_grantee(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    field: &str,
+) -> Result<Option<(String, String)>, GeectlError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(grantee)) => {
+            for key in grantee.keys() {
+                if key != "name" && key != "role" {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("action {index}: unknown field {key:?} in {field:?}"),
+                    ));
+                }
+            }
+            Ok(Some((
+                action_json_string(grantee, index, "name")?,
+                action_json_string(grantee, index, "role")?,
+            )))
+        }
+        Some(_) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("action {index}: field {field:?} must be an object with \"name\" and \"role\""),
+        )),
+    }
 }
 
 /// File a maintenance incident request, or refile one when
@@ -5958,6 +6617,108 @@ mod tests {
         assert_eq!(payload["id"], Value::Null);
         let plan = payload["plan"].as_array().expect("plan is present");
         assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
+    fn parse_create_request_action_reads_each_typed_action() {
+        let description = "Update foo and bar";
+        let submit = parse_create_request_action(
+            1,
+            r#"{"type":"submit","source_project":"home:alice","source_package":"foo","target_project":"devel:tools","changes_entry":"- Update.\n","source_rev":"42"}"#,
+            description,
+        )
+        .unwrap();
+        assert_eq!(submit.type_name(), "submit");
+        assert_eq!(
+            submit.describe(),
+            "submit home:alice/foo rev 42 -> devel:tools/foo"
+        );
+        let delete = parse_create_request_action(
+            2,
+            r#"{"type":"delete","target_project":"devel:tools","package":"old"}"#,
+            description,
+        )
+        .unwrap();
+        assert_eq!(delete.describe(), "delete devel:tools/old");
+        let add_role = parse_create_request_action(
+            3,
+            r#"{"type":"add_role","target_project":"devel:tools","person":{"name":"alice","role":"maintainer"}}"#,
+            description,
+        )
+        .unwrap();
+        assert_eq!(
+            add_role.describe(),
+            "add_role person alice as maintainer on devel:tools"
+        );
+    }
+
+    #[test]
+    fn parse_create_request_action_refuses_unknown_fields_and_types() {
+        let description = "Update foo";
+        for text in [
+            // A misspelled field must not file a different action.
+            r#"{"type":"submit","source_project":"home:alice","source_package":"foo","target_project":"devel:tools","changes_entry":"- Update.\n","destination_package":"foo"}"#,
+            // Maintenance actions keep their dedicated leaves.
+            r#"{"type":"maintenance_incident","source_project":"home:alice","source_package":"foo","target_project":"openSUSE:Maintenance"}"#,
+            // A delete naming two shapes at once.
+            r#"{"type":"delete","target_project":"devel:tools","package":"old","whole_project":true}"#,
+            // Not an object at all.
+            r#"["submit"]"#,
+        ] {
+            let err = parse_create_request_action(2, text, description).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{text}");
+            assert!(err.context.contains("action 2"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn file_multi_action_text_names_every_action() {
+        let description = "Grant alice the maintainer role on foo and set the bugowner";
+        let payload = CreateRequestPayload::new(
+            description,
+            vec![
+                CreateRequestAction::AddRole(
+                    AddRolePayload::new(
+                        "openSUSE:Factory",
+                        Some("foo"),
+                        Some(("alice", "maintainer")),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+                CreateRequestAction::SetBugowner(
+                    SetBugownerPayload::new(
+                        "openSUSE:Factory",
+                        Some("foo"),
+                        Some("alice"),
+                        None,
+                        description,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let outcome = CreateRequestOutcome {
+            id: None,
+            superseded: Vec::new(),
+            freshness: Vec::new(),
+            no_recorded_devel: Vec::new(),
+            warnings: Vec::new(),
+            warnings_skipped: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
+            link_statuses: Vec::new(),
+        };
+        assert_eq!(
+            file_multi_action_text(&payload, &outcome, None),
+            "dry-run: would file multi-action request with 2 actions\naction 1: add_role person alice as maintainer on openSUSE:Factory/foo\naction 2: set_bugowner person alice on openSUSE:Factory/foo"
+        );
+        let json = file_multi_action_json(None, &payload, &outcome, None, &[]);
+        assert_eq!(json["actions"][0]["type"], "add_role");
+        assert_eq!(json["actions"][1]["type"], "set_bugowner");
+        assert_eq!(json["superseded"], Value::Null);
     }
 
     fn sample_file_args() -> FileArgs {

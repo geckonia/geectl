@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-file-multi-action 1  "geectl-request-file-multi-action 0.4.4" 
+.SH NAME
+geectl\-request\-file\-multi\-action \- File one multi\-action request: several actions filed together under one description, accepted or declined as a whole. Each `\-\-action\-json` is one typed action object: `{"type":"submit","source_project":…,"source_package":…, "target_project":…,"target_package":…,"changes_entry":…}` (optional `cves`, `without_cleanup`, `source_rev`), `{"type":"delete","target_project":…,"package":…}` (or `repository`, or `"whole_project":true`), `{"type":"add_role","target_project":…,"person": {"name":…,"role":…}}` (optional `target_package`, `group`), `{"type":"set_bugowner","target_project":…, "person_name":…}` (optional `target_package`, `group_name`), or `{"type":"change_devel", "source_project":…,"source_package":…,"target_project":…, "target_package":…}`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single\-action filing runs. Maintenance\-incident, maintenance\-release, and release actions keep their dedicated leaves, which already file multi\-action requests
+.SH SYNOPSIS
+\fBgeectl request file\-multi\-action\fR [\fB\-\-accept\-in\-hours\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-description\fR> <\fB\-\-action\-json\fR> 
+.SH DESCRIPTION
+File one multi\-action request: several actions filed together under one description, accepted or declined as a whole. Each `\-\-action\-json` is one typed action object: `{"type":"submit","source_project":…,"source_package":…, "target_project":…,"target_package":…,"changes_entry":…}` (optional `cves`, `without_cleanup`, `source_rev`), `{"type":"delete","target_project":…,"package":…}` (or `repository`, or `"whole_project":true`), `{"type":"add_role","target_project":…,"person": {"name":…,"role":…}}` (optional `target_package`, `group`), `{"type":"set_bugowner","target_project":…, "person_name":…}` (optional `target_package`, `group_name`), or `{"type":"change_devel", "source_project":…,"source_package":…,"target_project":…, "target_package":…}`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single\-action filing runs. Maintenance\-incident, maintenance\-release, and release actions keep their dedicated leaves, which already file multi\-action requests
+.SH OPTIONS
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The request\*(Aqs one description: with a submit action, one headline of at most 160 characters, then `\- ` lines of at most 100 characters; 1000 characters in all. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-\-action\-json\fR \fI<ACTION_JSON>\fR
+One action as a JSON object; repeatable, at least two. See the leaf help for the per\-type fields
+.TP
+\fB\-\-accept\-in\-hours\fR \fI<ACCEPT_IN_HOURS>\fR
+Auto\-accept the request this many hours after filing. Only when every action is a delete, as `file\-delete` does
+.TP
+\fB\-\-allow\-missing\-factory\-dep\fR \fI<ALLOW_MISSING_FACTORY_DEP>\fR
+Allow this new hard dependency to be missing from Factory on a submit action: repeatable, as `file` does
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

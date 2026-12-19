@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-file-set-bugowner 1  "geectl-request-file-set-bugowner 0.4.4" 
+.SH NAME
+geectl\-request\-file\-set\-bugowner \- File a set\-bugowner request: set a person or a group as bugowner of a project or a package
+.SH SYNOPSIS
+\fBgeectl request file\-set\-bugowner\fR [\fB\-\-target\-package\fR] [\fB\-\-person\fR] [\fB\-\-group\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-target\-project\fR> <\fB\-\-description\fR> 
+.SH DESCRIPTION
+File a set\-bugowner request: set a person or a group as bugowner of a project or a package
+.SH OPTIONS
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+The project the bugowner is set on
+.TP
+\fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
+The package the bugowner is set on; omit for a project\-level setting
+.TP
+\fB\-\-person\fR \fI<PERSON>\fR
+The person set as bugowner
+.TP
+\fB\-\-group\fR \fI<GROUP>\fR
+The group set as bugowner
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The request description. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4
