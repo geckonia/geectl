@@ -2050,7 +2050,7 @@ fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
         value["error"]["context"]
             .as_str()
             .unwrap_or("")
-            .contains("no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+            .contains("no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4042,7 +4042,7 @@ fn request_show_with_half_configured_credentials_names_the_misconfiguration() {
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
+            .contains("GEECTL_OBS_USERNAME is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4065,7 +4065,7 @@ fn request_accept_dry_run_with_half_configured_credentials_fails_with_config_err
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
+            .contains("GEECTL_OBS_USERNAME is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4815,7 +4815,7 @@ fn request_file_add_role_live_with_half_configured_credentials_fails_fast() {
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
+            .contains("GEECTL_OBS_USERNAME is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4849,7 +4849,7 @@ fn request_file_add_role_dry_run_with_half_configured_credentials_fails_with_con
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
+            .contains("GEECTL_OBS_USERNAME is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

@@ -6958,6 +6958,7 @@ fn live_geectl(dir: &std::path::Path, base: &str) -> Command {
         .env("GEECTL_OBS_USERNAME", username)
         .env("GEECTL_OBS_PASSWORD", password)
         .env_remove("GEECTL_OBS_PASSWORD_FILE")
+        .env_remove("GEECTL_OBS_SSH_KEY")
         .env_remove("GEECTL_GITEA_URL")
         .env_remove("GEECTL_GITEA_TOKEN")
         .env_remove("GEECTL_GITEA_TOKEN_FILE")

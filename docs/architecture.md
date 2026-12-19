@@ -154,7 +154,7 @@ Encoding is a property of the builder.
 Every request carries a bounded connect timeout (default 10s) and a bounded read timeout (default 30s), unconditional on library version. The timeout values are documented defaults, overridable by explicit config. The event stream is the exception: it reads with a 90 s per-read timeout and no global deadline — a server-sent event feed idles between events — and the caller waits at most the open timeout for the stream to answer.
 Retry policy, as a single documented constant: only idempotent methods are retried (GET, HEAD, PUT), on retryable HTTP response statuses (408, 429, and 5xx), up to 3 times with doubling backoff. Those statuses are not the only retry triggers: transport failures also retry. A timeout before any response arrives retries for a download and for PUT; a timeout while reading the response body retries only for a download — a PUT's response-body read failure is terminal, as is a timeout on a GET read into memory. An HTTP 408 response is a retryable response status, not a request timeout — the server answered, so it retries as a response status, while a request timeout means the client gave up before any response arrived. At the transport layer, POST, PATCH, and DELETE are never retried — no idempotency-key mechanism exists — and each runs as a single attempt. A caller may still reissue a mutation as a new attempt after reading back state: OBS `change_state` reads back state before reissuing its POST, and skips the POST when read-back confirms the target state; when read-back fails and the outcome is unknown, it may reissue within the retry budget — unless the POST and the read-back both fail with a network error (`NetworkError`), which fails fast instead. A timeout on either leg does not meet that guard; a POST timeout followed by read-back confirming the target state returns success without another POST, and an inconclusive read-back can lead to another POST only if the budget check passes. The 500 ms delay must fit strictly within the remaining 60 s retry budget, and the deadline is checked again on wake. An in-flight POST and its read-back can finish after the deadline. `post_json` (JSON body, `Content-Type: application/json`) returns every non-2xx status immediately on first attempt. Non-idempotent mutations (POST, PATCH, DELETE) never retry at the transport; PUT retries under the idempotent policy above. Two other calls retry beyond that policy, on a not-found the generic retry would not touch: the registration PUT (`put_with_registration_retry`, which retries a not-found while its budget lasts because the server answers before its backend registers a just-created parent) and the product-visibility re-read (`ensure_product_visible`, one authenticated meta read deciding whether the product is visible to this caller, so a hidden product reads as present instead of reading as absent).
 Non-2xx statuses are converted to a `GeectlError` at this layer, before any caller sees the body. 404 maps to `NotFound`, 401/403/407 to `AuthFailed`, 408 maps to `Timeout`, 409 maps to `AlreadyExists`, 410 maps to `NotFound`, 429 maps to `RateLimited`, other 4xx map to `InvalidInput`, 5xx map to `ServerError`, and anything else maps to `ServerError`. The mapping names the error kind only: whether the request retries on that status is the retry policy above, so a POST that answers 408, 429, or 5xx fails at once with that kind instead of retrying. One body-driven exception: a 403 whose body carries the search result-limit marker (`code="search_results_exceed_configured_limit"`) maps to `ResultLimitExceeded`, not `AuthFailed` — the caller narrows the search instead of checking credentials. The event feed is the exception: it maps 429 to `RateLimited` and every other non-2xx status to `ServerError` - it does not share the status table above. Automatic redirects are disabled for ordinary requests: a 3xx is a `Redirect` error naming the `Location` when the response carries one, and the `Authorization` header is never forwarded to a redirect target. The event feed does not share this rule: it maps every non-2xx status except 429 to `ServerError`, so a 3xx on the feed is a `ServerError`, not a `Redirect`. Mirror downloads are the exception — they follow up to 5 same-scheme redirects to the backing store, single-shot with no retries, and never send credentials past the first hop. An OBS request search the server refuses for exceeding its configured result limit is re-read page by page (`limit` and `offset`, 1000 rows a page, at most 100 pages without a caller-set limit); past the cap it fails as `SearchTooBroad`, naming the match to narrow.
-Auth refresh happens before the body is consumed, or the body is buffered and replayable by construction. A retry after 401 proceeds only when the body is byte-identical. A Basic-authenticated response's session cookie is stored on the client, keyed by origin and login (`src/session_cookie.rs`), and sent instead of the Basic header on the next request to that origin for that login; a 401 on a cookie-authenticated request drops the cookie and retries once with Basic auth, on every method. Persisting the cookie across processes is opt-in (`GEECTL_OBS_SESSION_COOKIE=1`, a 0600 file per origin and login under `$XDG_STATE_HOME/geectl/session-cookies/`); unauthenticated and Bearer requests never send or store it.
+Auth refresh happens before the body is consumed, or the body is buffered and replayable by construction. A retry after 401 proceeds only when the body is byte-identical. A Basic- or Signature-authenticated response's session cookie is stored on the client, keyed by origin and login (`src/session_cookie.rs`), and sent instead of the `Authorization` header on the next request to that origin for that login; a 401 on a cookie-authenticated request drops the cookie and retries once with the credential, on every method. A Signature credential answers the server's 401 `WWW-Authenticate: Signature` challenge by signing it and retrying once, on every method; the challenge realm is remembered per origin and login, so later requests sign proactively, a 401 on a proactively signed request is answered once from the fresh challenge, and a second 401 fails closed. Persisting the cookie across processes is opt-in (`GEECTL_OBS_SESSION_COOKIE=1`, a 0600 file per origin and login under `$XDG_STATE_HOME/geectl/session-cookies/`); unauthenticated and Bearer token requests never send or store it.
 A credential rejected with 401 trips a per-credential,
 per-origin circuit breaker (`src/auth_breaker.rs`), persisted
 for one hour as a 0600 file under
@@ -162,8 +162,9 @@ for one hour as a 0600 file under
 fingerprint of the credential — no credential value is
 stored — and later requests carrying it are refused locally.
 A changed credential probes at once, cooldown expiry probes
-once, and a 2xx clears the trip; a 403, a proxy 407, and a
-cookie-authenticated 401 never trip it, a cookie-authenticated
+once, and a 2xx clears the trip; a 403, a proxy 407, a
+cookie-authenticated 401, and the unsigned first attempt of a
+Signature credential never trip it, a cookie-authenticated
 2xx proves the session for that login, and a credential
 that already proved itself in the process does not persist a
 trip on a resource-specific 401 (consecutive 401s are still
@@ -176,16 +177,17 @@ requests until the next proven success).
 
 ## Auth (`src/auth.rs`, `src/http.rs`)
 
-OBS credentials — an API token (Bearer) or a username/password
-pair (Basic) — come from `EnvObsAuth` (per-URL, via
-`credentials_for_url`): the matching
+OBS credentials — an API token (Bearer), a username/password
+pair (Basic), or a username + SSH key (Signature) — come from
+`EnvObsAuth` (per-URL, via `credentials_for_url`): the matching
 instance alias's variables (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
 `GEECTL_OBS_USERNAME_<ALIAS>` and friends), else the plain
-`GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or
+`GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`,
 `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or
-`GEECTL_OBS_PASSWORD_FILE` when the URL is the configured default.
-OBS login takes a username and password; a token
-login fails with a 401 (upstream
+`GEECTL_OBS_PASSWORD_FILE`, or `GEECTL_OBS_USERNAME` +
+`GEECTL_OBS_SSH_KEY` when the URL is the configured default.
+OBS login takes a username and password, or a username and
+SSH key; a token login fails with a 401 (upstream
 https://github.com/openSUSE/open-build-service/issues/20322). Gitea Bearer token credentials come from
 `EnvGiteaAuth` the same way (per-URL, via `credentials_for_url`):
 the matching alias's variables (`GEECTL_GITEA_TOKEN_<ALIAS>`),
@@ -200,23 +202,33 @@ resolved by providers implementing the `AuthProvider` trait
 Unconfigured resolves to `Credentials::None`; a half-configured
 pair with no token set for the same instance, both secret sources
 set, or a malformed value is a `ConfigError`
-naming the source. For a Basic pair, both cases apply only when no
-token is set, since a set token short-circuits Basic validation.
+naming the source. A malformed lower-precedence credential is
+ignored when a higher-precedence one is set for the same
+instance: a malformed Basic pair under a token, and a malformed
+or half-configured SSH key under a token or a Basic pair.
 A token takes precedence over a Basic pair for
-the same instance: both set resolve to the token. A 401 on a token
-request fails closed — the client never falls back to the password —
-and a token is never printed or logged. The SSH key must be a PEM
-private key in a file mode 0600 or stricter (unix), and a `*_FILE`
+the same instance, and a Basic pair over an SSH key: both set
+resolve to the higher-precedence credential. A 401 on it fails
+closed — the client never falls back to the next credential —
+and a token is never printed or logged. The Gitea SSH key must
+be a PEM private key in a file mode 0600 or stricter (unix); an
+OBS SSH key is a private key file under the same mode rule, a
+public key file whose private half an ssh-agent holds, or a
+`SHA256:` fingerprint naming an agent-held key. A `*_FILE`
 secret file is refused at a looser mode the same way. Child
 processes are spawned through `crate::env::command`, which removes
 the credential variables from the child environment; the git
 runner also resets credential helpers and disables askpass.
 
 The HTTP client (`src/http.rs`) applies the credentials per request:
-Basic as an `Authorization: Basic` header, Bearer as
-`Authorization: Bearer`. HTTP requests carry Basic or Bearer
-credentials only. Credentials travel over `https://`, or to a
-loopback host (for tests with fixture credentials).
+Basic and Bearer as an `Authorization` header, Signature by
+signing the server's challenge with OpenSSH `ssh-keygen`
+(`src/signature_auth.rs`) — the same signer osc uses, covering
+private key files, public key files with an agent-held private
+half, and agent-held keys named by fingerprint. HTTP requests
+carry Basic, Bearer, or Signature credentials only. Credentials
+travel over `https://`, or to a loopback host (for tests with
+fixture credentials).
 
 Rules that hold:
 

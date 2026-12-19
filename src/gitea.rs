@@ -2017,7 +2017,9 @@ impl<'a> GiteaClient<'a> {
                     "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
                 ));
             }
-            Credentials::Basic { .. } | Credentials::SshKey { .. } => {
+            Credentials::Basic { .. }
+            | Credentials::SshKey { .. }
+            | Credentials::Signature { .. } => {
                 return Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
                     "Gitea takes a Bearer token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE), not a username/password or SSH key",

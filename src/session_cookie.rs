@@ -1,14 +1,16 @@
-//! Session-cookie reuse for Basic-authenticated requests.
+//! Session-cookie reuse for Basic- and Signature-authenticated
+//! requests.
 //!
-//! A Basic-authenticated response can carry a session cookie
-//! (`Set-Cookie`); sending that cookie on the next request to the
-//! same origin, instead of the `Authorization: Basic` header,
-//! spares the server a password verification per request. The
+//! A Basic- or Signature-authenticated response can carry a
+//! session cookie (`Set-Cookie`); sending that cookie on the next
+//! request to the same origin, instead of the `Authorization`
+//! header, spares the credential verification per request. The
 //! store is keyed by origin (scheme, host, effective port) and
 //! username, so a cookie is only ever sent to the origin that
 //! issued it, for the login it was issued to, and only on a
-//! request that would otherwise carry that login's Basic
-//! credentials — never on an unauthenticated or Bearer request.
+//! request that would otherwise carry that login's Basic or
+//! Signature credentials — never on an unauthenticated or Bearer
+//! request.
 //! Cookie parsing, domain/path matching, and expiry follow
 //! RFC 6265 via the `cookie_store` crate.
 //!
@@ -22,7 +24,7 @@
 //! under an flock, and a corrupt or unsafe file is a structured
 //! error naming the path. A 401 on a cookie-authenticated
 //! request drops the cookie (memory and file) and the caller
-//! retries once with Basic auth.
+//! retries once with the credential.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -62,8 +64,8 @@ impl SessionKey {
     /// The key for a request to `url` as `username`, or `None`
     /// when the URL cannot name an origin (unparsable, not
     /// http/https, no host, or carrying userinfo) — such a
-    /// request keeps plain Basic auth and the transport layer
-    /// reports the URL problem as it did before.
+    /// request keeps plain credential auth and the transport
+    /// layer reports the URL problem as it did before.
     pub(crate) fn for_request(url: &url::Url, username: &str) -> Option<SessionKey> {
         Some(SessionKey {
             origin: origin_of(url)?,
@@ -186,7 +188,7 @@ impl SessionCookies {
     /// The `Cookie` header value for a request to `url` as the
     /// key's login, when the store holds an unexpired cookie
     /// that matches the URL. `None` means the caller sends
-    /// Basic auth instead. Loading the persisted form happens
+    /// the credential instead. Loading the persisted form happens
     /// here, once per key; a corrupt or unsafe persisted file
     /// is an error, before any request is sent.
     pub(crate) fn cookie_header(
@@ -210,7 +212,7 @@ impl SessionCookies {
         // A stored value that cannot form a header (a control
         // character the cookie parser let through) must not
         // reach the wire: treat the store as empty for this
-        // request and let Basic auth run.
+        // request and let credential auth run.
         if ureq::http::HeaderValue::from_str(&header).is_err() {
             return Ok(None);
         }
@@ -218,14 +220,15 @@ impl SessionCookies {
     }
 
     /// Record the `Set-Cookie` headers of a response to a
-    /// request authenticated as the key's login (by Basic auth
-    /// or by cookie). The caller does not call this for a 401:
-    /// a cookie set on an authentication refusal is not an
-    /// authenticated session, and storing it would suppress
-    /// Basic auth on the next request only to be dropped.
-    /// Persisting is best-effort: the request already
+    /// request authenticated as the key's login (by Basic or
+    /// Signature auth, or by cookie). The caller does not call
+    /// this for a 401: a cookie set on an authentication refusal
+    /// is not an authenticated session, and storing it would
+    /// suppress credential auth on the next request only to be
+    /// dropped. Persisting is best-effort: the request already
     /// completed, so a write failure must not fail it — the
-    /// next process re-authenticates with Basic auth instead.
+    /// next process re-authenticates with the credential
+    /// instead.
     pub(crate) fn store_response(
         &self,
         key: &SessionKey,
@@ -268,7 +271,7 @@ impl SessionCookies {
 
     /// Drop the key's cookies, in memory and persisted: the
     /// server refused the session (401), so the next attempt
-    /// carries Basic auth. Best-effort on disk, like
+    /// carries the credential. Best-effort on disk, like
     /// [`Self::store_response`]: a file that survives is
     /// dropped again by the next process's 401.
     pub(crate) fn drop_key(&self, key: &SessionKey) {
@@ -354,8 +357,9 @@ impl SessionCookies {
             // or foreign file must not grow the `Cookie`
             // header past it.
             trim_store(&mut store);
-            // A cookie stored earlier in this process (a Basic
-            // response raced the first load) is newer than the
+            // A cookie stored earlier in this process (a
+            // credential-authenticated response raced the first
+            // load) is newer than the
             // file: keep it, and leave the persisted marker to
             // its own persist.
             if !inner.stores.contains_key(key) {

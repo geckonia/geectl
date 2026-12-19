@@ -46,7 +46,7 @@ Carry the source revision\*(Aqs vrev over to the copy
 Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): copy into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the copy
 .TP
 \fB\-\-to\-api\-url\fR \fI<TO_APIURL>\fR
-Copy to another OBS instance at this API URL instead of the configured one. The target\*(Aqs credentials come from the instance alias matching that URL in the config file\*(Aqs `[instances]` table (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`; see `auth::resolve_obs_for_url`) and the copy fails clearly when none are configured — the source instance\*(Aqs credentials are never forwarded to the target. The copy is client\-side and always expanded; `\-\-keep\-link` and the server\-side copy options are refused with it
+Copy to another OBS instance at this API URL instead of the configured one. The target\*(Aqs credentials come from the instance alias matching that URL in the config file\*(Aqs `[instances]` table (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`, `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`, or `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`; see `auth::resolve_obs_for_url`) and the copy fails clearly when none are configured — the source instance\*(Aqs credentials are never forwarded to the target. The copy is client\-side and always expanded; `\-\-keep\-link` and the server\-side copy options are refused with it
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

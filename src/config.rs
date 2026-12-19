@@ -32,8 +32,8 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use crate::auth::{
     Credentials, EnvObsAuth, GITEA_SSH_KEY_VAR, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
-    OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_USERNAME_VAR, open_file_nonblocking, same_api_url,
-    snapshot_env, url_for_alias,
+    OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_SSH_KEY_VAR, OBS_USERNAME_VAR,
+    open_file_nonblocking, same_api_url, snapshot_env, url_for_alias,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::is_loopback_url;
@@ -1221,6 +1221,9 @@ fn check_no_credentials(table: &toml::Table, path: &Path) -> Result<(), GeectlEr
 fn credential_env_hint(key: &str) -> String {
     let key = key.to_ascii_lowercase();
     if key.contains("private_key") || key.contains("ssh") {
+        if key.contains("obs") {
+            return format!("{OBS_USERNAME_VAR} + {OBS_SSH_KEY_VAR}");
+        }
         return GITEA_SSH_KEY_VAR.to_string();
     }
     if key.contains("gitea") {
@@ -1248,6 +1251,7 @@ pub const CONFIG_TEMPLATE: &str = r#"# geectl configuration — endpoint URLs, t
 #   OBS:   GEECTL_OBS_APIKEY (or GEECTL_OBS_APIKEY_FILE)
 #          or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD
 #          (or GEECTL_OBS_PASSWORD_FILE)
+#          or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY
 #   Gitea: GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)
 #          GEECTL_GITEA_SSH_KEY for git operations over SSH
 #          (or GEECTL_GITEA_SSH_KEY_<ALIAS> for one instance)
@@ -2277,6 +2281,30 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError, "key {key}");
             assert!(err.context.contains(key), "key {key}");
         }
+    }
+
+    #[test]
+    fn credential_key_hint_names_the_matching_ssh_key_variable() {
+        // An OBS SSH key key points at the OBS variable, a Gitea
+        // one at the Gitea variable.
+        let err = parse_config("obs_private_key = \"x\"\n", &config_path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_SSH_KEY"),
+            "{}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("GEECTL_GITEA_SSH_KEY"),
+            "{}",
+            err.context
+        );
+        let err = parse_config("gitea_private_key = \"x\"\n", &config_path()).unwrap_err();
+        assert!(
+            err.context.contains("GEECTL_GITEA_SSH_KEY"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]

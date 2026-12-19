@@ -7657,6 +7657,8 @@ mod tests {
             RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_SSH_KEY"),
+            RestoreVar::remove("GEECTL_OBS_SSH_KEY_EXAMPLE"),
         ];
         LoopbackObsGuard {
             _dir: dir,

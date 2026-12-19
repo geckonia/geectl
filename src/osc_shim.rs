@@ -1635,9 +1635,9 @@ pub fn resolve_incident_target(
 }
 
 /// Resolve the authenticated OBS login for an `mr` filing's
-/// auto-cleanup match: the Basic username the configured
-/// credentials carry, or `None` when they carry none (no
-/// credentials, a token, an SSH key). Live only (main never calls
+/// auto-cleanup match: the username the configured
+/// credentials carry (Basic or Signature), or `None` when
+/// they carry none (no credentials, a token). Live only (main never calls
 /// this on a dry-run plan); it reads the config and the
 /// credentials, like the maintenance-project lookup, but makes
 /// no network call.

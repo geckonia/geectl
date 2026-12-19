@@ -4712,9 +4712,7 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
     }
     Err(GeectlError::new(
         ErrorKind::MissingCredentials,
-        format!(
-            "cannot set {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-        ),
+        format!("cannot set {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
     ))
 }
 
@@ -6611,7 +6609,8 @@ fn package_meta_json(meta: &PackageMeta) -> Value {
 /// `MissingCredentials` boundary in error.rs; with no usable
 /// credential at all the refusal is `MissingCredentials`. An API
 /// key set for the selected credential scope takes precedence
-/// over a Basic pair, so a set key wins until it is unset.
+/// over a Basic pair, and a Basic pair over an SSH key, so a
+/// set key wins until it is unset.
 fn resolve_whois_login(
     login: &Option<String>,
     credentials: &Credentials,
@@ -6627,14 +6626,14 @@ fn resolve_whois_login(
                 // boundary in error.rs. The override is the whois login.
                 Credentials::Bearer { .. } => Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
                 )),
                 // No usable HTTP credential at all: an SSH key alone
                 // cannot authenticate HTTP either.
                 _ => Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
                     format!(
-                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair"
+                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair or a username + SSH key, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
                     ),
                 )),
             },
@@ -9647,12 +9646,12 @@ mod tests {
             assert!(err.to_string().contains("GEECTL_OBS_APIKEY"), "{err}");
             assert!(
                 err.to_string()
-                    .contains("an API key takes precedence over a Basic pair"),
+                    .contains("an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"),
                 "{err}"
             );
             assert!(
                 err.to_string()
-                    .contains("configure a username/password pair"),
+                    .contains("configure a username/password pair or a username + SSH key"),
                 "{err}"
             );
             assert!(

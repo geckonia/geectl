@@ -587,7 +587,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot branch a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot branch a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // An scmsync-managed source cannot be branched: its sources
@@ -773,7 +773,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot fork a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot fork a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "fork"), ("scmsync", scmsync)];
@@ -1100,7 +1100,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> for that alias — the source instance's credentials are never forwarded to the target",
+                    "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> for that alias — the source instance's credentials are never forwarded to the target",
                     target.base,
                 ),
             ));
@@ -1265,7 +1265,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot copy a project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot copy a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "copy"), ("oproject", source_project)];
@@ -1325,7 +1325,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot copy a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot copy a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(
@@ -1414,7 +1414,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot set a devel project without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         // Detection: a dry run reads the current meta and runs the
@@ -1602,7 +1604,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot link a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot link a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let source_url = build_url(
@@ -1923,7 +1925,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot repair a link without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot repair a link without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let directory_url = build_url(
@@ -2130,7 +2132,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot set a link revision without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot set a link revision without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let link_url = build_url(&self.base, &["source", project, package, "_link"], &[]);
@@ -2284,7 +2288,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot set a link revision without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot set a link revision without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut set = Vec::new();
@@ -2532,7 +2538,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot convert a link to a branch without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot convert a link to a branch without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -2622,7 +2630,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot detach a branch without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot detach a branch without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // The copy underneath is the plain server copy, not the

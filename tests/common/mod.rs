@@ -37,6 +37,7 @@ pub fn geectl_isolated(dir: impl AsRef<Path>) -> Command {
         .env_remove("GEECTL_OBS_PASSWORD_FILE")
         .env_remove("GEECTL_OBS_APIKEY")
         .env_remove("GEECTL_OBS_APIKEY_FILE")
+        .env_remove("GEECTL_OBS_SSH_KEY")
         .env_remove("GEECTL_GITEA_URL")
         .env_remove("GEECTL_GITEA_TOKEN")
         .env_remove("GEECTL_GITEA_TOKEN_FILE")
@@ -52,5 +53,18 @@ pub fn geectl_isolated(dir: impl AsRef<Path>) -> Command {
         .env_remove("http_proxy")
         .env_remove("HTTPS_PROXY")
         .env_remove("https_proxy");
+    // The explicit list above names the plain variables; the
+    // per-instance alias forms (`GEECTL_OBS_SSH_KEY_<ALIAS>`
+    // and friends) are unbounded, so every ambient GEECTL_*
+    // variable is removed by prefix, as the doc above states.
+    // A test that needs one sets it after construction.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|name| name.to_ascii_uppercase().starts_with("GEECTL_"))
+        {
+            cmd.env_remove(&name);
+        }
+    }
     cmd
 }
