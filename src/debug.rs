@@ -1248,8 +1248,12 @@ fn redact_json_value(
 /// instruction content, child elements — and judges them joined
 /// when the frame closes, so a credential split across
 /// transparent markup redacts the frame content instead of
-/// leaking piece by piece. `None` when the body does not walk as
-/// balanced markup, so the caller falls through to the name scan.
+/// leaking piece by piece. Malformed markup fails closed —
+/// completed spans stand, open credential content masks through
+/// the end of the body, an unparsable tail redacts whole — rather
+/// than discarding the walk. `None` only when the body holds no
+/// element and nothing redacted, so the caller falls through to
+/// the name scan.
 fn redact_xml_body(body: &str) -> Option<String> {
     use quick_xml::events::Event;
 
@@ -1277,7 +1281,28 @@ fn redact_xml_body(body: &str) -> Option<String> {
     let mut pending: Option<(usize, usize, String)> = None;
     loop {
         let start = base + reader.buffer_position() as usize;
-        let event = reader.read_event().ok()?;
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            Err(_) => {
+                // An unparsable tail (unterminated comment, CDATA,
+                // or tag) redacts whole; completed spans and open
+                // frames close at its start.
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
+                if start < body.len() {
+                    spans.push((start, body.len(), None));
+                }
+                close_frames_to(
+                    &mut stack,
+                    &mut top,
+                    &mut spans,
+                    &mut budget,
+                    0,
+                    start,
+                    body.len(),
+                );
+                break;
+            }
+        };
         let end = base + reader.buffer_position() as usize;
         match event {
             Event::Text(text) => {
@@ -1307,7 +1332,17 @@ fn redact_xml_body(body: &str) -> Option<String> {
             Event::Start(tag) => {
                 flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 saw_element = true;
-                let (credential, attr_segments) = xml_tag_credential(&tag, start, &mut spans)?;
+                let (credential, attr_segments) = match xml_tag_credential(&tag, start, &mut spans)
+                {
+                    Some(parsed) => parsed,
+                    None => {
+                        // An unparsable attribute list fails
+                        // closed: the tag redacts and its
+                        // content counts as credential content.
+                        spans.push((start, end, None));
+                        (true, vec![residual_segment(REDACTED, false)])
+                    }
+                };
                 let mut acc = SegmentAcc::new();
                 if judge_segments(&attr_segments, &mut budget) {
                     spans.push((start, end, None));
@@ -1331,7 +1366,13 @@ fn redact_xml_body(body: &str) -> Option<String> {
             Event::Empty(tag) => {
                 flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 saw_element = true;
-                let (_, attr_segments) = xml_tag_credential(&tag, start, &mut spans)?;
+                let attr_segments = match xml_tag_credential(&tag, start, &mut spans) {
+                    Some((_, attr_segments)) => attr_segments,
+                    None => {
+                        spans.push((start, end, None));
+                        vec![residual_segment(REDACTED, false)]
+                    }
+                };
                 let segments = if judge_segments(&attr_segments, &mut budget) {
                     spans.push((start, end, None));
                     vec![residual_segment(REDACTED, false)]
@@ -1350,64 +1391,33 @@ fn redact_xml_body(body: &str) -> Option<String> {
             Event::End(tag) => {
                 flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 let name = tag.name().as_ref().to_string();
-                let pos = stack.iter().rposition(|frame| frame.name == name)?;
-                // Every drained frame judges: a mismatched close
-                // (`<a><password>x</a>`) must not drop the
-                // credential frame it implicitly closes. Inner
-                // frames close first, so their residual segments
-                // reach the frame that contains them.
-                while stack.len() > pos {
-                    let Some(frame) = stack.pop() else { break };
-                    let raw = (frame.raw_start, end);
-                    let (segments, text_segments) = if frame.credential {
-                        if start > frame.content_start {
-                            spans.push((frame.content_start, start, None));
-                            let barrier = vec![residual_segment(REDACTED, false)];
-                            (barrier.clone(), barrier)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        }
-                    } else if !frame.acc.judged
-                        && judge_segment_sequences(
-                            &frame.acc.segments,
-                            &frame.acc.text_segments,
-                            &mut budget,
-                        )
-                    {
-                        if start > frame.content_start {
-                            spans.push((frame.content_start, start, None));
-                        }
-                        let barrier = vec![residual_segment(REDACTED, false)];
-                        (barrier.clone(), barrier)
-                    } else {
-                        (frame.acc.segments, frame.acc.text_segments)
-                    };
-                    let segments: Segments = segments
-                        .into_iter()
-                        .map(|mut segment| {
-                            segment.direct = false;
-                            segment
-                        })
-                        .collect();
-                    let text_segments: Segments = text_segments
-                        .into_iter()
-                        .map(|mut segment| {
-                            segment.direct = false;
-                            segment
-                        })
-                        .collect();
-                    add_to_current(
+                // An unmatched end tag is transparent markup: it
+                // must not discard the spans already collected.
+                if let Some(pos) = stack.iter().rposition(|frame| frame.name == name) {
+                    close_frames_to(
                         &mut stack,
                         &mut top,
-                        segments,
-                        text_segments,
-                        true,
-                        Some(raw),
+                        &mut spans,
+                        &mut budget,
+                        pos,
+                        start,
+                        end,
                     );
                 }
             }
             Event::Eof => {
                 flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
+                // Elements left open close at the end of the body:
+                // open credential content masks through it.
+                close_frames_to(
+                    &mut stack,
+                    &mut top,
+                    &mut spans,
+                    &mut budget,
+                    0,
+                    body.len(),
+                    body.len(),
+                );
                 break;
             }
             // Comments, processing instructions, and the XML
@@ -1442,7 +1452,7 @@ fn redact_xml_body(body: &str) -> Option<String> {
             }
         }
     }
-    if !saw_element || !stack.is_empty() {
+    if !saw_element && spans.is_empty() {
         return None;
     }
     // Character data outside the root element is a frame of its
@@ -1469,6 +1479,61 @@ fn redact_xml_body(body: &str) -> Option<String> {
     }
     out.push_str(&body[copied..]);
     Some(out)
+}
+
+/// Close every frame above `pos`, innermost first, so residual
+/// segments reach the frame that contains them. A credential
+/// frame's content span runs to `content_end`; a frame whose
+/// joined segments carry a credential redacts the same span. A
+/// mismatched close (`<a><password>x</a>`) drains the credential
+/// frame it implicitly closes the same way.
+fn close_frames_to(
+    stack: &mut Vec<XmlFrame>,
+    top: &mut SegmentAcc,
+    spans: &mut Vec<(usize, usize, Option<String>)>,
+    budget: &mut usize,
+    pos: usize,
+    content_end: usize,
+    raw_end: usize,
+) {
+    while stack.len() > pos {
+        let Some(frame) = stack.pop() else { break };
+        let raw = (frame.raw_start, raw_end);
+        let (segments, text_segments) = if frame.credential {
+            if content_end > frame.content_start {
+                spans.push((frame.content_start, content_end, None));
+                let barrier = vec![residual_segment(REDACTED, false)];
+                (barrier.clone(), barrier)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else if !frame.acc.judged
+            && judge_segment_sequences(&frame.acc.segments, &frame.acc.text_segments, budget)
+        {
+            if content_end > frame.content_start {
+                spans.push((frame.content_start, content_end, None));
+            }
+            let barrier = vec![residual_segment(REDACTED, false)];
+            (barrier.clone(), barrier)
+        } else {
+            (frame.acc.segments, frame.acc.text_segments)
+        };
+        let segments: Segments = segments
+            .into_iter()
+            .map(|mut segment| {
+                segment.direct = false;
+                segment
+            })
+            .collect();
+        let text_segments: Segments = text_segments
+            .into_iter()
+            .map(|mut segment| {
+                segment.direct = false;
+                segment
+            })
+            .collect();
+        add_to_current(stack, top, segments, text_segments, true, Some(raw));
+    }
 }
 
 /// One open XML element frame.
@@ -1679,8 +1744,7 @@ fn decode_character_data(raw: &str) -> String {
 /// recording a redaction span for every credential attribute's
 /// value and returning every attribute's residual segment.
 /// `tag_start` is the `<` position in the body. `None` when an
-/// attribute does not parse, so the caller falls through to the
-/// name scan.
+/// attribute does not parse; the caller fails closed on the tag.
 fn xml_tag_credential(
     tag: &quick_xml::events::BytesStart<'_>,
     tag_start: usize,
@@ -2764,6 +2828,24 @@ Host: api.opensuse.org";
             "{}",
             redact_body(body)
         );
+        // Malformed markup must not discard completed redaction
+        // spans or open credential content: an unmatched end tag,
+        // an element left open at the end of the body, a malformed
+        // attribute, and unterminated comment or CDATA sections
+        // all fail closed.
+        for body in [
+            r#"<password id="1">MARKERvalue123</password></stray>"#,
+            r#"<password id="1">MARKERvalue123"#,
+            "<password>MARKERvalue123</stray>",
+            "<next>Bearer </stray>MARKERvalue123</next>",
+            "<password id=>MARKERvalue123</password>",
+            "<next>Bearer <!-- MARKERvalue123</next>",
+            "<next>Bearer <![CDATA[MARKERvalue123</next>",
+            "<a><password>MARKERvalue123</a></stray>",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
         // Benign split prose and benign structured XML keep content.
         let body = "<p>the <b>bearer</b> token expired</p>";
         assert_eq!(redact_body(body), body);
