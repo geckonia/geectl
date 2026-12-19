@@ -2824,37 +2824,299 @@ fn append_rpmcrab_lines(config: &str, lines: &[&str]) -> String {
     out
 }
 
+/// The architectures the candidate gate evaluates: one
+/// representative of each `$std_macros` family plus the common
+/// OBS architectures, so a branch keyed on `%{ix86}`, `%{arm}` or
+/// `%{_target_cpu}` is active in at least one evaluation.
+const CANDIDATE_ARCHITECTURES: &[&str] = &[
+    "x86_64",
+    "i586",
+    "aarch64",
+    "armv5b",
+    "armv5tel",
+    "armv6l",
+    "armv7l",
+    "armv8l",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "s390",
+    "s390x",
+    "riscv32",
+    "riscv64",
+    "mips",
+    "mips64",
+    "mipsel",
+    "mips64el",
+    "sparc",
+    "sparc64",
+    "alpha",
+    "loongarch64",
+];
+
+/// The most architecture/repository combinations the candidate
+/// gate evaluates. A candidate naming more refuses unevaluated
+/// rather than passing on a partial judgement.
+const MAX_CANDIDATE_ENVIRONMENTS: usize = 512;
+
+/// A name a candidate can key a branch on: an architecture in an
+/// `%ifarch` list or `_target_cpu` comparison, or a repository
+/// in an `_repository` comparison. Macro references, other
+/// expression syntax and the header macros themselves are not
+/// names.
+fn candidate_name(token: &str) -> bool {
+    !matches!(
+        token,
+        "_repository"
+            | "_target_cpu"
+            | "_target_os"
+            | "_project"
+            | "_is_this_project"
+            | "_is_in_project"
+    ) && token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c))
+}
+
+/// Add `token` to a candidate name list, once. False past
+/// `MAX_CANDIDATE_ENVIRONMENTS` names: the gate refuses rather
+/// than judging a partial set.
+fn push_candidate_name(names: &mut Vec<String>, seen: &mut HashSet<String>, token: &str) -> bool {
+    if candidate_name(token) && seen.insert(token.to_string()) {
+        names.push(token.to_string());
+    }
+    names.len() <= MAX_CANDIDATE_ENVIRONMENTS
+}
+
+/// The macro table candidate branch names are expanded against:
+/// the standard macros, the header macros as placeholders that
+/// survive expansion (so an `_repository` / `_target_cpu`
+/// comparison is still recognisable after it), and every macro
+/// the candidate defines, wherever the definition sits. A branch
+/// keyed on `%{myarch}` therefore names the architecture the
+/// candidate defines it as.
+fn candidate_macro_table(lines: &[String]) -> MacroTable {
+    let mut table = std_macros("x86_64");
+    for name in [
+        "_repository",
+        "_target_cpu",
+        "_target_os",
+        "_project",
+        "_is_in_project",
+    ] {
+        table.defs.insert(name.to_string(), name.to_string());
+    }
+    table
+        .defs
+        .insert("_is_this_project".to_string(), "1".to_string());
+    for line in lines {
+        let Some(rest) = line.strip_prefix('%') else {
+            continue;
+        };
+        let (word, expr) = split_first_word(rest);
+        match word {
+            "define" | "global" => {
+                apply_macro_def_line(line, &mut table, true);
+            }
+            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos"
+            | "else" | "endif" | "undef" => {}
+            _ if !expr.is_empty()
+                && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                apply_macro_def_line(line, &mut table, true);
+            }
+            _ => {}
+        }
+    }
+    table
+}
+
+/// Expand a candidate conditional against `candidate_macro_table`,
+/// falling back to the raw text when a referenced macro is
+/// undefined: the literal names in it still count.
+fn expand_candidate_expr(expr: &str, table: &MacroTable) -> String {
+    table.steps.set(0);
+    table.expanded_bytes.set(0);
+    expand_macros(expr, table, 0).unwrap_or_else(|_| expr.to_string())
+}
+
+/// The architecture/repository combinations a candidate is
+/// judged in: the representative architectures, every
+/// architecture named in an `%ifarch` / `%ifnarch` / `%elifarch`
+/// list or `_target_cpu` comparison, and one unnamed
+/// architecture (the only one a branch excluding every named
+/// architecture is active on), crossed with `standard`, every
+/// repository named in an `_repository` comparison, and one
+/// unnamed repository. Names behind candidate-defined macros
+/// count as the names they expand to. `None` past
+/// `MAX_CANDIDATE_ENVIRONMENTS` combinations.
+fn candidate_environments(config: &str) -> Option<Vec<(String, String)>> {
+    // The candidate's lines outside `Macros:` sections and
+    // comments: the only lines that can key a branch.
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_macros_section = false;
+    for logical in logical_lines(config) {
+        let trimmed = logical.text.trim();
+        if in_macros_section {
+            if trimmed.eq_ignore_ascii_case(":macros") {
+                in_macros_section = false;
+            }
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("macros:") {
+            in_macros_section = true;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        lines.push(trimmed.to_string());
+    }
+    let table = candidate_macro_table(&lines);
+    let mut archs: Vec<String> = CANDIDATE_ARCHITECTURES
+        .iter()
+        .map(|arch| arch.to_string())
+        .collect();
+    let mut arch_seen: HashSet<String> = archs.iter().cloned().collect();
+    let mut repositories = vec!["standard".to_string()];
+    let mut repository_seen: HashSet<String> = repositories.iter().cloned().collect();
+    for line in &lines {
+        let Some(rest) = line.strip_prefix('%') else {
+            continue;
+        };
+        let (word, expr) = split_first_word(rest);
+        match word {
+            "ifarch" | "ifnarch" | "elifarch" => {
+                let expanded = expand_candidate_expr(expr, &table);
+                for token in expanded
+                    .split_whitespace()
+                    .take_while(|token| !token.starts_with('#'))
+                {
+                    if !push_candidate_name(&mut archs, &mut arch_seen, token) {
+                        return None;
+                    }
+                }
+            }
+            "if" | "elif" => {
+                let expanded = expand_candidate_expr(expr, &table);
+                let names_repository = expanded.contains("_repository");
+                let names_arch = expanded.contains("_target_cpu");
+                if !names_repository && !names_arch {
+                    continue;
+                }
+                // Every name-shaped token in the condition is a
+                // repository/architecture the branch can be
+                // active in: the comparison value, quoted or
+                // bare. A token from another clause names a
+                // repository/architecture that can exist, so
+                // judging it is sound.
+                for token in
+                    expanded.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+".contains(c)))
+                {
+                    if names_arch && !push_candidate_name(&mut archs, &mut arch_seen, token) {
+                        return None;
+                    }
+                    if names_repository
+                        && !push_candidate_name(&mut repositories, &mut repository_seen, token)
+                    {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // The unnamed architecture/repository: a name the candidate
+    // never mentions, so a branch excluding every named one is
+    // active only here.
+    let mut unnamed_arch = "geectl-unnamed-arch".to_string();
+    while config.contains(&unnamed_arch) {
+        unnamed_arch.push_str("-x");
+    }
+    push_candidate_name(&mut archs, &mut arch_seen, &unnamed_arch);
+    let mut unnamed_repository = "geectl-unnamed-repository".to_string();
+    while config.contains(&unnamed_repository) {
+        unnamed_repository.push_str("-x");
+    }
+    push_candidate_name(&mut repositories, &mut repository_seen, &unnamed_repository);
+    if archs.len() * repositories.len() > MAX_CANDIDATE_ENVIRONMENTS {
+        return None;
+    }
+    let mut environments = Vec::with_capacity(archs.len() * repositories.len());
+    for arch in &archs {
+        for repository in &repositories {
+            environments.push((arch.clone(), repository.clone()));
+        }
+    }
+    Some(environments)
+}
+
 /// Evaluate a candidate own config locally, as the whole
 /// buildconfig of one repository: the `prjconf set` gate. The
+/// candidate has no repository context, so it is judged in every
+/// architecture/repository combination it can be active in
+/// (`candidate_environments`): a `FromScratch:` misplaced only
+/// on another architecture, or only in another repository, is a
+/// parse error here, while mutually exclusive branches stay
+/// valid because each combination is evaluated separately. The
 /// synthetic header mirrors the server's own-section markers, so
 /// `FromScratch:` position, stray `%endif` and unclosed `%if`
 /// judge exactly as `validate` judges them. Findings carry the
-/// candidate's own line numbers.
+/// candidate's own line numbers and are reported once, however
+/// many combinations produce them.
 fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding> {
-    let header = format!(
-        "### from {project}\n%define _repository standard\n%define _project {project}\n%define _is_this_project 1\n"
-    );
-    let buildconfig = format!("{header}{config}");
-    let header_lines = header.matches('\n').count();
+    let Some(environments) = candidate_environments(config) else {
+        return vec![PrjconfFinding {
+            kind: PrjconfFindingKind::ParseError,
+            removed_by_default_clean: false,
+            token: None,
+            severity: PrjconfSeverity::Error,
+            repository: None,
+            project: project.to_string(),
+            line: None,
+            message: format!(
+                "prjconf candidate names more than {MAX_CANDIDATE_ENVIRONMENTS} architecture/repository combinations; refusing to evaluate it locally"
+            ),
+        }];
+    };
+    // The header is four lines in every environment.
     let line_map: HashMap<usize, usize> = (1..=config.lines().count())
-        .map(|line| (header_lines + line, line))
+        .map(|line| (4 + line, line))
         .collect();
-    // Only the path-independent kinds judge a candidate: a dead
-    // branch, duplicate or shadowed avoid in this one synthetic
-    // evaluation says nothing about the project's repositories —
-    // that is `validate`'s cross-repository judgement.
-    evaluate_buildconfig(&buildconfig, "x86_64", "standard", project, &line_map)
-        .findings
-        .into_iter()
-        .filter(|f| {
-            matches!(
-                f.kind,
-                PrjconfFindingKind::ParseError
-                    | PrjconfFindingKind::UnclosedIf
-                    | PrjconfFindingKind::UnknownKeyword
-            )
-        })
-        .collect()
+    let mut findings: Vec<PrjconfFinding> = Vec::new();
+    let mut seen: HashSet<(PrjconfFindingKind, Option<usize>, String)> = HashSet::new();
+    for (arch, repository) in &environments {
+        let header = format!(
+            "### from {project}\n%define _repository {repository}\n%define _project {project}\n%define _is_this_project 1\n"
+        );
+        let buildconfig = format!("{header}{config}");
+        // Only the path-independent kinds judge a candidate: a
+        // dead branch, duplicate or shadowed avoid in these
+        // synthetic evaluations says nothing about the project's
+        // repositories — that is `validate`'s cross-repository
+        // judgement.
+        for finding in evaluate_buildconfig(&buildconfig, arch, repository, project, &line_map)
+            .findings
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    PrjconfFindingKind::ParseError
+                        | PrjconfFindingKind::UnclosedIf
+                        | PrjconfFindingKind::UnknownKeyword
+                )
+            })
+        {
+            if seen.insert((finding.kind, finding.line, finding.message.clone())) {
+                findings.push(finding);
+            }
+        }
+    }
+    findings
 }
 
 impl ObsClient<'_> {
@@ -2918,10 +3180,11 @@ impl ObsClient<'_> {
     /// behind `prjconf set`. Dry-run by default; `--live` applies
     /// the write. An empty `config` deletes the config.
     ///
-    /// The candidate is evaluated locally before any request: a
-    /// candidate with error findings (a parse error, an unclosed
-    /// `%if`) refuses with `ValidationFailed` and nothing is
-    /// written, in dry-run as in live. Warning findings ride the
+    /// The candidate is evaluated locally before any request, in
+    /// every architecture/repository combination it can be
+    /// active in: a candidate with error findings (a parse error,
+    /// an unclosed `%if`) refuses with `ValidationFailed` and
+    /// nothing is written, in dry-run as in live. Warning findings ride the
     /// result. The current config is read first: an unchanged
     /// candidate writes nothing, and a live write re-reads just
     /// before the PUT and refuses when the config changed in
@@ -5594,6 +5857,128 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ValidationFailed, "{candidate:?}");
             assert!(http.put_calls().is_empty());
         }
+    }
+
+    #[test]
+    fn set_project_config_refuses_fromscratch_misplaced_on_another_arch_or_repository() {
+        // The candidate gate has no repository context, so it
+        // judges every architecture/repository combination the
+        // candidate can be active in: a `FromScratch:` misplaced
+        // only on aarch64, or only in another repository, refuses
+        // in dry-run as in live, before any request.
+        for candidate in [
+            "Prefer: foo\n%ifarch aarch64\nFromScratch:\n%endif\n",
+            "%ifarch aarch64\nPrefer: foo\n%endif\nFromScratch:\n",
+            "Prefer: foo\n%ifnarch x86_64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch x86_64\nPrefer: bar\n%else\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch x86_64\nPrefer: bar\n%elifarch aarch64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"aarch64\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch custom9\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch aarch64\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n%endif\n",
+            "Prefer: foo\n%ifnarch x86_64 i586 aarch64 armv5b armv5tel armv6l armv7l armv8l ppc ppc64 ppc64le s390 s390x riscv32 riscv64 mips mips64 mipsel mips64el sparc sparc64 alpha loongarch64\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" != \"standard\" && \"%{_repository}\" != \"images\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if %{_repository} == images\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"standard\"\nPrefer: bar\n%elif \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "%ifarch %{arm}\nPrefer: foo\n%endif\nFromScratch:\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"armv6l\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_target_cpu}\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "%define myarch custom9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myrepo images\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%{_repository}\" == \"_hidden\"\nFromScratch:\n%endif\n",
+        ] {
+            for dry in [true, false] {
+                let http = FakeHttp::new();
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let mode = DryRun::new(dry);
+                let err = client
+                    .set_project_config("home:test", candidate, &mode)
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::ValidationFailed,
+                    "{candidate:?} dry={dry}"
+                );
+                assert!(http.get_calls().is_empty(), "{candidate:?} dry={dry}");
+                assert!(http.put_calls().is_empty(), "{candidate:?} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_project_config_accepts_mutually_exclusive_fromscratch_branches() {
+        // A `FromScratch:` that is the first content line in every
+        // architecture/repository combination where it is active
+        // is valid, even when another branch carries content.
+        for candidate in [
+            "%ifarch x86_64\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "%ifarch x86_64\nFromScratch:\n%else\nFromScratch:\n%endif\nPrefer: foo\n",
+            "%ifarch x86_64\nPrefer: foo\n%endif\n%ifarch aarch64\nFromScratch:\n%endif\n",
+            "%if \"%{_repository}\" == \"standard\"\nPrefer: foo\n%endif\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "%if 0\nPrefer: foo\n%endif\nFromScratch:\n",
+            "FromScratch:\n%ifarch aarch64\nPrefer: foo\n%endif\n",
+            "%ifarch aarch64\nPrefer: foo\n%else\n%ifarch x86_64\nFromScratch:\n%endif\n%endif\n",
+            "%ifarch aarch64\n%if \"%{_repository}\" == \"images\"\nPrefer: foo\n%endif\n%endif\n%ifarch x86_64\n%if \"%{_repository}\" == \"standard\"\nFromScratch:\n%endif\n%endif\n",
+            "Macros:\n%ifarch custom9\nFromScratch:\n:macros\nPrefer: foo\n",
+            "# %ifarch custom9\nFromScratch:\nPrefer: foo\n",
+            "%if \"%{_target_cpu}\" == \"custom9\"\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "%define myarch custom9\n%ifarch %{myarch}\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+        ] {
+            let http = inject_http("");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(true);
+            let result = client
+                .set_project_config("home:test", candidate, &dry)
+                .expect(candidate);
+            assert!(result.changed, "{candidate:?}");
+            assert!(!result.applied, "{candidate:?}");
+            assert!(
+                result.findings.is_empty(),
+                "{candidate:?}: {:?}",
+                result.findings
+            );
+            assert!(http.put_calls().is_empty(), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn set_project_config_unknown_keyword_on_another_arch_warns_but_writes() {
+        let http = inject_http("").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config(
+                "home:test",
+                "%ifarch aarch64\nBoguskeyword: foo\n%endif\n",
+                &live,
+            )
+            .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
+        assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
+        assert_eq!(result.findings[0].line, Some(2));
+    }
+
+    #[test]
+    fn evaluate_candidate_config_refuses_past_the_environment_cap() {
+        // A candidate naming more combinations than the gate
+        // evaluates refuses rather than passing on a partial
+        // judgement.
+        let archs: Vec<String> = (0..600).map(|i| format!("arch{i}")).collect();
+        let candidate = format!("%ifarch {}\nPrefer: foo\n%endif\n", archs.join(" "));
+        let findings = evaluate_candidate_config("home:test", &candidate);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, PrjconfFindingKind::ParseError);
+        assert_eq!(findings[0].severity, PrjconfSeverity::Error);
+    }
+
+    #[test]
+    fn evaluate_candidate_config_reports_each_finding_once_across_environments() {
+        let findings = evaluate_candidate_config("home:test", "Boguskeyword: foo\n%endif\n");
+        assert_eq!(findings.len(), 2, "{findings:?}");
     }
 
     #[test]

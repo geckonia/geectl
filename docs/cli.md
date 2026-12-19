@@ -321,7 +321,7 @@ directory's `.env` only.
 
 ## `build` — build status
 
-- `geectl build display <PROJECT> <PACKAGE> --revision <REVISION>` — Read the revision-bound build display for a package at one unexpanded source srcmd5: one row per repository/architecture/flavor cell; a terminal state is `revision_bound` only when the latest completed job built the expanded sources of that revision, `scheduled`/`building` are confirmed branch activity (unbound), dirty/missing/unproven cells are `unknown`, and a partial read sets `incomplete`
+- `geectl build display <PROJECT> <PACKAGE> --revision <REVISION>` — Read the revision-bound build display for a package at one unexpanded source srcmd5: one row per repository/architecture/flavor cell; a terminal state is `revision_bound` only when the latest completed job built the expanded sources of that revision, `scheduled`/`building` are confirmed branch activity (unbound), dirty/missing/unproven cells are `unknown` (a matrix `broken`/`unresolvable` keeps its code with `revision_bound: false`, so check the binding flag, not the state alone), and a partial read sets `incomplete`
 - `geectl build results <PROJECT>` — Read the build-results matrix for a project; key flags: --package <PACKAGE>, --repository <REPOSITORY>, --arch <ARCH>, --code <CODE>, --multibuild, --last-build, --oldstate <OLDSTATE>, --all-instances; a partially-failing `--all-instances` read exits 0 with per-instance errors in the view
 - `geectl build wait-for-results --deadline-secs <DEADLINE_SECS> <PROJECT>` — Poll the build results until they settle, or the deadline passes; key flags: --package <PACKAGE>, --repository <REPOSITORY>, --arch <ARCH>, --code <CODE>, --multibuild, --last-build
 - `geectl build verdict <PROJECT> <PACKAGE>` — Judge one package's build verdict over the judged scope (the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64; GREEN needs a green build from the current sources, or every judged cell pre-existing, and no red that is this change's failure); key flags: --repo <REPO>, --arch <ARCH>, --repos <REGEX>, --arches <REGEX>, --all, --require-all, --target <PROJECT[/PACKAGE]>, --deadline-secs <SECONDS>, --event-bus. The verdict is in the JSON payload's `verdict` field; the process exits 0 for any verdict (3 on a lookup failure, 5 when the deadline passes while PENDING; that 5 means still PENDING, never BLOCKED-UPSTREAM).
@@ -500,7 +500,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 ## `prjconf` — project-config reads, validated write and cleanup
 
 - `geectl prjconf show <PROJECT>` — Show a project's raw prjconf.
-- `geectl prjconf set <PROJECT> --from-file <FROM_FILE>` — Set a project's prjconf from a file (`-` reads stdin); the candidate is validated locally first (a parse error or unclosed `%if` refuses, nothing written), an unchanged candidate writes nothing, an empty file deletes the config; dry-run is the default, `--live` writes
+- `geectl prjconf set <PROJECT> --from-file <FROM_FILE>` — Set a project's prjconf from a file (`-` reads stdin); the candidate is validated locally first in every architecture/repository combination it can be active in (a parse error or unclosed `%if` refuses, nothing written), an unchanged candidate writes nothing, an empty file deletes the config; dry-run is the default, `--live` writes
 - `geectl prjconf validate <PROJECT>` — Validate a project's prjconf across its repositories.
 - `geectl prjconf clean <PROJECT>` — Clean a project's prjconf; key flags: --include-path-dependent
 
