@@ -64,6 +64,11 @@ use crate::obs_name::valid_obs_name;
 use crate::plan::add_plan;
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, ReviewComment, build_comment_body};
+use crate::staging::{
+    PackageReviewState, StagingGroupOptions, StagingGroupResult, StagingPrRef,
+    StagingRemoveOptions, StagingRemoveResult, StagingSearchOptions, StagingSearchResult,
+    StagingType, gitea_pr_json,
+};
 use crate::table::{render_table, with_header};
 use crate::url::{normalize_authority, sanitize_url_for_display, sanitize_url_for_error};
 use clap::{Args, Subcommand};
@@ -263,6 +268,62 @@ pub enum GiteaCommand {
         /// The repository name.
         repo: String,
     },
+    /// Search staging project pull requests in a repository:
+    /// the open pull requests carrying the staging label for
+    /// `--type`, filtered by target branch and by the review
+    /// state of every referenced package pull request. A read,
+    /// always live. A project pull request with no `PR:`
+    /// references is skipped and named in the result.
+    StagingSearch {
+        /// The repository owner.
+        owner: String,
+        /// The repository name.
+        repo: String,
+        /// The staging state to select.
+        #[arg(long = "type", value_parser = ["backlog", "in-progress", "on-hold"])]
+        staging_type: String,
+        /// The review state required of referenced package
+        /// pull requests: `approved` needs at least one
+        /// approval and every reviewer's latest verdict
+        /// approved; `all` takes every referenced package.
+        #[arg(long, value_parser = ["approved", "all"], default_value = "approved")]
+        package_review_state: String,
+        /// Only pull requests targeting this branch; repeatable.
+        #[arg(long)]
+        target_branch: Vec<String>,
+    },
+    /// Group staging project pull requests into one target:
+    /// move their `PR:` references into the target, label the
+    /// target in-progress, and close the grouped sources.
+    /// Sources are named as `gitea:<owner>/<repo>#<number>`
+    /// handles, or selected with `--target-repo` and
+    /// `--source-owner` (the open backlog pull requests from
+    /// those head owners). Without `--target` a new target is
+    /// created on a group branch in the target repo when the
+    /// token owner can push there, else in a fork of it; an
+    /// existing target keeps its title. A mutation: dry-run
+    /// is the default (only the plan is printed); `--live`
+    /// performs the grouping.
+    StagingGroup(StagingGroupArgs),
+    /// Remove package pull requests from a staging project
+    /// pull request: revert each package's submodule to the
+    /// base commit (or remove it when the base has no such
+    /// submodule), commit per package, push to the target's
+    /// head branch, and drop the `PR:` references from the
+    /// target body. A mutation: dry-run is the default (only
+    /// the plan is printed); `--live` performs the removal.
+    StagingRemove {
+        /// The staging project pull request:
+        /// `gitea:<owner>/<repo>#<number>`.
+        target: String,
+        /// The package pull requests to remove, as
+        /// `gitea:<owner>/<repo>#<number>` handles.
+        #[arg(required = true)]
+        remove: Vec<String>,
+        /// Close each removed package pull request afterwards.
+        #[arg(long)]
+        close_removed: bool,
+    },
     /// List the teams of an organization: id, name, description,
     /// and permission. The name-to-id read a consumer uses before
     /// resolving a team review ask to its members.
@@ -388,6 +449,51 @@ pub struct RepoForkArgs {
     /// account.
     #[arg(long)]
     organization: Option<String>,
+}
+
+/// Arguments for `gitea staging-group`.
+#[derive(Debug, Args)]
+pub struct StagingGroupArgs {
+    /// The source staging project pull requests, as
+    /// `gitea:<owner>/<repo>#<number>` handles. Omit with
+    /// `--target-repo` and `--source-owner`.
+    sources: Vec<String>,
+    /// Group into this existing staging project pull
+    /// request instead of creating a new one.
+    #[arg(long)]
+    target: Option<String>,
+    /// Select the sources from this repository (`owner/repo`):
+    /// the open backlog pull requests whose head owner is one
+    /// of `--source-owner`. Conflicts with a source list.
+    #[arg(long)]
+    target_repo: Option<String>,
+    /// A head owner selecting sources with `--target-repo`;
+    /// repeatable.
+    #[arg(long)]
+    source_owner: Vec<String>,
+    /// The title of a newly created target; the grouped
+    /// package names when omitted. Conflicts with `--target`.
+    #[arg(long)]
+    title: Option<String>,
+    /// The owner of the fork a new target is created from;
+    /// the token owner when unset and the target repo is not
+    /// pushable. Conflicts with `--target`. The fork must
+    /// already exist; grouping never creates one.
+    #[arg(long)]
+    fork_owner: Option<String>,
+    /// The branch a new target is created from;
+    /// `for/<target-branch>/group-<timestamp>` when omitted.
+    /// Conflicts with `--target`.
+    #[arg(long)]
+    fork_branch: Option<String>,
+    /// Remove the `PR:` references from each grouped source
+    /// before closing it.
+    #[arg(long)]
+    remove_pr_references: bool,
+    /// Force-push the group branch on the fork when it
+    /// already exists there. Conflicts with `--target`.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `gitea build-comment`.
@@ -853,6 +959,42 @@ pub fn run_gitea(
             let maintainership = client.maintainership(&owner, &repo)?;
             Ok(maintainers_result(&owner, &repo, &maintainership))
         }
+        GiteaCommand::StagingSearch {
+            owner,
+            repo,
+            staging_type,
+            package_review_state,
+            target_branch,
+        } => {
+            let options = StagingSearchOptions {
+                staging_type: parse_staging_type(&staging_type),
+                package_review_state: parse_package_review_state(&package_review_state),
+                target_branches: target_branch,
+            };
+            let result = client.staging_search(&owner, &repo, &options)?;
+            staging_search_result(&owner, &repo, &options, &result)
+        }
+        GiteaCommand::StagingGroup(args) => {
+            let options = staging_group_options(&args)?;
+            let result = client.staging_group(&options, &dry_run)?;
+            Ok(staging_group_result(&options, result.as_ref(), &dry_run))
+        }
+        GiteaCommand::StagingRemove {
+            target,
+            remove,
+            close_removed,
+        } => {
+            let options = StagingRemoveOptions {
+                target: parse_staging_ref(&target)?,
+                remove: remove
+                    .iter()
+                    .map(|reference| parse_staging_ref(reference))
+                    .collect::<Result<Vec<_>, _>>()?,
+                close_removed,
+            };
+            let result = client.staging_remove(&options, &dry_run)?;
+            Ok(staging_remove_result(&options, result.as_ref(), &dry_run))
+        }
         GiteaCommand::TeamList { org } => {
             let teams = client.team_list(&org)?;
             team_list_result(&org, &teams)
@@ -881,6 +1023,225 @@ pub fn run_gitea(
             Ok((payload, text))
         }
     }
+}
+
+/// The staging type from its command-line spelling; clap
+/// restricts the values, so the fallback is unreachable.
+fn parse_staging_type(value: &str) -> StagingType {
+    match value {
+        "in-progress" => StagingType::InProgress,
+        "on-hold" => StagingType::OnHold,
+        _ => StagingType::Backlog,
+    }
+}
+
+/// The package review state from its command-line spelling;
+/// clap restricts the values, so the fallback is unreachable.
+fn parse_package_review_state(value: &str) -> PackageReviewState {
+    match value {
+        "all" => PackageReviewState::All,
+        _ => PackageReviewState::Approved,
+    }
+}
+
+/// One staging pull-request handle: `gitea:<owner>/<repo>#<number>`
+/// (the bare `owner/repo#number` also reads). An OBS handle is
+/// refused by name.
+fn parse_staging_ref(value: &str) -> Result<StagingPrRef, GeectlError> {
+    if let Some(id) = value.strip_prefix("obs:") {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            format!("staging works on Gitea pull requests; obs:{id} is an OBS submit request"),
+        ));
+    }
+    StagingPrRef::parse(value)
+}
+
+/// The staging-group options from the flags.
+fn staging_group_options(args: &StagingGroupArgs) -> Result<StagingGroupOptions, GeectlError> {
+    Ok(StagingGroupOptions {
+        sources: args
+            .sources
+            .iter()
+            .map(|source| parse_staging_ref(source))
+            .collect::<Result<Vec<_>, _>>()?,
+        target: args.target.as_deref().map(parse_staging_ref).transpose()?,
+        target_repo: args
+            .target_repo
+            .as_deref()
+            .map(parse_gitea_repo)
+            .transpose()?,
+        source_owners: args.source_owner.clone(),
+        title: args.title.clone(),
+        fork_owner: args.fork_owner.clone(),
+        fork_branch: args.fork_branch.clone(),
+        remove_pr_references: args.remove_pr_references,
+        force: args.force,
+    })
+}
+
+/// References as their `owner/repo#number` strings.
+fn staging_ref_strings(references: &[StagingPrRef]) -> Vec<String> {
+    references
+        .iter()
+        .map(|reference| reference.to_string())
+        .collect()
+}
+
+/// The `staging-search` result: the coordinates, the matching
+/// project pull requests with their package references, and
+/// the skipped no-reference pull requests.
+fn staging_search_result(
+    owner: &str,
+    repo: &str,
+    options: &StagingSearchOptions,
+    result: &StagingSearchResult,
+) -> Result<(Value, String), GeectlError> {
+    let payload = json!({
+        "owner": owner,
+        "repo": repo,
+        "type": options.staging_type.as_str(),
+        "package_review_state": options.package_review_state.as_str(),
+        "target_branches": options.target_branches,
+        "entries": result.entries.iter().map(|entry| json!({
+            "pull_request": gitea_pr_json(&entry.pr),
+            "references": staging_ref_strings(&entry.references),
+        })).collect::<Vec<_>>(),
+        "skipped": staging_ref_strings(&result.skipped),
+    });
+    let header = format!(
+        "owner: {owner} repo: {repo} type: {} package_review_state: {}",
+        options.staging_type.as_str(),
+        options.package_review_state.as_str()
+    );
+    let rows: Vec<Vec<String>> = result
+        .entries
+        .iter()
+        .map(|entry| {
+            vec![
+                format!("{owner}/{repo}#{}", entry.pr.number),
+                entry.pr.base.branch.clone(),
+                entry.pr.title.clone(),
+                staging_ref_strings(&entry.references).join(", "),
+            ]
+        })
+        .collect();
+    let mut text = with_header(
+        &header,
+        render_table(&["PULL REQUEST", "TARGET", "TITLE", "REFERENCES"], &rows)?,
+    );
+    for skipped in &result.skipped {
+        text.push_str(&format!("\nskipped: {skipped} carries no PR: references"));
+    }
+    Ok((payload, text))
+}
+
+/// The `staging-group` result: the target, what was grouped
+/// into it, what was closed, and the warnings.
+fn staging_group_result(
+    options: &StagingGroupOptions,
+    result: Option<&StagingGroupResult>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let header = match &options.target {
+        Some(target) => format!("target: {target}"),
+        None => match &options.target_repo {
+            Some((owner, repo)) => format!("repo: {owner}/{repo}"),
+            None => "staging group".to_string(),
+        },
+    };
+    let payload = json!({
+        "target": result.map(|result| gitea_pr_json(&result.target)),
+        "created": result.map(|result| result.created),
+        "grouped": result.map(|result| staging_ref_strings(&result.grouped)),
+        "references": result.map(|result| staging_ref_strings(&result.references)),
+        "closed": result.map(|result| staging_ref_strings(&result.closed)),
+        "warnings": result.map(|result| result.warnings.clone()),
+    });
+    let result_line = match result {
+        Some(result) => {
+            let mut line = format!(
+                "{} staging target {}#{}: grouped {}, closed {}",
+                if result.created { "created" } else { "updated" },
+                result
+                    .target
+                    .base
+                    .repo
+                    .as_ref()
+                    .map(|repo| repo.full_name.clone())
+                    .unwrap_or_default(),
+                result.target.number,
+                staging_ref_strings(&result.grouped).join(", "),
+                staging_ref_strings(&result.closed).join(", "),
+            );
+            for warning in &result.warnings {
+                line.push_str(&format!(
+                    "\nwarning: {}",
+                    strip_terminal_controls_marked(warning).replace('\n', " ")
+                ));
+            }
+            line
+        }
+        None => "dry-run: would group the staging pull requests".to_string(),
+    };
+    mutation_result(
+        payload,
+        header,
+        result_line,
+        dry_run.enabled(),
+        dry_run.enabled().then(|| dry_run.plan()),
+    )
+}
+
+/// The `staging-remove` result: the target, what was removed
+/// and closed, the pushed commit, and the warnings.
+fn staging_remove_result(
+    options: &StagingRemoveOptions,
+    result: Option<&StagingRemoveResult>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "target": result.map(|result| gitea_pr_json(&result.target)),
+        "removed": result.map(|result| staging_ref_strings(&result.removed)),
+        "closed": result.map(|result| staging_ref_strings(&result.closed)),
+        "commit": result.map(|result| result.commit.clone()),
+        "warnings": result.map(|result| result.warnings.clone()),
+    });
+    let result_line = match result {
+        Some(result) => {
+            let mut line = format!(
+                "removed {} from {} (commit {})",
+                staging_ref_strings(&result.removed).join(", "),
+                options.target,
+                result.commit,
+            );
+            if !result.closed.is_empty() {
+                line.push_str(&format!(
+                    "; closed {}",
+                    staging_ref_strings(&result.closed).join(", ")
+                ));
+            }
+            for warning in &result.warnings {
+                line.push_str(&format!(
+                    "\nwarning: {}",
+                    strip_terminal_controls_marked(warning).replace('\n', " ")
+                ));
+            }
+            line
+        }
+        None => format!(
+            "dry-run: would remove {} from {}",
+            staging_ref_strings(&options.remove).join(", "),
+            options.target
+        ),
+    };
+    mutation_result(
+        payload,
+        format!("target: {}", options.target),
+        result_line,
+        dry_run.enabled(),
+        dry_run.enabled().then(|| dry_run.plan()),
+    )
 }
 
 /// The `cleanup-forks` result as JSON: the user, one entry per home
@@ -2756,6 +3117,54 @@ mod tests {
             Some(Command::Gitea { command }) => command,
             _ => panic!("expected a gitea command, got {:?}", args),
         }
+    }
+
+    #[test]
+    fn staging_commands_parse() {
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "gitea",
+                "staging-search",
+                "openSUSE",
+                "Factory",
+                "--type",
+                "backlog",
+                "--target-branch",
+                "factory",
+            ]),
+            GiteaCommand::StagingSearch { .. }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "gitea",
+            "staging-group",
+            "gitea:openSUSE/Factory#1",
+            "--target",
+            "gitea:openSUSE/Factory#2",
+            "--remove-pr-references",
+        ]);
+        assert!(matches!(
+            parsed,
+            GiteaCommand::StagingGroup(StagingGroupArgs {
+                remove_pr_references: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "gitea",
+                "staging-remove",
+                "gitea:openSUSE/Factory#2",
+                "gitea:pool/vim#3",
+                "--close-removed",
+            ]),
+            GiteaCommand::StagingRemove {
+                close_removed: true,
+                ..
+            }
+        ));
     }
 
     #[test]

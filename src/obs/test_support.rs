@@ -9,6 +9,7 @@ use crate::url::build_url;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -2065,6 +2066,202 @@ impl super::client::RetryClock for ControllableRetryClock {
         let mut now = self.now.lock().unwrap();
         *now += duration + self.overshoot;
     }
+}
+
+/// A `git http-backend` server rooted at `root`, serving smart
+/// HTTP on 127.0.0.1. The git-backed tests clone, fetch,
+/// and push through it: the production git paths only accept
+/// http(s) URLs, so the test origins must be served over
+/// HTTP — a local path would be refused, and a dumb static
+/// server cannot serve pushes. Each request spawns
+/// `git http-backend` with the CGI environment (all request
+/// headers as `HTTP_*`, so `Git-Protocol: version=2` reaches
+/// it), and the response is written back with
+/// `Connection: close`.
+pub(crate) struct HttpBackendServer {
+    pub(crate) port: u16,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HttpBackendServer {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = shutdown.clone();
+        // `git --exec-path` locates `git-http-backend` for
+        // this git installation.
+        let exec_path = crate::env::command("git")
+            .arg("--exec-path")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default();
+        let backend = PathBuf::from(exec_path).join("git-http-backend");
+        crate::env::spawn_thread(move || {
+            // A blocking accept: the wake-up connect in
+            // `Drop` unblocks it for shutdown. An accept
+            // error is never fatal — under a full test load
+            // the process can briefly hit its file-descriptor
+            // limit (`EMFILE`), and dropping the listener
+            // over it would reset every later git connection;
+            // the error is retried until fds free up or the
+            // server is shut down.
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let root = root.clone();
+                        let backend = backend.clone();
+                        crate::env::spawn_thread(move || {
+                            serve_http_backend(stream, &root, &backend);
+                        });
+                    }
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+        HttpBackendServer { port, shutdown }
+    }
+}
+
+impl Drop for HttpBackendServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop so the thread exits.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn serve_http_backend(stream: std::net::TcpStream, root: &Path, backend: &Path) {
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    // One handle for the whole connection: the reader is
+    // turned back into the stream for the response, so no
+    // second file descriptor (and no failing clone) per
+    // request.
+    let mut reader = std::io::BufReader::new(stream);
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 65536 {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head_text.lines();
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let mut content_length = 0usize;
+    let mut content_type = String::new();
+    let mut header_env: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim().to_string();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().unwrap_or(0);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.clone();
+        }
+        let env_name = format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_"));
+        header_env.push((env_name, value));
+    }
+    let mut body = vec![0u8; content_length];
+    // Reading zero bytes is a no-op, so no length guard is
+    // needed here.
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    // The request is fully read: the reader turns back
+    // into the stream for the response.
+    let mut stream = reader.into_inner();
+    let mut cmd = crate::env::command(backend);
+    cmd.env("GIT_PROJECT_ROOT", root);
+    cmd.env("GIT_HTTP_EXPORT_ALL", "1");
+    cmd.env("PATH_INFO", &path);
+    cmd.env("QUERY_STRING", &query);
+    cmd.env("REQUEST_METHOD", &method);
+    cmd.env("REMOTE_ADDR", "127.0.0.1");
+    if !content_type.is_empty() {
+        cmd.env("CONTENT_TYPE", &content_type);
+    }
+    cmd.env("CONTENT_LENGTH", content_length.to_string());
+    for (name, value) in header_env {
+        cmd.env(name, value);
+    }
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body);
+    }
+    let output = child.wait_with_output();
+    let Ok(output) = output else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+    let stdout = output.stdout;
+    let (headers, body) = match find_subsequence(&stdout, b"\r\n\r\n") {
+        Some(pos) => (&stdout[..pos], &stdout[pos + 4..]),
+        None => match find_subsequence(&stdout, b"\n\n") {
+            Some(pos) => (&stdout[..pos], &stdout[pos + 2..]),
+            None => (&stdout[..], &stdout[stdout.len()..]),
+        },
+    };
+    let headers_text = String::from_utf8_lossy(headers).into_owned();
+    let mut status = "200 OK".to_string();
+    let mut header_lines = Vec::new();
+    for line in headers_text.lines() {
+        if let Some(value) = line.strip_prefix("Status:") {
+            status = value.trim().to_string();
+        } else if !line.trim().is_empty() {
+            header_lines.push(line.to_string());
+        }
+    }
+    let mut response = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        response.push_str(&line);
+        response.push_str("\r\n");
+    }
+    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    response.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 #[cfg(test)]

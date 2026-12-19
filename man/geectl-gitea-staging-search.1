@@ -1,0 +1,52 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-staging-search 1  "geectl-gitea-staging-search 0.4.4" 
+.SH NAME
+geectl\-gitea\-staging\-search \- Search staging project pull requests in a repository: the open pull requests carrying the staging label for `\-\-type`, filtered by target branch and by the review state of every referenced package pull request. A read, always live. A project pull request with no `PR:` references is skipped and named in the result
+.SH SYNOPSIS
+\fBgeectl gitea staging\-search\fR [\fB\-\-package\-review\-state\fR] [\fB\-\-target\-branch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-type\fR> <\fIOWNER\fR> <\fIREPO\fR> 
+.SH DESCRIPTION
+Search staging project pull requests in a repository: the open pull requests carrying the staging label for `\-\-type`, filtered by target branch and by the review state of every referenced package pull request. A read, always live. A project pull request with no `PR:` references is skipped and named in the result
+.SH OPTIONS
+.TP
+\fB\-\-type\fR \fI<STAGING_TYPE>\fR
+The staging state to select
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+backlog
+.IP \(bu 2
+in\-progress
+.IP \(bu 2
+on\-hold
+.RE
+.TP
+\fB\-\-package\-review\-state\fR \fI<PACKAGE_REVIEW_STATE>\fR [default: approved]
+The review state required of referenced package pull requests: `approved` needs at least one approval and every reviewer\*(Aqs latest verdict approved; `all` takes every referenced package
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+approved
+.IP \(bu 2
+all
+.RE
+.TP
+\fB\-\-target\-branch\fR \fI<TARGET_BRANCH>\fR
+Only pull requests targeting this branch; repeatable
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIOWNER\fR>
+The repository owner
+.TP
+<\fIREPO\fR>
+The repository name
+.SH VERSION
+v0.4.4

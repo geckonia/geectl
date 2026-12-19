@@ -3669,6 +3669,56 @@ _arguments "${_arguments_options[@]}" : \
 ':repo -- The repository name:_default' \
 && ret=0
 ;;
+(staging-search)
+_arguments "${_arguments_options[@]}" : \
+'--type=[The staging state to select]:STAGING_TYPE:(backlog in-progress on-hold)' \
+'--package-review-state=[The review state required of referenced package pull requests\: \`approved\` needs at least one approval and every reviewer'\''s latest verdict approved; \`all\` takes every referenced package]:PACKAGE_REVIEW_STATE:(approved all)' \
+'*--target-branch=[Only pull requests targeting this branch; repeatable]:TARGET_BRANCH:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':owner -- The repository owner:_default' \
+':repo -- The repository name:_default' \
+&& ret=0
+;;
+(staging-group)
+_arguments "${_arguments_options[@]}" : \
+'--target=[Group into this existing staging project pull request instead of creating a new one]:TARGET:_default' \
+'--target-repo=[Select the sources from this repository (\`owner/repo\`)\: the open backlog pull requests whose head owner is one of \`--source-owner\`. Conflicts with a source list]:TARGET_REPO:_default' \
+'*--source-owner=[A head owner selecting sources with \`--target-repo\`; repeatable]:SOURCE_OWNER:_default' \
+'--title=[The title of a newly created target; the grouped package names when omitted. Conflicts with \`--target\`]:TITLE:_default' \
+'--fork-owner=[The owner of the fork a new target is created from; the token owner when unset and the target repo is not pushable. Conflicts with \`--target\`. The fork must already exist; grouping never creates one]:FORK_OWNER:_default' \
+'--fork-branch=[The branch a new target is created from; \`for/<target-branch>/group-<timestamp>\` when omitted. Conflicts with \`--target\`]:FORK_BRANCH:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--remove-pr-references[Remove the \`PR\:\` references from each grouped source before closing it]' \
+'--force[Force-push the group branch on the fork when it already exists there. Conflicts with \`--target\`]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::sources -- The source staging project pull requests, as `gitea\:<owner>/<repo>#<number>` handles. Omit with `--target-repo` and `--source-owner`:_default' \
+&& ret=0
+;;
+(staging-remove)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--close-removed[Close each removed package pull request afterwards]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target -- The staging project pull request\: `gitea\:<owner>/<repo>#<number>`:_default' \
+'*::remove -- The package pull requests to remove, as `gitea\:<owner>/<repo>#<number>` handles:_default' \
+&& ret=0
+;;
 (team-list)
 _arguments "${_arguments_options[@]}" : \
 '--org=[The organization whose teams to list]:ORG:_default' \
@@ -3810,6 +3860,18 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintainers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-group)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-remove)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5619,6 +5681,18 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(staging-search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-group)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(staging-remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (team-list)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6620,6 +6694,9 @@ _geectl__subcmd__gitea_commands() {
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA. A later-page failure returns the entries so far with \`truncated\` set, like a truncated listing. A truncated listing names why it stopped, so a failed fetch reads differently from the page cap' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'staging-search:Search staging project pull requests in a repository\: the open pull requests carrying the staging label for \`--type\`, filtered by target branch and by the review state of every referenced package pull request. A read, always live. A project pull request with no \`PR\:\` references is skipped and named in the result' \
+'staging-group:Group staging project pull requests into one target\: move their \`PR\:\` references into the target, label the target in-progress, and close the grouped sources. Sources are named as \`gitea\:<owner>/<repo>#<number>\` handles, or selected with \`--target-repo\` and \`--source-owner\` (the open backlog pull requests from those head owners). Without \`--target\` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the grouping' \
+'staging-remove:Remove package pull requests from a staging project pull request\: revert each package'\''s submodule to the base commit (or remove it when the base has no such submodule), commit per package, push to the target'\''s head branch, and drop the \`PR\:\` references from the target body. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal' \
 'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
 'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
 'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
@@ -6684,6 +6761,9 @@ _geectl__subcmd__gitea__subcmd__help_commands() {
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA. A later-page failure returns the entries so far with \`truncated\` set, like a truncated listing. A truncated listing names why it stopped, so a failed fetch reads differently from the page cap' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'staging-search:Search staging project pull requests in a repository\: the open pull requests carrying the staging label for \`--type\`, filtered by target branch and by the review state of every referenced package pull request. A read, always live. A project pull request with no \`PR\:\` references is skipped and named in the result' \
+'staging-group:Group staging project pull requests into one target\: move their \`PR\:\` references into the target, label the target in-progress, and close the grouped sources. Sources are named as \`gitea\:<owner>/<repo>#<number>\` handles, or selected with \`--target-repo\` and \`--source-owner\` (the open backlog pull requests from those head owners). Without \`--target\` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the grouping' \
+'staging-remove:Remove package pull requests from a staging project pull request\: revert each package'\''s submodule to the base commit (or remove it when the base has no such submodule), commit per package, push to the target'\''s head branch, and drop the \`PR\:\` references from the target body. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal' \
 'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
 'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
 'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
@@ -6788,6 +6868,21 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__repo-tree_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea help repo-tree commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__staging-group_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__staging-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help staging-group commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__staging-remove_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__staging-remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help staging-remove commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__staging-search_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__staging-search_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help staging-search commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__team-list_commands] )) ||
 _geectl__subcmd__gitea__subcmd__help__subcmd__team-list_commands() {
     local commands; commands=()
@@ -6862,6 +6957,21 @@ _geectl__subcmd__gitea__subcmd__repo-search_commands() {
 _geectl__subcmd__gitea__subcmd__repo-tree_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea repo-tree commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__staging-group_commands] )) ||
+_geectl__subcmd__gitea__subcmd__staging-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea staging-group commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__staging-remove_commands] )) ||
+_geectl__subcmd__gitea__subcmd__staging-remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea staging-remove commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__staging-search_commands] )) ||
+_geectl__subcmd__gitea__subcmd__staging-search_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea staging-search commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__team-list_commands] )) ||
 _geectl__subcmd__gitea__subcmd__team-list_commands() {
@@ -7269,6 +7379,9 @@ _geectl__subcmd__help__subcmd__gitea_commands() {
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA. A later-page failure returns the entries so far with \`truncated\` set, like a truncated listing. A truncated listing names why it stopped, so a failed fetch reads differently from the page cap' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'staging-search:Search staging project pull requests in a repository\: the open pull requests carrying the staging label for \`--type\`, filtered by target branch and by the review state of every referenced package pull request. A read, always live. A project pull request with no \`PR\:\` references is skipped and named in the result' \
+'staging-group:Group staging project pull requests into one target\: move their \`PR\:\` references into the target, label the target in-progress, and close the grouped sources. Sources are named as \`gitea\:<owner>/<repo>#<number>\` handles, or selected with \`--target-repo\` and \`--source-owner\` (the open backlog pull requests from those head owners). Without \`--target\` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the grouping' \
+'staging-remove:Remove package pull requests from a staging project pull request\: revert each package'\''s submodule to the base commit (or remove it when the base has no such submodule), commit per package, push to the target'\''s head branch, and drop the \`PR\:\` references from the target body. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal' \
 'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
 'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
 'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
@@ -7366,6 +7479,21 @@ _geectl__subcmd__help__subcmd__gitea__subcmd__repo-search_commands() {
 _geectl__subcmd__help__subcmd__gitea__subcmd__repo-tree_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help gitea repo-tree commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__staging-group_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__staging-group_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea staging-group commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__staging-remove_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__staging-remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea staging-remove commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__staging-search_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__staging-search_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea staging-search commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__team-list_commands] )) ||
 _geectl__subcmd__help__subcmd__gitea__subcmd__team-list_commands() {

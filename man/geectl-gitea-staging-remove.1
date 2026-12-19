@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-staging-remove 1  "geectl-gitea-staging-remove 0.4.4" 
+.SH NAME
+geectl\-gitea\-staging\-remove \- Remove package pull requests from a staging project pull request: revert each package\*(Aqs submodule to the base commit (or remove it when the base has no such submodule), commit per package, push to the target\*(Aqs head branch, and drop the `PR:` references from the target body. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the removal
+.SH SYNOPSIS
+\fBgeectl gitea staging\-remove\fR [\fB\-\-close\-removed\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fITARGET\fR> <\fIREMOVE\fR> 
+.SH DESCRIPTION
+Remove package pull requests from a staging project pull request: revert each package\*(Aqs submodule to the base commit (or remove it when the base has no such submodule), commit per package, push to the target\*(Aqs head branch, and drop the `PR:` references from the target body. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the removal
+.SH OPTIONS
+.TP
+\fB\-\-close\-removed\fR
+Close each removed package pull request afterwards
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fITARGET\fR>
+The staging project pull request: `gitea:<owner>/<repo>#<number>`
+.TP
+<\fIREMOVE\fR>
+The package pull requests to remove, as `gitea:<owner>/<repo>#<number>` handles
+.SH VERSION
+v0.4.4

@@ -707,6 +707,20 @@ pub struct GiteaPullRequest {
     /// and base commits. `None` when the server omits it.
     #[serde(default)]
     pub merge_base: Option<String>,
+    /// The web URL of the pull request, empty when omitted.
+    #[serde(default)]
+    pub html_url: String,
+    /// When the pull request was created, empty when omitted.
+    #[serde(default)]
+    pub created_at: String,
+    /// When the pull request was last updated, empty when
+    /// omitted.
+    #[serde(default)]
+    pub updated_at: String,
+    /// Whether maintainers of the base branch may push to the
+    /// head branch.
+    #[serde(default)]
+    pub allow_maintainer_edit: bool,
 }
 
 /// One endpoint of a Gitea pull request: the repo, branch, and head
@@ -735,9 +749,12 @@ pub struct GiteaPullRequestRepo {
     pub full_name: String,
 }
 
-/// A Gitea label: only the name is modelled.
+/// A Gitea label: its id and name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaLabel {
+    /// The label id, unique per repo; 0 when omitted.
+    #[serde(default)]
+    pub id: u64,
     /// The label name.
     pub name: String,
 }
@@ -1018,6 +1035,22 @@ struct EditPullRequestRequest {
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_maintainer_edit: Option<bool>,
+}
+
+/// The fields a pull-request edit sets: only the fields that
+/// are set change on the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrEditOptions {
+    /// The new title.
+    pub title: Option<String>,
+    /// The new body.
+    pub body: Option<String>,
+    /// Whether maintainers of the base branch may push to the
+    /// head branch. The staging grouping sets it so the
+    /// staging bot can push the grouped packages.
+    pub allow_maintainer_edit: Option<bool>,
 }
 
 /// One comment on a pull request's issue thread: the issue
@@ -1460,6 +1493,13 @@ pub struct PrCreateOptions {
     pub body: Option<String>,
     /// Open the pull request as a draft.
     pub draft: bool,
+    /// Label names to attach at creation, resolved against
+    /// the repo's labels before the POST: a name the repo
+    /// does not carry is refused, never silently dropped.
+    pub labels: Vec<String>,
+    /// Allow maintainers of the base branch to push to the
+    /// head branch.
+    pub allow_maintainer_edit: bool,
 }
 
 impl PrCreateOptions {
@@ -1473,6 +1513,8 @@ impl PrCreateOptions {
             title: title.to_string(),
             body: None,
             draft: false,
+            labels: Vec::new(),
+            allow_maintainer_edit: false,
         };
         options.validate()?;
         Ok(options)
@@ -1488,6 +1530,14 @@ impl PrCreateOptions {
                 ErrorKind::InvalidInput,
                 "a pull request needs a non-empty title",
             ));
+        }
+        for label in &self.labels {
+            if label.trim().is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "a pull request label must not be empty",
+                ));
+            }
         }
         Ok(())
     }
@@ -1517,6 +1567,13 @@ struct PrCreateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
     draft: bool,
+    /// Label ids, resolved from the option names; omitted
+    /// when no labels are named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<Vec<u64>>,
+    /// Sent only when set: the server default is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_maintainer_edit: Option<bool>,
 }
 
 /// The page size for Gitea list calls (`limit=50`, like osc's
@@ -2102,6 +2159,23 @@ impl<'a> GiteaClient<'a> {
     /// repo.
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    /// The git transport credentials for this client: the
+    /// Bearer token scoped to this instance's URL, for the
+    /// clone/fetch/push operations the staging leaves run.
+    /// No SSH key rides along: those operations
+    /// clone over http(s) from this instance, where the token
+    /// header is the credential.
+    pub(crate) fn git_auth(&self) -> crate::working_copy::GiteaAuth<'_> {
+        crate::working_copy::GiteaAuth {
+            token: match &self.credentials {
+                Credentials::Bearer { token } => Some(token.as_str()),
+                _ => None,
+            },
+            url: &self.base,
+            ssh_key: None,
+        }
     }
 
     /// Read a repository (`GET /api/v1/repos/{owner}/{repo}`).
@@ -4660,6 +4734,48 @@ impl<'a> GiteaClient<'a> {
         )
     }
 
+    /// List a repository's pull requests carrying one label
+    /// (`GET /api/v1/repos/{owner}/{repo}/pulls?state=…&labels=<id>`):
+    /// the label is named by name and resolved against the
+    /// repo's labels first; a name the repo does not carry is
+    /// an invalid input naming it, never an empty list. The
+    /// staging search selects by label this way, so a repo
+    /// with more open pull requests than the list bound still
+    /// answers for the labelled subset.
+    pub fn pr_list_by_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        state: GiteaPullRequestState,
+        label: &str,
+    ) -> Result<Vec<GiteaPullRequest>, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        let resolved = self.resolve_label_names(owner, repo, &[label.to_string()])?;
+        let label_id = resolved[0].id.to_string();
+        self.list_paged::<GiteaPullRequest>(
+            &["api", "v1", "repos", owner, repo, "pulls"],
+            &[("state", state.as_str()), ("labels", &label_id)],
+            &format!("pull requests of {owner}/{repo} with label {label:?}"),
+            "the list is bounded at 500 entries",
+        )
+    }
+
+    /// List a repository's forks (`GET
+    /// /api/v1/repos/{owner}/{repo}/forks`), paginated and
+    /// bounded like `repo_list`. The staging grouping finds
+    /// the caller's fork here; it never creates one.
+    pub fn repo_forks(&self, owner: &str, repo: &str) -> Result<Vec<GiteaRepository>, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        self.list_paged::<GiteaRepository>(
+            &["api", "v1", "repos", owner, repo, "forks"],
+            &[],
+            &format!("forks of {owner}/{repo}"),
+            "the list is bounded at 500 entries",
+        )
+    }
+
     /// Search pull requests across the instance (`GET
     /// /api/v1/repos/issues/search?type=pulls&state=…`): the
     /// search answers issues, so the items carry the repo and the
@@ -5639,6 +5755,26 @@ impl<'a> GiteaClient<'a> {
         body: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaPullRequest>, GeectlError> {
+        let options = PrEditOptions {
+            title: title.map(str::to_string),
+            body: body.map(str::to_string),
+            allow_maintainer_edit: None,
+        };
+        self.pr_edit_options(owner, repo, number, &options, dry_run)
+    }
+
+    /// Edit a pull request with the full field set
+    /// ([`PrEditOptions`]): the title, the body, and whether
+    /// base-branch maintainers may push to the head branch.
+    /// DryRun-guarded like `pr_edit`.
+    pub fn pr_edit_options(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        options: &PrEditOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaPullRequest>, GeectlError> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
@@ -5646,8 +5782,9 @@ impl<'a> GiteaClient<'a> {
             return Ok(None);
         }
         let request = EditPullRequestRequest {
-            title: title.map(str::to_string),
-            body: body.map(str::to_string),
+            title: options.title.clone(),
+            body: options.body.clone(),
+            allow_maintainer_edit: options.allow_maintainer_edit,
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -5700,12 +5837,24 @@ impl<'a> GiteaClient<'a> {
         )) {
             return Ok(None);
         }
+        let labels = if options.labels.is_empty() {
+            None
+        } else {
+            Some(
+                self.resolve_label_names(owner, repo, &options.labels)?
+                    .iter()
+                    .map(|label| label.id)
+                    .collect(),
+            )
+        };
         let request = PrCreateRequest {
             head: options.head.clone(),
             base: options.base.clone(),
             title: options.title.clone(),
             body: options.body.clone(),
             draft: options.draft,
+            labels,
+            allow_maintainer_edit: options.allow_maintainer_edit.then_some(true),
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -12367,6 +12516,105 @@ mod tests {
     }
 
     #[test]
+    fn pr_create_with_labels_resolves_ids_and_sends_maintainer_edit() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/labels?page=1&limit=50",
+                r#"[{"id":11,"name":"staging/In Progress"},{"id":12,"name":"bug"}]"#,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &pr_json(123, "open", false),
+            );
+        let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
+        options.labels = vec!["staging/In Progress".to_string()];
+        options.allow_maintainer_edit = true;
+        client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            http.post_calls()[0].1,
+            r#"{"head":"feature","base":"main","title":"Add feature","draft":false,"labels":[11],"allow_maintainer_edit":true}"#
+        );
+    }
+
+    #[test]
+    fn pr_create_with_unknown_label_refuses_before_post() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/labels?page=1&limit=50",
+            r#"[{"id":12,"name":"bug"}]"#,
+        );
+        let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
+        options.labels = vec!["staging/In Progress".to_string()];
+        let err = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_edit_options_sends_only_set_fields() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/123",
+            &pr_json(123, "open", false),
+        );
+        let options = PrEditOptions {
+            body: Some("PR: pool/vim#3".to_string()),
+            allow_maintainer_edit: Some(true),
+            ..Default::default()
+        };
+        client(&http)
+            .pr_edit_options("openSUSE", "geectl", 123, &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            http.patch_calls()[0].1,
+            r#"{"body":"PR: pool/vim#3","allow_maintainer_edit":true}"#
+        );
+        let dry = client(&http)
+            .pr_edit_options("openSUSE", "geectl", 123, &options, &DryRun::new(true))
+            .unwrap();
+        assert!(dry.is_none());
+        assert_eq!(http.patch_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_list_by_label_filters_server_side() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/labels?page=1&limit=50",
+                r#"[{"id":11,"name":"staging/Backlog"}]"#,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls?state=open&labels=11&page=1&limit=50",
+                &format!("[{}]", pr_json(7, "open", false)),
+            );
+        let prs = client(&http)
+            .pr_list_by_label(
+                "openSUSE",
+                "Factory",
+                GiteaPullRequestState::Open,
+                "staging/Backlog",
+            )
+            .unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 7);
+    }
+
+    #[test]
+    fn repo_forks_lists_forks() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/forks?page=1&limit=50",
+            r#"[{"id":1,"owner":{"login":"alice"},"name":"Factory","full_name":"alice/Factory","default_branch":"factory","private":false,"clone_url":"https://src.opensuse.org/alice/Factory.git","ssh_url":"git@src.opensuse.org:alice/Factory.git"}]"#,
+        );
+        let forks = client(&http).repo_forks("openSUSE", "Factory").unwrap();
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks[0].full_name, "alice/Factory");
+    }
+
+    #[test]
     fn pr_comments_parses_comments() {
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments?page=1&limit=50",
@@ -12707,7 +12955,8 @@ mod tests {
         assert_eq!(
             added,
             vec![GiteaLabel {
-                name: "bug".to_string()
+                id: 1,
+                name: "bug".to_string(),
             }]
         );
         assert_eq!(

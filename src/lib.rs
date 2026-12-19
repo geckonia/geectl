@@ -52,6 +52,8 @@
 //!   geectl rewrites in place (a package `_meta`, a `_link`) —
 //!   internal only, so XML never leaves the library.
 //! - [`text`]: mixed-encoding text decoding — valid UTF-8 with legacy-encoded runs, transcoded.
+//! - [`staging`]: the git-obs staging workflow over Gitea
+//!   pull requests: search, group, and remove.
 //! - [`gitea`]: the Gitea operations for git-backed packages — repo
 //!   read, fork, repo delete — plus the `branch` composite (Gitea
 //!   fork + OBS `cmd=fork`) behind the uniform flow. Internal
@@ -122,11 +124,13 @@ pub(crate) mod remote_url;
 pub mod rpm;
 pub(crate) mod session_cookie;
 pub mod spec;
+pub mod staging;
 pub mod url;
 pub mod validators;
 pub mod version;
 pub mod working_copy;
 
+pub(crate) mod git_ops;
 pub(crate) mod git_runner;
 pub(crate) mod gitea_tree;
 pub(crate) mod plan;
