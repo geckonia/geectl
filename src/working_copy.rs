@@ -4185,7 +4185,7 @@ pub fn checkout(
     let checked_out = match scmsync {
         Some((url, obsinfo_body)) => {
             // Only live clones need proof the pin landed; reuse the discovery read.
-            if split_scmsync_url(&url).1.is_some_and(looks_like_commit_sha) {
+            if pinned_sha_from_scmsync_url(&url).is_some() {
                 refuse_unlanded_pin(client, project, package, &url, obsinfo_body.as_deref())?;
             }
             checkout_git(client, project, package, &url, dir, gitea_auth, pin)
@@ -4237,18 +4237,15 @@ pub fn preflight_checkout(
     match &scmsync {
         Some((url, obsinfo_body)) => {
             http_clone_url("scmsync URL", url)?;
-            let fragment = split_scmsync_url(url).1;
-            if fragment.is_some_and(looks_like_commit_sha) {
+            let pinned_sha = pinned_sha_from_scmsync_url(url);
+            if pinned_sha.is_some() {
                 refuse_unlanded_pin(client, project, package, url, obsinfo_body.as_deref())?;
             }
             let pin = match rev {
                 Some(RevisionSpec::Sha(sha)) => Some(sha.as_str()),
                 _ => None,
             };
-            refuse_pin_disagreement(
-                pin,
-                fragment.filter(|fragment| looks_like_commit_sha(fragment)),
-            )?;
+            refuse_pin_disagreement(pin, pinned_sha.as_deref())?;
         }
         None => {
             checkout_file_plan(client, project, package, rev)?;
@@ -4708,6 +4705,25 @@ fn split_scmsync_url(url: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The percent-decoded fragment of a scmsync URL, when one is
+/// present: the fragment names the branch like `trackingbranch`
+/// does — and like it, it is percent-decoded, so `#feature%2Fx`
+/// is the branch `feature/x`, not the literal `%2F`.
+fn decoded_scmsync_fragment(url: &str) -> Option<String> {
+    split_scmsync_url(url).1.map(percent_decode)
+}
+
+/// The commit SHA a scmsync URL pins, when its fragment decodes
+/// to one: a SHA with a percent-encoded digit (`%61` for `a`)
+/// pins the same commit as the plain spelling. Every pin
+/// derivation — preflight, the live checkout, the recorded
+/// checkout, the adopt — reads the pin through here, so no path
+/// can read an encoded pin as a branch while another pins it.
+/// `None` for a branch fragment, or no fragment at all.
+fn pinned_sha_from_scmsync_url(url: &str) -> Option<String> {
+    decoded_scmsync_fragment(url).filter(|fragment| looks_like_commit_sha(fragment))
+}
+
 /// A clone URL with its scheme normalized to lowercase, when it
 /// names an http(s) transport: git treats schemes
 /// case-insensitively, so an uppercase HTTPS:// URL clones over
@@ -4826,10 +4842,8 @@ fn clone_git(
 /// fragment is a commit SHA: the checkout sits on a detached HEAD
 /// with no branch to push to or update from. `None` for a branch
 /// checkout, or one with no fragment at all.
-fn scmsync_pinned_sha(wc: &WorkingCopy) -> Option<&str> {
-    let url = wc.scmsync_url.as_deref()?;
-    let (_, fragment) = split_scmsync_url(url);
-    fragment.filter(|fragment| looks_like_commit_sha(fragment))
+fn scmsync_pinned_sha(wc: &WorkingCopy) -> Option<String> {
+    pinned_sha_from_scmsync_url(wc.scmsync_url.as_deref()?)
 }
 
 /// The recorded scmsync URL re-pointed at `target`, for a pinned
@@ -4939,8 +4953,7 @@ fn refuse_unlanded_pin(
             (&owned_url[..], &owned_body[..])
         }
     };
-    let (_, revision) = split_scmsync_url(obsinfo_url);
-    let Some(revision) = revision.filter(|revision| looks_like_commit_sha(revision)) else {
+    let Some(revision) = pinned_sha_from_scmsync_url(obsinfo_url) else {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -4986,8 +4999,8 @@ fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, 
             ),
         ));
     };
-    let (obsinfo_url, revision) = split_scmsync_url(&url);
-    let Some(revision) = revision.filter(|revision| looks_like_commit_sha(revision)) else {
+    let (obsinfo_url, _) = split_scmsync_url(&url);
+    let Some(revision) = pinned_sha_from_scmsync_url(&url) else {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -5011,7 +5024,7 @@ fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, 
     // The revision must agree with the synced commit: a SHA the
     // sync has not landed yet is refused instead of rebased onto.
     match parse_obsinfo_commit(&body) {
-        Some(commit) if commit == revision => Ok(revision.to_string()),
+        Some(commit) if commit == revision => Ok(revision),
         _ => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -5072,15 +5085,13 @@ fn checkout_git(
     // git does not understand it: passing it to `git clone` makes
     // the fragment part of the path, and the clone fails. Strip it
     // and check the branch out with `--branch` instead.
-    let (clone_url, branch) = split_scmsync_url(url);
-    // The fragment names the branch like `trackingbranch` does —
-    // and like it, it is percent-decoded: `#feature%2Fx` is the
-    // branch `feature/x`, not the literal `%2F`. The parse decodes
-    // both; the clone must too, or `git clone --branch` fails on
-    // the encoded name and the record misnames the branch. A SHA
-    // fragment has no `%` in it, so decoding never changes a pin.
-    let decoded_branch = branch.map(percent_decode);
-    let branch = decoded_branch.as_deref();
+    let (clone_url, _) = split_scmsync_url(url);
+    // The fragment is percent-decoded before it names anything:
+    // `#feature%2Fx` is the branch `feature/x`, not the literal
+    // `%2F`, and a SHA with an encoded digit pins that SHA. The
+    // tracked-branch and pin derivations below decode it the
+    // same way, or `git clone --branch` fails on the encoded
+    // name and the record misnames the branch.
     // The `?...` query names the tracked branch, not the
     // repository: git does not understand it either, so it is
     // stripped from the clone URL the same way the fragment is.
@@ -5097,7 +5108,8 @@ fn checkout_git(
     // the branch the parse defines as tracked, so the local
     // branch exists. Pinned updates follow the obsinfo revision
     // regardless of the recorded branch.
-    let pinned_sha = branch.filter(|branch| looks_like_commit_sha(branch));
+    let pinned_sha_owned = pinned_sha_from_scmsync_url(url);
+    let pinned_sha = pinned_sha_owned.as_deref();
     refuse_pin_disagreement(pin, pinned_sha)?;
     let tracked_branch = scmsync_tracked_branch(url);
     let mut head = clone_git(
@@ -6597,8 +6609,7 @@ fn scan_osc_dir(
 /// default. Shared by the git-backed checkout and the git-backed
 /// adopt, so the two record the same branch for the same URL.
 fn scmsync_tracked_branch(url: &str) -> Option<String> {
-    let (_, branch) = split_scmsync_url(url);
-    let branch = branch.map(percent_decode);
+    let branch = decoded_scmsync_fragment(url);
     let tracking = scmsync_tracking_branch(url);
     match branch.as_deref() {
         Some(fragment) if looks_like_commit_sha(fragment) => tracking,
@@ -6636,7 +6647,7 @@ fn adopt_git(
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<AdoptReport, GeectlError> {
-    let (clone_url, branch) = split_scmsync_url(url);
+    let (clone_url, _) = split_scmsync_url(url);
     // The `?...` query names the tracked branch, not the
     // repository: strip it from the clone URL, like the checkout
     // does. The recorded scmsync URL keeps the full original URL.
@@ -6644,7 +6655,8 @@ fn adopt_git(
         .split_once('?')
         .map(|(before, _)| before)
         .unwrap_or(clone_url);
-    let pinned_sha = branch.filter(|fragment| looks_like_commit_sha(fragment));
+    let pinned_sha_owned = pinned_sha_from_scmsync_url(url);
+    let pinned_sha = pinned_sha_owned.as_deref();
     let tracked_branch = scmsync_tracked_branch(url);
     let temp = adopt_temp_dir(dir);
     let _cleanup = TempCleanup {
@@ -26678,6 +26690,33 @@ mod tests {
         assert_eq!(
             split_scmsync_url("https://example.com/x#"),
             ("https://example.com/x", Some(""))
+        );
+    }
+
+    #[test]
+    fn pinned_sha_from_scmsync_url_decodes_an_encoded_pin() {
+        // A SHA with its first `a` percent-encoded pins the same
+        // commit as the plain spelling; a branch fragment and a
+        // missing fragment pin nothing.
+        let sha = "a".repeat(40);
+        assert_eq!(
+            pinned_sha_from_scmsync_url(&format!(
+                "https://example.invalid/bar.git#%61{}",
+                "a".repeat(39)
+            )),
+            Some(sha.clone())
+        );
+        assert_eq!(
+            pinned_sha_from_scmsync_url(&format!("https://example.invalid/bar.git#{sha}")),
+            Some(sha)
+        );
+        assert_eq!(
+            pinned_sha_from_scmsync_url("https://example.invalid/bar.git#feature%2Fx"),
+            None
+        );
+        assert_eq!(
+            pinned_sha_from_scmsync_url("https://example.invalid/bar.git"),
+            None
         );
     }
 
