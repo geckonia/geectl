@@ -1,10 +1,13 @@
 use super::find_element_tag;
 use super::prjconf::PrjconfInjectResult;
 use super::tag_attr;
+use super::tag_has_duplicate_attr;
+use super::valid_entity_refs;
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::text::mentions_standalone_id;
+use crate::xml::xml_unescape;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -840,6 +843,63 @@ pub struct PublishedBinary {
     pub repository: String,
     /// The architecture the binary is published for.
     pub arch: String,
+    /// The source package the binary was built from, when the
+    /// search row carries it.
+    pub package: Option<String>,
+    /// The binary's version, when the search row carries it.
+    pub version: Option<String>,
+    /// The binary's release, when the search row carries it.
+    pub release: Option<String>,
+    /// The binary's file name, when the search row carries it.
+    pub filename: Option<String>,
+    /// The binary's epoch, when the search row carries it.
+    pub epoch: Option<String>,
+}
+
+/// One published version of a package in a repository: the
+/// version a distribution repository carries for one architecture.
+/// A repository can carry several rows for one package (one per
+/// architecture, or several versions side by side), so the read
+/// returns a list; an empty list is no published version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedVersion {
+    /// The project whose repository carries this version: the
+    /// queried project, or a repository-path target of it.
+    pub project: String,
+    /// The repository carrying this version.
+    pub repository: String,
+    /// The architecture this version is published for.
+    pub arch: String,
+    /// The epoch, when the version carries a non-zero one.
+    pub epoch: Option<String>,
+    /// The version.
+    pub version: String,
+    /// The release.
+    pub release: String,
+    /// The binary's file name, when the answering index carries it.
+    pub filename: Option<String>,
+    /// Which index answered.
+    pub source: PublishedVersionSource,
+}
+
+/// Which index a [`PublishedVersion`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishedVersionSource {
+    /// The OBS published-binary search index.
+    PublishedSearch,
+    /// The repository metadata (`repodata`) of a
+    /// download-on-demand repository.
+    RepositoryMetadata,
+}
+
+impl PublishedVersionSource {
+    /// The source as the `published-version` output reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PublishedVersionSource::PublishedSearch => "published-search",
+            PublishedVersionSource::RepositoryMetadata => "repository-metadata",
+        }
+    }
 }
 
 impl PublishedBinary {
@@ -1630,8 +1690,46 @@ impl<'a> ActionShape<'a> {
     /// a release action without a source is malformed, and a source
     /// with no package counts for any package, because a
     /// project-level release covers every package.
-    pub(crate) fn matches_action(&self, inner: Option<&str>) -> bool {
-        match self {
+    pub(crate) fn matches_action(&self, inner: Option<&str>) -> Option<bool> {
+        // A duplicate attribute or unknown entity on a source or
+        // target tag would read first-wins or fabricated: the
+        // action is malformed, never a match or a non-match.
+        if let Some(inner) = inner {
+            for element in ["source", "target"] {
+                let mut occurrences = 0usize;
+                let mut rest = inner;
+                while let Some(pos) = rest.find(&format!("<{element}")) {
+                    let after = &rest[pos + element.len() + 1..];
+                    if after
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
+                    {
+                        occurrences += 1;
+                    }
+                    rest = after;
+                }
+                if occurrences > 1 {
+                    return None;
+                }
+                if let Some(tag) = find_element_tag(inner, element) {
+                    if tag_has_duplicate_attr(tag) {
+                        return None;
+                    }
+                    for attr in ["project", "package", "repository", "releaseproject"] {
+                        if tag_attr(tag, attr).is_some_and(|value| !valid_entity_refs(&value)) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        // Attribute values compare resolved: a known entity in a
+        // stored name is that name, not a non-match.
+        let attr = |tag: &str, name: &str| {
+            tag_attr(tag, name).map(|value| xml_unescape(&value).trim().to_string())
+        };
+        Some(match self {
             ActionShape::Any => true,
             ActionShape::ReleaseProject(expected) => {
                 let target = inner.and_then(|inner| find_element_tag(inner, "target"));
@@ -1642,7 +1740,7 @@ impl<'a> ActionShape<'a> {
                     // that names one, rather than slipping past the
                     // dedup.
                     None => true,
-                    Some(tag) => tag_attr(tag, "releaseproject").as_deref() == *expected,
+                    Some(tag) => attr(tag, "releaseproject").as_deref() == *expected,
                 }
             }
             ActionShape::DeleteTarget {
@@ -1650,8 +1748,8 @@ impl<'a> ActionShape<'a> {
                 repository,
             } => {
                 let target = inner.and_then(|inner| find_element_tag(inner, "target"));
-                let open_package = target.and_then(|tag| tag_attr(tag, "package"));
-                let open_repository = target.and_then(|tag| tag_attr(tag, "repository"));
+                let open_package = target.and_then(|tag| attr(tag, "package"));
+                let open_repository = target.and_then(|tag| attr(tag, "repository"));
                 // A whole-project open delete (neither set) blocks any
                 // delete; a package/repository open delete blocks only
                 // the same target — and a repository open delete also
@@ -1675,12 +1773,12 @@ impl<'a> ActionShape<'a> {
                 let source = inner.and_then(|inner| find_element_tag(inner, "source"));
                 let target = inner.and_then(|inner| find_element_tag(inner, "target"));
                 let source_matches = source.is_some_and(|tag| {
-                    tag_attr(tag, "project").as_deref() == Some(source_project)
-                        && tag_attr(tag, "package").as_deref() == Some(source_package)
+                    attr(tag, "project").as_deref() == Some(source_project)
+                        && attr(tag, "package").as_deref() == Some(source_package)
                 });
                 let target_matches = target.is_some_and(|tag| {
-                    tag_attr(tag, "project").as_deref() == Some(target_project)
-                        && tag_attr(tag, "package").as_deref() == Some(target_package)
+                    attr(tag, "project").as_deref() == Some(target_project)
+                        && attr(tag, "package").as_deref() == Some(target_package)
                 });
                 source_matches && target_matches
             }
@@ -1697,13 +1795,13 @@ impl<'a> ActionShape<'a> {
                     // rather than slipping past the dedup.
                     None => true,
                     Some(tag) => {
-                        tag_attr(tag, "project").as_deref() == Some(*source_project)
+                        attr(tag, "project").as_deref() == Some(*source_project)
                             && source_package.is_none_or(|package| {
                                 // A stored source with no package is
                                 // a project-level release: it covers
                                 // every package, so it blocks a
                                 // per-package filing too.
-                                tag_attr(tag, "package")
+                                attr(tag, "package")
                                     .as_deref()
                                     .is_none_or(|found| found == package)
                             })
@@ -1715,18 +1813,18 @@ impl<'a> ActionShape<'a> {
                 prefix_family,
             } => {
                 let target = inner.and_then(|inner| find_element_tag(inner, "target"));
-                let open_package = target.and_then(|tag| tag_attr(tag, "package"));
+                let open_package = target.and_then(|tag| attr(tag, "package"));
                 // An action whose target package cannot be read never
                 // counts: counting it would refuse a filing that is
                 // not the same release.
                 let Some(open_package) = open_package else {
-                    return false;
+                    return Some(false);
                 };
                 if open_package.as_str() == *target_package {
-                    return true;
+                    return Some(true);
                 }
                 if !*prefix_family {
-                    return false;
+                    return Some(false);
                 }
                 // The prefix is the filing target minus a trailing
                 // numeric incident suffix (`foo.19707` -> `foo`,
@@ -1744,7 +1842,7 @@ impl<'a> ActionShape<'a> {
                 let prefix = release_prefix(target_package);
                 like_family_match(&open_package, prefix)
             }
-        }
+        })
     }
 }
 

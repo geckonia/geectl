@@ -33,6 +33,8 @@ use super::ProductVersion;
 use super::ProjectMatch;
 use super::ProjectMeta;
 use super::PublishedBinary;
+use super::PublishedVersion;
+use super::PublishedVersionSource;
 use super::ReleaseOptions;
 use super::ReleaseTarget;
 use super::Repository;
@@ -48,6 +50,8 @@ use super::TokenEntry;
 use super::build::xml_attr;
 use super::build::{has_blank_element, xml_split_element};
 use super::build_link_meta;
+use super::collection_has_duplicate_attr;
+use super::collection_opening_tag;
 use super::common::{
     malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
     validate_obs_names, validate_project_package,
@@ -66,9 +70,13 @@ use super::parse_status_invoked;
 use super::parse_status_ok;
 use super::quoted_attr_value;
 use super::request::{RequestState, xpath_string_literal};
+use super::resolve_general_ref;
 use super::single_element_text;
+use super::strip_xml_comments;
 use super::tag_attr;
+use super::tag_has_duplicate_attr;
 use super::valid_attribute_name;
+use super::valid_entity_refs;
 use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
@@ -95,7 +103,8 @@ use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Read;
 use std::path::Path;
 
 /// Releasing to an explicit target needs one source repository and
@@ -1683,15 +1692,40 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         )
     };
     let (open_tag, inner) = meta_envelope(body, "project")?;
+    // Duplicate attributes or unknown entities on answering tags
+    // read first-wins or fabricated: refuse the document. The
+    // published-version walk proves absence from these fields.
+    let check_tag = |element: &str| -> Result<(), GeectlError> {
+        if tag_has_duplicate_attr(element) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS project meta response: duplicate attribute",
+            ));
+        }
+        Ok(())
+    };
+    let check_value = |value: &str| -> Result<(), GeectlError> {
+        if valid_entity_refs(value) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS project meta response: unresolved entity reference",
+            ))
+        }
+    };
+    check_tag(&open_tag)?;
     // The same fail-closed rule one level up: a modeled tag hidden
     // in skipped content at the project level would still be read
     // by the descendant readers below, so the gate runs before any
     // of them.
     xml_reject_stray_text(inner, "project", "OBS project meta response")?;
     let name = tag_attr(&open_tag, "name").ok_or_else(malformed)?;
+    check_value(&name)?;
     let devel = {
         let mut found = None;
         for (element, _) in elements(inner, "devel")? {
+            check_tag(&element)?;
             if let Some(project) = tag_attr(&element, "project") {
                 // A second `<devel>` carrying a project is rejected,
                 // not read as the first: a single-value child with
@@ -1737,6 +1771,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
             // closed on it, like inside a repository.
             xml_reject_stray_text(&maint_inner, "maintenance", "OBS project meta response")?;
             for (maintains_tag, _) in elements(&maint_inner, "maintains")? {
+                check_tag(&maintains_tag)?;
                 let project = tag_attr(&maintains_tag, "project").ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::ServerError,
@@ -1750,6 +1785,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
     };
     let mut repositories = Vec::new();
     for (element, repo_inner) in elements(inner, "repository")? {
+        check_tag(&element)?;
         // The typed model drops this content, so the parse fails closed on it.
         xml_reject_stray_text(&repo_inner, "repository", "OBS project meta response")?;
         let repo_name = tag_attr(&element, "name").ok_or_else(|| {
@@ -1758,6 +1794,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
                 "unexpected OBS project meta response: <repository> without name",
             )
         })?;
+        check_value(&repo_name)?;
         let mut arch = Vec::new();
         for (_, text) in elements(&repo_inner, "arch")? {
             let arch_name = text.trim().to_string();
@@ -1767,6 +1804,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         }
         let mut paths = Vec::new();
         for (path_element, _) in elements(&repo_inner, "path")? {
+            check_tag(&path_element)?;
             let project = tag_attr(&path_element, "project").ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ServerError,
@@ -1779,14 +1817,20 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
                     "unexpected OBS project meta response: <path> without repository",
                 )
             })?;
-            paths.push((xml_unescape(&project), xml_unescape(&repository)));
+            check_value(&project)?;
+            check_value(&repository)?;
+            paths.push((
+                xml_unescape(&project).trim().to_string(),
+                xml_unescape(&repository).trim().to_string(),
+            ));
         }
         let mut downloads = Vec::new();
         for (download_tag, download_inner) in elements(&repo_inner, "download")? {
+            check_tag(&download_tag)?;
             // Same fail-closed rule inside `<download>`.
             xml_reject_stray_text(&download_inner, "download", "OBS project meta response")?;
             let url = match quoted_attr_value(&download_tag, "url") {
-                Some(url) if !url.is_empty() => url,
+                Some(url) if !xml_unescape(&url).trim().is_empty() => url,
                 Some(_) => {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
@@ -1814,7 +1858,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
             // absent rule.
             let opt_attr = |tag: &str, name: &str| {
                 quoted_attr_value(tag, name)
-                    .map(|value| xml_unescape(&value))
+                    .map(|value| xml_unescape(&value).trim().to_string())
                     .filter(|value| !xml_attr_blank(value))
             };
             // A second `<master>` is rejected, not read as the
@@ -1828,12 +1872,18 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
                     "unexpected OBS project meta response: duplicate <master> in <download>",
                 ));
             }
+            for (master_tag, _) in &master_elements {
+                check_tag(master_tag)?;
+                if let Some(url) = quoted_attr_value(master_tag, "url") {
+                    check_value(&url)?;
+                }
+            }
             let master = master_elements
                 .into_iter()
                 .map(
                     |(master_tag, _)| match quoted_attr_value(&master_tag, "url") {
-                        Some(url) if !url.is_empty() => Ok(DownloadMaster {
-                            url: xml_unescape(&url),
+                        Some(url) if !xml_unescape(&url).trim().is_empty() => Ok(DownloadMaster {
+                            url: xml_unescape(&url).trim().to_string(),
                             sslfingerprint: opt_attr(&master_tag, "sslfingerprint"),
                         }),
                         Some(_) => Err(GeectlError::new(
@@ -1849,18 +1899,25 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .next();
+            check_value(&url)?;
+            for attr in ["arch", "repotype"] {
+                if let Some(value) = quoted_attr_value(&download_tag, attr) {
+                    check_value(&value)?;
+                }
+            }
+            let archfilter = single_element_text(
+                &download_inner,
+                "archfilter",
+                "download",
+                "OBS project meta response",
+            )?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
             downloads.push(RepositoryDownload {
                 arch: opt_attr(&download_tag, "arch"),
-                url: xml_unescape(&url),
+                url: xml_unescape(&url).trim().to_string(),
                 repotype: opt_attr(&download_tag, "repotype"),
-                archfilter: single_element_text(
-                    &download_inner,
-                    "archfilter",
-                    "download",
-                    "OBS project meta response",
-                )?
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
+                archfilter,
                 pubkey: single_element_text(
                     &download_inner,
                     "pubkey",
@@ -1874,6 +1931,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         }
         let mut release_targets = Vec::new();
         for (target_tag, _) in elements(&repo_inner, "releasetarget")? {
+            check_tag(&target_tag)?;
             let project = tag_attr(&target_tag, "project").ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ServerError,
@@ -1896,6 +1954,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         }
         let mut hostsystem = Vec::new();
         for (host_tag, _) in elements(&repo_inner, "hostsystem")? {
+            check_tag(&host_tag)?;
             let project = tag_attr(&host_tag, "project").ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ServerError,
@@ -1911,7 +1970,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
             hostsystem.push((xml_unescape(&project), xml_unescape(&repository)));
         }
         repositories.push(Repository {
-            name: xml_unescape(&repo_name),
+            name: xml_unescape(&repo_name).trim().to_string(),
             arch,
             paths,
             rebuild: tag_attr(&element, "rebuild").map(|value| xml_unescape(&value)),
@@ -2217,7 +2276,7 @@ fn parse_package_build_flags(inner: &str) -> Result<Vec<BuildFlag>, GeectlError>
 /// `<collection` tag and a `matches` count. The count is required so
 /// a malformed collection cannot read as empty.
 fn is_search_collection(body: &str) -> bool {
-    body.contains("<collection") && parse_search_matches(body).is_some()
+    collection_opening_tag(body).is_some() && parse_search_matches(body).is_some()
 }
 
 /// Whether a search page that parsed no rows is a well-formed
@@ -2243,27 +2302,41 @@ pub(crate) fn parse_package_search(body: &str) -> Option<Vec<PackageMatch>> {
     if !is_search_collection(body) {
         return None;
     }
+    if collection_has_duplicate_attr(body) {
+        return None;
+    }
     let matches_count = parse_search_matches(body)?;
     let mut matches = Vec::new();
     for (element, inner) in elements(body, "package").ok()? {
+        if tag_has_duplicate_attr(&element) {
+            return None;
+        }
         let (Some(name), Some(project)) =
             (tag_attr(&element, "name"), tag_attr(&element, "project"))
         else {
             continue;
         };
+        if !valid_entity_refs(&name) || !valid_entity_refs(&project) {
+            return None;
+        }
         matches.push(PackageMatch {
-            name: xml_unescape(&name),
-            project: xml_unescape(&project),
+            name: xml_unescape(&name).trim().to_string(),
+            project: xml_unescape(&project).trim().to_string(),
             // Terminal control characters are stripped from the
             // title: it is maintainer text, and it reaches the
             // terminal through the search render. The description
             // stays verbatim — it is JSON-only, never rendered.
-            title: single_element_text(&inner, "title", "package", "OBS package search response")
-                .ok()
-                .flatten()
-                .map(|text| strip_terminal_controls(&text)),
+            title: single_element_text(
+                &strip_xml_comments(&inner),
+                "title",
+                "package",
+                "OBS package search response",
+            )
+            .ok()
+            .flatten()
+            .map(|text| strip_terminal_controls(&text)),
             description: single_element_text(
-                &inner,
+                &strip_xml_comments(&inner),
                 "description",
                 "package",
                 "OBS package search response",
@@ -2289,22 +2362,36 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
     if !is_search_collection(body) {
         return None;
     }
+    if collection_has_duplicate_attr(body) {
+        return None;
+    }
     let matches_count = parse_search_matches(body)?;
     let mut matches = Vec::new();
     for (element, inner) in elements(body, "project").ok()? {
+        if tag_has_duplicate_attr(&element) {
+            return None;
+        }
         let Some(name) = tag_attr(&element, "name") else {
             continue;
         };
+        if !valid_entity_refs(&name) {
+            return None;
+        }
         matches.push(ProjectMatch {
-            name: xml_unescape(&name),
+            name: xml_unescape(&name).trim().to_string(),
             // Same strip as the package search title: maintainer
             // text, reaching the terminal through the search render.
-            title: single_element_text(&inner, "title", "project", "OBS project search response")
-                .ok()
-                .flatten()
-                .map(|text| strip_terminal_controls(&text)),
+            title: single_element_text(
+                &strip_xml_comments(&inner),
+                "title",
+                "project",
+                "OBS project search response",
+            )
+            .ok()
+            .flatten()
+            .map(|text| strip_terminal_controls(&text)),
             description: single_element_text(
-                &inner,
+                &strip_xml_comments(&inner),
                 "description",
                 "project",
                 "OBS project search response",
@@ -2342,25 +2429,39 @@ pub(crate) struct PublishedBinarySearch {
 /// envelope itself is validated here — an entry without an
 /// architecture cannot prove an installable binary, so it carries
 /// no signal either way. A skipped row, a `limited` flag on the
-/// collection, or fewer parsed rows than the advertised `matches`
-/// count marks the response incomplete (see
-/// [`PublishedBinarySearch`]); the caller decides whether the
-/// parsed rows settle the lookup.
+/// collection, or a row count that contradicts the advertised
+/// `matches` count in either direction marks the response
+/// incomplete (see [`PublishedBinarySearch`]); the caller decides
+/// whether the parsed rows settle the lookup.
 pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinarySearch> {
     if !is_search_collection(body) {
+        return None;
+    }
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let matches_count = parse_search_matches(body)?;
     // OBS records `matches` before truncating and marks a truncated
     // set with `limited="true"` (bs_srcserver: the count is set, the
-    // flag is set, then the rows are spliced to the limit). `limited="1"`
-    // is kept for any server emitting the numeric form: the attribute
-    // only ever means the set was cut short.
-    let limited =
-        quoted_attr_value(body, "limited").is_some_and(|value| value == "true" || value == "1");
+    // flag is set, then the rows are spliced to the limit). Any
+    // other `limited` value than an explicit false is read as
+    // truncated: the attribute only ever means the set was cut
+    // short, and an unrecognised spelling must not read as
+    // complete.
+    let limited = collection_opening_tag(body)
+        .and_then(|tag| quoted_attr_value(tag, "limited"))
+        .is_some_and(|value| {
+            let value = xml_unescape(&value);
+            let value = value.trim();
+            value != "false" && value != "0"
+        });
     let mut matches = Vec::new();
+    let mut skipped = 0usize;
     let mut incomplete = limited;
     for (element, _) in elements(body, "binary").ok()? {
+        if tag_has_duplicate_attr(&element) {
+            return None;
+        }
         let (Some(name), Some(project), Some(repository), Some(arch)) = (
             tag_attr(&element, "name"),
             tag_attr(&element, "project"),
@@ -2368,13 +2469,41 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinar
             tag_attr(&element, "arch"),
         ) else {
             incomplete = true;
+            skipped += 1;
             continue;
         };
+        let values = [
+            Some(name.as_str()),
+            Some(project.as_str()),
+            Some(repository.as_str()),
+            Some(arch.as_str()),
+        ];
+        if values
+            .into_iter()
+            .flatten()
+            .any(|value| !valid_entity_refs(value))
+        {
+            return None;
+        }
+        let optional = |attr: &str| -> Option<Option<String>> {
+            match tag_attr(&element, attr) {
+                None => Some(None),
+                Some(value) if valid_entity_refs(&value) => {
+                    Some(Some(xml_unescape(&value).trim().to_string()))
+                }
+                Some(_) => None,
+            }
+        };
         matches.push(PublishedBinary {
-            name: xml_unescape(&name),
-            project: xml_unescape(&project),
-            repository: xml_unescape(&repository),
-            arch: xml_unescape(&arch),
+            name: xml_unescape(&name).trim().to_string(),
+            project: xml_unescape(&project).trim().to_string(),
+            repository: xml_unescape(&repository).trim().to_string(),
+            arch: xml_unescape(&arch).trim().to_string(),
+            package: optional("package")?,
+            version: optional("version")?,
+            release: optional("release")?,
+            filename: optional("filename")?,
+            epoch: optional("epoch")?,
         });
     }
     // The count says there are matches but none parsed: the server
@@ -2383,17 +2512,843 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinar
     if matches_count > 0 && matches.is_empty() {
         return None;
     }
-    // The advertised count is the whole result set: fewer parsed rows
-    // than advertised means rows were truncated or skipped, so the
-    // response cannot prove absence even when the server carries no
-    // `limited` flag.
-    if matches.len() < matches_count as usize {
+    // The advertised count is the whole result set: a row count
+    // that contradicts it in either direction — fewer rows than
+    // advertised (truncated or skipped) or more rows than
+    // advertised (the count does not describe this response) —
+    // means the response cannot prove absence even when the server
+    // carries no `limited` flag.
+    if matches.len() + skipped != matches_count as usize {
         incomplete = true;
     }
     Some(PublishedBinarySearch {
         binaries: matches,
         incomplete,
     })
+}
+
+/// How many repositories the published-version path walk resolves
+/// through before refusing: the walk is breadth-first over
+/// repository paths, and a distribution repository resolves in a
+/// few hops.
+const MAX_PUBLISHED_VERSION_REPOSITORIES: usize = 16;
+
+/// The byte cap on a downloaded `repomd.xml`.
+const MAX_REPOMD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The byte cap on downloaded primary metadata, compressed. The
+/// Tumbleweed primary is under 20 MiB compressed.
+const MAX_PRIMARY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The byte cap on primary metadata as scanned, decompressed. The
+/// Tumbleweed primary is under 200 MiB decompressed.
+const MAX_PRIMARY_OPEN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The byte cap on one captured package name or architecture in
+/// primary metadata.
+const MAX_PRIMARY_FIELD_BYTES: usize = 4096;
+
+/// How many published versions of one package primary metadata may
+/// carry before the scan refuses.
+const MAX_PRIMARY_ROWS: usize = 1024;
+
+/// The primary-metadata entry of a `repomd.xml`: where it lives,
+/// its checksum, and its compressed size, when the document
+/// carries them.
+struct RepomdPrimary {
+    href: String,
+    checksum: (String, String),
+    size: Option<u64>,
+}
+
+/// Whether a download `archfilter` serves `arch`, in the OBS
+/// download-on-demand semantics: a comma list of architectures,
+/// `-arch` negations, `all`/`any` for every architecture, and
+/// `noarch` implicitly included unless negated. A filter with no
+/// positive entry serves every architecture it does not negate.
+fn archfilter_allows(filter: Option<&str>, arch: &str) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let mut positive: Vec<&str> = Vec::new();
+    let mut negative: Vec<&str> = Vec::new();
+    for entry in filter.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match entry.strip_prefix('-') {
+            Some(negated) => negative.push(negated),
+            None => positive.push(entry),
+        }
+    }
+    if negative.contains(&arch) || negative.contains(&"all") || negative.contains(&"any") {
+        return false;
+    }
+    positive.is_empty()
+        || positive.contains(&arch)
+        || positive.contains(&"all")
+        || positive.contains(&"any")
+        || arch == "noarch"
+}
+
+/// An epoch as the published-version rows report it: a zero epoch
+/// (in any spelling) is no epoch.
+fn normalize_epoch(epoch: String) -> Option<String> {
+    (!epoch.trim_start_matches('0').is_empty()).then_some(epoch)
+}
+
+/// Parse the primary entry of a `repomd.xml` document. None when
+/// the document is not a `repomd` or names no primary metadata:
+/// an unexpected document is an error for the caller, never an
+/// empty repository.
+fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
+    // One `<repomd>` root holding `<data>` entries (plus the
+    // standard `<revision>`/`<tags>` metadata), exactly one of
+    // them primary, carrying exactly one location and one
+    // checksum: a wrapped, multi-root, or duplicate-field document
+    // is malformed, never a first-wins answer.
+    let mut xml = quick_xml::Reader::from_str(body);
+    let mut buf = Vec::new();
+    let mut root_open = false;
+    let mut root_closed = false;
+    let mut depth = 0usize; // relative to a <data> element
+    let mut in_data = false;
+    let mut skip_depth = 0usize; // inside <revision>/<tags>
+    let mut data_is_primary = false;
+    let mut primary: Option<RepomdPrimary> = None;
+    let mut href: Option<String> = None;
+    let mut seen_location = false;
+    let mut checksum: Option<(String, String)> = None;
+    let mut seen_checksum = false;
+    let mut size: Option<u64> = None;
+    let mut seen_size = false;
+    let mut capturing: Option<&'static str> = None;
+    let mut captured = String::new();
+    let mut checksum_type: Option<String> = None;
+    loop {
+        let event = xml.read_event_into(&mut buf).ok()?;
+        match event {
+            quick_xml::events::Event::Start(start) => {
+                check_element_attrs(&start).ok()?;
+                if capturing.is_some() {
+                    // A nested element inside a captured field
+                    // would fabricate its text by concatenation.
+                    return None;
+                }
+                let tag = start.name().as_ref().to_string();
+                if root_closed {
+                    return None;
+                }
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                } else if !root_open {
+                    if tag != "repomd" {
+                        return None;
+                    }
+                    root_open = true;
+                } else if !in_data {
+                    match tag.as_str() {
+                        "data" => {
+                            in_data = true;
+                            depth = 1;
+                            data_is_primary =
+                                primary_attr(&start, "type").ok()?.as_deref() == Some("primary");
+                            href = None;
+                            seen_location = false;
+                            checksum = None;
+                            seen_checksum = false;
+                            size = None;
+                            seen_size = false;
+                        }
+                        "revision" | "tags" => skip_depth = 1,
+                        _ => return None,
+                    }
+                } else {
+                    if tag == "data" {
+                        return None;
+                    }
+                    if depth == 1 && data_is_primary {
+                        match tag.as_str() {
+                            "location" => {
+                                if seen_location {
+                                    return None;
+                                }
+                                seen_location = true;
+                                href = primary_attr(&start, "href").ok()?;
+                            }
+                            "checksum" => {
+                                if seen_checksum {
+                                    return None;
+                                }
+                                seen_checksum = true;
+                                checksum_type = primary_attr(&start, "type").ok()?;
+                                capturing = Some("checksum");
+                                captured.clear();
+                            }
+                            "size" => {
+                                if seen_size {
+                                    return None;
+                                }
+                                seen_size = true;
+                                capturing = Some("size");
+                                captured.clear();
+                            }
+                            _ => {}
+                        }
+                    }
+                    depth += 1;
+                }
+            }
+            quick_xml::events::Event::Empty(empty) => {
+                check_element_attrs(&empty).ok()?;
+                if capturing.is_some() {
+                    return None;
+                }
+                let tag = empty.name().as_ref().to_string();
+                if root_closed {
+                    return None;
+                }
+                if skip_depth > 0 {
+                    // Inside skipped metadata.
+                } else if !root_open {
+                    // A self-closing root names no primary metadata.
+                    return None;
+                } else if !in_data {
+                    match tag.as_str() {
+                        "data" => {
+                            if primary_attr(&empty, "type").ok()?.as_deref() == Some("primary") {
+                                return None;
+                            }
+                        }
+                        "revision" | "tags" => {}
+                        _ => return None,
+                    }
+                } else if tag == "data" {
+                    return None;
+                } else if depth == 1 && data_is_primary {
+                    match tag.as_str() {
+                        "location" => {
+                            if seen_location {
+                                return None;
+                            }
+                            seen_location = true;
+                            href = primary_attr(&empty, "href").ok()?;
+                        }
+                        "checksum" | "size" => return None,
+                        _ => {}
+                    }
+                }
+            }
+            quick_xml::events::Event::Text(text) => {
+                if capturing.is_some() {
+                    captured.push_str(&xml_unescape(text.as_ref()));
+                } else if depth == 0 && skip_depth == 0 && !text.as_ref().trim().is_empty() {
+                    return None;
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if capturing.is_some() {
+                    captured.push_str(&resolve_general_ref(reference.as_ref())?);
+                } else if depth == 0 && skip_depth == 0 {
+                    return None;
+                }
+            }
+            quick_xml::events::Event::CData(text) => {
+                if capturing.is_some() {
+                    captured.push_str(text.as_ref());
+                } else if depth == 0 && skip_depth == 0 && !text.as_ref().trim().is_empty() {
+                    return None;
+                }
+            }
+            quick_xml::events::Event::End(end) => {
+                let tag = end.name().as_ref().to_string();
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                } else if !in_data && tag == "repomd" {
+                    if !root_open || root_closed {
+                        return None;
+                    }
+                    root_closed = true;
+                } else if in_data && depth == 1 && tag == "data" {
+                    in_data = false;
+                    depth = 0;
+                    if data_is_primary {
+                        if primary.is_some() {
+                            return None;
+                        }
+                        primary = Some(RepomdPrimary {
+                            href: href.take()?,
+                            // The checksum is required: unverified
+                            // metadata never answers the lookup.
+                            checksum: checksum.take()?,
+                            size,
+                        });
+                    }
+                } else if in_data && depth >= 2 {
+                    if depth == 2 {
+                        match capturing.take() {
+                            Some("checksum") => {
+                                let value = captured.trim().to_string();
+                                if value.is_empty() {
+                                    return None;
+                                }
+                                checksum = Some((checksum_type.take()?, value));
+                            }
+                            Some("size") => {
+                                size = Some(captured.trim().parse::<u64>().ok()?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    depth -= 1;
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if !root_open || !root_closed || in_data || skip_depth > 0 {
+        return None;
+    }
+    primary
+}
+
+/// Reject duplicate or malformed attributes on one element: no
+/// element in the metadata may answer first-wins.
+fn check_element_attrs(element: &quick_xml::events::BytesStart<'_>) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::new();
+    for attr in element.attributes().with_checks(true) {
+        let attr = attr.map_err(|err| format!("a malformed attribute: {err}"))?;
+        let key = attr.key.as_ref().to_string();
+        if seen.contains(&key) {
+            return Err(format!("a duplicate {key} attribute"));
+        }
+        if !valid_entity_refs(&attr.value) {
+            return Err(format!("an unresolved entity reference in {key}"));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// Resolve a `repomd.xml` location href against the repository
+/// base URL. The href is server-supplied text: it must resolve to
+/// the same origin, under the base path, and pass the mirror-URL
+/// check, so the metadata download cannot be pointed at another
+/// host or out of the repository.
+fn resolve_repodata_href(base: &str, href: &str) -> Option<String> {
+    if href.trim().is_empty()
+        || href.to_ascii_lowercase().contains("%2e")
+        || href.to_ascii_lowercase().contains("%2f")
+    {
+        return None;
+    }
+    let base_url = url::Url::parse(base).ok()?;
+    let resolved = base_url.join(href).ok()?;
+    if resolved.scheme() != base_url.scheme()
+        || resolved.host_str() != base_url.host_str()
+        || resolved.port() != base_url.port()
+        || !resolved.path().starts_with(base_url.path())
+        || resolved.query().is_some()
+        || resolved.fragment().is_some()
+    {
+        return None;
+    }
+    let resolved = resolved.to_string();
+    crate::http::valid_mirror_url(&resolved).then_some(resolved)
+}
+
+/// Verify a downloaded metadata file against its `repomd.xml`
+/// checksum. Only the digest types OBS writes are supported; an
+/// unsupported type, or a mismatch, is an error: unverified
+/// metadata never answers the lookup.
+fn verify_metadata_checksum(
+    path: &Path,
+    checksum_type: &str,
+    expected: &str,
+) -> Result<(), GeectlError> {
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot open the downloaded primary metadata: {err}"),
+        )
+    })?;
+    let digest = match checksum_type {
+        "sha512" => hex_lower(&hash_metadata::<sha2::Sha512>(&mut file)?),
+        "sha256" => hex_lower(&hash_metadata::<sha2::Sha256>(&mut file)?),
+        other => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unsupported primary metadata checksum type {other:?}"),
+            ));
+        }
+    };
+    if digest.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("{checksum_type} checksum mismatch"),
+        ))
+    }
+}
+
+fn hash_metadata<D: sha2::Digest>(
+    file: &mut std::fs::File,
+) -> Result<sha2::digest::Output<D>, GeectlError> {
+    let mut hasher = D::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).map_err(metadata_read_error)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize())
+}
+
+fn metadata_read_error(err: std::io::Error) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InternalError,
+        format!("cannot read the downloaded primary metadata: {err}"),
+    )
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A reader that refuses past a byte cap, so a decompression bomb
+/// in repository metadata fails the scan instead of filling
+/// memory or running without bound.
+struct CappedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            // One byte past the cap decides: a stream that ends
+            // exactly at the cap is complete, one with more is
+            // refused.
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("primary metadata exceeds the {MAX_PRIMARY_OPEN_BYTES}-byte limit"),
+                )),
+            };
+        }
+        let limit = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = self.inner.read(&mut buf[..limit])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+/// Scan primary repository metadata for `package` on `arch` (or
+/// `noarch`), streaming the decompression: the document is far too
+/// large to hold, and only the matching rows are kept. The
+/// compression is the href's suffix (`.zst`, `.gz`, or plain
+/// `.xml`); anything else is an error naming the suffix. A
+/// malformed document, a decompression failure, or metadata past
+/// the decompressed cap is an error, never an empty list.
+fn scan_primary_metadata(
+    reader: impl Read,
+    href: &str,
+    project: &str,
+    repository: &str,
+    package: &str,
+    arch: &str,
+) -> Result<Vec<PublishedVersion>, GeectlError> {
+    let decoded: Box<dyn Read> = if href.ends_with(".zst") {
+        Box::new(zstd::Decoder::new(reader).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("cannot decompress the primary metadata of {project}/{repository}: {err}"),
+            )
+        })?)
+    } else if href.ends_with(".gz") {
+        Box::new(flate2::read::GzDecoder::new(reader))
+    } else if href.ends_with(".xml") {
+        Box::new(reader)
+    } else {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unsupported primary metadata compression in {href:?} for {project}/{repository}"
+            ),
+        ));
+    };
+    let capped = CappedReader {
+        inner: decoded,
+        remaining: MAX_PRIMARY_OPEN_BYTES,
+    };
+    let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(capped));
+    let mut buf = Vec::new();
+    let mut rows: Vec<PublishedVersion> = Vec::new();
+    // The document is one `<metadata>` root holding package rows:
+    // a truncated, wrapped, or multi-root document, and a row
+    // without a name, architecture, version and release, are
+    // malformed metadata — an error, never an empty repository.
+    let malformed = |detail: String| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected primary metadata for {project}/{repository}: {detail}"),
+        )
+    };
+    let mut root_open = false;
+    let mut root_closed = false;
+    let mut expected_packages: Option<u64> = None;
+    let mut package_count = 0u64;
+    // Depth is relative to the package element: its children are
+    // depth 1, so a `<file>` inside `<format>` never reads as a
+    // package field.
+    let mut depth = 0usize;
+    let mut name: Option<String> = None;
+    let mut package_arch: Option<String> = None;
+    let mut epoch: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut release: Option<String> = None;
+    let mut filename: Option<String> = None;
+    let mut seen_version = false;
+    let mut seen_location = false;
+    let mut capturing: Option<&'static str> = None;
+    let mut captured = String::new();
+    loop {
+        let event = xml.read_event_into(&mut buf).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected primary metadata for {project}/{repository}: {err}"),
+            )
+        })?;
+        match event {
+            quick_xml::events::Event::Start(start) => {
+                check_element_attrs(&start).map_err(malformed)?;
+                if capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a package name or architecture".to_string(),
+                    ));
+                }
+                let tag = start.name().as_ref().to_string();
+                if root_closed {
+                    return Err(malformed(
+                        "content follows the </metadata> root".to_string(),
+                    ));
+                }
+                if !root_open {
+                    if tag != "metadata" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <metadata>"
+                        )));
+                    }
+                    root_open = true;
+                    expected_packages = primary_packages_count(&start).map_err(malformed)?;
+                } else if depth == 0 {
+                    if tag != "package" {
+                        return Err(malformed(format!(
+                            "unexpected <{tag}> element in <metadata>"
+                        )));
+                    }
+                    if primary_attr(&start, "type").map_err(malformed)?.as_deref() != Some("rpm") {
+                        return Err(malformed(
+                            "a package row does not declare type=\"rpm\"".to_string(),
+                        ));
+                    }
+                    depth = 1;
+                    name = None;
+                    package_arch = None;
+                    epoch = None;
+                    version = None;
+                    release = None;
+                    filename = None;
+                    seen_version = false;
+                    seen_location = false;
+                } else {
+                    if tag == "package" || tag == "metadata" {
+                        return Err(malformed(format!(
+                            "a nested <{tag}> element in a package row"
+                        )));
+                    }
+                    if depth == 1 {
+                        if tag == "version" || tag == "location" {
+                            return Err(malformed(format!(
+                                "a package row carries a non-empty <{tag}> element"
+                            )));
+                        }
+                        capturing = match tag.as_str() {
+                            "name" => Some("name"),
+                            "arch" => Some("arch"),
+                            _ => None,
+                        };
+                        captured.clear();
+                    }
+                    depth += 1;
+                }
+            }
+            quick_xml::events::Event::Empty(empty) => {
+                check_element_attrs(&empty).map_err(malformed)?;
+                if capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a package name or architecture".to_string(),
+                    ));
+                }
+                let tag = empty.name().as_ref().to_string();
+                if root_closed {
+                    return Err(malformed(
+                        "content follows the </metadata> root".to_string(),
+                    ));
+                }
+                if !root_open {
+                    if tag != "metadata" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <metadata>"
+                        )));
+                    }
+                    root_open = true;
+                    root_closed = true;
+                    expected_packages = primary_packages_count(&empty).map_err(malformed)?;
+                } else if depth == 0 {
+                    return Err(malformed(format!(
+                        "unexpected <{tag}/> element in <metadata>"
+                    )));
+                } else if depth == 1 {
+                    match tag.as_str() {
+                        "name" | "arch" | "package" | "metadata" => {
+                            return Err(malformed(format!(
+                                "a package row carries an empty <{tag}/> element"
+                            )));
+                        }
+                        "version" => {
+                            if seen_version {
+                                return Err(malformed(
+                                    "a package row carries two <version> elements".to_string(),
+                                ));
+                            }
+                            seen_version = true;
+                            epoch = primary_attr(&empty, "epoch").map_err(malformed)?;
+                            if let Some(epoch_value) = &epoch
+                                && !epoch_value.bytes().all(|byte| byte.is_ascii_digit())
+                            {
+                                return Err(malformed(format!(
+                                    "a package row carries a non-numeric epoch {epoch_value:?}"
+                                )));
+                            }
+                            version = primary_attr(&empty, "ver").map_err(malformed)?;
+                            release = primary_attr(&empty, "rel").map_err(malformed)?;
+                        }
+                        "location" => {
+                            if seen_location {
+                                return Err(malformed(
+                                    "a package row carries two <location> elements".to_string(),
+                                ));
+                            }
+                            seen_location = true;
+                            filename = primary_attr(&empty, "href")
+                                .map_err(malformed)?
+                                .map(|href| href.rsplit('/').next().unwrap_or(&href).to_string());
+                        }
+                        _ => {}
+                    }
+                } else if matches!(tag.as_str(), "package" | "metadata" | "name" | "arch") {
+                    return Err(malformed(format!(
+                        "a package row carries a nested empty <{tag}/> element"
+                    )));
+                }
+            }
+            quick_xml::events::Event::Text(text) => {
+                if capturing.is_some() {
+                    captured.push_str(&xml_unescape(text.as_ref()));
+                    if captured.len() > MAX_PRIMARY_FIELD_BYTES {
+                        return Err(malformed(format!(
+                            "a package name or architecture exceeds the {MAX_PRIMARY_FIELD_BYTES}-byte limit"
+                        )));
+                    }
+                } else if depth == 0 && !text.as_ref().trim().is_empty() {
+                    return Err(malformed(
+                        "text outside a package row in <metadata>".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if capturing.is_some() {
+                    let resolved = resolve_general_ref(reference.as_ref()).ok_or_else(|| {
+                        malformed(format!(
+                            "an unresolved entity reference &{};",
+                            reference.as_ref()
+                        ))
+                    })?;
+                    captured.push_str(&resolved);
+                    if captured.len() > MAX_PRIMARY_FIELD_BYTES {
+                        return Err(malformed(format!(
+                            "a package name or architecture exceeds the {MAX_PRIMARY_FIELD_BYTES}-byte limit"
+                        )));
+                    }
+                } else if depth == 0 {
+                    return Err(malformed(
+                        "text outside a package row in <metadata>".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::CData(text) => {
+                if capturing.is_some() {
+                    captured.push_str(text.as_ref());
+                    if captured.len() > MAX_PRIMARY_FIELD_BYTES {
+                        return Err(malformed(format!(
+                            "a package name or architecture exceeds the {MAX_PRIMARY_FIELD_BYTES}-byte limit"
+                        )));
+                    }
+                } else if depth == 0 && !text.as_ref().trim().is_empty() {
+                    return Err(malformed(
+                        "text outside a package row in <metadata>".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::End(end) => {
+                let tag = end.name().as_ref().to_string();
+                if depth == 0 && tag == "metadata" {
+                    if !root_open || root_closed {
+                        return Err(malformed(
+                            "the document is not a complete <metadata> document".to_string(),
+                        ));
+                    }
+                    root_closed = true;
+                } else if depth == 1 && tag == "package" {
+                    depth = 0;
+                    package_count += 1;
+                    let (
+                        Some(found_name),
+                        Some(found_arch),
+                        Some(found_version),
+                        Some(found_release),
+                    ) = (
+                        name.take(),
+                        package_arch.take(),
+                        version.take(),
+                        release.take(),
+                    )
+                    else {
+                        return Err(malformed(
+                            "a package row carries no name, architecture, version or release"
+                                .to_string(),
+                        ));
+                    };
+                    if found_name.is_empty()
+                        || found_arch.is_empty()
+                        || found_version.is_empty()
+                        || found_release.is_empty()
+                    {
+                        return Err(malformed(
+                            "a package row carries an empty name, architecture, version or release"
+                                .to_string(),
+                        ));
+                    }
+                    if found_name == package
+                        && (found_arch == arch || found_arch == "noarch")
+                        && found_arch != "src"
+                        && found_arch != "nosrc"
+                    {
+                        let row = PublishedVersion {
+                            project: project.to_string(),
+                            repository: repository.to_string(),
+                            arch: found_arch,
+                            epoch: epoch.take().and_then(normalize_epoch),
+                            version: found_version,
+                            release: found_release,
+                            filename: filename.take(),
+                            source: PublishedVersionSource::RepositoryMetadata,
+                        };
+                        if !rows.contains(&row) {
+                            if rows.len() >= MAX_PRIMARY_ROWS {
+                                return Err(malformed(format!(
+                                    "more than {MAX_PRIMARY_ROWS} published versions of {package}"
+                                )));
+                            }
+                            rows.push(row);
+                        }
+                    }
+                } else if depth >= 2 {
+                    if depth == 2 {
+                        match capturing.take() {
+                            Some("name") => {
+                                if name.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <name> elements".to_string(),
+                                    ));
+                                }
+                                name = Some(captured.trim().to_string());
+                            }
+                            Some("arch") => {
+                                if package_arch.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <arch> elements".to_string(),
+                                    ));
+                                }
+                                package_arch = Some(captured.trim().to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    depth -= 1;
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if !root_open || !root_closed || depth != 0 {
+        return Err(malformed(
+            "the document is not a complete <metadata> document".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_packages
+        && expected != package_count
+    {
+        return Err(malformed(format!(
+            "the document declares {expected} packages and carries {package_count} rows"
+        )));
+    }
+    Ok(rows)
+}
+
+/// The `packages` count a `<metadata>` root declares, when it
+/// declares one. An unparsable count is malformed metadata.
+fn primary_packages_count(
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Result<Option<u64>, String> {
+    match primary_attr(element, "packages")? {
+        None => Ok(None),
+        Some(count) => count
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("the <metadata> packages count {count:?} is not a number")),
+    }
+}
+
+/// One attribute of a primary-metadata element, unescaped and
+/// trimmed. A duplicate or malformed attribute is an error: the
+/// row must not answer with a first-wins guessed value.
+fn primary_attr(
+    element: &quick_xml::events::BytesStart<'_>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    for attr in element.attributes().with_checks(true) {
+        let attr = attr.map_err(|err| format!("a malformed attribute: {err}"))?;
+        if attr.key.as_ref() == name {
+            if found.is_some() {
+                return Err(format!("a duplicate {name} attribute"));
+            }
+            if !valid_entity_refs(&attr.value) {
+                return Err(format!("an unresolved entity reference in {name}"));
+            }
+            found = Some(xml_unescape(&attr.value).trim().to_string());
+        }
+    }
+    Ok(found.filter(|value| !value.is_empty()))
 }
 
 /// Validate a search term: non-empty, and without a single quote or
@@ -2485,17 +3440,28 @@ fn person_or_groups_match(userid: &str, groups: &[String]) -> Result<String, Gee
 /// is not required: the owner search renders a collection either way,
 /// and refusing on a missing count would refuse a valid empty answer.
 pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
-    if !body.contains("<collection") {
+    if collection_has_duplicate_attr(body) {
         return None;
     }
-    if body.contains("matches=") && parse_search_matches(body).is_none() {
+    if collection_opening_tag(body).is_some_and(|tag| {
+        crate::obs::tag_attr_names(tag)
+            .iter()
+            .any(|name| name == "matches")
+    }) && parse_search_matches(body).is_none()
+    {
         return None;
     }
     let mut owners = Vec::new();
     for (element, inner) in elements(body, "owner").ok()? {
+        if tag_has_duplicate_attr(&element) {
+            return None;
+        }
         let Some(project) = tag_attr(&element, "project") else {
             continue;
         };
+        if !valid_entity_refs(&project) {
+            return None;
+        }
         // A missing or empty `rootproject` reads as an empty root
         // project: the server assigns the attribute unconditionally,
         // so missing is a malformed element, not a distinct state —
@@ -2504,13 +3470,29 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
         // carries `rootproject=""` for real owners; skipping them
         // would under-report the search.
         let root_project = tag_attr(&element, "rootproject").unwrap_or_default();
-        let package = tag_attr(&element, "package").map(|value| xml_unescape(&value));
+        if !valid_entity_refs(&root_project) {
+            return None;
+        }
+        let package = tag_attr(&element, "package");
+        if package
+            .as_deref()
+            .is_some_and(|value| !valid_entity_refs(value))
+        {
+            return None;
+        }
+        let package = package.map(|value| xml_unescape(&value).trim().to_string());
         let mut persons = Vec::new();
         for (person_element, _) in elements(&inner, "person").ok()? {
+            if tag_has_duplicate_attr(&person_element) {
+                return None;
+            }
             if let (Some(name), Some(role)) = (
                 tag_attr(&person_element, "name"),
                 tag_attr(&person_element, "role"),
             ) {
+                if !valid_entity_refs(&name) || !valid_entity_refs(&role) {
+                    return None;
+                }
                 persons.push(NamedRole {
                     // Terminal control characters are stripped from
                     // the owner name: it is server-reported free
@@ -2518,8 +3500,8 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
                     // owner render. (Meta role names are stripped
                     // at the render only — they round-trip to the
                     // server on a role grant.)
-                    name: strip_terminal_controls(&xml_unescape(&name)),
-                    role: xml_unescape(&role),
+                    name: strip_terminal_controls(xml_unescape(&name).trim()),
+                    role: xml_unescape(&role).trim().to_string(),
                     email: None,
                     realname: None,
                 });
@@ -2527,22 +3509,28 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
         }
         let mut groups = Vec::new();
         for (group_element, _) in elements(&inner, "group").ok()? {
+            if tag_has_duplicate_attr(&group_element) {
+                return None;
+            }
             if let (Some(name), Some(role)) = (
                 tag_attr(&group_element, "name"),
                 tag_attr(&group_element, "role"),
             ) {
+                if !valid_entity_refs(&name) || !valid_entity_refs(&role) {
+                    return None;
+                }
                 groups.push(NamedRole {
                     // Same strip as the owner person names.
-                    name: strip_terminal_controls(&xml_unescape(&name)),
-                    role: xml_unescape(&role),
+                    name: strip_terminal_controls(xml_unescape(&name).trim()),
+                    role: xml_unescape(&role).trim().to_string(),
                     email: None,
                     realname: None,
                 });
             }
         }
         owners.push(Owner {
-            root_project: xml_unescape(&root_project),
-            project: xml_unescape(&project),
+            root_project: xml_unescape(&root_project).trim().to_string(),
+            project: xml_unescape(&project).trim().to_string(),
             package,
             persons,
             groups,
@@ -2588,8 +3576,14 @@ pub(crate) fn parse_group_members(body: &str) -> Option<Vec<String>> {
     let (_, inner) = meta_envelope(body, "group").ok()?;
     let mut members = Vec::new();
     for (element, _) in elements(inner, "person").ok()? {
+        if tag_has_duplicate_attr(&element) {
+            return None;
+        }
         if let Some(userid) = tag_attr(&element, "userid") {
-            members.push(xml_unescape(&userid));
+            if !valid_entity_refs(&userid) {
+                return None;
+            }
+            members.push(xml_unescape(&userid).trim().to_string());
         }
     }
     Some(members)
@@ -4764,6 +5758,34 @@ impl<'a> ObsClient<'a> {
         repository: &str,
         binary: &str,
     ) -> Result<Vec<PublishedBinary>, GeectlError> {
+        let parsed = self.search_published_binaries_parsed(project, repository, binary)?;
+        // An incomplete response that confirms no installable binary
+        // is a lookup failure, never absence: a skipped or truncated
+        // row may have held the binary that would resolve the
+        // lookup. An incomplete response that does confirm one still
+        // settles the lookup — the missing rows cannot unresolve it.
+        if parsed.incomplete && !parsed.binaries.iter().any(|binary| binary.is_installable()) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "incomplete OBS published-binary search response for {binary:?} in {project}/{repository}: the response was truncated or carried rows that could not be parsed, and no installable binary was confirmed, so the lookup did not establish absence"
+                ),
+            ));
+        }
+        Ok(parsed.binaries)
+    }
+
+    /// The published-binary search without the absence judgement:
+    /// the parsed rows and whether the response was incomplete.
+    /// Callers whose absence question is narrower than "any
+    /// installable binary" (one architecture) judge incompleteness
+    /// against their own question.
+    fn search_published_binaries_parsed(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<PublishedBinarySearch, GeectlError> {
         let project = validate_equality_search_term(project)?;
         let repository = validate_equality_search_term(repository)?;
         let binary = validate_equality_search_term(binary)?;
@@ -4795,20 +5817,393 @@ impl<'a> ObsClient<'a> {
                 ),
             )
         })?;
-        // An incomplete response that confirms no installable binary
-        // is a lookup failure, never absence: a skipped or truncated
-        // row may have held the binary that would resolve the
-        // lookup. An incomplete response that does confirm one still
-        // settles the lookup — the missing rows cannot unresolve it.
-        if parsed.incomplete && !parsed.binaries.iter().any(|binary| binary.is_installable()) {
+        Ok(parsed)
+    }
+
+    /// Read the version of `package` published in
+    /// `project`/`repository` for `arch` (a `noarch` binary counts
+    /// for every architecture): one row per published version, an
+    /// empty list when the repository carries no such binary.
+    /// This is the read a caller polls while a dependent
+    /// submission waits for a version to reach a distribution
+    /// repository; build results carry no answer there (a
+    /// distribution project such as openSUSE:Tumbleweed builds
+    /// nothing and its build-results read is a 404).
+    ///
+    /// Two indexes answer, in order. The published-binary search
+    /// covers repositories OBS publishes itself. A
+    /// download-on-demand repository (the Tumbleweed snapshot is
+    /// one: `openSUSE:Tumbleweed/standard` resolves through its
+    /// repository path to the `dod` download) is absent from that
+    /// index, so a search miss follows the repository paths from
+    /// the project metas — searching each path target, and reading
+    /// the `repodata` primary metadata of each download-on-demand
+    /// source for the architecture. Repository paths and downloads
+    /// are a union for resolution, so an empty source never ends
+    /// the walk: the first source carrying the package answers. A
+    /// path
+    /// target's version is the version the queried repository
+    /// resolves the package to, and each row names the project and
+    /// repository that carry it. The path walk is bounded and
+    /// cycle-safe; a repository the walk cannot resolve, metadata
+    /// that cannot be read, or a checksum that does not verify is
+    /// an error, never an empty list: the lookup did not establish
+    /// absence. Requires credentials; the metadata download itself
+    /// sends none, like every mirror download.
+    pub fn published_version(
+        &self,
+        project: &str,
+        repository: &str,
+        package: &str,
+        arch: &str,
+    ) -> Result<Vec<PublishedVersion>, GeectlError> {
+        validate_obs_names(&[
+            ("project", project),
+            ("repository", repository),
+            ("package", package),
+            ("arch", arch),
+        ])?;
+        if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ServerError,
+                ErrorKind::MissingCredentials,
                 format!(
-                    "incomplete OBS published-binary search response for {binary:?} in {project}/{repository}: the response was truncated or carried rows that could not be parsed, and no installable binary was confirmed, so the lookup did not establish absence"
+                    "reading the published version requires OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
-        Ok(parsed.binaries)
+        let rows = self.published_version_from_search(project, repository, package, arch)?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        // The search index has no row: follow the repository paths
+        // to a download-on-demand source. Breadth-first in path
+        // order, so the first source the repository resolves
+        // through answers; an empty source does not end the walk,
+        // because paths and downloads are a union. The cap counts
+        // repositories explored, so a wide fan-out still answers
+        // from an early path.
+        let mut queue: VecDeque<(String, String)> =
+            VecDeque::from([(project.to_string(), repository.to_string())]);
+        let mut visited: BTreeSet<(String, String)> =
+            BTreeSet::from([(project.to_string(), repository.to_string())]);
+        let mut metas: BTreeMap<String, ProjectMeta> = BTreeMap::new();
+        let mut explored = 0usize;
+        // A download-on-demand source whose repository type this
+        // read cannot scan: absence is not established while one
+        // stands in the union, so it errors at the end of the walk
+        // when no source answered.
+        let mut unsupported: Option<(String, String, String)> = None;
+        while let Some((node_project, node_repository)) = queue.pop_front() {
+            explored += 1;
+            if explored > MAX_PUBLISHED_VERSION_REPOSITORIES {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the repository paths of {project}/{repository} resolve through more than {MAX_PUBLISHED_VERSION_REPOSITORIES} repositories"
+                    ),
+                ));
+            }
+            let is_start = node_project == project && node_repository == repository;
+            if !is_start {
+                let rows = self.published_version_from_search(
+                    &node_project,
+                    &node_repository,
+                    package,
+                    arch,
+                )?;
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+            }
+            if !metas.contains_key(&node_project) {
+                let meta = self.project_meta(&node_project)?;
+                metas.insert(node_project.clone(), meta);
+            }
+            let meta = &metas[&node_project];
+            // A duplicate repository definition reads first-wins:
+            // the second one's paths and downloads would never be
+            // walked, so absence is not established.
+            if meta
+                .repositories
+                .iter()
+                .filter(|repo| repo.name == node_repository)
+                .count()
+                > 1
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "project {node_project} defines repository {node_repository} more than once"
+                    ),
+                ));
+            }
+            let Some(repo) = meta
+                .repositories
+                .iter()
+                .find(|repo| repo.name == node_repository)
+            else {
+                return Err(GeectlError::new(
+                    if is_start {
+                        ErrorKind::InvalidInput
+                    } else {
+                        ErrorKind::ServerError
+                    },
+                    format!(
+                        "repository {node_repository} is not defined in project {node_project}"
+                    ),
+                ));
+            };
+            for download in &repo.downloads {
+                // A malformed archfilter token (an unresolved
+                // entity, say) must not read as filtering this
+                // architecture out.
+                if download.archfilter.as_deref().is_some_and(|filter| {
+                    filter.split(',').any(|token| {
+                        let token = token.trim();
+                        let token = token.strip_prefix('-').unwrap_or(token);
+                        token.is_empty()
+                            || !token
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    })
+                }) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the download-on-demand source of {node_project}/{node_repository} carries a malformed archfilter"
+                        ),
+                    ));
+                }
+                // A download for another architecture still
+                // carries noarch rows, which count for every arch:
+                // scan it and let the row retain limit it. Only an
+                // archfilter excluding both the arch and noarch
+                // takes the source out of the union.
+                if !archfilter_allows(download.archfilter.as_deref(), arch)
+                    && !archfilter_allows(download.archfilter.as_deref(), "noarch")
+                {
+                    continue;
+                }
+                if let Some(repotype) = download
+                    .repotype
+                    .as_deref()
+                    .filter(|repotype| *repotype != "rpmmd")
+                {
+                    unsupported.get_or_insert_with(|| {
+                        (
+                            node_project.clone(),
+                            node_repository.clone(),
+                            repotype.to_string(),
+                        )
+                    });
+                    continue;
+                }
+                let mut rows = self.published_version_from_repodata(
+                    &download.url,
+                    &node_project,
+                    &node_repository,
+                    package,
+                    arch,
+                )?;
+                // The archfilter and the download architecture
+                // decide which architectures the download serves: a
+                // row for a filtered-out architecture, or a
+                // non-noarch row from a noarch download, is not in
+                // this repository's view.
+                rows.retain(|row| {
+                    archfilter_allows(download.archfilter.as_deref(), &row.arch)
+                        && download.arch.as_deref().is_none_or(|download_arch| {
+                            download_arch == row.arch || row.arch == "noarch"
+                        })
+                });
+                if !rows.is_empty() {
+                    return Ok(rows);
+                }
+            }
+            for path in &repo.paths {
+                if visited.insert(path.clone()) {
+                    queue.push_back(path.clone());
+                }
+            }
+        }
+        if let Some((node_project, node_repository, repotype)) = unsupported {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the download-on-demand source of {node_project}/{node_repository} is a {repotype} repository, which the published-version read cannot scan, so the lookup did not establish absence"
+                ),
+            ));
+        }
+        Ok(Vec::new())
+    }
+
+    /// The published-binary-search leg of
+    /// [`ObsClient::published_version`]: the installable rows for
+    /// `arch` (or `noarch`), with their versions. A row that does
+    /// not name the queried package, project and repository, or a
+    /// row for the architecture without a version or release, is
+    /// an unexpected response, never a miss. An incomplete
+    /// response confirming no row for the architecture is a lookup
+    /// failure, never absence: a skipped or truncated row may have
+    /// held the architecture's binary.
+    fn published_version_from_search(
+        &self,
+        project: &str,
+        repository: &str,
+        package: &str,
+        arch: &str,
+    ) -> Result<Vec<PublishedVersion>, GeectlError> {
+        let parsed = self.search_published_binaries_parsed(project, repository, package)?;
+        let mut rows: Vec<PublishedVersion> = Vec::new();
+        for binary in parsed.binaries {
+            if binary.name != package
+                || binary.project != project
+                || binary.repository != repository
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected OBS published-binary search response for {package:?} in {project}/{repository}: a row names {:?} in {}/{}",
+                        binary.name, binary.project, binary.repository
+                    ),
+                ));
+            }
+            if !binary.is_installable() || (binary.arch != arch && binary.arch != "noarch") {
+                continue;
+            }
+            let (Some(version), Some(release)) = (binary.version, binary.release) else {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected OBS published-binary search response for {package:?} in {project}/{repository}: the {} row carries no version or release",
+                        binary.arch
+                    ),
+                ));
+            };
+            if let Some(epoch) = &binary.epoch
+                && !epoch.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected OBS published-binary search response for {package:?} in {project}/{repository}: the {} row carries a non-numeric epoch {epoch:?}",
+                        binary.arch
+                    ),
+                ));
+            }
+            let row = PublishedVersion {
+                project: binary.project,
+                repository: binary.repository,
+                arch: binary.arch,
+                epoch: binary.epoch.and_then(normalize_epoch),
+                version,
+                release,
+                filename: binary.filename,
+                source: PublishedVersionSource::PublishedSearch,
+            };
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        if parsed.incomplete && rows.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "incomplete OBS published-binary search response for {package:?} in {project}/{repository}: the response was truncated or carried rows that could not be parsed, and no {arch} binary was confirmed, so the lookup did not establish absence"
+                ),
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// The repository-metadata leg of
+    /// [`ObsClient::published_version`]: download the
+    /// download-on-demand repository's `repodata/repomd.xml`, then
+    /// the primary metadata it names (checksum-verified), and scan
+    /// the primary for `package`. Both downloads are mirror
+    /// downloads: no credentials, the mirror redirect guard, and a
+    /// byte cap. The download URL comes from the project meta, so
+    /// it must pass the mirror-URL check before any request.
+    fn published_version_from_repodata(
+        &self,
+        base_url: &str,
+        project: &str,
+        repository: &str,
+        package: &str,
+        arch: &str,
+    ) -> Result<Vec<PublishedVersion>, GeectlError> {
+        if !crate::http::valid_mirror_url(base_url) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the download-on-demand source of {project}/{repository} carries an unusable download URL: {}",
+                    crate::url::sanitize_url_for_error(base_url)
+                ),
+            ));
+        }
+        let base = format!("{}/", base_url.trim_end_matches('/'));
+        let dir = tempfile::tempdir().map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temporary directory for repository metadata: {err}"),
+            )
+        })?;
+        let repomd_path = dir.path().join("repomd.xml");
+        self.download_mirror_to_file(
+            &format!("{base}repodata/repomd.xml"),
+            &repomd_path,
+            MAX_REPOMD_BYTES,
+        )?;
+        let repomd = std::fs::read_to_string(&repomd_path).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("cannot read the downloaded repomd.xml of {project}/{repository}: {err}"),
+            )
+        })?;
+        let primary = parse_repomd_primary(&repomd).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected repository metadata for {project}/{repository}: repomd.xml names no checksum-verified primary metadata"
+                ),
+            )
+        })?;
+        if primary.size.is_some_and(|size| size > MAX_PRIMARY_BYTES) {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!(
+                    "the primary metadata of {project}/{repository} exceeds the {MAX_PRIMARY_BYTES}-byte limit"
+                ),
+            ));
+        }
+        let primary_url = resolve_repodata_href(&base, &primary.href).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected repository metadata for {project}/{repository}: the primary location {:?} does not resolve inside the repository",
+                    primary.href
+                ),
+            )
+        })?;
+        let primary_path = dir.path().join("primary");
+        self.download_mirror_to_file(&primary_url, &primary_path, MAX_PRIMARY_BYTES)?;
+        let (checksum_type, expected) = &primary.checksum;
+        verify_metadata_checksum(&primary_path, checksum_type, expected).map_err(|err| {
+            GeectlError::new(
+                err.kind(),
+                format!(
+                    "the primary metadata of {project}/{repository} does not verify: {}",
+                    err.context
+                ),
+            )
+        })?;
+        let file = std::fs::File::open(&primary_path).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot open the downloaded primary metadata: {err}"),
+            )
+        })?;
+        scan_primary_metadata(file, &primary.href, project, repository, package, arch)
     }
 
     /// Search projects by substring (`GET
@@ -19099,12 +20494,22 @@ mod tests {
                     project: "openSUSE:Factory".to_string(),
                     repository: "standard".to_string(),
                     arch: "i586".to_string(),
+                    package: None,
+                    version: None,
+                    release: None,
+                    filename: None,
+                    epoch: None,
                 },
                 PublishedBinary {
                     name: "alts".to_string(),
                     project: "openSUSE:Factory".to_string(),
                     repository: "standard".to_string(),
                     arch: "x86_64".to_string(),
+                    package: None,
+                    version: None,
+                    release: None,
+                    filename: None,
+                    epoch: None,
                 },
             ]
         );
@@ -19170,6 +20575,11 @@ mod tests {
                 project: "openSUSE:Factory".to_string(),
                 repository: "standard".to_string(),
                 arch: "x86_64".to_string(),
+                package: None,
+                version: None,
+                release: None,
+                filename: None,
+                epoch: None,
             }]
         );
     }
@@ -19261,6 +20671,11 @@ mod tests {
                 project: "openSUSE:Factory".to_string(),
                 repository: "standard".to_string(),
                 arch: "x86_64".to_string(),
+                package: None,
+                version: None,
+                release: None,
+                filename: None,
+                epoch: None,
             }]
         );
     }
@@ -19309,7 +20724,90 @@ mod tests {
                 project: "openSUSE:Factory".to_string(),
                 repository: "standard".to_string(),
                 arch: "x86_64".to_string(),
+                package: None,
+                version: None,
+                release: None,
+                filename: None,
+                epoch: None,
             }]
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_count_contradictions_are_incomplete() {
+        for body in [
+            r#"<collection matches="0"><binary name="bash" project="openSUSE:Factory" repository="standard" arch="i586"/></collection>"#,
+            r#"<collection matches="1" limited="yes"><binary name="bash" project="openSUSE:Factory" repository="standard" arch="i586"/></collection>"#,
+        ] {
+            let search = parse_published_binary_search(body).expect("collection parses");
+            assert!(search.incomplete, "{body}");
+        }
+        let complete = parse_published_binary_search(
+            r#"<collection matches="1" limited="false"><binary name="bash" project="openSUSE:Factory" repository="standard" arch="i586"/></collection>"#,
+        )
+        .expect("collection parses");
+        assert!(!complete.incomplete);
+    }
+
+    #[test]
+    fn search_published_binaries_duplicate_attributes_are_an_error() {
+        for body in [
+            r#"<collection matches="0" limited="false" limited="true"></collection>"#,
+            r#"<collection matches="0" matches="5"></collection>"#,
+            r#"<collection matches="1"><binary name="bash" name="zsh" project="openSUSE:Factory" repository="standard" arch="x86_64"/></collection>"#,
+            r#"<collection matches="1"><binary name="bash" project="openSUSE:Factory" repository="standard" arch="x86_64" version="1&bogus;0"/></collection>"#,
+        ] {
+            assert!(parse_published_binary_search(body).is_none(), "{body}");
+        }
+        let trimmed = parse_published_binary_search(
+            r#"<collection matches="1"><binary name=" bash " project="openSUSE:Factory" repository="standard" arch="x86_64" version=" 1.0 " epoch=" 2 "/></collection>"#,
+        )
+        .expect("trimmed values parse");
+        assert_eq!(trimmed.binaries[0].name, "bash");
+        assert_eq!(trimmed.binaries[0].version.as_deref(), Some("1.0"));
+        assert_eq!(trimmed.binaries[0].epoch.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn package_and_project_search_refuse_duplicate_attributes_and_entities() {
+        assert!(
+            parse_project_search(r#"<collection matches="0" matches="1"></collection>"#).is_none()
+        );
+        assert!(parse_project_search(
+            r#"<collection matches="1"><project name="openSUSE:Factory" name="home:alice"/></collection>"#
+        )
+        .is_none());
+        assert!(
+            parse_project_search(
+                r#"<collection matches="1"><project name="P&bogus;Q"/></collection>"#
+            )
+            .is_none()
+        );
+        assert!(parse_package_search(
+            r#"<collection matches="1"><package name="bas&bogus;h" project="openSUSE:Factory"/></collection>"#
+        )
+        .is_none());
+        assert!(parse_package_search(
+            r#"<collection matches="1"><package name="bash" project="openSUSE&bogus;:Factory"/></collection>"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn search_envelope_ignores_comments_and_slash_duplicates() {
+        // A collection in a comment is not the envelope.
+        let body = r#"<!-- <collection matches="0"> --><collection matches="1"><project name="openSUSE:Factory"/></collection>"#;
+        let projects = parse_project_search(body).expect("real envelope parses");
+        assert_eq!(projects.len(), 1);
+        // A duplicate hidden behind a bare slash still counts.
+        assert!(
+            parse_project_search(
+                r#"<collection matches="1"><project name="a"/name="b"/></collection>"#
+            )
+            .is_none()
+        );
+        assert!(
+            parse_project_search(r#"<collection matches="0"/matches="1"></collection>"#).is_none()
         );
     }
 
@@ -19324,6 +20822,693 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
+    }
+
+    fn published_search_url(project: &str, repository: &str, package: &str) -> String {
+        format!(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27{package}%27%20and%20%40project%3D%27{}%27%20and%20%40repository%3D%27{repository}%27",
+            project.replace(':', "%3A")
+        )
+    }
+
+    fn primary_fixture() -> String {
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" packages=\"3\">",
+            "<package type=\"rpm\"><name>bash</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+            "<format><rpm:sourcerpm>bash-5.3.20-11.1.src.rpm</rpm:sourcerpm></format></package>",
+            "<package type=\"rpm\"><name>bash</name><arch>i586</arch>",
+            "<version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<location href=\"i586/bash-5.3.20-11.1.i586.rpm\"/></package>",
+            "<package type=\"rpm\"><name>other</name><arch>x86_64</arch>",
+            "<version epoch=\"2\" ver=\"1.0\" rel=\"3\"/>",
+            "<location href=\"x86_64/other-1.0-3.x86_64.rpm\"/></package>",
+            "</metadata>"
+        )
+        .to_string()
+    }
+
+    fn repomd_fixture(href: &str, checksum: &str, size: usize) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><data type=\"primary\"><checksum type=\"sha512\">{checksum}</checksum><location href=\"{href}\"/><size>{size}</size></data></repomd>"
+        )
+    }
+
+    fn sha512_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex_lower(&sha2::Sha512::digest(bytes))
+    }
+
+    /// A Tumbleweed-shaped fake: the search index has no row, the
+    /// `standard` repository paths to `dod`, and `dod` downloads
+    /// from a mirror carrying repodata for the primary fixture.
+    fn tumbleweed_http(package: &str, checksum: &str) -> FakeHttp {
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let repomd = repomd_fixture("repodata/abc-primary.xml.zst", checksum, primary.len());
+        FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "standard", package),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "dod", package),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_mirror_file(
+                "https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml",
+                repomd.as_bytes(),
+            )
+            .with_mirror_file(
+                "https://download.example.com/tumbleweed/repo/oss/repodata/abc-primary.xml.zst",
+                &primary,
+            )
+    }
+
+    #[test]
+    fn published_version_reads_the_published_search_index() {
+        let http = FakeHttp::new().with_get(
+            &published_search_url("openSUSE:Factory", "standard", "bash"),
+            "<collection matches=\"3\"><binary name=\"bash\" project=\"openSUSE:Factory\" package=\"bash\" repository=\"standard\" version=\"5.3.20\" release=\"11.1\" arch=\"i586\" filename=\"bash-5.3.20-11.1.i586.rpm\"/><binary name=\"bash\" project=\"openSUSE:Factory\" package=\"bash\" repository=\"standard\" version=\"5.3.20\" release=\"11.1\" arch=\"src\" filename=\"bash-5.3.20-11.1.src.rpm\"/><binary name=\"bash\" project=\"openSUSE:Factory\" package=\"bash\" repository=\"standard\" version=\"5.3.20\" release=\"11.1\" arch=\"x86_64\" filename=\"bash-5.3.20-11.1.x86_64.rpm\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("openSUSE:Factory", "standard", "bash", "x86_64")
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![PublishedVersion {
+                project: "openSUSE:Factory".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+                epoch: None,
+                version: "5.3.20".to_string(),
+                release: "11.1".to_string(),
+                filename: Some("bash-5.3.20-11.1.x86_64.rpm".to_string()),
+                source: PublishedVersionSource::PublishedSearch,
+            }]
+        );
+    }
+
+    #[test]
+    fn published_version_follows_the_path_to_download_on_demand_metadata() {
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let http = tumbleweed_http("bash", &sha512_hex(&primary));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "x86_64")
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![PublishedVersion {
+                project: "openSUSE:Tumbleweed".to_string(),
+                repository: "dod".to_string(),
+                arch: "x86_64".to_string(),
+                epoch: None,
+                version: "5.3.20".to_string(),
+                release: "11.1".to_string(),
+                filename: Some("bash-5.3.20-11.1.x86_64.rpm".to_string()),
+                source: PublishedVersionSource::RepositoryMetadata,
+            }]
+        );
+        // The metadata downloads send no credentials.
+        assert!(
+            http.mirror_calls().iter().all(|(_, authed)| !authed),
+            "mirror downloads must not carry credentials: {:?}",
+            http.mirror_calls()
+        );
+    }
+
+    #[test]
+    fn published_version_noarch_download_serves_noarch_rows_only() {
+        let primary = "<metadata packages=\"2\"><package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1.0\" rel=\"1.1\"/></package><package type=\"rpm\"><name>bash</name><arch>noarch</arch><version epoch=\"0\" ver=\"2.0\" rel=\"1.1\"/></package></metadata>";
+        let repomd = repomd_fixture(
+            "repodata/abc-primary.xml",
+            &sha512_hex(primary.as_bytes()),
+            primary.len(),
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><download arch=\"noarch\" url=\"https://download.example.com/repo\" repotype=\"rpmmd\"/></repository></project>",
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/repomd.xml",
+                repomd.as_bytes(),
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/abc-primary.xml",
+                primary.as_bytes(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let versions = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "x86_64")
+            .expect("noarch download");
+        assert_eq!(versions.len(), 1, "{versions:?}");
+        assert_eq!(versions[0].arch, "noarch");
+        assert_eq!(versions[0].version, "2.0");
+    }
+
+    #[test]
+    fn published_version_noarch_row_answers_from_other_arch_download() {
+        let primary = "<metadata packages=\"2\"><package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1.0\" rel=\"1.1\"/></package><package type=\"rpm\"><name>bash</name><arch>noarch</arch><version epoch=\"0\" ver=\"2.0\" rel=\"1.1\"/></package></metadata>";
+        let repomd = repomd_fixture(
+            "repodata/abc-primary.xml",
+            &sha512_hex(primary.as_bytes()),
+            primary.len(),
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://download.example.com/repo\" repotype=\"rpmmd\"/></repository></project>",
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/repomd.xml",
+                repomd.as_bytes(),
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/abc-primary.xml",
+                primary.as_bytes(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let versions = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "aarch64")
+            .expect("noarch row answers");
+        assert_eq!(versions.len(), 1, "{versions:?}");
+        assert_eq!(versions[0].arch, "noarch");
+        assert_eq!(versions[0].version, "2.0");
+    }
+
+    #[test]
+    fn published_version_absent_from_metadata_is_an_empty_list() {
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let http = tumbleweed_http("nosuchpkg", &sha512_hex(&primary));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("openSUSE:Tumbleweed", "standard", "nosuchpkg", "x86_64")
+            .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn published_version_metadata_checksum_mismatch_is_an_error() {
+        let http = tumbleweed_http("bash", &"0".repeat(128));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("does not verify"),
+            "a checksum mismatch fails as unverified metadata: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn published_version_undefined_repository_is_an_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "nosuchrepo", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("openSUSE:Tumbleweed", "nosuchrepo", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn published_version_repository_path_cycle_terminates() {
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("home:alice", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &published_search_url("home:bob", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<project name=\"home:alice\"><repository name=\"standard\"><path project=\"home:bob\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bob/_meta",
+                "<project name=\"home:bob\"><repository name=\"standard\"><path project=\"home:alice\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("home:alice", "standard", "bash", "x86_64")
+            .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn published_version_unusable_download_url_is_an_error_without_a_request() {
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("home:alice", "dod", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<project name=\"home:alice\"><repository name=\"dod\"><download arch=\"x86_64\" url=\"http://127.0.0.1/repo\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("home:alice", "dod", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn scan_primary_metadata_reads_gzip_epoch_and_noarch() {
+        let xml = concat!(
+            "<metadata packages=\"2\">",
+            "<package type=\"rpm\"><name>foo</name><arch>noarch</arch>",
+            "<version epoch=\"2\" ver=\"1.0\" rel=\"3\"/>",
+            "<location href=\"noarch/foo-1.0-3.noarch.rpm\"/></package>",
+            "<package type=\"rpm\"><name>foo</name><arch>x86_64</arch>",
+            "<version epoch=\"2\" ver=\"1.1\" rel=\"1\"/>",
+            "<location href=\"x86_64/foo-1.1-1.x86_64.rpm\"/></package>",
+            "</metadata>"
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        use std::io::Write;
+        encoder.write_all(xml.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        let rows = scan_primary_metadata(
+            std::io::Cursor::new(gz),
+            "repodata/abc-primary.xml.gz",
+            "openSUSE:Leap:16.0",
+            "standard",
+            "foo",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].arch, "noarch");
+        assert_eq!(rows[0].epoch.as_deref(), Some("2"));
+        assert_eq!(rows[0].version, "1.0");
+        assert_eq!(rows[1].arch, "x86_64");
+        assert_eq!(rows[1].version, "1.1");
+    }
+
+    #[test]
+    fn scan_primary_metadata_entity_references_and_strict_forms() {
+        let entity = |name: &str, arch: &str| {
+            scan_primary_metadata(
+                std::io::Cursor::new(format!(
+                    "<metadata packages=\"1\"><package type=\"rpm\"><name>{name}</name><arch>{arch}</arch><version epoch=\"0\" ver=\"1.0\" rel=\"1.1\"/></package></metadata>"
+                )),
+                "repodata/abc-primary.xml",
+                "openSUSE:Tumbleweed",
+                "dod",
+                "bash",
+                "x86_64",
+            )
+        };
+        assert_eq!(entity("bas&#104;", "x86_64").expect("decimal ref").len(), 1);
+        assert_eq!(entity("&#x62;ash", "x86_64").expect("hex ref").len(), 1);
+        assert_eq!(entity("bash", "x86&#95;64").expect("arch ref").len(), 1);
+        assert!(entity("bas&bogus;", "x86_64").is_err(), "unknown entity");
+
+        let malformed = |body: String| {
+            scan_primary_metadata(
+                std::io::Cursor::new(body),
+                "repodata/abc-primary.xml",
+                "openSUSE:Tumbleweed",
+                "dod",
+                "bash",
+                "x86_64",
+            )
+            .is_err()
+        };
+        let row = |inner: &str| {
+            format!("<metadata packages=\"1\"><package type=\"rpm\">{inner}</package></metadata>")
+        };
+        let version = "<version epoch=\"0\" ver=\"1.0\" rel=\"1.1\"/>";
+        assert!(malformed(row(&format!(
+            "<name/><name>bash</name><arch>x86_64</arch>{version}"
+        ))));
+        assert!(malformed(row(&format!(
+            "<name>bash</name><name/><arch>x86_64</arch>{version}"
+        ))));
+        assert!(malformed(row(&format!(
+            "<name>bash</name><arch/><arch>x86_64</arch>{version}"
+        ))));
+        assert!(malformed(row(
+            "<name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1.0\" rel=\"1.1\"></version>"
+        )));
+        assert!(malformed(row(
+            "<name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1.0\" ver=\"2.0\" rel=\"1.1\"/>"
+        )));
+        assert!(malformed(row(&format!(
+            "<name>bash</name><arch>x86_64</arch>{version}<package type=\"rpm\"></package>"
+        ))));
+        assert!(malformed(
+            "junk<metadata packages=\"0\"></metadata>".to_string()
+        ));
+        assert!(malformed(
+            "<metadata packages=\"0\">junk</metadata>".to_string()
+        ));
+        assert!(malformed(
+            "<metadata packages=\"0\" packages=\"0\"></metadata>".to_string()
+        ));
+        assert!(malformed(format!(
+            "<metadata packages=\"1\"><package type=\"src\"><name>bash</name><arch>x86_64</arch>{version}</package></metadata>"
+        )));
+        assert!(malformed(
+            "<metadata packages=\"1\"><package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version epoch=\"0a\" ver=\"1.0\" rel=\"1.1\"/></package></metadata>"
+                .to_string()
+        ));
+        // Invalid XML characters and unknown entities in
+        // attributes never fabricate a row or an absence.
+        assert!(entity("bas&#0;h", "x86_64").is_err());
+        assert!(entity("bas&#xFFFE;h", "x86_64").is_err());
+        assert!(malformed(row(
+            "<name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1&bogus;0\" rel=\"1.1\"/>"
+        )));
+        // Empty forms and duplicate attributes at any depth.
+        assert!(malformed(row(&format!(
+            "<name>bash</name><arch>x86_64</arch>{version}<package/>"
+        ))));
+        assert!(malformed(row(&format!(
+            "<name>bash</name><arch>x86_64</arch>{version}<format><name/></format>"
+        ))));
+        assert!(malformed(row(&format!(
+            "<name x=\"1\" x=\"2\">bash</name><arch>x86_64</arch>{version}"
+        ))));
+        // Nested elements inside a captured field.
+        assert!(malformed(row(&format!(
+            "<name>bas<foo>h</foo></name><arch>x86_64</arch>{version}"
+        ))));
+    }
+
+    #[test]
+    fn parse_repomd_primary_is_strict() {
+        let primary = "<data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"repodata/x-primary.xml.zst\"/></data>";
+        let ok =
+            parse_repomd_primary(&format!("<repomd>{primary}</repomd>")).expect("canonical repomd");
+        assert_eq!(ok.checksum.0, "sha256");
+        assert!(parse_repomd_primary(&format!("<foo><repomd>{primary}</repomd></foo>")).is_none());
+        assert!(
+            parse_repomd_primary(&format!(
+                "<repomd>{primary}</repomd><repomd>{primary}</repomd>"
+            ))
+            .is_none()
+        );
+        assert!(parse_repomd_primary(&format!("<repomd>{primary}{primary}</repomd>")).is_none());
+        assert!(parse_repomd_primary(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"a\"/><location href=\"b\"/></data></repomd>"
+        )
+        .is_none());
+        assert!(parse_repomd_primary(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><checksum type=\"sha256\">def</checksum><location href=\"a\"/></data></repomd>"
+        )
+        .is_none());
+        assert!(parse_repomd_primary(&format!("junk<repomd>{primary}</repomd>")).is_none());
+    }
+
+    #[test]
+    fn repomd_revision_and_tags_are_accepted() {
+        let body = "<repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000000</revision><tags><distro cpeid=\"cpe:/o:opensuse:tumbleweed\">openSUSE Tumbleweed</distro></tags><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><open-checksum type=\"sha256\">def</open-checksum><location href=\"repodata/x-primary.xml.zst\"/><timestamp>1700000000</timestamp><size>10</size><open-size>20</open-size></data><data type=\"filelists\"><checksum type=\"sha256\">ghi</checksum><location href=\"repodata/x-filelists.xml.zst\"/></data></repomd>";
+        let primary = parse_repomd_primary(body).expect("createrepo repomd");
+        assert_eq!(primary.href, "repodata/x-primary.xml.zst");
+        // Exactly-one cannot be bypassed by an empty first field or
+        // a nested primary data.
+        assert!(parse_repomd_primary(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"\"/><location href=\"b\"/></data></repomd>"
+        )
+        .is_none());
+        assert!(parse_repomd_primary(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"a\"/><data type=\"primary\"></data></data></repomd>"
+        )
+        .is_none());
+        assert!(parse_repomd_primary(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">ab<foo>c</foo></checksum><location href=\"a\"/></data></repomd>"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn scan_primary_metadata_unsupported_compression_is_an_error() {
+        let err = scan_primary_metadata(
+            std::io::Cursor::new(Vec::new()),
+            "repodata/abc-primary.xml.xz",
+            "openSUSE:Tumbleweed",
+            "dod",
+            "bash",
+            "x86_64",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn published_version_empty_first_download_does_not_end_the_walk() {
+        // Two download-on-demand sources: the first carries no
+        // bash, the second does. Paths and downloads are a union,
+        // so the empty first source is not absence.
+        let empty_primary =
+            zstd::encode_all("<metadata packages=\"0\"></metadata>".as_bytes(), 3).unwrap();
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://one.example.com/repo\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://two.example.com/repo\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_mirror_file(
+                "https://one.example.com/repo/repodata/repomd.xml",
+                repomd_fixture(
+                    "repodata/abc-primary.xml.zst",
+                    &sha512_hex(&empty_primary),
+                    empty_primary.len(),
+                )
+                .as_bytes(),
+            )
+            .with_mirror_file(
+                "https://one.example.com/repo/repodata/abc-primary.xml.zst",
+                &empty_primary,
+            )
+            .with_mirror_file(
+                "https://two.example.com/repo/repodata/repomd.xml",
+                repomd_fixture(
+                    "repodata/abc-primary.xml.zst",
+                    &sha512_hex(&primary),
+                    primary.len(),
+                )
+                .as_bytes(),
+            )
+            .with_mirror_file(
+                "https://two.example.com/repo/repodata/abc-primary.xml.zst",
+                &primary,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "x86_64")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].version, "5.3.20");
+    }
+
+    #[test]
+    fn published_version_incomplete_search_without_the_arch_is_an_error() {
+        // The search response is truncated and confirms only an
+        // i586 row: absence for x86_64 is not established.
+        let http = FakeHttp::new().with_get(
+            &published_search_url("openSUSE:Factory", "standard", "bash"),
+            "<collection matches=\"100\" limited=\"true\"><binary name=\"bash\" project=\"openSUSE:Factory\" package=\"bash\" repository=\"standard\" version=\"5.3.20\" release=\"11.1\" arch=\"i586\" filename=\"bash-5.3.20-11.1.i586.rpm\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("openSUSE:Factory", "standard", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("incomplete"),
+            "an incomplete search without the arch fails as incomplete: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn published_version_search_row_for_another_package_is_an_error() {
+        let http = FakeHttp::new().with_get(
+            &published_search_url("openSUSE:Factory", "standard", "bash"),
+            "<collection matches=\"1\"><binary name=\"otherpkg\" project=\"openSUSE:Factory\" package=\"otherpkg\" repository=\"standard\" epoch=\"2\" version=\"1.0\" release=\"3\" arch=\"x86_64\" filename=\"otherpkg-1.0-3.x86_64.rpm\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("openSUSE:Factory", "standard", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn published_version_search_row_epoch_is_carried() {
+        let http = FakeHttp::new().with_get(
+            &published_search_url("openSUSE:Factory", "standard", "bash"),
+            "<collection matches=\"1\"><binary name=\"bash\" project=\"openSUSE:Factory\" package=\"bash\" repository=\"standard\" epoch=\"2\" version=\"5.3.20\" release=\"11.1\" arch=\"x86_64\" filename=\"bash-5.3.20-11.1.x86_64.rpm\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let rows = client
+            .published_version("openSUSE:Factory", "standard", "bash", "x86_64")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].epoch.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn scan_primary_metadata_truncated_document_is_an_error() {
+        for xml in [
+            "",
+            "<html></html>",
+            "<metadata packages=\"1\"><package type=\"rpm\"><name>other</name>",
+            "<metadata packages=\"1\"><package type=\"rpm\"><name>bash</name><arch>x86_64</arch>",
+            "<package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1\"/></package>",
+        ] {
+            let err = scan_primary_metadata(
+                std::io::Cursor::new(xml.as_bytes().to_vec()),
+                "repodata/abc-primary.xml",
+                "openSUSE:Tumbleweed",
+                "dod",
+                "bash",
+                "x86_64",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "xml: {xml:?}");
+        }
+    }
+
+    #[test]
+    fn published_version_metadata_without_checksum_is_an_error() {
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let repomd = format!(
+            "<?xml version=\"1.0\"?><repomd><data type=\"primary\"><location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data></repomd>",
+            primary.len()
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("openSUSE:Tumbleweed", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://download.example.com/repo\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/repomd.xml",
+                repomd.as_bytes(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("openSUSE:Tumbleweed", "standard", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn archfilter_allows_follows_obs_semantics() {
+        assert!(archfilter_allows(None, "x86_64"));
+        assert!(archfilter_allows(Some("all"), "x86_64"));
+        assert!(archfilter_allows(Some("any"), "x86_64"));
+        assert!(archfilter_allows(Some("-i586"), "x86_64"));
+        assert!(!archfilter_allows(Some("-i586"), "i586"));
+        assert!(archfilter_allows(Some("i586"), "noarch"));
+        assert!(!archfilter_allows(Some("i586"), "x86_64"));
+        assert!(archfilter_allows(Some("x86_64,-noarch"), "x86_64"));
+        assert!(!archfilter_allows(Some("x86_64,-noarch"), "noarch"));
+        assert!(!archfilter_allows(Some("-all"), "x86_64"));
+    }
+
+    #[test]
+    fn published_version_unsupported_download_type_is_an_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                &published_search_url("home:alice", "standard", "bash"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<project name=\"home:alice\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://deb.example.com/repo\" repotype=\"deb\"/><arch>x86_64</arch></repository></project>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .published_version("home:alice", "standard", "bash", "x86_64")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("deb"),
+            "the unsupported source is named: {}",
+            err.context
+        );
+        assert!(http.mirror_calls().is_empty());
+    }
+
+    #[test]
+    fn scan_primary_metadata_malformed_rows_are_errors() {
+        for xml in [
+            // A row without a name.
+            "<metadata packages=\"1\"><package type=\"rpm\"><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1\"/></package></metadata>",
+            // A row with an empty name pair.
+            "<metadata packages=\"1\"><package type=\"rpm\"><name></name><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1\"/></package></metadata>",
+            // A self-closing package row.
+            "<metadata packages=\"1\"><package/></metadata>",
+            // A declared count the rows do not meet.
+            "<metadata packages=\"2\"><package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1\"/></package></metadata>",
+            // A second root after the metadata document.
+            "<metadata packages=\"0\"></metadata><metadata packages=\"0\"></metadata>",
+            // Duplicate name elements.
+            "<metadata packages=\"1\"><package type=\"rpm\"><name>bash</name><name>bash</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1\"/></package></metadata>",
+        ] {
+            let err = scan_primary_metadata(
+                std::io::Cursor::new(xml.as_bytes().to_vec()),
+                "repodata/abc-primary.xml",
+                "openSUSE:Tumbleweed",
+                "dod",
+                "bash",
+                "x86_64",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "xml: {xml:?}");
+        }
+        // A self-closing empty metadata document is an empty
+        // repository.
+        let rows = scan_primary_metadata(
+            std::io::Cursor::new(b"<metadata packages=\"0\"/>".to_vec()),
+            "repodata/abc-primary.xml",
+            "openSUSE:Tumbleweed",
+            "dod",
+            "bash",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(rows.is_empty());
     }
 
     #[test]

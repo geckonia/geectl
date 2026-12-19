@@ -19,6 +19,9 @@ allow = [
     # One transitive crate is licensed this way.
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
+    # zstd-sys (the bundled zstd C library, for repository
+    # metadata decompression) is BSD-3-Clause AND BSD-2-Clause.
+    "BSD-2-Clause",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

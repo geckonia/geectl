@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-published-version 1  "geectl-remote-published-version 0.4.4" 
+.SH NAME
+geectl\-remote\-published\-version \- Show the version of a package published in a distribution repository (for example openSUSE:Tumbleweed `standard`), or no version when the repository carries no such binary: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download\-on\-demand repository answers from its repository metadata; a repository OBS publishes answers from the published\-binary index
+.SH SYNOPSIS
+\fBgeectl remote published\-version\fR [\fB\-\-arch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIREPOSITORY\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Show the version of a package published in a distribution repository (for example openSUSE:Tumbleweed `standard`), or no version when the repository carries no such binary: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download\-on\-demand repository answers from its repository metadata; a repository OBS publishes answers from the published\-binary index
+.SH OPTIONS
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+The architecture to read (default: x86_64; a noarch binary counts for every architecture)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project holding the repository
+.TP
+<\fIREPOSITORY\fR>
+The repository name
+.TP
+<\fIPACKAGE\fR>
+The package (binary) name to look up
+.SH VERSION
+v0.4.4

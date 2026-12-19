@@ -33,6 +33,7 @@ clap = { version = "4", features = ["derive", "string"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 encoding_rs = "0.8"
+flate2 = "1"
 fs2 = "0.4"
 gix-url = "0.41.0"
 # Renders `_service` comments as plain text: the stored file's
@@ -67,6 +68,7 @@ unicode-segmentation = "1"
 # `Content-Length` before the guard sees it.
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy", "gzip"] }
 url = "2.5.9"
+zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 # Benchmarks (benches/hot_paths.rs). Default features off: the

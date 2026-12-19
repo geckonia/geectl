@@ -688,6 +688,21 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to look up:_default' \
 && ret=0
 ;;
+(published-version)
+_arguments "${_arguments_options[@]}" : \
+'--arch=[The architecture to read (default\: x86_64; a noarch binary counts for every architecture)]:ARCH:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project holding the repository:_default' \
+':repository -- The repository name:_default' \
+':package -- The package (binary) name to look up:_default' \
+&& ret=0
+;;
 (repo-add)
 _arguments "${_arguments_options[@]}" : \
 '*--arch=[An architecture the repository builds for (repeatable; at least one is required)]:ARCH:_default' \
@@ -1193,6 +1208,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (versions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(published-version)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4952,6 +4971,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(published-version)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (repo-add)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7725,6 +7748,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. A dry run reads the live meta\: it plans the disable only when the repository is not already disabled. The inverse is \`repo-enable\`' \
@@ -7945,6 +7969,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__project-maintainers_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__published-version_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__published-version_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote published-version commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__release-package_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__release-package_commands() {
@@ -8974,6 +9003,7 @@ _geectl__subcmd__remote_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. A dry run reads the live meta\: it plans the disable only when the repository is not already disabled. The inverse is \`repo-enable\`' \
@@ -9141,6 +9171,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
+'published-version:Show the version of a package published in a distribution repository (for example openSUSE\:Tumbleweed \`standard\`), or no version when the repository carries no such binary\: the read a caller polls while a dependent submission waits for a version to reach the snapshot. A download-on-demand repository answers from its repository metadata; a repository OBS publishes answers from the published-binary index' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. A dry run reads the live meta\: it plans the disable only when the repository is not already disabled. The inverse is \`repo-enable\`' \
@@ -9368,6 +9399,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help project-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__published-version_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__published-version_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help published-version commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__release-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__release-package_commands() {
     local commands; commands=()
@@ -9567,6 +9603,11 @@ _geectl__subcmd__remote__subcmd__project-maintainers_commands() {
 _geectl__subcmd__remote__subcmd__project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__published-version_commands] )) ||
+_geectl__subcmd__remote__subcmd__published-version_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote published-version commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__release-package_commands] )) ||
 _geectl__subcmd__remote__subcmd__release-package_commands() {
