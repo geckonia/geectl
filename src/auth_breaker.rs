@@ -16,13 +16,16 @@
 //! the persisted trip. Deleting the state file also recovers;
 //! the refusal names it.
 //!
-//! No credential value is persisted. The file name is a
-//! salted SHA-256 fingerprint of the origin, the credential
-//! kind, the login, and a hash of the secret; the salt is a
-//! per-install random value in the same 0700 directory, so a
-//! fingerprint cannot be correlated across installs or
-//! matched against a precomputed table. The envelope inside
-//! names the origin, kind, and login — never the secret.
+//! No credential value is persisted. The file name is an
+//! Argon2id fingerprint of the origin, the credential kind,
+//! the login, and the secret, salted with a per-install
+//! random value in the same 0700 directory, so a fingerprint
+//! cannot be correlated across installs or matched against a
+//! precomputed table. The KDF is deliberately slow: the salt
+//! sits beside the fingerprint, so a leaked state directory
+//! must not hand out a fast offline oracle for the password.
+//! The envelope inside names the origin, kind, and login —
+//! never the secret.
 //!
 //! Only a 401 on a request that presented the credential
 //! (Basic or Bearer) trips. A 403 is a permission denial with
@@ -90,15 +93,29 @@ const MAX_CONSECUTIVE_401_AFTER_SUCCESS: u32 = 3;
 const MAX_BREAKER_FILE_BYTES: u64 = 64 * 1024;
 
 /// One credential at one origin: the unit the breaker trips
-/// for. The secret itself is never stored in the key; the
-/// in-process identity carries its SHA-256, and the persisted
-/// fingerprint salts that hash per install.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// for. The secret is held in memory only, for the life of
+/// the client, so the persisted fingerprint can be derived
+/// from it with the per-install salt; it is never written to
+/// disk, and the manual `Debug` below redacts it — a derived
+/// `Debug` would print it into any log line or error that
+/// formats the key.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BreakerKey {
     origin: String,
     kind: &'static str,
     username: Option<String>,
-    secret_hash: String,
+    secret: String,
+}
+
+impl std::fmt::Debug for BreakerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BreakerKey")
+            .field("origin", &self.origin)
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
 }
 
 impl BreakerKey {
@@ -135,30 +152,55 @@ impl BreakerKey {
             origin,
             kind,
             username,
-            secret_hash: hex(&sha2::Sha256::digest(secret.as_bytes())),
+            secret: secret.to_string(),
         }))
     }
 
-    /// The persisted fingerprint: a salted SHA-256 over the
-    /// origin, kind, login, and secret hash, each field
-    /// length-prefixed so no field boundary can be shifted.
-    /// The salt makes the fingerprint per-install; the secret
-    /// value itself is never an input that reaches disk.
-    fn fingerprint(&self, salt: &str) -> String {
-        let mut hasher = sha2::Sha256::new();
+    /// The persisted fingerprint: Argon2id over the origin,
+    /// kind, login, and secret, each field length-prefixed so
+    /// no field boundary can be shifted, with the per-install
+    /// salt as the KDF salt. The parameters are the OWASP
+    /// minimum for Argon2id (19 MiB, 2 passes, 1 lane): the
+    /// salt is stored beside the fingerprint, so the cost is
+    /// what stands between a leaked state directory and an
+    /// offline dictionary attack on the password. A fast
+    /// hash here would be a password verifier at hash speed.
+    /// The secret value itself never reaches disk; only this
+    /// KDF output names the file.
+    fn fingerprint(&self, salt: &str) -> Result<String, GeectlError> {
+        let mut input = Vec::new();
         for field in [
             "geectl-auth-breaker-v1",
-            salt,
             &self.origin,
             self.kind,
             self.username.as_deref().unwrap_or(""),
-            &self.secret_hash,
+            &self.secret,
         ] {
-            hasher.update((field.len() as u64).to_be_bytes());
-            hasher.update(field.as_bytes());
+            input.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            input.extend_from_slice(field.as_bytes());
         }
-        hex(&hasher.finalize())
+        let params =
+            argon2::Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| fingerprint_error())?;
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut out = [0u8; 32];
+        argon2
+            .hash_password_into(&input, salt.as_bytes(), &mut out)
+            .map_err(|_| fingerprint_error())?;
+        Ok(hex(&out))
     }
+}
+
+/// The fingerprint KDF refused its fixed parameters or the
+/// salt. The parameters are constants and the salt is
+/// validated on read, so this is an internal failure; it
+/// fails closed at check time rather than letting a request
+/// past a persisted trip it could not name.
+fn fingerprint_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        "auth-breaker fingerprint could not be derived",
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -178,6 +220,11 @@ struct KeyState {
     consecutive_401: u32,
     /// Unix time until which the credential is refused.
     tripped_until_unix: Option<u64>,
+    /// The persisted fingerprint for one salt, cached so the
+    /// deliberately slow KDF runs once per credential per
+    /// process, not once per request. Keyed by the salt it
+    /// was derived with: a recreated salt re-derives.
+    fingerprint: Option<(String, String)>,
 }
 
 /// The breaker: in-process state per credential, plus the
@@ -206,6 +253,28 @@ impl AuthBreaker {
             inner: Mutex::new(HashMap::new()),
             state_dir: state_dir(xdg_state_home.as_deref(), home),
         }
+    }
+
+    /// The persisted fingerprint for `key` under `salt`,
+    /// derived once and cached in the key's state. The KDF
+    /// runs outside the lock; two concurrent first checks may
+    /// both derive, which costs one extra KDF and stores the
+    /// same value.
+    fn fingerprint(&self, key: &BreakerKey, salt: &str) -> Result<String, GeectlError> {
+        {
+            let inner = self.inner.lock().expect("auth breaker lock");
+            if let Some(state) = inner.get(key)
+                && let Some((cached_salt, fingerprint)) = &state.fingerprint
+                && cached_salt == salt
+            {
+                return Ok(fingerprint.clone());
+            }
+        }
+        let fingerprint = key.fingerprint(salt)?;
+        let mut inner = self.inner.lock().expect("auth breaker lock");
+        inner.entry(key.clone()).or_default().fingerprint =
+            Some((salt.to_string(), fingerprint.clone()));
+        Ok(fingerprint)
     }
 
     /// Refuse a request whose credential is tripped, before
@@ -247,7 +316,7 @@ impl AuthBreaker {
         let Some(salt) = read_salt(dir)? else {
             return Ok(());
         };
-        let path = dir.join(format!("{}.json", key.fingerprint(&salt)));
+        let path = dir.join(format!("{}.json", self.fingerprint(key, &salt)?));
         let Some(until) = read_trip_file(&path, key)? else {
             return Ok(());
         };
@@ -293,8 +362,8 @@ impl AuthBreaker {
             return;
         };
         match action {
-            RecordAction::Clear => clear_persisted(dir, key),
-            RecordAction::Trip(tripped_at) => persist_trip(dir, key, tripped_at),
+            RecordAction::Clear => self.clear_persisted(dir, key),
+            RecordAction::Trip(tripped_at) => self.persist_trip(dir, key, tripped_at),
             RecordAction::None => {}
         }
     }
@@ -517,7 +586,8 @@ fn open_lock_file(path: &Path) -> Option<std::fs::File> {
 
 /// The salt, creating and persisting one under the lock when
 /// none exists. The salt is uniqueness, not secrecy: it
-/// stops fingerprint correlation across installs, and the
+/// stops fingerprint correlation across installs, the KDF
+/// cost is what a leaked directory cannot bypass, and the
 /// 0700 directory is what protects the files.
 fn load_or_create_salt(dir: &Path) -> Option<String> {
     match read_salt(dir) {
@@ -556,51 +626,61 @@ fn new_salt() -> String {
     hex(&hasher.finalize()[..16])
 }
 
-/// Persist one trip under the lock. Best-effort: the
-/// in-process trip already applies, and the 401 that tripped
-/// it is the error the caller sees.
-fn persist_trip(dir: &Path, key: &BreakerKey, tripped_at: u64) {
-    with_breaker_lock(dir, || {
-        let salt = load_or_create_salt(dir)?;
-        let envelope = serde_json::json!({
-            "version": 1,
-            "origin": key.origin,
-            "kind": key.kind,
-            "username": key.username,
-            "tripped_at_unix": tripped_at,
-            "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
-        })
-        .to_string();
-        let path = dir.join(format!("{}.json", key.fingerprint(&salt)));
-        secure_write(&path, envelope.as_bytes()).ok()
-    });
-}
+impl AuthBreaker {
+    /// Persist one trip under the lock. Best-effort: the
+    /// in-process trip already applies, and the 401 that
+    /// tripped it is the error the caller sees. The
+    /// fingerprint is normally already cached from the check
+    /// that let the request run; on the first trip ever (the
+    /// salt is created here) the KDF runs under the lock
+    /// once, which only delays another process's persist or
+    /// clear, never a check.
+    fn persist_trip(&self, dir: &Path, key: &BreakerKey, tripped_at: u64) {
+        with_breaker_lock(dir, || {
+            let salt = load_or_create_salt(dir)?;
+            let envelope = serde_json::json!({
+                "version": 1,
+                "origin": key.origin,
+                "kind": key.kind,
+                "username": key.username,
+                "tripped_at_unix": tripped_at,
+                "tripped_until_unix": tripped_at + COOLDOWN.as_secs(),
+            })
+            .to_string();
+            let fingerprint = self.fingerprint(key, &salt).ok()?;
+            let path = dir.join(format!("{fingerprint}.json"));
+            secure_write(&path, envelope.as_bytes()).ok()
+        });
+    }
 
-/// Remove the persisted trip for a credential that just
-/// proved itself. Best-effort, like [`persist_trip`]: a file
-/// that survives expires on its own.
-fn clear_persisted(dir: &Path, key: &BreakerKey) {
-    // No directory or no salt means no trip was ever
-    // persisted: clearing must not create state on a
-    // successful request.
-    match check_breaker_dir(dir) {
-        Ok(true) => {}
-        _ => return,
-    }
-    if !matches!(read_salt(dir), Ok(Some(_))) {
-        return;
-    }
-    with_breaker_lock(dir, || {
-        // No salt means no trip was ever persisted: clearing
-        // must not create state on a successful request.
-        let salt = read_salt(dir).ok()??;
-        let path = dir.join(format!("{}.json", key.fingerprint(&salt)));
-        match std::fs::remove_file(&path) {
-            Ok(()) => Some(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
-            Err(_) => None,
+    /// Remove the persisted trip for a credential that just
+    /// proved itself. Best-effort, like
+    /// [`Self::persist_trip`]: a file that survives expires
+    /// on its own.
+    fn clear_persisted(&self, dir: &Path, key: &BreakerKey) {
+        // No directory or no salt means no trip was ever
+        // persisted: clearing must not create state on a
+        // successful request.
+        match check_breaker_dir(dir) {
+            Ok(true) => {}
+            _ => return,
         }
-    });
+        if !matches!(read_salt(dir), Ok(Some(_))) {
+            return;
+        }
+        with_breaker_lock(dir, || {
+            // No salt means no trip was ever persisted: clearing
+            // must not create state on a successful request.
+            let salt = read_salt(dir).ok()??;
+            let fingerprint = self.fingerprint(key, &salt).ok()?;
+            let path = dir.join(format!("{fingerprint}.json"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => Some(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+                Err(_) => None,
+            }
+        });
+    }
 }
 
 fn corrupt_breaker(path: &Path, reason: &str) -> GeectlError {
@@ -697,8 +777,8 @@ mod tests {
     #[test]
     fn fingerprint_is_salted_and_carries_no_secret() {
         let key = basic_key("https://api.example.org/", "alice", "hunter2");
-        let one = key.fingerprint("0123456789abcdef0123456789abcdef");
-        let two = key.fingerprint("fedcba9876543210fedcba9876543210");
+        let one = key.fingerprint("0123456789abcdef0123456789abcdef").unwrap();
+        let two = key.fingerprint("fedcba9876543210fedcba9876543210").unwrap();
         assert_ne!(one, two, "the salt changes the fingerprint");
         assert_eq!(one.len(), 64);
         assert!(!one.contains("hunter2"));
@@ -716,6 +796,23 @@ mod tests {
     const TEST_HOME: &str = "/home/alice";
     #[cfg(windows)]
     const TEST_HOME: &str = r"C:\Users\alice";
+
+    #[test]
+    fn fingerprint_is_an_argon2id_known_answer() {
+        // The persisted fingerprint names a file in a state
+        // directory that also holds the salt, so a leaked
+        // directory must not hand out a fast offline oracle
+        // for the password. This known answer pins the KDF
+        // and its parameters (Argon2id, 19 MiB, 2 passes, 1
+        // lane, length-prefixed framing): replacing it with a
+        // fast hash, or weakening the parameters, changes the
+        // value and fails here.
+        let key = basic_key("https://api.example.org/", "alice", "hunter2");
+        assert_eq!(
+            key.fingerprint("0123456789abcdef0123456789abcdef").unwrap(),
+            "471edae9075f1bd34cc688f14f7f975d273ceededbee9513ffbc25985ebd5628"
+        );
+    }
 
     #[test]
     fn state_dir_prefers_absolute_xdg_state_home() {
