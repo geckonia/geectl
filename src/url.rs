@@ -205,6 +205,12 @@ pub(crate) fn raw_authority_has_ignored_characters(authority: &str) -> bool {
 /// Public so the live-test harness strips userinfo the same way before
 /// printing a URL.
 pub fn sanitize_url_for_error(url: &str) -> String {
+    // An entity reference spelling structure outside pair
+    // separators (`&#35;`, `&#64;`, an unknown reference) has
+    // no proven-safe span redaction: fail closed whole.
+    if entity_spelling_is_unjudged(url, true) {
+        return "[redacted]".to_string();
+    }
     // A `://` only delimits a scheme when it appears before any
     // `/`, `?`, or `#`: a `://` inside the path or query belongs
     // to a nested URL, and treating it as the scheme leaves the
@@ -454,6 +460,11 @@ pub(crate) fn value_may_carry_credentials(value: &str) -> bool {
 /// is decode-aware, so an encoded userinfo strips the same way a literal
 /// one does. A bare host or host:port has no `@` and passes through unchanged.
 pub fn sanitize_authority_for_error(authority: &str) -> &str {
+    // No pair structure exists in an authority, so any
+    // entity-spelled punctuation is unjudged structure.
+    if entity_spelling_is_unjudged(authority, false) {
+        return "[redacted]";
+    }
     strip_userinfo_from_authority(authority).unwrap_or(authority)
 }
 
@@ -674,6 +685,11 @@ fn strip_single_slash_scheme_user(url: &str) -> String {
 /// paths use this helper, error paths use that one, so the two cannot
 /// drift into each other.
 pub fn sanitize_url_for_display(url: &str) -> String {
+    // As in `sanitize_url_for_error`: entity-spelled
+    // structure outside pair separators fails closed whole.
+    if entity_spelling_is_unjudged(url, true) {
+        return "[redacted]".to_string();
+    }
     // A `://` only delimits the outer scheme when it appears
     // before any `/`, `?`, or `#` — the same boundary check
     // `sanitize_url_for_error` applies: a nested `://` in the
@@ -783,8 +799,34 @@ pub fn sanitize_url_for_display(url: &str) -> String {
 /// the `:` before the `@` marks the password, whatever characters
 /// it holds.
 pub fn redact_credentials_in_text(text: &str) -> String {
+    // A whitespace-delimited token holding entity-spelled
+    // structure outside pair separators (`user&#58;pass@host`,
+    // `https://h/?x=1&#35;token=value`) has no proven-safe
+    // span redaction: the token redacts whole, the rest of
+    // the line stands.
+    let text = if entity_spelling_is_unjudged(text, true) {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(token_end);
+            if entity_spelling_is_unjudged(token, true) {
+                cleaned.push_str("[redacted]");
+            } else {
+                cleaned.push_str(token);
+            }
+            let space_end = tail
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(tail.len());
+            cleaned.push_str(&tail[..space_end]);
+            rest = &tail[space_end..];
+        }
+        cleaned
+    } else {
+        text.to_string()
+    };
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut rest = text.as_str();
     loop {
         // The next URL-shaped span: a `://` (scheme URL), a bare
         // `//` (scheme-relative URL) that is not part of a `://`,
@@ -1010,6 +1052,44 @@ fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// True when `text` holds an entity reference this layer
+/// cannot judge in place: an unknown reference, or one
+/// spelling ASCII punctuation outside pair structure. Under
+/// HTML decoding such a reference is structural (`&#35;`
+/// starts a fragment, `&#64;` ends userinfo, `&#58;` splits
+/// it), while URL parsing reads it as literal data, so the
+/// two readings disagree on where a credential sits and no
+/// span redaction is proven safe. Callers fail closed on the
+/// whole unit instead. Pair-structure spellings (`&`, `;`,
+/// `=`) are judged by [`split_pairs`] and
+/// [`split_pair_assignment`] when `pair_structure` holds;
+/// a reference spelling a letter or digit is name/value
+/// spelling and is judged decoded.
+fn entity_spelling_is_unjudged(text: &str, pair_structure: bool) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some((len, decoded)) = entity_reference_at(&text[i..])
+        {
+            match decoded {
+                None => return true,
+                Some(c)
+                    if c.is_ascii_punctuation()
+                        && !(pair_structure && matches!(c, '&' | ';' | '=')) =>
+                {
+                    return true;
+                }
+                Some(_) => {}
+            }
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Sanitize credentialed URLs nested in the path or fragment of `url`:
 /// the outer authority strip covers only the first authority, so a
 /// nested `https://user:pass@evil.example/x` in the path survives it.
@@ -1021,24 +1101,17 @@ fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
 /// redacts wholesale too, the same way encoded credential query
 /// values do.
 /// The index of the fragment `#` in `url`: a `#` inside an
-/// entity reference (`pass&#119;ord`) is name spelling, not
-/// the fragment delimiter.
+/// entity reference (`pass&#119;ord`, `&#38;`) is spelling,
+/// not the fragment delimiter.
 fn fragment_start(url: &str) -> usize {
     let bytes = url.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let mut j = i + 1;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric()
-                    || matches!(bytes[j], b'#' | b'.' | b'-' | b'_'))
-            {
-                j += 1;
-            }
-            if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
-                i = j + 1;
-                continue;
-            }
+        if bytes[i] == b'&'
+            && let Some((len, _)) = entity_reference_at(&url[i..])
+        {
+            i += len;
+            continue;
         }
         if bytes[i] == b'#' {
             return i;
@@ -1046,6 +1119,45 @@ fn fragment_start(url: &str) -> usize {
         i += 1;
     }
     url.len()
+}
+
+/// The entity reference opening `text` (`&amp;`, `&#38;`,
+/// `&#x26;`): its byte length and the character it spells,
+/// or `None` for the character when the reference is not one
+/// this layer resolves (an unknown named reference). `None`
+/// overall when `text` does not open with a reference. The
+/// five predefined entities and character references resolve,
+/// the same set name judging resolves
+/// ([`decode_name_layer`]), so a structural character spelled
+/// as a reference reads as itself wherever pair structure is
+/// judged.
+fn entity_reference_at(text: &str) -> Option<(usize, Option<char>)> {
+    let after = text.strip_prefix('&')?;
+    let reference_len = after
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'#' | b'.' | b'-' | b'_')
+        })
+        .count();
+    let reference = &after[..reference_len];
+    if reference.is_empty() || !after[reference_len..].starts_with(';') {
+        return None;
+    }
+    let decoded = match reference {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "apos" => Some('\''),
+        "quot" => Some('"'),
+        _ => reference.strip_prefix('#').and_then(|digits| {
+            let value = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => digits.parse::<u32>().ok(),
+            };
+            value.and_then(char::from_u32)
+        }),
+    };
+    Some((1 + reference_len + 1, decoded))
 }
 
 fn sanitize_nested_path_urls(url: &str) -> String {
@@ -1470,9 +1582,12 @@ fn sanitize_nested_spans_in(segment: &str, sanitize: fn(&str) -> String) -> Stri
 }
 
 /// `section` split into pairs with their separators kept:
-/// `&`, `;`, and the HTML-escaped `&amp;` separate pairs,
+/// `&` and `;` separate pairs, spelled literally or as an
+/// entity reference (`&amp;`, `&#38;`, `&#x26;`, `&#59;`),
 /// while an entity reference spelling a name
-/// (`pass&#119;ord`) does not.
+/// (`pass&#119;ord`) does not — the pair stays whole and is
+/// judged by the name it spells. The separator spelling is
+/// preserved in the output.
 fn split_pairs(section: &str) -> Vec<(&str, &str)> {
     let bytes = section.as_bytes();
     let mut pairs = Vec::new();
@@ -1481,20 +1596,13 @@ fn split_pairs(section: &str) -> Vec<(&str, &str)> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            let mut j = i + 1;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric()
-                    || matches!(bytes[j], b'#' | b'.' | b'-' | b'_'))
-            {
-                j += 1;
-            }
-            if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
-                if &section[i + 1..j] == "amp" {
+            if let Some((len, decoded)) = entity_reference_at(&section[i..]) {
+                if matches!(decoded, Some('&' | ';')) {
                     pairs.push((separator, &section[start..i]));
-                    separator = &section[i..=j];
-                    start = j + 1;
+                    separator = &section[i..i + len];
+                    start = i + len;
                 }
-                i = j + 1;
+                i += len;
                 continue;
             }
             pairs.push((separator, &section[start..i]));
@@ -1511,22 +1619,76 @@ fn split_pairs(section: &str) -> Vec<(&str, &str)> {
     pairs
 }
 
+/// One pair split at its assignment: `(name, assignment,
+/// value)`, where the assignment is a literal `=` or an
+/// entity reference spelling one (`token&#61;value`). An
+/// entity reference spelling a name character is skipped
+/// whole, so the name reaches the judge intact.
+fn split_pair_assignment(pair: &str) -> Option<(&str, &str, &str)> {
+    let bytes = pair.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            return Some((&pair[..i], &pair[i..=i], &pair[i + 1..]));
+        }
+        if bytes[i] == b'&'
+            && let Some((len, decoded)) = entity_reference_at(&pair[i..])
+        {
+            if decoded == Some('=') {
+                return Some((&pair[..i], &pair[i..i + len], &pair[i + len..]));
+            }
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when `pair`, with its spelling layers peeled
+/// (percent, entity, escape — [`decode_name_spelling`]),
+/// splits into a credential-named pair the literal pair
+/// structure did not show: an encoded separator or
+/// assignment (`x=1%26token=value`, `token%3Dvalue`) hides
+/// the pair boundary from [`split_pairs`], so the decoded
+/// reading is split and judged, and the caller redacts the
+/// literal pair instead of guessing where the value ends.
+/// A pair still peelable past the layer cap is not proven
+/// benign.
+fn pair_carries_decoded_credential_pair(pair: &str) -> bool {
+    let decoded = decode_name_spelling(pair);
+    if decoded == pair {
+        return false;
+    }
+    if decode_name_layer(&decoded) != decoded {
+        return true;
+    }
+    split_pairs(&decoded).into_iter().any(|(_, subpair)| {
+        matches!(
+            split_pair_assignment(subpair),
+            Some((name, _, _)) if is_encoded_credential_name(name)
+        )
+    })
+}
+
 /// Redact credential-carrying `name=value` pairs in a
 /// separated section — a query or a fragment: a
-/// credential-named value, or a value that percent-decodes
-/// to a credentialed URL, redacts wholesale. Shared by the
-/// query redactor and the fragment sanitizers, so both agree
-/// on what counts as a credential.
+/// credential-named value, a value that percent-decodes
+/// to a credentialed URL, or a pair whose decoded reading
+/// holds a credential-named pair redacts wholesale. Shared by
+/// the query redactor and the fragment sanitizers, so both
+/// agree on what counts as a credential.
 fn redact_credential_pairs(section: &str) -> String {
     let mut out = String::with_capacity(section.len());
     for (separator, pair) in split_pairs(section) {
         out.push_str(separator);
-        match pair.split_once('=') {
-            Some((name, _)) if is_encoded_credential_name(name) => {
+        match split_pair_assignment(pair) {
+            Some((name, assignment, _)) if is_encoded_credential_name(name) => {
                 out.push_str(name);
-                out.push_str("=[redacted]");
+                out.push_str(assignment);
+                out.push_str("[redacted]");
             }
-            Some((name, value)) if decodes_to_credential_url(value) => {
+            Some((name, assignment, value)) if decodes_to_credential_url(value) => {
                 // The value is itself a credential-bearing URL,
                 // percent-encoded (search expressions embed scmsync
                 // URLs in a `match` parameter), possibly more than
@@ -1534,7 +1696,16 @@ fn redact_credential_pairs(section: &str) -> String {
                 // survives inside the encoding where the outer
                 // sanitizer cannot see it.
                 out.push_str(name);
-                out.push_str("=[redacted]");
+                out.push_str(assignment);
+                out.push_str("[redacted]");
+            }
+            Some((name, assignment, _)) if pair_carries_decoded_credential_pair(pair) => {
+                out.push_str(name);
+                out.push_str(assignment);
+                out.push_str("[redacted]");
+            }
+            None if pair_carries_decoded_credential_pair(pair) => {
+                out.push_str("[redacted]");
             }
             _ => out.push_str(pair),
         }
@@ -1572,12 +1743,13 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
     let frag_at = fragment_start(url);
     let query_at = url[..frag_at].find('?');
     let has_pair = |section: &str| {
-        split_pairs(section)
-            .into_iter()
-            .any(|(_, pair)| match pair.split_once('=') {
-                Some((name, value)) => is_credential(name, value),
-                None => false,
-            })
+        split_pairs(section).into_iter().any(|(_, pair)| {
+            pair_carries_decoded_credential_pair(pair)
+                || match split_pair_assignment(pair) {
+                    Some((name, _, value)) => is_credential(name, value),
+                    None => false,
+                }
+        })
     };
     if let Some(at) = query_at
         && has_pair(&url[at + 1..frag_at])
@@ -2740,6 +2912,116 @@ mod tests {
         // A plain fragment without a credential-named value is not.
         assert!(!url_has_credentials("https://example.com/foo#section-1"));
         assert!(!url_has_credentials("https://example.com/foo#branch=main"));
+    }
+
+    #[test]
+    fn entity_spelled_pair_separators_redact_like_the_literal() {
+        // An ampersand spelled as an entity reference separates
+        // pairs the same way `&amp;` does: the following pair is
+        // judged under its own name, in the query and in the
+        // fragment, by both sanitizers and the credential
+        // predicate. The separator spelling itself is preserved.
+        for separator in [
+            "&amp;", "&#38;", "&#x26;", "&#038;", "&#x026;", "&#59;", "&#x3b;",
+        ] {
+            for section in ["?", "#"] {
+                let url = format!("https://h.example/{section}x=1{separator}token=MARKERvalue123");
+                let expected = format!("https://h.example/{section}x=1{separator}token=[redacted]");
+                assert_eq!(sanitize_url_for_error(&url), expected, "{url}");
+                assert_eq!(sanitize_url_for_display(&url), expected, "{url}");
+                assert!(url_has_credentials(&url), "{url}");
+            }
+        }
+        // An entity-spelled assignment separates name and value
+        // the same way, spelling preserved.
+        for assignment in ["&#61;", "&#x3d;"] {
+            for section in ["?", "#"] {
+                let url = format!("https://h.example/{section}token{assignment}MARKERvalue123");
+                let expected = format!("https://h.example/{section}token{assignment}[redacted]");
+                assert_eq!(sanitize_url_for_error(&url), expected, "{url}");
+                assert_eq!(sanitize_url_for_display(&url), expected, "{url}");
+                assert!(url_has_credentials(&url), "{url}");
+            }
+        }
+        // An entity reference spelling a name is name spelling,
+        // not a separator: the pair stays whole, judged by the
+        // name it spells, and a benign spelled name passes
+        // through byte-identical.
+        let url = "https://h.example/?pass&#119;ord=MARKERvalue123";
+        assert_eq!(
+            sanitize_url_for_error(url),
+            "https://h.example/?pass&#119;ord=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_display(url),
+            "https://h.example/?pass&#119;ord=[redacted]"
+        );
+        assert!(url_has_credentials(url));
+        for benign in [
+            "https://h.example/?na&#109;e=keep&x=1",
+            "https://h.example/?name=fish&#38;chips",
+            "https://h.example/?name=a&#59;b",
+            "https://h.example/#na&#109;e=keep",
+            "https://h.example/?name=caf&#233;",
+        ] {
+            assert_eq!(sanitize_url_for_error(benign), benign, "{benign}");
+            assert_eq!(sanitize_url_for_display(benign), benign, "{benign}");
+            assert!(!url_has_credentials(benign), "{benign}");
+        }
+        // An entity reference spelling structure outside pair
+        // separators, or an unknown reference, fails closed
+        // whole in both sanitizers and the predicate: the
+        // HTML-decoded reading and the literal reading
+        // disagree on where the credential sits.
+        for url in [
+            "https://h.example/?x=1&#35;token=MARKERvalue123",
+            "https://h.example/p&#63;token=MARKERvalue123",
+            "https://user&#58;MARKERvalue123@h.example/",
+            "https://user:MARKERvalue123&#64;h.example/",
+            "https://h.example/?x=1&foo;token=MARKERvalue123",
+        ] {
+            assert_eq!(sanitize_url_for_error(url), "[redacted]", "{url}");
+            assert_eq!(sanitize_url_for_display(url), "[redacted]", "{url}");
+            assert!(url_has_credentials(url), "{url}");
+        }
+        assert_eq!(
+            sanitize_authority_for_error("user:MARKERvalue123&#64;h.example"),
+            "[redacted]"
+        );
+        // Free text redacts the unjudged token whole and
+        // keeps the rest of the line.
+        assert_eq!(
+            redact_credentials_in_text("fetch user&#58;MARKERvalue123@h.example/repo now"),
+            "fetch [redacted] now"
+        );
+        // An encoded pair separator or assignment hides the
+        // pair boundary from the literal split: the decoded
+        // reading is a credential assignment, so the pair
+        // redacts instead of printing under the wrong name.
+        for url in [
+            "https://h.example/?x=1%26token=MARKERvalue123",
+            "https://h.example/?x=1%2526token=MARKERvalue123",
+            "https://h.example/#x=1%26token=MARKERvalue123",
+        ] {
+            let redacted = sanitize_url_for_error(url);
+            assert!(!redacted.contains("MARKER"), "{url} -> {redacted}");
+            assert!(url_has_credentials(url), "{url}");
+        }
+        let url = "https://h.example/?token%3DMARKERvalue123";
+        assert_eq!(sanitize_url_for_error(url), "https://h.example/?[redacted]");
+        assert!(url_has_credentials(url));
+        assert!(
+            !redact_credentials_in_text("see //evil.example?x=1%26token=MARKERvalue123 here")
+                .contains("MARKER")
+        );
+        // Encoded separators in a benign value stay data.
+        for benign in [
+            "https://h.example/?name=fish%26chips",
+            "https://h.example/?name=a%3Db",
+        ] {
+            assert_eq!(sanitize_url_for_error(benign), benign, "{benign}");
+            assert!(!url_has_credentials(benign), "{benign}");
+        }
     }
 
     #[test]
