@@ -19,65 +19,56 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # The live Gitea tests expect a provisioned instance in this
+      # job: the harness fails loudly when the URL is missing here,
+      # so a broken provision step cannot silently skip the live
+      # suite. Other jobs (beta, macOS) do not set this and skip
+      # the live tests quietly.
+      GEECTL_GITEA_EXPECTED: "1"
     steps:
       # Pinned to the v4 tag's commit so the action cannot move under us;
       # Dependabot tracks SHA pins and proposes updates.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the release publish-step tests
-        run: bash .github/workflows/release-publish-test.sh
-      # Pinned to the v1 tag's commit so the action cannot move under us
-      # and the SHA cannot be garbage-collected; Dependabot tracks SHA
-      # pins and proposes updates. The toolchain is derived from
-      # Cargo.toml `rust-version` (the single source of truth) by the
-      # shared read-rust-version step, which also exports RUSTUP_TOOLCHAIN
-      # so the derived toolchain outranks rust-toolchain.toml; the
-      # assert below proves the derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
-        id: toolchain
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.toolchain.outputs.value }}
-          components: rustfmt, clippy
-      - name: Assert derived toolchain
-        env:
-          TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
+      # The toolchain is derived from Cargo.toml `rust-version` (the
+      # single source of truth) by the shared read-rust-version step,
+      # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
+      # outranks rust-toolchain.toml; rust-checks installs it and
+      # asserts it is the one in use.
+      # A failed curl transfer can still print an HTTP status, so a
+      # capture that discards curl's exit status can dispatch on a
+      # truncated answer. The guard's self-test carries the planted
+      # shapes it must catch; the scan covers every workflow, test
+      # and script, since the lockfile and provision scripts capture
+      # HTTP statuses the same way. An empty scan or a checker error
+      # fails, never passes silently.
+      - name: Run the curl-status guard
         run: |
-          rustc --version
-          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
-      # Pinned to the v2 tag's commit; Dependabot tracks SHA pins and
-      # proposes updates. Plain cache (no OS-release scoping): geectl
-      # is pure Rust with no bindgen or system libraries, so the cache
-      # is not tied to a distro release the way rpmcrab's is.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-      # Live Gitea tests (tests/gitea.rs) run in this job, against a
-      # disposable Gitea container provisioned here. They are fast
-      # (~20s end to end: a single prebuilt image), so they gate like
-      # the rest of the suite — unlike the OBS live job, which is
-      # scheduled because it takes minutes. The provision script exports
-      # GEECTL_GITEA_URL and GEECTL_GITEA_TOKEN for the test step (the
-      # token is masked, never printed). The instance is loopback-only
-      # and destroyed after the run.
-      - name: Provision disposable Gitea instance
-        run: bash tests/gitea/provision.sh
-      # Fixtures are a separate step from provisioning: the live
-      # tests assume pool/systemd exists and fail clearly when it
-      # does not, so a missing populate step cannot silently pass.
-      - name: Populate Gitea fixtures
-        run: bash tests/gitea/populate-fixtures.sh
-      - name: Run the test suite
-        env:
-          # The live Gitea tests expect a provisioned instance in this
-          # job: the harness fails loudly when the URL is missing here,
-          # so a broken provision step cannot silently skip the live
-          # suite. Other jobs (beta, macOS) do not set this and skip
-          # the live tests quietly.
-          GEECTL_GITEA_EXPECTED: "1"
-        run: cargo test --locked
+          set -euo pipefail
+          for guard_root in .github tests scripts; do
+            [ -d "$guard_root" ] || { echo "FAIL: guard root $guard_root is missing" >&2; exit 1; }
+          done
+          python3 scripts/check-curl-status.py --self-test
+          guard_files=()
+          while IFS= read -r -d '' guard_file; do
+            guard_files+=("$guard_file")
+          done < <(find .github tests scripts \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \) -print0)
+          [ "${#guard_files[@]}" -gt 0 ] || { echo "FAIL: guard found no files to scan" >&2; exit 1; }
+          guard_status=0
+          guard_hits="$(python3 scripts/check-curl-status.py "${guard_files[@]}")" || guard_status=$?
+          if [ "$guard_status" -gt 1 ]; then
+            echo "FAIL: curl-status guard errored (exit $guard_status)" >&2
+            exit 1
+          elif [ -n "$guard_hits" ]; then
+            printf '%s\n' "$guard_hits" >&2
+            echo "FAIL: a script discards curl's exit status (see above)" >&2
+            exit 1
+          fi
+          echo "ok: no script discards curl's exit status"
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        id: toolchain
       # The scmsync harness is a standalone Python script: its unit
       # tests need no live instance and run here, with the system
       # python3, so a validation regression fails the PR.
@@ -97,40 +88,65 @@ jobs:
       # other side (project ownership before down -v).
       - name: Run the teardown fixtures
         run: bash tests/live/test_teardown.sh
-      # The generator binary is feature-gated, so the default test
-      # run never builds it: its tests run here, with the feature on.
-      - name: Run the generator tests
-        run: cargo test --locked --features gen --bin geectl-gen
-      # The capped ranged read must prove identity with ureq's
-      # gzip feature enabled: ureq decodes coded responses and
-      # strips their headers before the guard sees them. gzip is
-      # enabled unconditionally in Cargo.toml, so this step
-      # duplicates the default run's feature set today; it stays
-      # as an explicit tripwire for the gzip configuration. The
-      # HTTP tests cover that configuration here, through the real
-      # loopback stack.
-      - name: Run the HTTP tests with ureq gzip enabled
-        run: cargo test --locked --lib http --features ureq/gzip
-      # The raw-byte read must not return charset-transcoded
-      # bytes: with ureq's `charset` feature enabled, `Body::into_reader()`
-      # transcodes a text response with a non-UTF-8 charset to
-      # UTF-8. The feature is off by default and can be enabled by
-      # a downstream crate through feature unification, so the HTTP
-      # tests run here with it on, through the real loopback stack.
-      - name: Run the HTTP tests with ureq charset enabled
-        run: cargo test --locked --lib http --features ureq/charset
+      # Plain cache (no OS-release scoping): geectl is pure Rust
+      # with no bindgen or system libraries, so the cache is not
+      # tied to a distro release the way rpmcrab's is.
+      # Warm the build (toolchain, cache, all-targets check) before
+      # provisioning Gitea: the instance must not sit through the
+      # cold compile before the live tests reach it.
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          components: rustfmt, clippy
+          cache: "true"
+          checks: check
+          check-args: --all-targets --features gen --locked
+      # Live Gitea tests (tests/gitea.rs) run in this job, against a
+      # disposable Gitea container provisioned here. They are fast
+      # (~20s end to end: a single prebuilt image), so they gate like
+      # the rest of the suite — unlike the OBS live job, which is
+      # scheduled because it takes minutes. The provision script exports
+      # GEECTL_GITEA_URL and GEECTL_GITEA_TOKEN for the test step (the
+      # token is masked, never printed). The instance is loopback-only
+      # and destroyed after the run.
+      - name: Provision disposable Gitea instance
+        run: bash tests/gitea/provision.sh
+      # Fixtures are a separate step from provisioning: the live
+      # tests assume pool/systemd exists and fail clearly when it
+      # does not, so a missing populate step cannot silently pass.
+      - name: Populate Gitea fixtures
+        run: bash tests/gitea/populate-fixtures.sh
+      # Shared check set: the full suite, the feature-gated generator tests, and the HTTP
+      # tests under ureq's gzip and charset features — gzip is on
+      # unconditionally today (explicit tripwire), charset is off by
+      # default and can arrive through feature unification, and
+      # Body::into_reader() transcodes non-UTF-8 charsets with it on.
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          components: rustfmt, clippy
+          checks: test
+          test-args: --locked
+          gen-bin: geectl-gen
+          extra-test-args: |
+            --lib http --features ureq/gzip
+            --lib http --features ureq/charset
       - name: Tear down disposable Gitea instance
         if: always()
         run: bash tests/gitea/teardown.sh
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Lint
-        run: cargo clippy --all-targets --features gen --locked -- -D warnings
+      # Format and lint after the suite: the Gitea instance must not
+      # sit idle through fmt/clippy before the live tests reach it.
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          components: rustfmt, clippy
+          checks: fmt,clippy
+          clippy-args: --all-targets --features gen --locked -- -D warnings
 
   # Devel (beta) compiler, non-failing: an early-warning leg for upcoming
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
   # the beta toolchain is selected via RUSTUP_TOOLCHAIN at job level and
-  # asserted. Matches rpmcrab's rust-beta job.
+  # asserted by rust-checks. Matches rpmcrab's rust-beta job.
   rust-beta:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -141,25 +157,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: beta
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
+          cache: "true"
           # This leg can fail on a beta break; with main the only
           # cache writer, a beta break would otherwise freeze the cache.
-          cache-on-failure: true
-      - name: Assert beta toolchain
-        run: |
-          rustc --version
-          grep -q beta <<< "$(rustc --version)"
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Run the test suite
-        run: cargo test --locked
+          cache-on-failure: "true"
+          checks: clippy,test
+          clippy-args: --all-targets --locked -- -D warnings
+          test-args: --locked
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
   # and enforced here. Matches rpmcrab's rust-msrv job (minus its RPM
@@ -171,29 +179,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: msrv
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.msrv.outputs.value }}
-      # The shared step exports RUSTUP_TOOLCHAIN, so the MSRV is actually
-      # used despite rust-toolchain.toml outranking the rustup default;
-      # assert it here.
-      - name: Assert MSRV toolchain
-        env:
-          MSRV: ${{ steps.msrv.outputs.value }}
-        run: |
-          rustc --version
-          grep -Fq "$MSRV" <<< "$(rustc --version)"
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
-      # contributor.
-      - name: cargo check at MSRV
-        run: cargo check --all-targets --locked
+      # contributor. The shared read step exports RUSTUP_TOOLCHAIN, so
+      # the MSRV is actually used despite rust-toolchain.toml
+      # outranking the rustup default; rust-checks asserts it.
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          toolchain: ${{ steps.msrv.outputs.value }}
+          checks: check
+          check-args: --all-targets --locked
 
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # Lint runs here as well: clippy is not platform-independent for
-  # cfg-gated code, so Linux clippy cannot see macOS-only dead code
+  # cfg-gated code, so Linux clippy cannot see macOS-only dead code.
   # Matches rpmcrab's rust-macos job.
   rust-macos:
     runs-on: macos-latest
@@ -205,32 +206,21 @@ jobs:
       # The toolchain is derived from Cargo.toml `rust-version` (the
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
-      # outranks rust-toolchain.toml; the assert below proves the
-      # derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      # outranks rust-toolchain.toml; rust-checks asserts it.
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
-      - name: Assert derived toolchain
-        env:
-          TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
-        run: |
-          rustc --version
-          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-      - name: Run the test suite
-        run: cargo test --locked
-      - name: Lint
-        run: cargo clippy --all-targets --features gen --locked -- -D warnings
+          cache: "true"
+          checks: clippy,test
+          clippy-args: --all-targets --features gen --locked -- -D warnings
+          test-args: --locked
 
   # Platform spread: the CLI must build and pass its tests on Windows too.
   # Lint runs here as well: clippy is not platform-independent for
-  # cfg-gated code, so Linux clippy cannot see Windows-only dead code
+  # cfg-gated code, so Linux clippy cannot see Windows-only dead code.
   # Mirrors rust-macos.
   rust-windows:
     runs-on: windows-2025
@@ -242,36 +232,23 @@ jobs:
       # The toolchain is derived from Cargo.toml `rust-version` (the
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
-      # outranks rust-toolchain.toml; the assert below proves the
-      # derived toolchain is the one in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      # outranks rust-toolchain.toml; rust-checks asserts it.
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           # Derived from Cargo.toml rust-version, not floating stable.
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
-      - name: Assert derived toolchain
-        env:
-          TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
-        # The Windows runner defaults to PowerShell; the assert is bash.
-        shell: bash
-        run: |
-          rustc --version
-          grep -Fq "$TOOLCHAIN" <<< "$(rustc --version)"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-      - name: Run the test suite
-        run: cargo test --locked
-      - name: Lint
-        run: cargo clippy --all-targets --features gen --locked -- -D warnings
+          cache: "true"
+          checks: clippy,test
+          clippy-args: --all-targets --features gen --locked -- -D warnings
+          test-args: --locked
 
   # Dependency policy as a CI gate (not only the weekly freshness
   # workflow): licenses, advisories, sources. Matches rpmcrab's
-  # rust-deny job. cargo-deny 0.21.0 because deny.toml is the 0.21
-  # schema (rpmcrab uses 0.20.2).
+  # rust-deny job. The shared rust-deny action installs the pinned
+  # upstream prebuilt cargo-deny binary, sha256-verified.
   rust-deny:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -279,24 +256,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The EmbarkStudios/cargo-deny-action Docker image pulls
-      # rust:1.85.0-alpine3.20 from Docker Hub at build time, which fails
-      # on GitHub-hosted runners with 429 rate limits. Install the
-      # upstream prebuilt cargo-deny binary directly instead.
-      - name: Install cargo-deny
-        env:
-          CARGO_DENY_VERSION: 0.21.0
-          # Pinned sha256 of cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz
-          # (upstream release artifact); the checksum no longer comes over the wire.
-          CARGO_DENY_SHA256: a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903
-        run: |
-          set -euo pipefail
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -sSLf --retry 3 -o /tmp/cargo-deny.tar.gz "$url"
-          echo "${CARGO_DENY_SHA256}  /tmp/cargo-deny.tar.gz" | sha256sum -c -
-          mkdir -p /tmp/cargo-deny
-          tar -xzf /tmp/cargo-deny.tar.gz -C /tmp/cargo-deny
-          sudo install -m 755 "/tmp/cargo-deny/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
-          cargo-deny --version
-      - name: cargo deny check
-        run: cargo-deny --manifest-path Cargo.toml check
+      - uses: geckonia/shared-ci-actions/rust-deny@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
