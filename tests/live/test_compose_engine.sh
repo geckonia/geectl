@@ -793,7 +793,7 @@ make_fake_checkout() {
     # checkout carries the OBS origin and a commit.
     git -C "$dir" remote add origin https://github.com/openSUSE/open-build-service.git
     git -C "$dir" -c user.name=test -c user.email=test@example.com add -A
-    git -C "$dir" -c user.name=test -c user.email=test@example.com commit -qm "fake checkout"
+    git -C "$dir" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false commit -qm "fake checkout"
 }
 
 # A stub podman reachable by an absolute path, so the

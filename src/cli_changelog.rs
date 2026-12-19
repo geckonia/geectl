@@ -2804,7 +2804,16 @@ mod tests {
         std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(root)
                 .output()
@@ -2816,14 +2825,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Git Author"]);
         git(&["config", "--local", "user.email", "git@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
         let sha_out = crate::env::command("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(root)
@@ -2848,7 +2850,16 @@ mod tests {
         std::fs::write(root.join("README"), "base\n").unwrap();
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -2860,14 +2871,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Git Author"]);
         git(&["config", "--local", "user.email", "git@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
         let sep = "-".repeat(67);
         let changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
@@ -2879,14 +2883,7 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("foo.changes"), &changes).unwrap();
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "package",
-        ]);
+        git(&["commit", "--quiet", "-m", "package"]);
         (dir, root, pkg)
     }
 
@@ -3186,7 +3183,16 @@ mod tests {
         .unwrap();
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(root)
                 .output()
@@ -3198,14 +3204,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Git Author"]);
         git(&["config", "--local", "user.email", "git@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
         // Break the working tree: the ref still reads the commit.
         std::fs::write(
             pkg.join("foo.changes"),
@@ -3260,7 +3259,16 @@ mod tests {
         std::fs::write(pkg.join("FOO.CHANGES"), &committed).unwrap();
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(root)
                 .output()
@@ -3272,14 +3280,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Git Author"]);
         git(&["config", "--local", "user.email", "git@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
         let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         assert!(
             snapshot
@@ -3294,7 +3295,16 @@ mod tests {
     fn commit_all(root: &Path) {
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(root)
                 .output()
@@ -3306,14 +3316,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Git Author"]);
         git(&["config", "--local", "user.email", "git@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
     }
 
     fn committed_changes() -> String {
@@ -4400,7 +4403,16 @@ mod tests {
         std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
         let git = |args: &[&str]| {
             let status = crate::env::command("git")
-                .args(["-c", "core.autocrlf=false"])
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -4412,14 +4424,7 @@ mod tests {
         git(&["config", "--local", "user.name", "Jane Packager"]);
         git(&["config", "--local", "user.email", "jane@example.com"]);
         git(&["add", "-A"]);
-        git(&[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ]);
+        git(&["commit", "--quiet", "-m", "base"]);
         (dir, pkg)
     }
 

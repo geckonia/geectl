@@ -15030,6 +15030,14 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let git = |args: &[&str]| {
             crate::env::command("git")
                 .current_dir(root)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap()
@@ -15139,6 +15147,14 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let git = |args: &[&str]| {
             crate::env::command("git")
                 .current_dir(root)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap()
@@ -15565,6 +15581,14 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let git = |args: &[&str]| {
             crate::env::command("git")
                 .current_dir(&wc.root)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap()

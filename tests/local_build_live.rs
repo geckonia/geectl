@@ -158,7 +158,17 @@ fn run(cmd: &mut Command) {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    run(Command::new("git").args(args).current_dir(dir));
+    run(Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir));
 }
 
 fn init_repo(dir: &Path) {

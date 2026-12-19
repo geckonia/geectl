@@ -29141,6 +29141,14 @@ exit 0
         fn make_working_copy(src: &Path, project: &str, package: &str, backend: &str) {
             let git = |args: &[&str]| {
                 let status = crate::env::command("git")
+                    .args([
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "tag.gpgsign=false",
+                        "-c",
+                        "push.gpgsign=false",
+                    ])
                     .args(args)
                     .current_dir(src)
                     .status()

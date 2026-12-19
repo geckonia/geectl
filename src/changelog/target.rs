@@ -624,6 +624,14 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         let status = crate::env::command("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(args)
             .current_dir(dir)
             .status()
@@ -633,6 +641,14 @@ mod tests {
 
     fn git_out(dir: &Path, args: &[&str]) -> String {
         let out = crate::env::command("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(args)
             .current_dir(dir)
             .output()
@@ -648,17 +664,7 @@ mod tests {
 
     fn commit(dir: &Path, message: &str) {
         git(dir, &["add", "-A"]);
-        git(
-            dir,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                message,
-            ],
-        );
+        git(dir, &["commit", "--quiet", "-m", message]);
     }
 
     fn resolve(client: &ObsClient<'_>, dir: &Path) -> Result<Target, GeectlError> {

@@ -186,7 +186,11 @@ def geectl(*args, timeout=CALL_TIMEOUT):
 
 
 def git(*args, cwd=None, env=None):
-    return run(["git", *args], cwd=cwd, env=env or dict(os.environ))
+    # Signing off: a developer's global signing config must not
+    # sign fixture commits or pushes.
+    pins = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+            "-c", "push.gpgsign=false"]
+    return run(["git", *pins, *args], cwd=cwd, env=env or dict(os.environ))
 
 
 def parse_json(text):
