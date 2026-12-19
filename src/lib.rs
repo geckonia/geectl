@@ -16,7 +16,9 @@
 //! - [`auth`]: the credential types and resolution — OBS user/pass
 //!   (Basic), Gitea token (Bearer), and the Gitea SSH key — resolved
 //!   from environment variables or mounted secret files. No
-//!   credentials are stored anywhere here.
+//!   credentials are stored anywhere here; the one stored
+//!   session token is the OBS session cookie, persisted only
+//!   on opt-in (see `session_cookie`).
 //! - [`config`]: the XDG config file (endpoint URLs only, never
 //!   credentials) and the secure-write primitive.
 //! - [`cli`]: the clap CLI definition for every command group — the shipped
@@ -118,6 +120,7 @@ pub mod pull_request;
 pub mod pull_request_handle;
 pub(crate) mod remote_url;
 pub mod rpm;
+pub(crate) mod session_cookie;
 pub mod spec;
 pub mod url;
 pub mod validators;

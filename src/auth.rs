@@ -4,7 +4,10 @@
 //! credentials from environment variables or mounted secret files,
 //! and the validation that keeps a malformed credential from
 //! reaching an Authorization header. It deliberately stores no
-//! credentials and reads none from a config file, a prompt, or
+//! credentials — the one stored session token is the OBS
+//! session cookie, persisted only on opt-in (see
+//! `crate::session_cookie`) — and reads
+//! none from a config file, a prompt, or
 //! `/dev/tty`: providers supply credentials from environment
 //! variables or mounted secret files, and the HTTP client applies
 //! them. A `.env` file in the working directory is an

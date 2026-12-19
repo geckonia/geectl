@@ -1416,7 +1416,7 @@ fn io_error(path: &Path, err: std::io::Error) -> GeectlError {
 /// Create the directory (and parents) with 0700 on unix when it does
 /// not exist. An existing directory is left alone — its mode is the
 /// user's to manage, and the file inside is 0600 regardless.
-fn ensure_dir_0700(dir: &Path) -> Result<(), GeectlError> {
+pub(crate) fn ensure_dir_0700(dir: &Path) -> Result<(), GeectlError> {
     if dir.exists() {
         return Ok(());
     }

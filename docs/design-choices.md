@@ -204,11 +204,14 @@ single writer; locking covers concurrent writers.
 
 ### Session stores: lock every read-modify-write, surface corruption as an error
 
-If geectl keeps a session store, the lock covers every
-read-modify-write, the save is atomic (temp + fsync + rename), and a
-corrupt store is a structured error. The preferred shape is
-re-authentication per invocation from env-provided credentials, or an
-in-memory-only session.
+The OBS session cookie is kept in memory on the HTTP client by
+default. Persisting it across processes is opt-in
+(`GEECTL_OBS_SESSION_COOKIE=1`): the lock covers every
+read-modify-write of the persisted store, the save is atomic
+(temp + fsync + rename, 0600), and a corrupt store is a
+structured error naming the file. The password itself is never
+stored; the persisted form is the server-issued session cookie
+only, keyed by origin and login and dropped on a 401.
 
 Rationale: a corrupt store surfaces as a structured error, and the
 lock covers every read-modify-write.

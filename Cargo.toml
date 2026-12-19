@@ -32,6 +32,13 @@ chardetng = "1"
 clap = { version = "4", features = ["derive", "string"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
+# RFC 6265 cookie storage for OBS session-cookie reuse (see
+# `src/session_cookie.rs`): parsing, domain/path matching, and
+# expiry are the dedicated library's, not hand-rolled. Default
+# features off: the public-suffix list is not needed (a cookie is
+# only ever sent back to the exact origin that issued it), and
+# `serde_json` carries the opt-in persisted form.
+cookie_store = { version = "0.22", default-features = false, features = ["preserve_order", "serde_json"] }
 encoding_rs = "0.8"
 fs2 = "0.4"
 gix-url = "0.41.0"
