@@ -176,6 +176,14 @@ fn on_path(binary: &str) -> bool {
 /// when it exits non-zero.
 fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
     std::process::Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .current_dir(dir)
         .output()
@@ -248,8 +256,6 @@ fn stage_fixture_as_git_checkout() -> TempDir {
             "user.name=geectl-e2e",
             "-c",
             "user.email=geectl-e2e@invalid",
-            "-c",
-            "commit.gpgsign=false",
             "commit",
             "-qm",
             "e2e fixture",

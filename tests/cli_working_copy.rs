@@ -60,9 +60,19 @@ impl AsRef<Path> for TempDir {
     }
 }
 
-/// Run git in `dir`, failing the test on a non-zero exit.
+/// Run git in `dir`, failing the test on a non-zero exit. Signing
+/// is off: a developer's global signing config must not sign
+/// fixture commits or pushes.
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .current_dir(dir)
         .output()
@@ -78,6 +88,14 @@ fn git(dir: &Path, args: &[&str]) {
 /// Run git in `dir` and return its trimmed stdout.
 fn git_out(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .current_dir(dir)
         .output()

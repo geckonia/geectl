@@ -6655,6 +6655,14 @@ mod tests {
         let git = |args: &[&str]| {
             crate::env::command("git")
                 .current_dir(root)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .output()
                 .unwrap()

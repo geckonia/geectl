@@ -13377,11 +13377,23 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
     // Match geectl's git_command line-ending policy: a fixture-built
     // checkout must hold the server bytes exactly, or the Windows
     // runner's core.autocrlf=true writes CRLF worktree files that
-    // geectl's stash pop then refuses to overwrite.
+    // geectl's stash pop then refuses to overwrite. Signing is off
+    // for the same reason: a developer's global commit.gpgsign=true
+    // must not sign fixture commits, and a rebase started here
+    // records the signing option in its state, where the later
+    // `update --continue` in the isolated HOME cannot honour it.
     let status = Command::new("git")
         .current_dir(dir)
-        .arg("-c")
-        .arg("core.autocrlf=false")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .output()
         .unwrap()
@@ -13414,6 +13426,14 @@ fn bump_version_stale_check_scopes_to_release_surfaces() {
     let wt = dir.0.to_str().expect("temp path is UTF-8");
     let git = |args: &[&str], cwd: &PathBuf| -> std::process::Output {
         Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(args)
             .current_dir(cwd)
             .output()
@@ -13634,10 +13654,20 @@ fn stopped_rebase_checkout_with_stash(
         &checkout,
         &["commit", "--quiet", "--no-verify", "-m", "local change"],
     );
+    // Signing off, matching git_in: the rebase records the signing
+    // option in its state for the later `update --continue`.
     let status = Command::new("git")
         .current_dir(&checkout)
-        .arg("-c")
-        .arg("core.autocrlf=false")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(["rebase", "upstream"])
         .output()
         .unwrap()
@@ -18175,17 +18205,7 @@ fn changelog_validate_git_ref_reads_the_committed_tree() {
         &["config", "--local", "user.email", "jane@example.com"],
     );
     git_in(&pkg, &["add", "-A"]);
-    git_in(
-        &pkg,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "base",
-        ],
-    );
+    git_in(&pkg, &["commit", "--quiet", "-m", "base"]);
     // Break the working tree's newest entry.
     let sep = "-".repeat(67);
     fs::write(
@@ -19580,8 +19600,6 @@ fn changelog_resolve_target_working_copy_uses_its_first_commit() {
     git_in(
         &pkg,
         &[
-            "-c",
-            "commit.gpgsign=false",
             "commit",
             "--quiet",
             "-m",
@@ -19678,17 +19696,7 @@ fn seed_bare_repo(dir: &TempDir) -> PathBuf {
     );
     fs::write(seed.join("foo.spec"), "Name:           foo\n").unwrap();
     git_in(&seed, &["add", "-A"]);
-    git_in(
-        &seed,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "seed",
-        ],
-    );
+    git_in(&seed, &["commit", "--quiet", "-m", "seed"]);
     git_in(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
     git_in(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     remote
@@ -19697,8 +19705,16 @@ fn seed_bare_repo(dir: &TempDir) -> PathBuf {
 fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
-        .arg("-c")
-        .arg("core.autocrlf=false")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .output()
         .unwrap();
@@ -20371,6 +20387,14 @@ fn bump_version_regenerates_assets() {
     fs::remove_dir(&dir.0).expect("remove temp dir for worktree");
     let git = |args: &[&str]| -> std::process::Output {
         Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(args)
             .current_dir(&repo)
             .output()
@@ -20621,6 +20645,14 @@ fn bump_version_service_verification_is_per_service() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let git = |args: &[&str]| -> std::process::Output {
         Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(args)
             .current_dir(&repo)
             .output()
@@ -20641,6 +20673,14 @@ fn bump_version_service_verification_is_per_service() {
         mutate(&dir.0);
         let git_wt = |args: &[&str]| -> std::process::Output {
             Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "push.gpgsign=false",
+                ])
                 .args(args)
                 .current_dir(&dir.0)
                 .output()

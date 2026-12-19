@@ -2077,6 +2077,14 @@ fn live_submit_from_checkout_files_a_gitea_pull_request() {
     let dir = TempDir::new();
     let git_in = |dir: &PathBuf, args: &[&str]| {
         Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .arg("-c")
             .arg(format!("http.extraHeader={auth_header}"))
             .current_dir(dir)

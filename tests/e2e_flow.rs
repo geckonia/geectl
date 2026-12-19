@@ -3620,6 +3620,14 @@ fn e2e_flow_gitea_submit_from_a_renamed_fork() {
 fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(dir)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args(args)
         .output()
         .expect("run git");
@@ -5081,6 +5089,14 @@ fn push_newer_head(
     ] {
         let run = Command::new("git")
             .current_dir(&dir)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "push.gpgsign=false",
+            ])
             .args(&args)
             .output()
             .map_err(|err| format!("git {} failed to run: {err}", args.join(" ")))?;
@@ -5094,6 +5110,14 @@ fn push_newer_head(
     }
     let push = Command::new("git")
         .current_dir(&dir)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "push.gpgsign=false",
+        ])
         .args([
             "-c",
             &format!("http.extraHeader=Authorization: token {token}"),

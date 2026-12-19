@@ -105,6 +105,12 @@ pub(crate) fn git_command(
     cmd.arg("-c")
         .arg("commit.gpgsign=false")
         .arg("-c")
+        .arg("tag.gpgsign=false")
+        .arg("-c")
+        .arg("push.gpgsign=false")
+        .arg("-c")
+        .arg("merge.verifySignatures=false")
+        .arg("-c")
         .arg("core.autocrlf=false")
         .arg("-c")
         .arg("protocol.ext.allow=never")
@@ -339,7 +345,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_command_disables_credential_helpers_and_askpass() {
+    fn git_command_disables_credential_helpers_askpass_and_signing() {
         // Geectl credentials come from the environment or a secret
         // file, never from a git credential helper or an askpass
         // program: both would run as git subprocesses with the
@@ -359,6 +365,20 @@ mod tests {
             args.iter().any(|arg| arg == "core.askPass="),
             "askpass must be disabled: {args:?}"
         );
+        // No signing: a developer's global signing config must not
+        // sign geectl's synthesized commits or pushes, or make a
+        // fixture merge verify signatures.
+        for pin in [
+            "commit.gpgsign=false",
+            "tag.gpgsign=false",
+            "push.gpgsign=false",
+            "merge.verifySignatures=false",
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == pin),
+                "{pin} must be pinned: {args:?}"
+            );
+        }
     }
 
     #[test]
