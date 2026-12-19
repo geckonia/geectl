@@ -201,6 +201,13 @@ pub enum PrjconfFindingKind {
     /// A `FromScratch:` that is not the first content line, or a
     /// stray `%endif` / `%elif` / `%else`.
     ParseError,
+    /// A `prjconf set` candidate construct the local gate does
+    /// not model: a branch keyed on a conditionally defined,
+    /// redefined or undefined macro, on the inherited-project
+    /// environment, or on a conditional/default expansion, and
+    /// macro-expanded content. The candidate refuses
+    /// unevaluated rather than passing on a partial judgement.
+    UnsupportedCandidate,
 }
 
 /// The severity of a prjconf finding. Errors refuse a cleanup;
@@ -227,6 +234,7 @@ impl PrjconfFindingKind {
             PrjconfFindingKind::DeadBranch => "dead_branch",
             PrjconfFindingKind::UnclosedIf => "unclosed_if",
             PrjconfFindingKind::ParseError => "parse_error",
+            PrjconfFindingKind::UnsupportedCandidate => "unsupported_candidate",
         }
     }
 }
@@ -2893,14 +2901,60 @@ fn push_candidate_name(names: &mut Vec<String>, seen: &mut HashSet<String>, toke
     names.len() <= MAX_CANDIDATE_ENVIRONMENTS
 }
 
+/// The candidate's logical lines outside `Macros:` sections,
+/// comments and blanks, with their candidate line numbers: the
+/// only lines that can key a branch, define a macro for one, or
+/// carry content.
+fn candidate_lines(config: &str) -> Vec<(usize, String)> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut in_macros_section = false;
+    for logical in logical_lines(config) {
+        let trimmed = logical.text.trim();
+        if in_macros_section {
+            if trimmed.eq_ignore_ascii_case(":macros") {
+                in_macros_section = false;
+            }
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("macros:") {
+            in_macros_section = true;
+            continue;
+        }
+        // A provenance marker is not an ordinary comment here:
+        // the evaluator reads it as a section boundary, so the
+        // unsupported scan must see it.
+        if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("### from ")) {
+            continue;
+        }
+        lines.push((logical.first, trimmed.to_string()));
+    }
+    lines
+}
+
+/// The macro a `Distmacro: %define name value` line defines, as
+/// `(name, value)`: the one definition form that does not start
+/// with `%`. Mirrors `process_line`'s `distmacro` arm exactly.
+fn distmacro_definition(line: &str) -> Option<(&str, &str)> {
+    let (first, rest) = split_first_word(line);
+    if !first.eq_ignore_ascii_case("distmacro:") {
+        return None;
+    }
+    let def = rest.strip_prefix("%define ")?;
+    Some(split_first_word(def))
+}
+
 /// The macro table candidate branch names are expanded against:
 /// the standard macros, the header macros as placeholders that
 /// survive expansion (so an `_repository` / `_target_cpu`
 /// comparison is still recognisable after it), and every macro
 /// the candidate defines, wherever the definition sits. A branch
 /// keyed on `%{myarch}` therefore names the architecture the
-/// candidate defines it as.
-fn candidate_macro_table(lines: &[String]) -> MacroTable {
+/// candidate defines it as. A branch keyed on a macro whose
+/// value can vary (conditionally defined, redefined, undefined)
+/// never reaches this table: `candidate_unsupported_findings`
+/// refuses it first, so a definition here is the macro's one
+/// unconditional value.
+fn candidate_macro_table(lines: &[(usize, String)]) -> MacroTable {
     let mut table = std_macros("x86_64");
     for name in [
         "_repository",
@@ -2914,7 +2968,12 @@ fn candidate_macro_table(lines: &[String]) -> MacroTable {
     table
         .defs
         .insert("_is_this_project".to_string(), "1".to_string());
-    for line in lines {
+    for (_, line) in lines {
+        if let Some((name, value)) = distmacro_definition(line) {
+            let def_line = format!("%define {name} {value}");
+            apply_macro_def_line(&def_line, &mut table, true);
+            continue;
+        }
         let Some(rest) = line.strip_prefix('%') else {
             continue;
         };
@@ -2956,27 +3015,7 @@ fn expand_candidate_expr(expr: &str, table: &MacroTable) -> String {
 /// count as the names they expand to. `None` past
 /// `MAX_CANDIDATE_ENVIRONMENTS` combinations.
 fn candidate_environments(config: &str) -> Option<Vec<(String, String)>> {
-    // The candidate's lines outside `Macros:` sections and
-    // comments: the only lines that can key a branch.
-    let mut lines: Vec<String> = Vec::new();
-    let mut in_macros_section = false;
-    for logical in logical_lines(config) {
-        let trimmed = logical.text.trim();
-        if in_macros_section {
-            if trimmed.eq_ignore_ascii_case(":macros") {
-                in_macros_section = false;
-            }
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case("macros:") {
-            in_macros_section = true;
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        lines.push(trimmed.to_string());
-    }
+    let lines = candidate_lines(config);
     let table = candidate_macro_table(&lines);
     let mut archs: Vec<String> = CANDIDATE_ARCHITECTURES
         .iter()
@@ -2985,7 +3024,7 @@ fn candidate_environments(config: &str) -> Option<Vec<(String, String)>> {
     let mut arch_seen: HashSet<String> = archs.iter().cloned().collect();
     let mut repositories = vec!["standard".to_string()];
     let mut repository_seen: HashSet<String> = repositories.iter().cloned().collect();
-    for line in &lines {
+    for (_, line) in &lines {
         let Some(rest) = line.strip_prefix('%') else {
             continue;
         };
@@ -3056,6 +3095,379 @@ fn candidate_environments(config: &str) -> Option<Vec<(String, String)>> {
     Some(environments)
 }
 
+/// One macro definition site in a candidate: the defined name
+/// (a parameterised definition's base name), its raw value, the
+/// candidate line, and whether it sits inside a conditional.
+struct CandidateDefinition {
+    name: String,
+    value: String,
+    line: usize,
+    conditional: bool,
+    parameterised: bool,
+}
+
+/// The macro references in `text`: each referenced name and
+/// whether the reference is a plain `%name` / `%{name}`. A
+/// conditional (`%{?name:...}`, `%{!?name:...}`), default
+/// (`%{name:-...}`), parameterised (`%{name args}`) or
+/// otherwise non-plain braced form is not plain: its value
+/// depends on definedness or call-site semantics the candidate
+/// gate does not model. `%%` is an escaped percent, no
+/// reference. Nested references are all reported.
+fn macro_references(text: &str) -> Vec<(String, bool)> {
+    let mut references = Vec::new();
+    let mut rest = text;
+    while let Some(pct) = rest.find('%') {
+        rest = &rest[pct..];
+        if let Some(tail) = rest.strip_prefix("%%") {
+            rest = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("%{") {
+            let Some(close) = find_brace_close(tail) else {
+                break;
+            };
+            let inner = &tail[..close];
+            let body = inner
+                .strip_prefix("!?")
+                .or_else(|| inner.strip_prefix('?'))
+                .unwrap_or(inner);
+            let name: String = body
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                let plain = inner == name;
+                references.push((name, plain));
+            }
+            // Continue inside the braces so nested references
+            // count too.
+            rest = &rest[2..];
+            continue;
+        }
+        let name: String = rest[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            rest = &rest[1..];
+            continue;
+        }
+        references.push((name.clone(), true));
+        rest = &rest[1 + name.len()..];
+    }
+    references
+}
+
+/// The header macros whose value varies between the candidate's
+/// own section and a downstream project inheriting it. The gate
+/// evaluates the own section only, so a branch keyed on one of
+/// these is judged in an environment the candidate also runs
+/// outside of.
+const INHERITED_ENV_MACROS: &[&str] = &[
+    "_is_this_project",
+    "_is_in_project",
+    "_obs_feature_exclude_cpu_constraints",
+];
+
+/// The macros defined before any candidate line runs: the
+/// standard macros and the section headers the gate enumerates
+/// or fixes (`_repository`, `_target_cpu`, `_target_os`,
+/// `_project`). A branch reference to one needs no candidate
+/// definition before it.
+fn predefined_candidate_macros() -> HashSet<String> {
+    let mut names: HashSet<String> = std_macros("x86_64").defs.into_keys().collect();
+    for name in ["_repository", "_target_cpu", "_target_os", "_project"] {
+        names.insert(name.to_string());
+    }
+    names
+}
+
+/// The candidate constructs the local gate refuses unsupported
+/// instead of modelling: macro semantics it cannot prove from
+/// the candidate alone.
+///
+/// The gate judges branch activation and content position. A
+/// construct refuses when it can move either judgement:
+///
+/// * a branch (`%if` family, including the implicit
+///   `_target_os` of `%ifos`) keyed on a macro that is
+///   conditionally defined, redefined, `%undef`d or
+///   parameterised — directly or through another definition's
+///   value — or defined only after the branch, when the value
+///   at the branch is inherited;
+/// * a branch keyed on an inherited-environment macro
+///   (`INHERITED_ENV_MACROS`), directly or through a value;
+/// * a non-plain macro reference (conditional, default,
+///   parameterised) in a branch or in the value of a macro a
+///   branch keys on: it resolves definedness the gate cannot
+///   see into one deterministic branch;
+/// * macro-expanded content: a bare macro-reference line, or a
+///   macro reference in keyword position, whose expansion
+///   decides what content the line is; and a server provenance
+///   marker (`### from ...`) spelled in the candidate, which
+///   the evaluator would read as a section boundary.
+///
+/// A construct that cannot move the judgement stays supported:
+/// a conditionally defined macro used only as a directive
+/// token, a conditional expansion in a token, and every
+/// unconditional single definition a branch keys on (its value
+/// names the combinations `candidate_environments` judges).
+/// `Target:` / `Changetarget:` count as definitions of
+/// `_target_cpu`, as the evaluator applies them.
+fn candidate_unsupported_findings(project: &str, config: &str) -> Vec<PrjconfFinding> {
+    let lines = candidate_lines(config);
+    let mut definitions: Vec<CandidateDefinition> = Vec::new();
+    let mut undefined_names: HashSet<String> = HashSet::new();
+    // Branch reference sites: (candidate line, referenced name,
+    // plain). The conditional line is the judgement the
+    // reference can move.
+    let mut branch_references: Vec<(usize, String, bool)> = Vec::new();
+    let mut findings: Vec<PrjconfFinding> = Vec::new();
+    let report = |line: usize, message: String, findings: &mut Vec<PrjconfFinding>| {
+        if findings
+            .iter()
+            .any(|f: &PrjconfFinding| f.line == Some(line) && f.message == message)
+        {
+            return;
+        }
+        findings.push(PrjconfFinding {
+            kind: PrjconfFindingKind::UnsupportedCandidate,
+            removed_by_default_clean: false,
+            token: None,
+            severity: PrjconfSeverity::Error,
+            repository: None,
+            project: project.to_string(),
+            line: Some(line),
+            message,
+        });
+    };
+
+    let mut depth = 0usize;
+    for (number, line) in &lines {
+        let number = *number;
+        if let Some((name, value)) = distmacro_definition(line) {
+            definitions.push(CandidateDefinition {
+                name: name.split('(').next().unwrap_or(name).to_string(),
+                value: value.to_string(),
+                line: number,
+                conditional: depth > 0,
+                parameterised: name.contains('('),
+            });
+            continue;
+        }
+        let Some(rest) = line.strip_prefix('%') else {
+            if line.starts_with("### from ") {
+                // The evaluator reads this as a server section
+                // marker and resets content tracking; in a
+                // candidate it is config text, so the gate
+                // cannot judge the lines after it as a section.
+                report(
+                    number,
+                    format!(
+                        "server provenance marker at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            let (first, after) = split_first_word(line);
+            let keyword = first.strip_suffix(':').unwrap_or(first);
+            if (keyword.eq_ignore_ascii_case("target")
+                || keyword.eq_ignore_ascii_case("changetarget"))
+                && first.ends_with(':')
+            {
+                definitions.push(CandidateDefinition {
+                    name: "_target_cpu".to_string(),
+                    value: after.to_string(),
+                    line: number,
+                    conditional: depth > 0,
+                    parameterised: false,
+                });
+                continue;
+            }
+            if first.contains('%') {
+                report(
+                    number,
+                    format!(
+                        "macro reference in keyword position at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+            continue;
+        };
+        let (word, after) = split_first_word(rest);
+        match word {
+            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos" => {
+                if after.contains("%(") {
+                    report(
+                        number,
+                        format!(
+                            "shell expansion in a branch at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                        ),
+                        &mut findings,
+                    );
+                }
+                for (name, plain) in macro_references(after) {
+                    branch_references.push((number, name, plain));
+                }
+                if matches!(word, "ifos" | "ifnos" | "elifos") {
+                    branch_references.push((number, "_target_os".to_string(), true));
+                }
+                if matches!(word, "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos") {
+                    depth += 1;
+                }
+            }
+            "else" => {}
+            "endif" => {
+                depth = depth.saturating_sub(1);
+            }
+            // Not conditionals: the server ignores the line.
+            "elifnarch" | "elifnos" => {}
+            "define" | "global" => {
+                let (name, value) = split_first_word(after);
+                if !name.is_empty() {
+                    definitions.push(CandidateDefinition {
+                        name: name.split('(').next().unwrap_or(name).to_string(),
+                        value: value.to_string(),
+                        line: number,
+                        conditional: depth > 0,
+                        parameterised: name.contains('('),
+                    });
+                }
+            }
+            "undef" => {
+                let (name, _) = split_first_word(after);
+                if !name.is_empty() {
+                    undefined_names.insert(name.to_string());
+                }
+            }
+            _ if !after.is_empty()
+                && !word.is_empty()
+                && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                // `%name value` defines macro `name`.
+                definitions.push(CandidateDefinition {
+                    name: word.to_string(),
+                    value: after.to_string(),
+                    line: number,
+                    conditional: depth > 0,
+                    parameterised: false,
+                });
+            }
+            _ => {
+                // A bare macro reference (or a macro in keyword
+                // position): its expansion is the line's content.
+                report(
+                    number,
+                    format!(
+                        "macro-expanded content at line {number} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+        }
+    }
+
+    // A name whose value can vary: defined more than once,
+    // defined inside a conditional, `%undef`d, or parameterised.
+    let mut unstable: HashSet<&str> = HashSet::new();
+    let mut definition_count: HashMap<&str, usize> = HashMap::new();
+    for definition in &definitions {
+        *definition_count.entry(&definition.name).or_insert(0) += 1;
+        if definition.conditional || definition.parameterised {
+            unstable.insert(&definition.name);
+        }
+    }
+    for (name, count) in &definition_count {
+        if *count > 1 {
+            unstable.insert(name);
+        }
+    }
+    for name in &undefined_names {
+        unstable.insert(name);
+    }
+
+    let predefined = predefined_candidate_macros();
+    let definition_by_name: HashMap<&str, &CandidateDefinition> = definitions
+        .iter()
+        .map(|definition| (definition.name.as_str(), definition))
+        .collect();
+
+    // Walk every branch reference through the values of the
+    // macros it reaches. The conditional line stays the site a
+    // finding names, however deep the value chain runs.
+    for (branch_line, name, plain) in &branch_references {
+        let mut stack: Vec<(String, bool, usize)> = vec![(name.clone(), *plain, *branch_line)];
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some((name, plain, site)) = stack.pop() {
+            if !plain {
+                report(
+                    site,
+                    format!(
+                        "non-plain macro reference `%{{{name}...}}` at line {site} is unsupported in a prjconf candidate branch; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+            }
+            if INHERITED_ENV_MACROS.contains(&name.as_str()) {
+                report(
+                    site,
+                    format!(
+                        "branch keyed on inherited-environment macro `{name}` at line {site} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            if unstable.contains(name.as_str()) {
+                report(
+                    site,
+                    format!(
+                        "branch keyed on conditionally defined, redefined or undefined macro `{name}` at line {site} is unsupported in a prjconf candidate; refusing to evaluate it locally"
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(definition) = definition_by_name.get(name.as_str()) else {
+                continue;
+            };
+            if definition.line > *branch_line && !predefined.contains(&name) {
+                report(
+                    *branch_line,
+                    format!(
+                        "branch keyed on macro `{name}` at line {branch_line} before its definition at line {} is unsupported in a prjconf candidate; refusing to evaluate it locally",
+                        definition.line
+                    ),
+                    &mut findings,
+                );
+                continue;
+            }
+            if definition.value.contains("%(") {
+                report(
+                    definition.line,
+                    format!(
+                        "shell expansion in the value of macro `{name}` at line {} is unsupported in a prjconf candidate branch; refusing to evaluate it locally",
+                        definition.line
+                    ),
+                    &mut findings,
+                );
+            }
+            for (referenced, referenced_plain) in macro_references(&definition.value) {
+                stack.push((referenced, referenced_plain, definition.line));
+            }
+        }
+    }
+
+    findings.sort_by_key(|f| f.line.unwrap_or(0));
+    findings
+}
+
 /// Evaluate a candidate own config locally, as the whole
 /// buildconfig of one repository: the `prjconf set` gate. The
 /// candidate has no repository context, so it is judged in every
@@ -3066,13 +3478,20 @@ fn candidate_environments(config: &str) -> Option<Vec<(String, String)>> {
 /// valid because each combination is evaluated separately. The
 /// synthetic header mirrors the server's own-section markers, so
 /// `FromScratch:` position, stray `%endif` and unclosed `%if`
-/// judge exactly as `validate` judges them. Findings carry the
-/// candidate's own line numbers and are reported once, however
-/// many combinations produce them.
+/// judge exactly as `validate` judges them. A construct the
+/// gate does not model (`candidate_unsupported_findings`)
+/// refuses unsupported before any evaluation. Findings carry
+/// the candidate's own line numbers, no repository (the
+/// candidate has no repository context), and are reported
+/// once, however many combinations produce them.
 fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding> {
+    let unsupported = candidate_unsupported_findings(project, config);
+    if !unsupported.is_empty() {
+        return unsupported;
+    }
     let Some(environments) = candidate_environments(config) else {
         return vec![PrjconfFinding {
-            kind: PrjconfFindingKind::ParseError,
+            kind: PrjconfFindingKind::UnsupportedCandidate,
             removed_by_default_clean: false,
             token: None,
             severity: PrjconfSeverity::Error,
@@ -3100,7 +3519,7 @@ fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding>
         // synthetic evaluations says nothing about the project's
         // repositories — that is `validate`'s cross-repository
         // judgement.
-        for finding in evaluate_buildconfig(&buildconfig, arch, repository, project, &line_map)
+        for mut finding in evaluate_buildconfig(&buildconfig, arch, repository, project, &line_map)
             .findings
             .into_iter()
             .filter(|f| {
@@ -3112,6 +3531,9 @@ fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding>
                 )
             })
         {
+            // The evaluation repository is synthetic: it never
+            // surfaces in a candidate finding.
+            finding.repository = None;
             if seen.insert((finding.kind, finding.line, finding.message.clone())) {
                 findings.push(finding);
             }
@@ -3188,9 +3610,14 @@ impl ObsClient<'_> {
     /// The candidate is evaluated locally before any request, in
     /// every architecture/repository combination it can be
     /// active in: a candidate with error findings (a parse error,
-    /// an unclosed `%if`) refuses with `ValidationFailed` and
-    /// nothing is written, in dry-run as in live. Warning findings ride the
-    /// result. The current config is read first: an unchanged
+    /// an unclosed `%if`, or a construct the local gate does not
+    /// model — a branch keyed on a conditionally defined,
+    /// redefined or undefined macro, on the inherited-project
+    /// environment, or on a conditional/default expansion, and
+    /// macro-expanded content) refuses with `ValidationFailed`
+    /// and nothing is written, in dry-run as in live. Warning
+    /// findings ride the result. The current config is read
+    /// first: an unchanged
     /// candidate writes nothing, and a live write re-reads just
     /// before the PUT and refuses when the config changed in
     /// between, so an edit in between is never silently
@@ -3213,12 +3640,17 @@ impl ObsClient<'_> {
             .iter()
             .any(|f| f.severity == PrjconfSeverity::Error)
         {
+            let refusal = if findings
+                .iter()
+                .any(|f| f.kind == PrjconfFindingKind::UnsupportedCandidate)
+            {
+                "prjconf candidate uses constructs the local gate does not support; refusing to set"
+            } else {
+                "prjconf candidate has parse errors; refusing to set"
+            };
             return Err(GeectlError::new(
                 ErrorKind::ValidationFailed,
-                format!(
-                    "prjconf candidate has parse errors; refusing to set\n{}",
-                    format_prjconf_report(&findings, &[])
-                ),
+                format!("{refusal}\n{}", format_prjconf_report(&findings, &[])),
             ));
         }
         let current = self.project_config(project)?;
@@ -5893,6 +6325,7 @@ mod tests {
             "%define myarch custom9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
             "%define myrepo images\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
             "Prefer: foo\n%if \"%{_repository}\" == \"_hidden\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\nDistmacro: %define myarch custom9\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
         ] {
             for dry in [true, false] {
                 let http = FakeHttp::new();
@@ -5930,6 +6363,7 @@ mod tests {
             "# %ifarch custom9\nFromScratch:\nPrefer: foo\n",
             "%if \"%{_target_cpu}\" == \"custom9\"\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
             "%define myarch custom9\n%ifarch %{myarch}\nPrefer: foo\n%else\nFromScratch:\n%endif\n",
+            "Distmacro: %define myarch custom9\n%ifarch %{myarch}\nPrefer: foo\n%endif\n",
         ] {
             let http = inject_http("");
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5967,6 +6401,7 @@ mod tests {
         assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
         assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
         assert_eq!(result.findings[0].line, Some(2));
+        assert_eq!(result.findings[0].repository, None);
     }
 
     #[test]
@@ -5978,14 +6413,131 @@ mod tests {
         let candidate = format!("%ifarch {}\nPrefer: foo\n%endif\n", archs.join(" "));
         let findings = evaluate_candidate_config("home:test", &candidate);
         assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].kind, PrjconfFindingKind::ParseError);
+        assert_eq!(findings[0].kind, PrjconfFindingKind::UnsupportedCandidate);
         assert_eq!(findings[0].severity, PrjconfSeverity::Error);
+    }
+
+    #[test]
+    fn set_project_config_refuses_unsupported_candidate_constructs() {
+        // The candidate gate judges a narrow subset locally and
+        // refuses the rest unsupported rather than modelling macro
+        // semantics it cannot prove: a macro whose value depends on
+        // the branch (conditionally defined, redefined or
+        // undefined), a branch keyed on the inherited-project
+        // environment, a conditional/default expansion, and
+        // macro-expanded content. Each candidate below is
+        // misplaced-`FromScratch:` in some combination the gate
+        // does not evaluate; all refuse before any request, in
+        // dry-run as in live.
+        for candidate in [
+            // Conditionally defined repository macro: the
+            // `images` value never becomes a candidate repository.
+            "%ifarch aarch64\nPrefer: foo\n%define myrepo images\n%else\n%define myrepo other\n%endif\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            // Conditionally defined architecture macro, mirrored.
+            "%if \"%{_repository}\" == \"images\"\nPrefer: foo\n%define myarch custom9\n%else\n%define myarch other9\n%endif\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // The inherited (downstream) environment:
+            // `_is_this_project` is absent there.
+            "Prefer: foo\n%if 0%{?_is_this_project} == 0\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if 0%{?_is_in_project} == 0\nFromScratch:\n%endif\n",
+            // Macro-expanded content: a bare macro line, its
+            // braced form, and a macro in keyword position.
+            "%define evil Prefer: foo\n%evil\nFromScratch:\n",
+            "%define evil Prefer: foo\n%{evil}\nFromScratch:\n",
+            "%define fs FromScratch\nPrefer: foo\n%{fs}:\n",
+            // Conditionally defined through `Distmacro:`.
+            "%ifarch aarch64\nDistmacro: %define myarch custom9\n%else\nDistmacro: %define myarch other9\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // Redefined and conditionally undefined macros.
+            "%define myarch custom9\n%define myarch other9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myarch custom9\n%ifarch aarch64\n%undef myarch\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // Conditional/default expansion of a macro the
+            // candidate does not define: its value is inherited.
+            "Prefer: foo\n%ifarch %{?parentarch:custom9}\nFromScratch:\n%endif\n",
+            "%define myrepo %{?parent:images}%{!?parent:other}\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+            // Shorthand and parameterised definitions, a
+            // definition after the branch, a conditional
+            // `_target_os` behind `%ifos`, an inherited value
+            // reaching `_target_cpu` through `Target:`, shell
+            // expansion in a branch, and a server provenance
+            // marker spelled in the candidate.
+            "%ifarch aarch64\n%myarch custom9\n%else\n%myarch other9\n%endif\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "%define myarch(x) custom9\nPrefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%ifarch %{myarch}\nFromScratch:\n%endif\n%define myarch custom9\n",
+            "%ifarch aarch64\n%define _target_os windows\n%else\n%define _target_os linux\n%endif\nPrefer: foo\n%ifos windows\nFromScratch:\n%endif\n",
+            "%define cpu %{?_is_this_project:other9}%{!?_is_this_project:custom9}\nTarget: %{cpu}-linux\nPrefer: foo\n%if \"%{_target_cpu}\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n%if \"%(echo custom9)\" == \"custom9\"\nFromScratch:\n%endif\n",
+            "Prefer: foo\n### from other\nFromScratch:\n",
+            // A branch macro whose value reaches a conditionally
+            // defined macro through another definition.
+            "%ifarch aarch64\n%define inner images\n%else\n%define inner other\n%endif\n%define myrepo %{inner}\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
+        ] {
+            for dry in [true, false] {
+                let http = FakeHttp::new();
+                let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+                let mode = DryRun::new(dry);
+                let err = client
+                    .set_project_config("home:test", candidate, &mode)
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::ValidationFailed,
+                    "{candidate:?} dry={dry}"
+                );
+                assert!(
+                    err.context.contains("unsupported_candidate"),
+                    "{candidate:?} dry={dry}: {}",
+                    err.context
+                );
+                assert!(http.get_calls().is_empty(), "{candidate:?} dry={dry}");
+                assert!(http.put_calls().is_empty(), "{candidate:?} dry={dry}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_project_config_accepts_macros_outside_branch_judgement() {
+        // Constructs the gate does not need to model stay
+        // supported when they cannot move a branch or content:
+        // a conditionally defined macro used only as a directive
+        // token, and a conditional expansion in a token.
+        for candidate in [
+            "%ifarch aarch64\n%define flavor foo\n%else\n%define flavor bar\n%endif\nPrefer: %{flavor}\n",
+            "Prefer: %{?parent:foo}\n",
+            "Distmacro: %define flavor foo\nPrefer: %{flavor}\n",
+            "Macros:\n### from other\n:macros\nPrefer: foo\n",
+        ] {
+            let http = inject_http("");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(true);
+            let result = client
+                .set_project_config("home:test", candidate, &dry)
+                .expect(candidate);
+            assert!(result.changed, "{candidate:?}");
+            assert!(
+                result.findings.is_empty(),
+                "{candidate:?}: {:?}",
+                result.findings
+            );
+            assert!(http.put_calls().is_empty(), "{candidate:?}");
+        }
     }
 
     #[test]
     fn evaluate_candidate_config_reports_each_finding_once_across_environments() {
         let findings = evaluate_candidate_config("home:test", "Boguskeyword: foo\n%endif\n");
         assert_eq!(findings.len(), 2, "{findings:?}");
+        // Candidate findings carry no repository: the candidate
+        // has no repository context, so a synthetic evaluation
+        // repository never surfaces.
+        assert!(
+            findings.iter().all(|f| f.repository.is_none()),
+            "{findings:?}"
+        );
+        let findings = evaluate_candidate_config(
+            "home:test",
+            "%if \"%{_repository}\" != \"standard\"\nBoguskeyword: foo\n%endif\n",
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].repository, None);
     }
 
     #[test]
@@ -6003,6 +6555,7 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
         assert_eq!(result.findings[0].line, Some(1));
+        assert_eq!(result.findings[0].repository, None);
     }
 
     #[test]
