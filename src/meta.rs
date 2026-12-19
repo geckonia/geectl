@@ -31,6 +31,7 @@
 //! caller has; it assumes no login scheme beyond the clients it
 //! is given.
 
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, RepoEditOptions};
 use crate::obs::{
@@ -452,9 +453,7 @@ fn missing_obs_arm(target: &MetaTarget) -> GeectlError {
     };
     GeectlError::new(
         ErrorKind::MissingCredentials,
-        format!(
-            "cannot set meta on an OBS {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-        ),
+        format!("cannot set meta on an OBS {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
 

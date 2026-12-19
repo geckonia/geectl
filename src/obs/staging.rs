@@ -2,6 +2,7 @@ use super::ObsClient;
 use super::elements;
 use super::meta_envelope;
 use super::tag_attr;
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -197,7 +198,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "listing staging projects requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("listing staging projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(
@@ -238,7 +239,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "reading a staging project requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "reading a staging project requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(

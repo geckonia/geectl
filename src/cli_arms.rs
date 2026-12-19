@@ -394,7 +394,7 @@ pub fn require_any_pull_request_arm(
 /// the text note: the arm had no credentials configured. The
 /// wording lives once in [`Arm`], so the two `skipped` payloads
 /// cannot drift.
-pub fn skipped_arm_reason<B: Into<Arm>>(backend: B) -> &'static str {
+pub fn skipped_arm_reason<B: Into<Arm>>(backend: B) -> String {
     let arm: Arm = backend.into();
     arm.skipped_reason()
 }

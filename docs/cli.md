@@ -49,13 +49,18 @@ local = "http://127.0.0.1:3001"
 GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_PASSWORD_EXAMPLE=...
 GEECTL_OBS_USERNAME_LOCAL=... GEECTL_OBS_PASSWORD_FILE_LOCAL=/run/secrets/local-password
 GEECTL_OBS_APIKEY_EXAMPLE=...   # a token instead of the pair
+GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_SSH_KEY_EXAMPLE=~/.ssh/id_ed25519   # or an SSH key
 ```
 
-A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_PASSWORD_<ALIAS>` yourself. `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
+A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_PASSWORD_<ALIAS>` (or `GEECTL_OBS_SSH_KEY_<ALIAS>`) yourself. `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
 
-The plain `GEECTL_OBS_APIKEY` (or `..._APIKEY_FILE`) or
+The plain `GEECTL_OBS_APIKEY` (or `..._APIKEY_FILE`),
 `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` (or
-`..._PASSWORD_FILE`) apply to the configured instance; a call to
+`..._PASSWORD_FILE`), or `GEECTL_OBS_USERNAME` /
+`GEECTL_OBS_SSH_KEY` (a key file path, or a `SHA256:`
+fingerprint naming an agent-held key) apply to the configured
+instance; a token takes precedence over a password pair, and a
+password pair over an SSH key; a call to
 another instance resolves the alias whose configured URL matches
 it (same scheme, host, and effective port — `https://host` and
 `https://host:443` resolve to one instance; `http://host:3000` and

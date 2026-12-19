@@ -7,6 +7,7 @@
 //! `MembershipKind`) can share the spelling without importing the
 //! CLI layer.
 
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::person::PersonBackend;
 use crate::pull_request::PullRequestBackend;
@@ -35,13 +36,14 @@ impl Arm {
 
     /// Why an unscoped search skipped this arm, for the payload
     /// and the text note: the arm had no credentials configured.
-    pub fn skipped_reason(&self) -> &'static str {
+    pub fn skipped_reason(&self) -> String {
         match self {
             Arm::Obs => {
-                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}")
             }
             Arm::Gitea => {
                 "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+                    .to_string()
             }
         }
     }

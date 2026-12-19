@@ -123,7 +123,10 @@ Rationale: verification applies to every connection.
 
 OBS takes a username and password (`GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_PASSWORD`, or `GEECTL_OBS_PASSWORD_FILE` for the
-password); Gitea takes an API token (`GEECTL_GITEA_TOKEN`, or
+password) or a username and SSH key (`GEECTL_OBS_USERNAME` +
+`GEECTL_OBS_SSH_KEY`, signed with OpenSSH `ssh-keygen`, so no
+password is stored and the key is separately revocable); Gitea
+takes an API token (`GEECTL_GITEA_TOKEN`, or
 `GEECTL_GITEA_TOKEN_FILE`) and, for git operations, an SSH private
 key (`GEECTL_GITEA_SSH_KEY`). The `*_FILE` form names a file whose
 whole content is the secret — the mounted-secret shape. A `.env` file

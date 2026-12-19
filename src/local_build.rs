@@ -80,7 +80,7 @@ use fs2::FileExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::auth::{Credentials, split_api_url};
+use crate::auth::{OBS_CREDENTIALS_HINT, split_api_url};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::{self, Config};
@@ -1166,7 +1166,7 @@ impl<'a> LocalBuild<'a> {
         self.obs.ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
             )
         })
     }
@@ -2437,12 +2437,18 @@ impl<'a> LocalBuild<'a> {
         trust_all_projects: bool,
     ) -> Result<Vec<String>, GeectlError> {
         // No client means no username, so no own-home
-        // exemption: the trust check runs fail-closed.
-        let username = match self.obs.map(|obs| obs.credentials()) {
-            Some(Credentials::Basic { username, .. }) => Some(username.as_str()),
-            _ => None,
-        };
-        let own_home = username.map(|u| format!("home:{u}"));
+        // exemption: the trust check runs fail-closed. A
+        // username carrying the project separator gets no
+        // exemption either: `home:al:ice` is a subproject of
+        // `home:al`, not a distinct user home, so trusting it
+        // would trust another user's subtree. The Signature
+        // username validator rejects a colon; the trust check
+        // withholds on its own so a directly constructed
+        // credential is covered too.
+        let username = self.obs.and_then(|obs| obs.credentials().username());
+        let own_home = username
+            .filter(|u| !u.contains(':'))
+            .map(|u| format!("home:{u}"));
         let mut foreign: Vec<String> = Vec::new();
         for dep in &info.bdeps {
             let Some(project) = &dep.project else {
@@ -2476,17 +2482,29 @@ impl<'a> LocalBuild<'a> {
             ));
             return Ok(foreign);
         }
-        // With non-Basic credentials the caller's own home: is
-        // unknown: a Bearer token carries no username, and the OBS
+        // With username-less credentials the caller's own home:
+        // is unknown: a Bearer token carries no username, and the OBS
         // API has no whoami endpoint to resolve one from, so the
         // projects cannot be told apart from a foreign home: — say
         // so, instead of telling the user to pass the broad flag
         // for their own home.
         if own_home.is_none() {
+            // A colon username names no single home: project;
+            // say so instead of claiming the credentials carry
+            // no username.
+            if username.is_some_and(|u| u.contains(':')) {
+                return Err(GeectlError::new(
+                    ErrorKind::UntrustedProject,
+                    format!(
+                        "build pulls dependencies from home: project(s): {}; the configured username contains ':', so it names no single home: project and they are treated as foreign; pass --trust-all-projects to trust them, or fix the configured username so the caller's own home: is recognized",
+                        foreign.join(", ")
+                    ),
+                ));
+            }
             return Err(GeectlError::new(
                 ErrorKind::UntrustedProject,
                 format!(
-                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only Basic username/password credentials carry a username), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password so the caller's own home: is recognized",
+                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only username/password or username + SSH key credentials carry a username), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password or SSH key so the caller's own home: is recognized",
                     foreign.join(", ")
                 ),
             ));
@@ -10653,7 +10671,7 @@ impl<'a> LocalBuild<'a> {
             let obs = self.obs.ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                    format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
                 )
             })?;
             let base_view = self.base_package_files(obs, &project, &package)?;
@@ -15156,6 +15174,7 @@ mod tests {
         /// The base `.changes` file: the two older entries, no new one.
         const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
         use super::*;
+        use crate::auth::Credentials;
         use std::os::unix::fs::PermissionsExt;
 
         fn write_script(path: &Path, body: &str) {
@@ -17173,6 +17192,64 @@ exit 0
             assert!(err.to_string().contains("home:scarabeus_iv"));
             assert!(err.to_string().contains("cannot be determined"));
             assert!(err.to_string().contains("--trust-all-projects"));
+        }
+
+        #[test]
+        fn build_with_colon_username_gets_no_own_home_exemption() {
+            // `home:al:ice` is a subproject of `home:al`, not a
+            // distinct user home: a configured username
+            // carrying the project separator must not exempt
+            // that subtree from the trust check. The Signature
+            // username validator rejects a colon, and the trust
+            // check withholds the exemption on its own, so a
+            // directly constructed credential is covered too.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let http = FakeHttp::new()
+                .with_get(
+                    &buildinfo_url(),
+                    &format!(
+                        "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
+                        <bdep name=\"ownpkg\" project=\"home:al:ice\" repository=\"standard\" binary=\"ownpkg-1.0-1.{arch}.rpm\"/>\
+                        <bdep name=\"branchpkg\" project=\"home:al:ice:branches:foo\" repository=\"standard\" binary=\"branchpkg-1.0-1.{arch}.rpm\"/>\
+                        </buildinfo>",
+                    ),
+                )
+                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/home:al:ice/standard/{arch}/_repository/ownpkg-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake ownpkg rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/home:al:ice:branches:foo/standard/{arch}/_repository/branchpkg-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake branchpkg rpm",
+                );
+            let client = ObsClient::with_credentials(
+                &http,
+                Credentials::Signature {
+                    username: "al:ice".to_string(),
+                    key: crate::auth::SignatureKey::File(PathBuf::from(
+                        "/home/alice/.ssh/id_ed25519",
+                    )),
+                },
+            )
+            .unwrap();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UntrustedProject);
+            assert!(err.to_string().contains("home:al:ice"), "{err}");
+            assert!(
+                err.to_string().contains("home:al:ice:branches:foo"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("--trust-all-projects"), "{err}");
         }
 
         #[test]

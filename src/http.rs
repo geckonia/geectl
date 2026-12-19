@@ -68,25 +68,48 @@
 //! proxy as `Proxy-Authorization: Basic` on CONNECT. SOCKS proxies
 //! (`socks5://`, `socks4://`) are honoured too.
 //!
-//! Session cookies: a response to a Basic-authenticated request
-//! can carry a session cookie, and the next request to the same
-//! origin for the same login sends that cookie instead of the
-//! `Authorization: Basic` header, sparing the server a password
-//! verification per request (see `crate::session_cookie`). A
-//! 401 on a cookie-authenticated request drops the cookie and
-//! retries the request once with Basic auth — including a
+//! Session cookies: a response to a Basic- or
+//! Signature-authenticated request can carry a session cookie,
+//! and the next request to the same origin for the same login
+//! sends that cookie instead of the `Authorization` header,
+//! sparing the server a credential verification per request
+//! (see `crate::session_cookie`). A 401 on a
+//! cookie-authenticated request drops the cookie and retries
+//! the request once with the credential — including a
 //! non-retryable mutation, which a 401 refused before it ran.
-//! Unauthenticated and Bearer requests never send or store a
-//! session cookie.
+//! Unauthenticated and token-authenticated requests never send
+//! or store a session cookie.
+//!
+//! Signature auth: a username + SSH key credential (see
+//! `crate::signature_auth`) answers the server's 401
+//! `WWW-Authenticate: Signature` challenge by signing it and
+//! retrying once, on every method — the 401 refused the
+//! request before it ran, so the retry cannot duplicate a
+//! mutation. The challenge realm is remembered per origin and
+//! login, so later requests sign proactively instead of paying
+//! a 401 first; a 401 on a proactively signed request is
+//! answered once from the fresh challenge, and a second 401
+//! fails closed.
+//! The first request to an origin in a process goes unsigned
+//! to draw the challenge: a server that answers it without a
+//! signable challenge — including a success served
+//! anonymously — is refused, never silently served as the
+//! anonymous view. An unsigned mutation answered with a
+//! success, or with an ambiguous failure (408, 5xx), may have
+//! applied anonymously, so its refusal carries the
+//! may-have-applied signal; a definitive refusal (a 401
+//! without a challenge, a 403, a redirect) proves nothing
+//! applied and carries none.
 //!
 //! Auth breaker: a credential rejected with 401 is not
 //! presented again — the first 401 trips a per-credential,
 //! per-origin circuit breaker, persisted across processes
 //! for one hour, and later requests carrying that credential
 //! are refused locally (see `crate::auth_breaker`). A changed
-//! credential probes at once; a 403 or a proxy 407 never
-//! trips it. A designated recovery request
-//! ([`HttpClient::get_with_recovery`]) runs past the
+//! credential probes at once; a 403, a proxy 407, a
+//! session-cookie 401, and the unsigned first attempt of a
+//! Signature credential never trip it. A designated recovery
+//! request ([`HttpClient::get_with_recovery`]) runs past the
 //! in-process bound on consecutive 401s after a proven
 //! success, never past a trip.
 //!
@@ -94,13 +117,16 @@
 //! this layer, before any caller sees the body, so callers never have to
 //! remember to check the status.
 
-use crate::auth::{AuthProvider, Credentials, validate_basic, validate_bearer_token};
+use crate::auth::{
+    AuthProvider, Credentials, validate_basic, validate_bearer_token, validate_signature_username,
+};
 use crate::auth_breaker::{AuthBreaker, BreakerAdmission, BreakerKey};
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
 use crate::metrics;
 use crate::session_cookie::{SessionCookies, SessionKey};
+use crate::signature_auth;
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
 use crate::xml::{XmlDoc, scan_tag, xml_unescape};
@@ -1221,13 +1247,17 @@ pub trait HttpClient: Sync {
 pub struct UreqClient {
     agent: ureq::Agent,
     auth: Option<Box<dyn AuthProvider>>,
-    /// Session cookies from Basic-authenticated responses,
-    /// reused instead of Basic auth (see
+    /// Session cookies from Basic- or Signature-authenticated
+    /// responses, reused instead of the credential (see
     /// `crate::session_cookie`).
     session_cookies: SessionCookies,
     /// The cross-request 401 circuit breaker (see
     /// `crate::auth_breaker`).
     auth_breaker: AuthBreaker,
+    /// Signature challenge realms learned from 401 responses,
+    /// per origin and login: a request that knows its realm
+    /// signs proactively instead of paying a 401 first.
+    signature_realms: std::sync::Mutex<std::collections::HashMap<SessionKey, String>>,
     debug: Debug,
     /// The timeouts this client was built with: the event stream
     /// reuses the connect timeout instead of the default.
@@ -1447,21 +1477,32 @@ type EmptyOnStatus<'a, T> =
     Option<&'a mut dyn FnMut(u16, &ureq::http::header::HeaderMap) -> Option<T>>;
 
 /// How one attempt authenticated, for session-cookie capture
-/// and the 401 retry: by a stored session cookie, by Basic
-/// auth (either carrying the origin+login key), or by anything
-/// else (no credentials, Bearer), which never touches the
-/// session store.
+/// and the 401 retries: by a stored session cookie, by Basic
+/// auth, by a signed Signature header, unsigned awaiting a
+/// Signature challenge (each carrying the origin+login key),
+/// or by anything else (no credentials, a token), which never
+/// touches the session store.
 enum AppliedAuth {
     Cookie(SessionKey),
     Basic(SessionKey),
+    /// Signature credentials: signed proactively with a
+    /// learned realm, or sent unsigned so the server's 401
+    /// challenge teaches the realm.
+    Signature(SessionKey, bool),
     Other,
 }
 
 impl AppliedAuth {
+    /// The session key a response's cookies belong to: only an
+    /// authenticated attempt earns capture. An unsigned
+    /// Signature attempt is unauthenticated, so a cookie it
+    /// draws is not a proven session.
     fn key(&self) -> Option<&SessionKey> {
         match self {
-            AppliedAuth::Cookie(key) | AppliedAuth::Basic(key) => Some(key),
-            AppliedAuth::Other => None,
+            AppliedAuth::Cookie(key)
+            | AppliedAuth::Basic(key)
+            | AppliedAuth::Signature(key, true) => Some(key),
+            AppliedAuth::Signature(_, false) | AppliedAuth::Other => None,
         }
     }
 
@@ -1509,6 +1550,7 @@ impl UreqClient {
             auth,
             session_cookies: SessionCookies::from_env()?,
             auth_breaker: AuthBreaker::from_env(),
+            signature_realms: std::sync::Mutex::new(std::collections::HashMap::new()),
             debug: Debug::disabled(),
             timeout,
             proxy,
@@ -1606,11 +1648,38 @@ impl UreqClient {
         self
     }
 
+    /// The session cookie for a request to `url` as `username`,
+    /// with its origin+login key: `Some((key, Some(cookie)))`
+    /// sends the cookie, `Some((key, None))` authenticates with
+    /// the credential and captures the response's cookies, and
+    /// `None` is a URL that names no origin, which keeps plain
+    /// credential auth and captures nothing.
+    fn session_cookie_for(
+        &self,
+        url: &str,
+        username: &str,
+    ) -> Result<Option<(SessionKey, Option<String>)>, GeectlError> {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| {
+                let key = SessionKey::for_request(&parsed, username)?;
+                match self.session_cookies.cookie_header(&key, &parsed) {
+                    Ok(cookie) => Some(Ok((key, cookie))),
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .transpose()
+    }
+
     /// Apply `credentials` to a request for `url`, reporting
-    /// how it authenticated (see [`AppliedAuth`]). A Basic
-    /// request with a stored session cookie for its origin and
-    /// login sends the cookie instead of the `Authorization`
-    /// header; every other shape is as before.
+    /// how it authenticated (see [`AppliedAuth`]). A Basic or
+    /// Signature request with a stored session cookie for its
+    /// origin and login sends the cookie instead of the
+    /// `Authorization` header. A Signature request signs
+    /// proactively when the origin's challenge realm is known,
+    /// and goes unsigned when it is not: the server's 401
+    /// challenge teaches the realm and the executor retries
+    /// signed (see `learn_signature_challenge`).
     fn apply_auth<B>(
         &self,
         request: ureq::RequestBuilder<B>,
@@ -1621,17 +1690,7 @@ impl UreqClient {
             Credentials::None => Ok((request, AppliedAuth::Other)),
             Credentials::Basic { username, password } => {
                 let (username, password) = validate_basic(username, password)?;
-                let key = url::Url::parse(url)
-                    .ok()
-                    .and_then(|parsed| {
-                        let key = SessionKey::for_request(&parsed, &username)?;
-                        match self.session_cookies.cookie_header(&key, &parsed) {
-                            Ok(Some(cookie)) => Some(Ok((key, Some(cookie)))),
-                            Ok(None) => Some(Ok((key, None))),
-                            Err(e) => Some(Err(e)),
-                        }
-                    })
-                    .transpose()?;
+                let key = self.session_cookie_for(url, &username)?;
                 if let Some((key, Some(cookie))) = key {
                     return Ok((request.header("Cookie", cookie), AppliedAuth::Cookie(key)));
                 }
@@ -1654,11 +1713,69 @@ impl UreqClient {
                     AppliedAuth::Other,
                 ))
             }
+            Credentials::Signature { username, key } => {
+                let username = validate_signature_username(username)?;
+                let Some((session_key, cookie)) = self.session_cookie_for(url, &username)? else {
+                    // The realm cache and the session store are
+                    // keyed by origin and login; a URL naming no
+                    // origin cannot carry Signature auth.
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "OBS SSH signature auth needs an http(s) API URL naming an origin",
+                    ));
+                };
+                if let Some(cookie) = cookie {
+                    return Ok((
+                        request.header("Cookie", cookie),
+                        AppliedAuth::Cookie(session_key),
+                    ));
+                }
+                let realm = self
+                    .signature_realms
+                    .lock()
+                    .expect("signature realm lock")
+                    .get(&session_key)
+                    .cloned();
+                match realm {
+                    Some(realm) => {
+                        let header = signature_auth::authorization_header(&username, key, &realm)?;
+                        Ok((
+                            request.header("Authorization", header),
+                            AppliedAuth::Signature(session_key, true),
+                        ))
+                    }
+                    None => Ok((request, AppliedAuth::Signature(session_key, false))),
+                }
+            }
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "HTTP accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+                "HTTP accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
             )),
         }
+    }
+
+    /// Learn the Signature challenge realm from a 401 response:
+    /// when the attempt carried Signature credentials and the
+    /// response offers a signable challenge, remember the realm
+    /// for the origin and login and report true, so the
+    /// executor retries the request signed. Any other 401
+    /// reports false and stands as the authentication failure.
+    fn learn_signature_challenge(
+        &self,
+        applied: &AppliedAuth,
+        headers: &ureq::http::HeaderMap,
+    ) -> bool {
+        let AppliedAuth::Signature(key, _) = applied else {
+            return false;
+        };
+        let Some(realm) = signature_auth::signature_challenge_realm(headers) else {
+            return false;
+        };
+        self.signature_realms
+            .lock()
+            .expect("signature realm lock")
+            .insert(key.clone(), realm);
+        true
     }
 
     /// Record a response's session cookies for the login the
@@ -1688,8 +1805,46 @@ impl UreqClient {
         }
     }
 
+    /// The refusal for an unsigned Signature attempt that drew
+    /// no signable challenge: the credential was never
+    /// presented, so any answer — a 401 without a Signature
+    /// challenge, or a success served anonymously — cannot be
+    /// the authenticated view the caller asked for. Fail
+    /// closed instead of silently serving the anonymous view,
+    /// as a Basic credential never falls back to anonymous.
+    /// A mutation answered with a success applied anonymously,
+    /// and one answered with an ambiguous failure (408, 5xx)
+    /// may have applied: both carry the may-have-applied
+    /// signal, so recovery probes instead of assuming nothing
+    /// happened. A definitive refusal proves nothing applied.
+    fn signature_challenge_refusal(
+        applied: &AppliedAuth,
+        method: &str,
+        status: u16,
+        url: &str,
+    ) -> Option<GeectlError> {
+        if !matches!(applied, AppliedAuth::Signature(_, false)) {
+            return None;
+        }
+        let err = GeectlError::new(
+            ErrorKind::AuthFailed,
+            format!(
+                "{} returned {status} without a Signature challenge; the SSH key credential was not presented",
+                sanitize_url_for_error(url)
+            ),
+        )
+        .with_status(status);
+        let may_have_applied = matches!(method, "PUT" | "POST" | "PATCH" | "DELETE")
+            && ((200..300).contains(&status) || status == 408 || (500..600).contains(&status));
+        Some(if may_have_applied {
+            err.with_may_have_applied()
+        } else {
+            err
+        })
+    }
+
     /// Drop the session cookie a 401 just refused, so the
-    /// retry carries Basic auth.
+    /// retry carries the credential itself.
     fn drop_session_cookie(&self, applied: &AppliedAuth) {
         if let AppliedAuth::Cookie(key) = applied {
             self.session_cookies.drop_key(key);
@@ -1722,13 +1877,16 @@ impl UreqClient {
     }
 
     /// Record a response outcome with the auth breaker. A
-    /// session-cookie 401 records nothing: the password was
+    /// session-cookie 401 records nothing: the credential was
     /// not presented, so the refusal is the cookie's failure
-    /// and the Basic retry decides. A session-cookie 2xx
+    /// and the credential retry decides. A session-cookie 2xx
     /// proves the session for this login, so it marks the
     /// credential proven: a binary that then refuses both
-    /// the cookie and the Basic retry must not trip the
-    /// breaker before the warm listing can run.
+    /// the cookie and the credential retry must not trip the
+    /// breaker before the warm listing can run. The unsigned
+    /// first attempt of a Signature credential records
+    /// nothing for the same reason as a cookie 401: its 401
+    /// is the challenge, and the signed retry decides.
     fn breaker_record(
         &self,
         admission: Option<&BreakerAdmission>,
@@ -1738,6 +1896,9 @@ impl UreqClient {
         let Some(admission) = admission else {
             return;
         };
+        if matches!(applied, AppliedAuth::Signature(_, false)) {
+            return;
+        }
         if applied.used_cookie() {
             if (200..300).contains(&status) {
                 self.auth_breaker.record_session_success(&admission.key);
@@ -1994,11 +2155,13 @@ impl UreqClient {
         // even when an earlier attempt failed before sending.
         let mut sent_attempts = 0u32;
         let mut attempt = 0u32;
-        // The one Basic-auth retry after a session cookie is
-        // refused with 401: it does not consume the transient
-        // retry budget, and it happens at most once per call —
-        // a second 401 is the Basic credentials' own failure.
+        // The one credential retry after a session cookie is
+        // refused with 401, and the one signed retry after a
+        // Signature challenge: neither consumes the transient
+        // retry budget, and each happens at most once per call
+        // — a second 401 is the credential's own failure.
         let mut cookie_retry_used = false;
+        let mut signature_retry_used = false;
         loop {
             // The wait before the next attempt, when a transient
             // status named one (`Retry-After` floor); `None`
@@ -2020,8 +2183,8 @@ impl UreqClient {
                     self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop the refused cookie even when the
-                        // one Basic retry is already spent (a
-                        // cookie re-set by a transient failure
+                        // one credential retry is already spent
+                        // (a cookie re-set by a transient failure
                         // can be refused again in the same
                         // call): the next call must not pay
                         // another 401 for it.
@@ -2040,6 +2203,42 @@ impl UreqClient {
                             }
                             continue;
                         }
+                    }
+                    if status == 401
+                        && !signature_retry_used
+                        && self.learn_signature_challenge(&applied, resp.headers())
+                    {
+                        signature_retry_used = true;
+                        if emit_debug_attempts {
+                            self.debug_attempt(
+                                method,
+                                url,
+                                "401 (signature challenge)",
+                                started.elapsed(),
+                                attempt + 1,
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(refusal) =
+                        Self::signature_challenge_refusal(&applied, method, status, url)
+                    {
+                        if emit_debug_attempts {
+                            self.debug_attempt(
+                                method,
+                                url,
+                                &status.to_string(),
+                                started.elapsed(),
+                                attempt + 1,
+                                None,
+                            );
+                        }
+                        return Err(flag_mutation_uncertainty(
+                            refusal,
+                            earlier_ambiguous,
+                            method,
+                        ));
                     }
                     if resp.status().is_redirection() {
                         let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
@@ -2352,11 +2551,13 @@ impl UreqClient {
             "{method} must stay non-retryable; {non_retryable_reason}"
         );
         // A single attempt: the method is never retried. The
-        // one exception is a session cookie refused with 401:
-        // the mutation was refused before it ran, so dropping
-        // the cookie and re-issuing once with Basic auth cannot
-        // duplicate it.
+        // exceptions are authentication refusals — a session
+        // cookie refused with 401, and a Signature challenge:
+        // the mutation was refused before it ran, so
+        // re-issuing once with the credential cannot duplicate
+        // it.
         let mut cookie_retry_used = false;
+        let mut signature_retry_used = false;
         loop {
             let started = std::time::Instant::now();
             let (result, applied) = send()?;
@@ -2383,6 +2584,30 @@ impl UreqClient {
                             );
                             continue;
                         }
+                    }
+                    if status == 401
+                        && !signature_retry_used
+                        && self.learn_signature_challenge(&applied, resp.headers())
+                    {
+                        signature_retry_used = true;
+                        self.debug_single_attempt(
+                            method,
+                            url,
+                            "401 (signature challenge)",
+                            started.elapsed(),
+                        );
+                        continue;
+                    }
+                    if let Some(refusal) =
+                        Self::signature_challenge_refusal(&applied, method, status, url)
+                    {
+                        self.debug_single_attempt(
+                            method,
+                            url,
+                            &status.to_string(),
+                            started.elapsed(),
+                        );
+                        return Err(refusal);
                     }
                     if resp.status().is_redirection() {
                         let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
@@ -2569,10 +2794,13 @@ impl UreqClient {
         require_credentials_transport(url, credentials)?;
         let breaker_admission = self.breaker_check(url, credentials, false)?;
         // A session cookie refused with 401 drops and the hop
-        // retries once with Basic auth, like every other path.
-        // Later hops carry no credentials (the caller strips
-        // them), so no cookie travels to a redirect target.
+        // retries once with the credential, and a Signature
+        // challenge is answered once signed, like every other
+        // path. Later hops carry no credentials (the caller
+        // strips them), so no cookie travels to a redirect
+        // target.
         let mut cookie_retry_used = false;
+        let mut signature_retry_used = false;
         loop {
             let (request, applied) = self.apply_auth(self.agent.get(url), url, credentials)?;
             let result = request.call();
@@ -2591,6 +2819,18 @@ impl UreqClient {
                             cookie_retry_used = true;
                             continue;
                         }
+                    }
+                    if status == 401
+                        && !signature_retry_used
+                        && self.learn_signature_challenge(&applied, resp.headers())
+                    {
+                        signature_retry_used = true;
+                        continue;
+                    }
+                    if let Some(refusal) =
+                        Self::signature_challenge_refusal(&applied, "GET", status, url)
+                    {
+                        return Err(refusal);
                     }
                     if resp.status().is_redirection() {
                         let Some(location) =
@@ -2804,15 +3044,17 @@ impl UreqClient {
     /// Emit the endpoint-selection decision for a read: which route
     /// the request takes, and whether it carries credentials. The
     /// route is the first path segment (`/public/source` for public
-    /// reads, `/source` or `/request` otherwise); an SSH key never
-    /// authenticates HTTP, so it reports no selection.
+    /// reads, `/source` or `/request` otherwise); a git SSH key
+    /// never authenticates HTTP, so it reports no selection.
     fn debug_endpoint(&self, url: &str, credentials: &Credentials) {
         if !self.debug.enabled() {
             return;
         }
         let auth = match credentials {
             Credentials::None => "no credentials",
-            Credentials::Basic { .. } | Credentials::Bearer { .. } => "authenticated",
+            Credentials::Basic { .. }
+            | Credentials::Bearer { .. }
+            | Credentials::Signature { .. } => "authenticated",
             Credentials::SshKey { .. } => return,
         };
         let path = url_path(url);
@@ -8877,6 +9119,339 @@ mod tests {
         let err = third.get_with(&url, &basic("alice")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
         assert_eq!(server.hits(), 1, "planted state sends nothing");
+    }
+
+    /// A 401 carrying the OBS Signature challenge, with an
+    /// optional `Set-Cookie`.
+    fn signature_challenge_response(set_cookie: Option<&str>) -> String {
+        let cookie = match set_cookie {
+            Some(value) => format!("Set-Cookie: {value}\r\n"),
+            None => String::new(),
+        };
+        format!(
+            "HTTP/1.1 401 Error\r\nWWW-Authenticate: Signature realm=\"Use your OBS account\",headers=\"(created)\"\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n{cookie}Connection: close\r\n\r\nok"
+        )
+    }
+
+    /// Signature credentials for alice with a freshly generated
+    /// key in `dir`; `None` when OpenSSH is unavailable, so the
+    /// test skips instead of failing on a host without it.
+    fn signature_credentials(dir: &crate::obs::test_support::TestTempDir) -> Option<Credentials> {
+        let key = dir.0.join("id_ed25519");
+        let status = crate::env::command("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "geectl-test", "-q", "-f"])
+            .arg(&key)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        status.success().then(|| Credentials::Signature {
+            username: "alice".to_string(),
+            key: crate::auth::SignatureKey::File(key),
+        })
+    }
+
+    fn assert_signed(request: &str) {
+        let auth = request_header(request, "authorization").expect("signed request");
+        assert!(
+            auth.starts_with(
+                "Signature keyId=\"alice\",algorithm=\"ssh\",headers=\"(created)\",created="
+            ),
+            "{auth}"
+        );
+        assert!(auth.contains(",signature=\""), "{auth}");
+    }
+
+    #[test]
+    fn signature_challenge_is_answered_and_the_realm_remembered() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-challenge");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            // The unsigned first attempt draws the challenge;
+            // its anonymous cookie must not be stored.
+            signature_challenge_response(Some("openSUSE_session=anon; Path=/")),
+            session_response(200, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &credentials).unwrap();
+        // The realm is remembered: the next request signs
+        // proactively, with no 401 first and no cookie.
+        client.get_with(&url, &credentials).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(request_header(&requests[0], "authorization"), None);
+        assert_signed(&requests[1]);
+        assert_signed(&requests[2]);
+        assert_eq!(request_header(&requests[2], "cookie"), None);
+    }
+
+    #[test]
+    fn signature_challenge_on_post_retries_once_and_a_second_401_fails_closed() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-post");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            signature_challenge_response(None),
+            session_response(200, None),
+            // A fresh challenge on the signed retry: answered
+            // once from the fresh challenge, then the second
+            // 401 is the credential's own failure.
+            signature_challenge_response(None),
+            signature_challenge_response(None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        // The 401 refused the POST before it ran, so the
+        // signed retry re-sends the identical body once.
+        client.post(&url, "<request/>", &credentials).unwrap();
+        let err = client.post(&url, "<request/>", &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests[0].starts_with("POST "));
+        assert_eq!(request_header(&requests[0], "authorization"), None);
+        assert!(requests[0].ends_with("<request/>"), "{}", requests[0]);
+        assert_signed(&requests[1]);
+        assert!(requests[1].ends_with("<request/>"), "{}", requests[1]);
+        assert_signed(&requests[2]);
+        assert_signed(&requests[3]);
+    }
+
+    #[test]
+    fn signature_challenge_is_not_answered_by_other_credentials() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-other");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        // Basic credentials never fall back to signing.
+        let server = SessionServer::serve(vec![signature_challenge_response(None)]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client.get_with(&server.url(), &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(server.requests().len(), 1);
+        // Signature credentials never answer a Basic-only
+        // challenge.
+        let basic_challenge = "HTTP/1.1 401 Error\r\nWWW-Authenticate: Basic realm=\"Use your OBS account\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string();
+        let server = SessionServer::serve(vec![basic_challenge]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client.get_with(&server.url(), &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.context.contains("without a Signature challenge"),
+            "{}",
+            err.context
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn signature_session_cookie_replaces_signing_and_drops_on_401() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-cookie");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            signature_challenge_response(None),
+            // The signed response's session cookie is stored.
+            session_response(200, Some("openSUSE_session=abc123; Path=/; HttpOnly")),
+            session_response(200, None),
+            // The cookie is refused: dropped, and the retry
+            // signs proactively with the remembered realm.
+            session_response(401, None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        client.get_with(&url, &credentials).unwrap();
+        client.get_with(&url, &credentials).unwrap();
+        client.get_with(&url, &credentials).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_signed(&requests[1]);
+        assert_eq!(
+            request_header(&requests[2], "cookie").as_deref(),
+            Some("openSUSE_session=abc123")
+        );
+        assert_eq!(request_header(&requests[2], "authorization"), None);
+        assert_eq!(
+            request_header(&requests[3], "cookie").as_deref(),
+            Some("openSUSE_session=abc123")
+        );
+        assert_signed(&requests[4]);
+        assert_eq!(request_header(&requests[4], "cookie"), None);
+    }
+
+    #[test]
+    fn signature_challenge_covers_the_mirror_first_hop() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-mirror");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            signature_challenge_response(None),
+            session_response(200, None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let path = dir.0.join("download.bin");
+        let written = client
+            .get_to_file_mirror(&server.url(), &credentials, &path, 1024)
+            .unwrap();
+        assert_eq!(written, 2);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(request_header(&requests[0], "authorization"), None);
+        assert_signed(&requests[1]);
+    }
+
+    #[test]
+    fn signature_signed_401_trips_the_breaker_and_the_challenge_does_not() {
+        let state = crate::obs::test_support::TestTempDir::new("signature-breaker");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let dir = crate::obs::test_support::TestTempDir::new("signature-breaker-key");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let server = SessionServer::serve(vec![
+            // The unsigned attempt's 401 is the challenge: it
+            // must not trip the breaker before the signed retry
+            // is even sent.
+            signature_challenge_response(None),
+            // The signed retry is refused: that 401 trips.
+            signature_challenge_response(None),
+        ]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.get_with(&url, &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        // The next call is refused locally: nothing reaches
+        // the wire.
+        let err = client.get_with(&url, &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(request_header(&requests[0], "authorization"), None);
+        assert_signed(&requests[1]);
+    }
+
+    #[test]
+    fn signature_unsigned_success_is_refused_not_served_anonymously() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-anonymous");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        // A server that answers the unsigned first request with
+        // success and no challenge serves the anonymous view;
+        // the credential was never presented, so the call fails
+        // closed instead of returning it.
+        let server = SessionServer::serve(vec![session_response(200, None)]);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client.get_with(&server.url(), &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.context.contains("without a Signature challenge"),
+            "{}",
+            err.context
+        );
+        assert_eq!(server.requests().len(), 1);
+        assert!(
+            !err.may_have_applied(),
+            "a refused read applied nothing: {err}"
+        );
+    }
+
+    #[test]
+    fn signature_unsigned_mutation_success_carries_may_have_applied() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-anonymous-mutation");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        // An unsigned mutation answered 2xx was served
+        // anonymously and applied: the refusal must carry the
+        // may-have-applied signal, on every mutation method, so
+        // recovery probes instead of assuming nothing happened.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let server = SessionServer::serve(vec![session_response(200, None)]);
+        let err = client
+            .put(&server.url(), "<project/>", &credentials)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.may_have_applied(),
+            "an unsigned PUT answered 200 applied anonymously: {err}"
+        );
+        let server = SessionServer::serve(vec![session_response(200, None)]);
+        let err = client
+            .post(&server.url(), "<project/>", &credentials)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.may_have_applied(),
+            "an unsigned POST answered 200 applied anonymously: {err}"
+        );
+        let server = SessionServer::serve(vec![session_response(200, None)]);
+        let err = client
+            .patch_json_with(&server.url(), "{}", &credentials)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.may_have_applied(),
+            "an unsigned PATCH answered 200 applied anonymously: {err}"
+        );
+        let server = SessionServer::serve(vec![session_response(200, None)]);
+        let err = client.delete(&server.url(), &credentials).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.may_have_applied(),
+            "an unsigned DELETE answered 200 applied anonymously: {err}"
+        );
+    }
+
+    #[test]
+    fn signature_unsigned_mutation_ambiguous_status_carries_may_have_applied() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let dir = crate::obs::test_support::TestTempDir::new("signature-anonymous-ambiguous");
+        let Some(credentials) = signature_credentials(&dir) else {
+            return;
+        };
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        // A 5xx on the unsigned attempt leaves the outcome
+        // unknown, like a signed PUT's 5xx: the signal rides.
+        let server = SessionServer::serve(vec![session_response(500, None)]);
+        let err = client
+            .put(&server.url(), "<project/>", &credentials)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.may_have_applied(),
+            "an unsigned PUT answered 500 may have applied: {err}"
+        );
+        assert_eq!(server.requests().len(), 1);
+        // A definitive refusal proves nothing applied: no signal.
+        let server = SessionServer::serve(vec![session_response(403, None)]);
+        let err = client
+            .put(&server.url(), "<project/>", &credentials)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            !err.may_have_applied(),
+            "an unsigned PUT answered 403 applied nothing: {err}"
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 
     /// A recorded request with the Authorization header value

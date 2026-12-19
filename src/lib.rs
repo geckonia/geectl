@@ -14,7 +14,8 @@
 //! - [`http`]: the HTTP client trait with a bounded timeout, plus a ureq
 //!   implementation.
 //! - [`auth`]: the credential types and resolution — OBS user/pass
-//!   (Basic), Gitea token (Bearer), and the Gitea SSH key — resolved
+//!   (Basic), OBS username + SSH key (Signature), Gitea token
+//!   (Bearer), and the Gitea SSH key — resolved
 //!   from environment variables or mounted secret files. No
 //!   credentials are stored anywhere here; the one stored
 //!   session token is the OBS session cookie, persisted only
@@ -125,6 +126,7 @@ pub mod pull_request_handle;
 pub(crate) mod remote_url;
 pub mod rpm;
 pub(crate) mod session_cookie;
+pub(crate) mod signature_auth;
 pub mod spec;
 pub mod url;
 pub mod validators;

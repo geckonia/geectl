@@ -28,7 +28,7 @@
 //! person's identity — and never written into the checkout's config, so a
 //! later real commit in the checkout cannot inherit it.
 
-use crate::auth::{alias_for_url, same_api_url};
+use crate::auth::{OBS_CREDENTIALS_HINT, alias_for_url, same_api_url};
 use crate::branch_marker::validate_git_branch_name_for_clone;
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
@@ -10069,7 +10069,7 @@ fn require_obs_client<'a, 'b>(
     client.ok_or_else(|| {
         GeectlError::new(
             ErrorKind::MissingCredentials,
-            "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
         )
     })
 }

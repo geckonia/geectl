@@ -17,6 +17,7 @@ use super::ServiceState;
 use super::parse_status_code;
 use super::parse_status_ok;
 use super::tag_attr;
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{format_body_preview, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -642,7 +643,7 @@ impl ObsClient<'_> {
         if !dry_run.enabled() && !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot trigger services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot trigger services without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // The `_service` check runs before the dry-run guard, so a missing file, a mistyped name, or an unreadable file fails the plan, like live.

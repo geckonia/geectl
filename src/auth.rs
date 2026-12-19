@@ -19,15 +19,19 @@
 //! (see the design doc and `crate::config`).
 //!
 //! Credential types covered:
-//! - OBS: API token (Bearer) or username/password (Basic auth).
-//!   The server accepts Basic; a configured token is sent as
+//! - OBS: API token (Bearer), username/password (Basic auth), or
+//!   username + SSH key (Signature auth, see
+//!   `crate::signature_auth`). The server accepts Basic and
+//!   Signature; a configured token is sent as
 //!   `Authorization: Bearer <token>` and the server rejects it.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
 //!
-//! Bearer-token contract: within one scope a configured token takes
-//! precedence over a configured username/password pair, a 401 on a
-//! token request fails closed (never a silent retry with the
-//! password), and a token is never printed or logged — [`Credentials`]
+//! Precedence within one OBS scope: a configured token takes
+//! precedence over a username/password pair, and a pair takes
+//! precedence over a username + SSH key (the order osc applies
+//! when a password is set). A 401 on the winning credential fails
+//! closed — never a silent retry with a lower-precedence one —
+//! and a token is never printed or logged: [`Credentials`]
 //! redacts it in `Debug`, the debug channel prints no headers, and
 //! error messages name the variable, never the value.
 //!
@@ -63,6 +67,35 @@ pub enum Credentials {
     /// An SSH key, for git operations only. It cannot authenticate an
     /// HTTP request — the HTTP client refuses it (see `http.rs`).
     SshKey { path: PathBuf },
+    /// A username and an SSH key, sent as HTTP Signature auth
+    /// (see `crate::signature_auth`): the client signs the
+    /// server's `(created)` challenge with the key, and no
+    /// password crosses the wire. The username is the OBS login
+    /// the public key is registered to.
+    Signature { username: String, key: SignatureKey },
+}
+
+/// Which SSH key signs an OBS Signature challenge: a key file
+/// (a private key, or a public key whose private half an agent
+/// holds), or an agent-held key named by its `SHA256:`
+/// fingerprint, selected over `SSH_AUTH_SOCK` at signing time.
+#[derive(Clone)]
+pub enum SignatureKey {
+    File(PathBuf),
+    Fingerprint(String),
+}
+
+impl SignatureKey {
+    /// The key named for a human: the file path, or the
+    /// fingerprint. Neither is a secret.
+    pub fn describe(&self) -> String {
+        match self {
+            SignatureKey::File(path) => format!("SSH key {}", path.display()),
+            SignatureKey::Fingerprint(fingerprint) => {
+                format!("SSH agent key {fingerprint}")
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -79,18 +112,25 @@ impl fmt::Debug for Credentials {
                 .field("token", &"[redacted]")
                 .finish(),
             Credentials::SshKey { path } => f.debug_struct("SshKey").field("path", path).finish(),
+            Credentials::Signature { username, key } => f
+                .debug_struct("Signature")
+                .field("username", username)
+                .field("key", &key.describe())
+                .finish(),
         }
     }
 }
 
 impl Credentials {
-    /// The Basic username, when these credentials carry one: the OBS
+    /// The username, when these credentials carry one: the OBS
     /// login the server records as a request's creator. None for
-    /// `None`, Bearer, and SSH credentials — the credential value itself
-    /// carries no username.
+    /// `None`, Bearer, and a git SSH key — the credential value
+    /// itself carries no username.
     pub fn username(&self) -> Option<&str> {
         match self {
-            Credentials::Basic { username, .. } => Some(username),
+            Credentials::Basic { username, .. } | Credentials::Signature { username, .. } => {
+                Some(username)
+            }
             Credentials::None | Credentials::Bearer { .. } | Credentials::SshKey { .. } => None,
         }
     }
@@ -223,6 +263,50 @@ pub fn validate_basic(username: &str, password: &str) -> Result<(String, String)
     ))
 }
 
+/// Validate a Signature-auth username: the login travels as the
+/// quoted `keyId` auth-param, so a quote or backslash in it would
+/// break the header's quoting — rejected, never escaped into a
+/// form the server may not unescape. Non-ASCII is rejected too:
+/// the header value cannot carry it, and failing here names the
+/// variable instead of dying at send time. A colon is rejected:
+/// no OBS login carries one, and `home:<user>` would read it as
+/// the project separator, mapping the name onto a subproject of
+/// another user's home.
+pub(crate) fn validate_signature_username(username: &str) -> Result<String, GeectlError> {
+    let username = username.trim_end_matches(['\r', '\n']);
+    if username.trim().is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username is empty or whitespace-only",
+        ));
+    }
+    if has_control_chars(username) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username contains control characters",
+        ));
+    }
+    if username.contains('"') || username.contains('\\') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username must not contain a quote or backslash",
+        ));
+    }
+    if username.contains(':') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username must not contain ':'",
+        ));
+    }
+    if !username.is_ascii() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "signature auth username must be ASCII",
+        ));
+    }
+    Ok(username.to_string())
+}
+
 /// Environment variable holding the OBS username (Basic auth).
 pub const OBS_USERNAME_VAR: &str = "GEECTL_OBS_USERNAME";
 /// Environment variable holding the OBS password (Basic auth). Set
@@ -239,9 +323,14 @@ pub const OBS_APIKEY_VAR: &str = "GEECTL_OBS_APIKEY";
 /// is the OBS API token. Set exactly one of this and
 /// [`OBS_APIKEY_VAR`].
 pub const OBS_APIKEY_FILE_VAR: &str = "GEECTL_OBS_APIKEY_FILE";
+/// Environment variable holding the OBS SSH key for Signature
+/// auth: a key file path (private key, or public key whose
+/// private half an agent holds) or a `SHA256:` fingerprint
+/// naming an agent-held key. Needs [`OBS_USERNAME_VAR`] beside
+/// it; a configured password takes precedence over it.
+pub const OBS_SSH_KEY_VAR: &str = "GEECTL_OBS_SSH_KEY";
 /// The credential-source hint appended to errors that need OBS credentials.
-pub const OBS_CREDENTIALS_HINT: &str =
-    "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])";
+pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)";
 /// Environment variable holding the Gitea API token (Bearer). Set
 /// exactly one of this and [`GITEA_TOKEN_FILE_VAR`].
 pub const GITEA_TOKEN_VAR: &str = "GEECTL_GITEA_TOKEN";
@@ -762,6 +851,164 @@ fn resolve_obs_bearer_with(
     }
 }
 
+/// Whether `value` is an SSH key fingerprint naming an
+/// agent-held key: `SHA256:` plus the unpadded base64 SHA-256
+/// of the public key blob, the form `ssh-add -l` prints and
+/// osc accepts as its `sshkey` value.
+fn is_sha256_fingerprint(value: &str) -> bool {
+    let Some(digest) = value.strip_prefix("SHA256:") else {
+        return false;
+    };
+    // 32 bytes base64-encode to 44 characters with one `=`
+    // padding character, which the fingerprint form omits.
+    digest.len() == 43
+        && digest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+}
+
+/// Validate one Signature key file: a regular file holding a
+/// PEM private key (mode 0600 or stricter on unix, like the
+/// Gitea key — a private key other users can read is a
+/// misconfiguration) or an OpenSSH public key line (the
+/// private half then lives in an agent, or beside it, and
+/// `ssh-keygen` finds it at signing time). Anything else is a
+/// `ConfigError` naming the path.
+fn validate_signature_key_file(
+    path: &Path,
+    open_file: SecretFileOpener<'_>,
+) -> Result<SignatureKey, GeectlError> {
+    let (mode, content) = open_file(path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("cannot read SSH key {}: {e}", path.display()),
+        )
+    })?;
+    if let Some(mode) = mode
+        && mode & 0o170000 != 0o100000
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "SSH key {} is not a regular file (mode {:o}); expected a plain file",
+                path.display(),
+                mode & 0o777
+            ),
+        ));
+    }
+    let text = content.trim_start_matches('\u{feff}').trim();
+    let is_private = text.starts_with("-----BEGIN ")
+        && text.contains("PRIVATE KEY-----")
+        && text.contains("-----END ");
+    if is_private {
+        if let Some(mode) = mode
+            && mode & 0o077 != 0
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "SSH key {} is readable by group or other (mode {:o}); run `chmod 600 {}`",
+                    path.display(),
+                    mode & 0o777,
+                    path.display()
+                ),
+            ));
+        }
+        return Ok(SignatureKey::File(path.to_path_buf()));
+    }
+    // A public key line: `<type> <base64> [comment]`, the
+    // authorized_keys form. The type names are the OpenSSH key
+    // types; the base64 is checked for shape only — ssh-keygen
+    // parses the key itself at signing time.
+    let mut fields = text.split_whitespace();
+    let key_type = fields.next().unwrap_or("");
+    let encoded = fields.next().unwrap_or("");
+    let is_public = matches!(
+        key_type,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ssh-dss"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+            | "ssh-ed25519-cert-v01@openssh.com"
+            | "ssh-rsa-cert-v01@openssh.com"
+            | "ecdsa-sha2-nistp256-cert-v01@openssh.com"
+            | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
+            | "ecdsa-sha2-nistp521-cert-v01@openssh.com"
+            | "sk-ssh-ed25519-cert-v01@openssh.com"
+            | "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+    ) && !encoded.is_empty()
+        && encoded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
+    if is_public {
+        return Ok(SignatureKey::File(path.to_path_buf()));
+    }
+    Err(GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "SSH key {} is neither a PEM private key nor an OpenSSH public key line",
+            path.display()
+        ),
+    ))
+}
+
+/// Resolve OBS Signature credentials from the named variables:
+/// the username plus the SSH key (a key file path, or a
+/// `SHA256:` fingerprint naming an agent-held key). Returns
+/// [`Credentials::None`] when neither is set. A half-configured
+/// pair is a `ConfigError`, like the Basic pair: silently
+/// dropping half the credential would fail later with a
+/// confusing auth error.
+fn resolve_obs_signature_with(
+    username_var: &str,
+    ssh_key_var: &str,
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Credentials, GeectlError> {
+    let username = vars(username_var);
+    let ssh_key = vars(ssh_key_var);
+    match (username, ssh_key) {
+        (None, None) => Ok(Credentials::None),
+        (Some(username), Some(ssh_key)) => {
+            let username = validate_signature_username(&username)
+                .map_err(|e| config_error(username_var, e))?;
+            let key = if is_sha256_fingerprint(ssh_key.trim()) {
+                SignatureKey::Fingerprint(ssh_key.trim().to_string())
+            } else if ssh_key.trim().starts_with("SHA256:") {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{ssh_key_var} is not a valid SHA256: fingerprint (expected SHA256: plus 43 unpadded base64 characters, as ssh-add -l prints); set it to that or to an SSH key file path"
+                    ),
+                ));
+            } else if ssh_key.trim().is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{ssh_key_var} is empty; set it to an SSH key file path or a SHA256: fingerprint"
+                    ),
+                ));
+            } else {
+                validate_signature_key_file(Path::new(ssh_key.trim()), open_file)
+                    .map_err(|e| config_error(ssh_key_var, e))?
+            };
+            Ok(Credentials::Signature { username, key })
+        }
+        (Some(_), None) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{username_var} is set but {ssh_key_var} is not"),
+        )),
+        (None, Some(_)) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{ssh_key_var} is set but {username_var} is not"),
+        )),
+    }
+}
+
 /// Split an API base URL into (scheme, host, explicit port): the
 /// scheme and host lowercased, the port the explicit one when the URL
 /// carries one. `http` and `https` only; a missing scheme, a missing
@@ -1039,8 +1286,9 @@ pub fn url_for_alias<'a>(
 
 /// The credential variable names for one instance alias: the alias
 /// as written in the config, uppercased (env vars are conventionally
-/// uppercase). Basic first, then the API-key pair.
-pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
+/// uppercase). Basic first, then the API-key pair, then the SSH
+/// key.
+pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String, String) {
     let upper = alias.to_ascii_uppercase();
     (
         format!("{OBS_USERNAME_VAR}_{upper}"),
@@ -1048,6 +1296,7 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
         format!("{OBS_PASSWORD_FILE_VAR}_{upper}"),
         format!("{OBS_APIKEY_VAR}_{upper}"),
         format!("{OBS_APIKEY_FILE_VAR}_{upper}"),
+        format!("{OBS_SSH_KEY_VAR}_{upper}"),
     )
 }
 
@@ -1070,13 +1319,19 @@ fn missing_obs_credentials(
         OBS_CREDENTIALS_HINT.to_string()
     };
     if let Ok(Some(alias)) = alias_for_url(url, instances) {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
+        let (
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+            ssh_key_var,
+        ) = obs_alias_vars(alias);
         let alias_vars = if basic_only {
             format!("{username_var} and {password_var} (or {password_file_var})")
         } else {
             format!(
-                "{apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var})"
+                "{apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var}), or {username_var} and {ssh_key_var}"
             )
         };
         let default_suffix = if same_api_url(url, default_url).unwrap_or(false) {
@@ -1102,7 +1357,7 @@ fn missing_obs_credentials(
     let alias_vars = if basic_only {
         "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
     } else {
-        "GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
+        "GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS>"
     };
     GeectlError::new(
         ErrorKind::MissingCredentials,
@@ -1221,7 +1476,7 @@ fn resolve_obs_basic_for_url_inner(
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
     if let Some(alias) = alias_for_url(url, instances)? {
-        let (username_var, password_var, password_file_var, _, _) = obs_alias_vars(alias);
+        let (username_var, password_var, password_file_var, _, _, _) = obs_alias_vars(alias);
         let alias_set = vars(&username_var).is_some()
             || vars(&password_var).is_some()
             || vars(&password_file_var).is_some();
@@ -1265,61 +1520,114 @@ fn resolve_obs_basic_for_url_inner(
     )
 }
 
-/// Resolve one scope's OBS credentials. The token takes
-/// precedence over a Basic pair, and a 401 on the token fails
-/// closed — the password is never fallen back to. A set token
-/// short-circuits before Basic validation runs, so a half-set
-/// Basic pair alongside a token is not an error.
+/// The credential variable names of one OBS scope: the plain
+/// variables, or one instance alias's.
+struct ObsScopeVars {
+    apikey: String,
+    apikey_file: String,
+    username: String,
+    password: String,
+    password_file: String,
+    ssh_key: String,
+}
+
+impl ObsScopeVars {
+    fn plain() -> Self {
+        ObsScopeVars {
+            apikey: OBS_APIKEY_VAR.to_string(),
+            apikey_file: OBS_APIKEY_FILE_VAR.to_string(),
+            username: OBS_USERNAME_VAR.to_string(),
+            password: OBS_PASSWORD_VAR.to_string(),
+            password_file: OBS_PASSWORD_FILE_VAR.to_string(),
+            ssh_key: OBS_SSH_KEY_VAR.to_string(),
+        }
+    }
+
+    fn alias(alias: &str) -> Self {
+        let (username, password, password_file, apikey, apikey_file, ssh_key) =
+            obs_alias_vars(alias);
+        ObsScopeVars {
+            apikey,
+            apikey_file,
+            username,
+            password,
+            password_file,
+            ssh_key,
+        }
+    }
+
+    fn any_set(&self, vars: VarLookup<'_>) -> bool {
+        [
+            &self.username,
+            &self.password,
+            &self.password_file,
+            &self.apikey,
+            &self.apikey_file,
+            &self.ssh_key,
+        ]
+        .iter()
+        .any(|name| vars(name).is_some())
+    }
+}
+
+/// Resolve one scope's OBS credentials. Precedence: the token,
+/// then a Basic pair (a password source is set), then Signature
+/// (an SSH key is set) — the order osc applies when a password
+/// is set. A 401 on the winning credential fails closed; a
+/// lower-precedence credential is never fallen back to. A set
+/// higher-precedence credential short-circuits before the
+/// lower ones validate, so a half-set pair alongside a token
+/// is not an error. A username with neither a password source
+/// nor an SSH key is a `ConfigError`: half a credential.
 fn resolve_obs_scope(
-    apikey_var: &str,
-    apikey_file_var: &str,
-    username_var: &str,
-    password_var: &str,
-    password_file_var: &str,
+    scope: &ObsScopeVars,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    let token_set = vars(apikey_var).is_some() || vars(apikey_file_var).is_some();
-    let basic_set = vars(username_var).is_some()
-        || vars(password_var).is_some()
-        || vars(password_file_var).is_some();
-    if token_set {
-        return resolve_obs_bearer_with(apikey_var, apikey_file_var, vars, read_file);
+    if vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some() {
+        return resolve_obs_bearer_with(&scope.apikey, &scope.apikey_file, vars, read_file);
     }
-    if basic_set {
+    if vars(&scope.password).is_some() || vars(&scope.password_file).is_some() {
         return resolve_obs_basic_with(
-            username_var,
-            password_var,
-            password_file_var,
+            &scope.username,
+            &scope.password,
+            &scope.password_file,
             vars,
             read_file,
         );
     }
+    if vars(&scope.ssh_key).is_some() {
+        return resolve_obs_signature_with(&scope.username, &scope.ssh_key, vars, open_file);
+    }
+    if vars(&scope.username).is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{} is set but no password source ({} or {}) or SSH key ({}) is",
+                scope.username, scope.password, scope.password_file, scope.ssh_key
+            ),
+        ));
+    }
     Ok(Credentials::None)
 }
 
-/// The plain-variable scope: the same token-or-Basic rule from the
+/// The plain-variable scope: the same precedence rule from the
 /// plain variable names.
 fn resolve_obs_plain(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    resolve_obs_scope(
-        OBS_APIKEY_VAR,
-        OBS_APIKEY_FILE_VAR,
-        OBS_USERNAME_VAR,
-        OBS_PASSWORD_VAR,
-        OBS_PASSWORD_FILE_VAR,
-        vars,
-        read_file,
-    )
+    resolve_obs_scope(&ObsScopeVars::plain(), vars, read_file, open_file)
 }
 
 /// Resolve OBS credentials strictly for one named instance —
 /// the `--instance` path. Only the alias's own variables resolve
 /// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` /
 /// `GEECTL_OBS_USERNAME_<ALIAS>` /
-/// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`); the plain variables
+/// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>` /
+/// `GEECTL_OBS_SSH_KEY_<ALIAS>`); the plain variables
 /// never apply here, and another instance's variables are never
 /// borrowed. A missing credential for the named instance is a
 /// `MissingCredentials` naming the variables to set — it fails closed
@@ -1330,24 +1638,17 @@ pub fn resolve_obs_for_instance(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
     let _ = url_for_alias(instances, alias)?;
-    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-        obs_alias_vars(alias);
-    let scoped = resolve_obs_scope(
-        &apikey_var,
-        &apikey_file_var,
-        &username_var,
-        &password_var,
-        &password_file_var,
-        vars,
-        read_file,
-    )?;
+    let scope = ObsScopeVars::alias(alias);
+    let scoped = resolve_obs_scope(&scope, vars, read_file, open_file)?;
     match scoped {
         Credentials::None => Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
-                "no credentials configured for instance {alias:?}; set {apikey_var} or {username_var} and {password_var}"
+                "no credentials configured for instance {alias:?}; set {}, or {} and {}, or {} and {}",
+                scope.apikey, scope.username, scope.password, scope.username, scope.ssh_key
             ),
         )),
         creds => Ok(creds),
@@ -1366,20 +1667,14 @@ pub fn resolve_obs_for_instance_optional(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
     let _ = url_for_alias(instances, alias)?;
-    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-        obs_alias_vars(alias);
-    if vars(&username_var).is_none()
-        && vars(&password_var).is_none()
-        && vars(&password_file_var).is_none()
-        && vars(&apikey_var).is_none()
-        && vars(&apikey_file_var).is_none()
-    {
+    if !ObsScopeVars::alias(alias).any_set(vars) {
         return Ok(None);
     }
     Ok(Some(resolve_obs_for_instance(
-        alias, instances, vars, read_file,
+        alias, instances, vars, read_file, open_file,
     )?))
 }
 
@@ -1391,17 +1686,7 @@ pub fn resolve_obs_for_instance_optional(
 /// whether the set is well-formed — so a missing credential and a
 /// half-set one differ here, without touching the resolver.
 pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
-    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-        obs_alias_vars(alias);
-    [
-        username_var,
-        password_var,
-        password_file_var,
-        apikey_var,
-        apikey_file_var,
-    ]
-    .iter()
-    .any(|name| vars(name).is_some())
+    ObsScopeVars::alias(alias).any_set(vars)
 }
 
 /// Resolve OBS credentials for one API URL, strictly:
@@ -1418,8 +1703,9 @@ pub fn resolve_obs_for_url(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file)? {
+    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file, open_file)? {
         Credentials::None => Err(missing_obs_credentials(url, default_url, instances, false)),
         credentials => Ok(credentials),
     }
@@ -1438,15 +1724,17 @@ pub fn resolve_obs_for_url_optional(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
-    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file)? {
+    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file, open_file)? {
         Credentials::None => Ok(None),
         credentials => Ok(Some(credentials)),
     }
 }
 
-/// Resolve OBS credentials — an API token (Bearer) or a
-/// username/password pair (Basic) — for one API URL.
+/// Resolve OBS credentials — an API token (Bearer), a
+/// username/password pair (Basic), or a username + SSH key
+/// (Signature) — for one API URL.
 ///
 /// Precedence: the matching alias's variables (see
 /// [`same_api_url`]), else the plain variables when this URL is
@@ -1463,42 +1751,38 @@ fn resolve_obs_for_url_inner(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
     if let Some(alias) = alias_for_url(url, instances)? {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
-        let alias_set = vars(&username_var).is_some()
-            || vars(&password_var).is_some()
-            || vars(&password_file_var).is_some()
-            || vars(&apikey_var).is_some()
-            || vars(&apikey_file_var).is_some();
-        if alias_set {
-            return resolve_obs_scope(
-                &apikey_var,
-                &apikey_file_var,
-                &username_var,
-                &password_var,
-                &password_file_var,
-                vars,
-                read_file,
-            );
+        let scope = ObsScopeVars::alias(alias);
+        if scope.any_set(vars) {
+            return resolve_obs_scope(&scope, vars, read_file, open_file);
         }
+        let ObsScopeVars {
+            apikey: apikey_var,
+            apikey_file: apikey_file_var,
+            username: username_var,
+            password: password_var,
+            password_file: password_file_var,
+            ssh_key: ssh_key_var,
+        } = scope;
         // No alias variables set: the URL may still be the
         // configured default, which takes the plain variables.
         if same_api_url(url, default_url)? {
-            return resolve_obs_plain(vars, read_file);
+            return resolve_obs_plain(vars, read_file, open_file);
         }
         return resolve_obs_unmatched_url(
             url,
             &format!(
-                "instance alias '{alias}' matches this URL — set {apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var})"
+                "instance alias '{alias}' matches this URL — set {apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var}), or {username_var} and {ssh_key_var}"
             ),
             vars,
             read_file,
+            open_file,
         );
     }
     if same_api_url(url, default_url)? {
-        return resolve_obs_plain(vars, read_file);
+        return resolve_obs_plain(vars, read_file, open_file);
     }
     // The example is rendered by the TOML serializer, not
     // `Debug`: `Debug` renders control characters as `\u{...}`,
@@ -1507,10 +1791,11 @@ fn resolve_obs_for_url_inner(
     resolve_obs_unmatched_url(
         url,
         &format!(
-            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> for that alias"
+            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> for that alias"
         ),
         vars,
         read_file,
+        open_file,
     )
 }
 
@@ -1530,19 +1815,20 @@ fn resolve_obs_for_url_inner(
 /// or malformed credentials are a `ConfigError` — in both modes,
 /// so no group needs its own dry-run leniency branch — unless a
 /// token is set for the same scope, in which case a half-configured
-/// Basic pair is ignored. A token and a Basic pair set for one scope
-/// resolve to the token (see `resolve_obs_scope`).
+/// Basic pair is ignored. Precedence within a scope is token,
+/// then Basic, then Signature (see `resolve_obs_scope`).
 pub fn resolve_for_call(
     url: &str,
     instance: Option<&str>,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
     dispatch_for_call(
         instance,
-        |alias| resolve_obs_for_instance(alias, instances, vars, read_file),
-        || resolve_obs_for_url(url, url, instances, vars, read_file),
+        |alias| resolve_obs_for_instance(alias, instances, vars, read_file, open_file),
+        || resolve_obs_for_url(url, url, instances, vars, read_file, open_file),
     )
 }
 
@@ -1578,8 +1864,9 @@ fn resolve_obs_unmatched_url(
     guidance: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_obs_plain(vars, read_file) {
+    match resolve_obs_plain(vars, read_file, open_file) {
         Ok(Credentials::None) => Ok(Credentials::None),
         Ok(_) => Err(GeectlError::new(
             ErrorKind::CredentialsNotForwarded,
@@ -2400,8 +2687,9 @@ pub struct EnvObsAuth;
 
 impl EnvObsAuth {
     /// OBS credentials for one API URL from the process
-    /// environment: an API token (Bearer) or a username/password
-    /// pair (Basic). See [`resolve_obs_for_url`] for the
+    /// environment: an API token (Bearer), a username/password
+    /// pair (Basic), or a username + SSH key (Signature). See
+    /// [`resolve_obs_for_url`] for the
     /// precedence and the fail-clear rule. `instances` is the
     /// config file's `[instances]` table: the alias variables for
     /// the matching alias are snapshotted alongside the plain ones,
@@ -2418,6 +2706,7 @@ impl EnvObsAuth {
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
+            &open_secret_file_production,
         )
     }
 
@@ -2438,6 +2727,7 @@ impl EnvObsAuth {
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
+            &open_secret_file_production,
         )
     }
 
@@ -2454,15 +2744,23 @@ impl EnvObsAuth {
             OBS_PASSWORD_FILE_VAR.to_string(),
             OBS_APIKEY_VAR.to_string(),
             OBS_APIKEY_FILE_VAR.to_string(),
+            OBS_SSH_KEY_VAR.to_string(),
         ];
         if let Some(alias) = alias_for_url(url, instances)? {
-            let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-                obs_alias_vars(alias);
+            let (
+                username_var,
+                password_var,
+                password_file_var,
+                apikey_var,
+                apikey_file_var,
+                ssh_key_var,
+            ) = obs_alias_vars(alias);
             names.push(username_var);
             names.push(password_var);
             names.push(password_file_var);
             names.push(apikey_var);
             names.push(apikey_file_var);
+            names.push(ssh_key_var);
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         snapshot_env(&refs)
@@ -2478,14 +2776,21 @@ impl EnvObsAuth {
         alias: &str,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
+        let (
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+            ssh_key_var,
+        ) = obs_alias_vars(alias);
         let names = [
             username_var,
             password_var,
             password_file_var,
             apikey_var,
             apikey_file_var,
+            ssh_key_var,
         ];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env(&refs)?;
@@ -2494,6 +2799,7 @@ impl EnvObsAuth {
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
+            &open_secret_file_production,
         )
     }
     /// OBS credentials strictly for one named instance from the
@@ -2509,14 +2815,21 @@ impl EnvObsAuth {
         alias: &str,
         instances: &[(String, String)],
     ) -> Result<Option<Credentials>, GeectlError> {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
+        let (
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+            ssh_key_var,
+        ) = obs_alias_vars(alias);
         let names = [
             username_var,
             password_var,
             password_file_var,
             apikey_var,
             apikey_file_var,
+            ssh_key_var,
         ];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env(&refs)?;
@@ -2525,6 +2838,7 @@ impl EnvObsAuth {
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
+            &open_secret_file_production,
         )
     }
 
@@ -2535,14 +2849,21 @@ impl EnvObsAuth {
     /// resolves, snapshotted again for this check. The resolver
     /// itself still fails closed on a missing credential.
     pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
+        let (
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+            ssh_key_var,
+        ) = obs_alias_vars(alias);
         let names = [
             username_var,
             password_var,
             password_file_var,
             apikey_var,
             apikey_file_var,
+            ssh_key_var,
         ];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env(&refs)?;
@@ -2567,16 +2888,24 @@ impl EnvObsAuth {
             OBS_PASSWORD_FILE_VAR.to_string(),
             OBS_APIKEY_VAR.to_string(),
             OBS_APIKEY_FILE_VAR.to_string(),
+            OBS_SSH_KEY_VAR.to_string(),
         ];
         for (alias, _) in instances {
-            let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-                obs_alias_vars(alias);
+            let (
+                username_var,
+                password_var,
+                password_file_var,
+                apikey_var,
+                apikey_file_var,
+                ssh_key_var,
+            ) = obs_alias_vars(alias);
             names.extend([
                 username_var,
                 password_var,
                 password_file_var,
                 apikey_var,
                 apikey_file_var,
+                ssh_key_var,
             ]);
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -4185,6 +4514,250 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    const TEST_PRIVATE_KEY: &str =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZQ==\n-----END OPENSSH PRIVATE KEY-----\n";
+    const TEST_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@example\n";
+    const TEST_FINGERPRINT: &str = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s";
+
+    #[test]
+    fn obs_signature_resolves_from_a_private_key_file() {
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+        ]);
+        let files = files(&[("/run/secrets/obs-key", TEST_PRIVATE_KEY)]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(
+            creds,
+            Credentials::Signature { ref username, key: SignatureKey::File(ref path) }
+            if username == "alice" && path == Path::new("/run/secrets/obs-key")
+        ));
+        assert_eq!(creds.username(), Some("alice"));
+    }
+
+    #[test]
+    fn obs_signature_resolves_from_a_public_key_file_and_a_fingerprint() {
+        // A public key file names the agent-held private half;
+        // it is not a secret, so a world-readable mode is fine.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/home/alice/.ssh/id_ed25519.pub"),
+        ]);
+        let files = files(&[("/home/alice/.ssh/id_ed25519.pub", TEST_PUBLIC_KEY)]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&files, Some(0o100644)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Signature { .. }));
+        // A fingerprint names an agent key directly and reads
+        // no file.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(
+            creds,
+            Credentials::Signature { key: SignatureKey::Fingerprint(ref fp), .. }
+            if fp == TEST_FINGERPRINT
+        ));
+    }
+
+    #[test]
+    fn obs_signature_half_configured_is_config_error() {
+        // Key without username.
+        let map = vars(&[(OBS_SSH_KEY_VAR, TEST_FINGERPRINT)]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_USERNAME_VAR));
+        // Username alone names every way to complete it.
+        let map = vars(&[(OBS_USERNAME_VAR, "alice")]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR));
+        // An empty key value is a misconfiguration, not a path.
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_SSH_KEY_VAR, "  ")]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR));
+    }
+
+    #[test]
+    fn obs_signature_key_file_is_validated() {
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+        ]);
+        // A group/other-readable private key is refused.
+        let files = files(&[("/run/secrets/obs-key", TEST_PRIVATE_KEY)]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&files, Some(0o100644)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("chmod 600"));
+        // Content that is neither a private key nor a public
+        // key line is refused, naming the variable.
+        let files = self::files(&[("/run/secrets/obs-key", "not a key\n")]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR));
+        // A missing file is refused.
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // A malformed fingerprint names the expected form
+        // instead of failing as a missing file.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "SHA256:short"),
+        ]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("not a valid SHA256: fingerprint"));
+        // Surrounding whitespace on a key path is trimmed, like
+        // the fingerprint form.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "  /run/secrets/obs-key  "),
+        ]);
+        let files = self::files(&[("/run/secrets/obs-key", TEST_PRIVATE_KEY)]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Signature { .. }));
+    }
+
+    #[test]
+    fn obs_signature_username_is_validated() {
+        // A colon is rejected too: no OBS login carries one,
+        // and `home:al:ice` is a subproject of `home:al`, not
+        // a distinct user home.
+        for bad in ["al\"ice", "al\\ice", "al\u{1}ice", "   ", "alïce", "al:ice"] {
+            let map = vars(&[(OBS_USERNAME_VAR, bad), (OBS_SSH_KEY_VAR, TEST_FINGERPRINT)]);
+            let err = resolve_obs_plain(
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{bad:?}");
+            assert!(err.context.contains(OBS_USERNAME_VAR));
+        }
+    }
+
+    #[test]
+    fn obs_precedence_is_token_then_basic_then_signature() {
+        // A password wins over an SSH key, as in osc.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Basic { .. }));
+        // An API key wins over both, and a half-configured SSH
+        // key under it is not validated.
+        let map = vars(&[
+            (OBS_APIKEY_VAR, "token-value"),
+            (OBS_SSH_KEY_VAR, "/nonexistent/key"),
+        ]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { .. }));
+    }
+
+    #[test]
+    fn obs_signature_alias_scope_and_no_forwarding() {
+        let instances = instances(&[("myinstance", "https://obs.example.org")]);
+        let map = vars(&[
+            ("GEECTL_OBS_USERNAME_MYINSTANCE", "alice"),
+            ("GEECTL_OBS_SSH_KEY_MYINSTANCE", TEST_FINGERPRINT),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://obs.example.org",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Signature { .. }));
+        assert!(obs_instance_vars_set("myinstance", &lookup(&map)));
+        // The plain SSH key never forwards to another instance.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_for_url(
+            "https://obs.example.org",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
+        assert!(err.context.contains("GEECTL_OBS_SSH_KEY_MYINSTANCE"));
+    }
+
     #[test]
     fn obs_has_any_credential_sees_plain_and_other_alias_variables() {
         // The absent-vs-misconfigured split: nothing set anywhere
@@ -4268,6 +4841,7 @@ mod tests {
                 "GEECTL_OBS_PASSWORD_FILE_MYINSTANCE".to_string(),
                 "GEECTL_OBS_APIKEY_MYINSTANCE".to_string(),
                 "GEECTL_OBS_APIKEY_FILE_MYINSTANCE".to_string(),
+                "GEECTL_OBS_SSH_KEY_MYINSTANCE".to_string(),
             )
         );
     }
@@ -4502,6 +5076,7 @@ mod tests {
                 &table,
                 &lookup(&map),
                 &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MissingCredentials, "url {url}");
@@ -4512,6 +5087,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -4674,6 +5250,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
@@ -4688,6 +5265,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "plain-token"));
@@ -4709,6 +5287,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
@@ -4729,6 +5308,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "plain-token"));
@@ -4749,6 +5329,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "plain-token"));
@@ -4771,6 +5352,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -4794,6 +5376,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -4818,6 +5401,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -4834,6 +5418,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -4854,6 +5439,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -5244,6 +5830,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
@@ -5261,6 +5848,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
@@ -5284,6 +5872,7 @@ mod tests {
             ]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -5303,6 +5892,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -5322,6 +5912,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(creds.is_none());
@@ -5335,6 +5926,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Some(Credentials::Bearer { ref token }) if token == "alias-token"));
@@ -5353,6 +5945,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Some(Credentials::Bearer { ref token }) if token == "alias-token"));
@@ -5369,6 +5962,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -5383,6 +5977,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);

@@ -287,9 +287,9 @@ fn windows_temp_fallback(
 }
 
 /// The credential variable bases scrubbed from every child
-/// process: the OBS username/password/API key, the Gitea token
-/// and SSH key, and the SCM token, each with its `_FILE` form
-/// and per-instance alias suffix (`GEECTL_GITEA_TOKEN_<ALIAS>`,
+/// process: the OBS username/password/API key/SSH key, the
+/// Gitea token and SSH key, and the SCM token, each with its
+/// `_FILE` form and per-instance alias suffix (`GEECTL_GITEA_TOKEN_<ALIAS>`,
 /// `GEECTL_GITEA_TOKEN_FILE_<ALIAS>`, and friends — see
 /// `crate::auth`). A name matches when it is a base or a base
 /// followed by `_` and a suffix, compared case-insensitively:
@@ -299,6 +299,7 @@ const CREDENTIAL_VAR_BASES: &[&str] = &[
     "GEECTL_OBS_USERNAME",
     "GEECTL_OBS_PASSWORD",
     "GEECTL_OBS_APIKEY",
+    "GEECTL_OBS_SSH_KEY",
     "GEECTL_GITEA_TOKEN",
     "GEECTL_GITEA_SSH_KEY",
     "GEECTL_SCM_TOKEN",
@@ -737,6 +738,8 @@ mod tests {
             "GEECTL_SCM_TOKEN_FILE",
             "GEECTL_GITEA_SSH_KEY",
             "GEECTL_GITEA_SSH_KEY_EXAMPLE",
+            "GEECTL_OBS_SSH_KEY",
+            "GEECTL_OBS_SSH_KEY_EXAMPLE",
         ]
         .iter()
         .map(|name| (*name, set_override(name, Some(OsString::from("secret")))))
@@ -744,6 +747,10 @@ mod tests {
         let url = set_override(
             "GEECTL_OBS_URL",
             Some(OsString::from("https://example.org")),
+        );
+        let agent = set_override(
+            "SSH_AUTH_SOCK",
+            Some(OsString::from("/run/user/1000/ssh-agent.sock")),
         );
         let cmd = command("git");
         let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
@@ -761,6 +768,13 @@ mod tests {
             OsStr::new("GEECTL_OBS_URL"),
             Some(OsStr::new("https://example.org"))
         )));
+        // The agent socket is not a credential selector: a
+        // child that signs with an agent-held key still needs
+        // it, so the scrub retains it.
+        assert!(envs.contains(&(
+            OsStr::new("SSH_AUTH_SOCK"),
+            Some(OsStr::new("/run/user/1000/ssh-agent.sock"))
+        )));
         let mut explicit = command("git");
         explicit.env("GEECTL_GITEA_TOKEN", "explicit");
         let envs: Vec<(&OsStr, Option<&OsStr>)> = explicit.get_envs().collect();
@@ -768,6 +782,7 @@ mod tests {
             OsStr::new("GEECTL_GITEA_TOKEN"),
             Some(OsStr::new("explicit"))
         )));
+        restore_override("SSH_AUTH_SOCK", agent);
         restore_override("GEECTL_OBS_URL", url);
         for (name, pin) in pins.into_iter().rev() {
             restore_override(name, pin);

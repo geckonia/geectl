@@ -639,7 +639,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "listing maintained instances requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "listing maintained instances requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         // Only the no-match 404 is the empty answer: the branch
@@ -780,7 +782,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "branching a maintained package requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "branching a maintained package requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         // A permission denial here names the `:Update` fallback:
@@ -872,7 +876,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "creating a maintenance incident requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "creating a maintenance incident requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut query = vec![("cmd", "createmaintenanceincident")];
