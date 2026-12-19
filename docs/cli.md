@@ -500,7 +500,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 ## `prjconf` — project-config reads, validated write and cleanup
 
 - `geectl prjconf show <PROJECT>` — Show a project's raw prjconf.
-- `geectl prjconf set <PROJECT> --from-file <FROM_FILE>` — Set a project's prjconf from a file (`-` reads stdin); the candidate is validated locally first in every architecture/repository combination it can be active in (a parse error or unclosed `%if` refuses, nothing written; a branch keyed on a conditionally defined, redefined or undefined macro, on the inherited-project environment, or on a conditional/default expansion, and macro-expanded content, refuse as `unsupported_candidate`), an unchanged candidate writes nothing, an empty file deletes the config; dry-run is the default, `--live` writes
+- `geectl prjconf set <PROJECT> --from-file <FROM_FILE>` — Set a project's prjconf from a file (`-` reads stdin); the candidate is validated locally first in every architecture/repository combination it can be active in (a parse error or unclosed `%if` refuses, nothing written; a branch keyed on a conditionally defined, redefined or undefined macro, on the inherited-project environment, or on a conditional/default expansion, an affixed header macro reference, and macro-expanded content, refuse as `unsupported_candidate`), an unchanged candidate writes nothing, an empty file deletes the config; dry-run is the default, `--live` writes
 - `geectl prjconf validate <PROJECT>` — Validate a project's prjconf across its repositories.
 - `geectl prjconf clean <PROJECT>` — Clean a project's prjconf; key flags: --include-path-dependent
 
