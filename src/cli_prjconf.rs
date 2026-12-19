@@ -71,8 +71,9 @@ pub enum PrjconfCommand {
     /// gate does not model (a branch keyed on a conditionally
     /// defined, redefined or undefined macro, on the
     /// inherited-project environment, or on a
-    /// conditional/default expansion, and macro-expanded
-    /// content) refuses the set and nothing is written. An
+    /// conditional/default expansion, an affixed header macro
+    /// reference, and macro-expanded content) refuses the set
+    /// and nothing is written. An
     /// unchanged candidate writes nothing. An empty file
     /// deletes the config.
     Set {
