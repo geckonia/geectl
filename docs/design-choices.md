@@ -235,9 +235,11 @@ The first 401 on a request that presented a credential trips
 a per-credential, per-origin circuit breaker, persisted for
 one hour under `$XDG_STATE_HOME/geectl/auth-breaker/` and
 refusing later requests with that credential locally, before
-anything is sent. The persisted form is a salted fingerprint
-of the credential plus the origin, kind, and login — never
-the secret — in a 0600 file in a 0700 directory, written
+anything is sent. The persisted form is an Argon2id
+fingerprint of the credential (salted per install, so a leaked
+state directory is not a fast offline password oracle) plus
+the origin, kind, and login — never the secret — in a 0600
+file in a 0700 directory, written
 atomically under a flock; a corrupt file fails closed naming
 the path. Recovery is fixing the credential (a changed
 credential probes at once), waiting out the cooldown (one

@@ -27,6 +27,13 @@ name = "hot_paths"
 harness = false
 
 [dependencies]
+# Argon2id for the auth-breaker persisted fingerprint (see
+# `src/auth_breaker.rs`): the fingerprint names a file in a
+# state directory that also holds its salt, so it must be a
+# slow KDF output, not a fast hash a leaked directory turns
+# into an offline password oracle. Default features off: the
+# PHC string form and RNG are not needed, only the raw KDF.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 base64 = "0.23"
 chardetng = "1"
 clap = { version = "4", features = ["derive", "string"] }
