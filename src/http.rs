@@ -85,14 +85,17 @@
 //! for one hour, and later requests carrying that credential
 //! are refused locally (see `crate::auth_breaker`). A changed
 //! credential probes at once; a 403 or a proxy 407 never
-//! trips it.
+//! trips it. A designated recovery request
+//! ([`HttpClient::get_with_recovery`]) runs past the
+//! in-process bound on consecutive 401s after a proven
+//! success, never past a trip.
 //!
 //! Non-2xx statuses are converted to a [`crate::error::GeectlError`] at
 //! this layer, before any caller sees the body, so callers never have to
 //! remember to check the status.
 
 use crate::auth::{AuthProvider, Credentials, validate_basic, validate_bearer_token};
-use crate::auth_breaker::{AuthBreaker, BreakerKey};
+use crate::auth_breaker::{AuthBreaker, BreakerAdmission, BreakerKey};
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
@@ -892,6 +895,26 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
 pub trait HttpClient: Sync {
     fn get(&self, url: &str) -> Result<String, GeectlError>;
     fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError>;
+    /// GET a URL as the designated recovery request after a
+    /// resource-specific 401: the proving step whose 2xx
+    /// shows the credential still works (the warm listing
+    /// after an unfetched binary refuses its download). The
+    /// auth breaker admits it past the in-process bound on
+    /// consecutive 401s after a proven success — parallel
+    /// workers can exhaust that bound before any recovery
+    /// request returns — and refuses it like any other
+    /// request when the credential is tripped or a recovery
+    /// probe was already rejected past the bound (see
+    /// `crate::auth_breaker`). The default is a plain
+    /// [`HttpClient::get_with`]: fakes that record only
+    /// `get_with` keep working. [`UreqClient`] overrides it.
+    fn get_with_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        self.get_with(url, credentials)
+    }
     /// GET a URL carrying extra request headers — for JSON APIs, an
     /// identifying `User-Agent` and `Accept: application/json`,
     /// which the shared `get` never sends (it asks for
@@ -924,6 +947,24 @@ pub trait HttpClient: Sync {
             ErrorKind::InternalError,
             "this HTTP client cannot download binary bodies",
         ))
+    }
+    /// [`HttpClient::get_bytes`] as the designated recovery
+    /// request: the download that completes a recovery the
+    /// proving step started (the warmed binary after its
+    /// warm listing succeeded), admitted past the auth
+    /// breaker's in-process consecutive-401 bound like
+    /// [`HttpClient::get_with_recovery`]. Parallel workers'
+    /// binary 401s can exhaust that bound between the warm
+    /// success and this download; refusing it would fail a
+    /// download the warm already recovered. The default is a
+    /// plain [`HttpClient::get_bytes`]. [`UreqClient`]
+    /// overrides it.
+    fn get_bytes_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.get_bytes(url, credentials)
     }
     /// GET a URL carrying extra request headers and return the raw
     /// response bytes, capped at `max_bytes`. The byte counterpart
@@ -992,6 +1033,22 @@ pub trait HttpClient: Sync {
             ErrorKind::InternalError,
             "this HTTP client cannot stream downloads to disk",
         ))
+    }
+    /// [`HttpClient::get_to_file`] as the designated
+    /// recovery request, like
+    /// [`HttpClient::get_bytes_recovery`]: the streamed
+    /// completion of a dep download parallel workers' binary
+    /// 401s must not refuse at the auth breaker's in-process
+    /// bound. The default is a plain
+    /// [`HttpClient::get_to_file`]. [`UreqClient`] overrides
+    /// it.
+    fn get_to_file_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file(url, credentials, path)
     }
 
     /// GET a URL and return the response body as a streaming
@@ -1512,6 +1569,7 @@ impl UreqClient {
             &ranged_headers,
             false,
             false,
+            false,
             |resp, _attempt| {
                 let original = slot.lock().unwrap().clone();
                 read_ranged_body(resp, max_bytes, original.as_ref())
@@ -1641,18 +1699,26 @@ impl UreqClient {
     /// Consult the auth breaker before a credentialed
     /// request is sent: a tripped credential is refused
     /// locally, with nothing reaching the wire. Returns the
-    /// key the outcome is recorded under, or `None` when the
-    /// request carries no credential to protect.
+    /// admission the outcome is recorded under, or `None`
+    /// when the request carries no credential to protect. A
+    /// recovery request is admitted past the in-process
+    /// consecutive-401 bound (see
+    /// [`HttpClient::get_with_recovery`]).
     fn breaker_check(
         &self,
         url: &str,
         credentials: &Credentials,
-    ) -> Result<Option<BreakerKey>, GeectlError> {
+        recovery: bool,
+    ) -> Result<Option<BreakerAdmission>, GeectlError> {
         let Some(key) = BreakerKey::for_request(url, credentials)? else {
             return Ok(None);
         };
-        self.auth_breaker.check(&key)?;
-        Ok(Some(key))
+        let admission = if recovery {
+            self.auth_breaker.check_recovery(key)?
+        } else {
+            self.auth_breaker.check(key)?
+        };
+        Ok(Some(admission))
     }
 
     /// Record a response outcome with the auth breaker. A
@@ -1663,17 +1729,155 @@ impl UreqClient {
     /// credential proven: a binary that then refuses both
     /// the cookie and the Basic retry must not trip the
     /// breaker before the warm listing can run.
-    fn breaker_record(&self, key: Option<&BreakerKey>, applied: &AppliedAuth, status: u16) {
-        let Some(key) = key else {
+    fn breaker_record(
+        &self,
+        admission: Option<&BreakerAdmission>,
+        applied: &AppliedAuth,
+        status: u16,
+    ) {
+        let Some(admission) = admission else {
             return;
         };
         if applied.used_cookie() {
             if (200..300).contains(&status) {
-                self.auth_breaker.record_session_success(key);
+                self.auth_breaker.record_session_success(&admission.key);
             }
             return;
         }
-        self.auth_breaker.record(key, status);
+        self.auth_breaker.record_admission(admission, status);
+    }
+
+    /// One byte GET, ordinary or designated recovery: the
+    /// shared body of [`HttpClient::get_bytes`] and
+    /// [`HttpClient::get_bytes_recovery`].
+    fn get_bytes_inner(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        recovery: bool,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.get_with_body(
+            url,
+            credentials,
+            None,
+            &[],
+            false,
+            false,
+            recovery,
+            |resp, _attempt| read_body_bytes_capped(resp.into_body().into_reader()),
+            None,
+            MAX_BODY_BYTES,
+        )
+    }
+
+    /// One streamed GET, ordinary or designated recovery:
+    /// the shared body of [`HttpClient::get_to_file`] and
+    /// [`HttpClient::get_to_file_recovery`].
+    fn get_to_file_inner(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        recovery: bool,
+    ) -> Result<u64, GeectlError> {
+        self.get_with_body(
+            url,
+            credentials,
+            None,
+            &[],
+            false,
+            true,
+            recovery,
+            |resp, attempt| {
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
+                // Copy in a loop, not `io::copy`: a read failure is the
+                // network, a write failure is the disk, and the two must
+                // not share one error kind.
+                let mut reader = resp.into_body().into_reader();
+                let mut buf = [0u8; 65536];
+                let mut bytes: u64 = 0;
+                loop {
+                    // `io::copy` retries `Interrupted` reads internally;
+                    // the manual loop must do the same, or a transient
+                    // EINTR fails the whole download.
+                    let n = match reader.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            // A read timeout is a timeout, not a network
+                            // error: a stalled transfer must be
+                            // distinguishable from a severed one. The
+                            // error retries either way (see
+                            // `get_with_body`), but the kind decides what
+                            // the caller sees when the budget runs out
+                            // (see `download_io_error`).
+                            // A retry follows, so the partial file goes
+                            // first: the next attempt creates it
+                            // exclusively, and a stale partial would
+                            // read as a name collision instead. On the
+                            // final attempt the partial stays, as the
+                            // trait documents — the caller deletes it.
+                            // If the delete fails the retry cannot
+                            // proceed, so the read error is reported at
+                            // once instead of being masked behind the
+                            // collision the next attempt would hit.
+                            if attempt < RETRY_POLICY.max_retries
+                                && std::fs::remove_file(path).is_err()
+                            {
+                                return Err(download_io_error(DownloadIoPhase::Read, path, &e));
+                            }
+                            return Err(download_io_error(DownloadIoPhase::Read, path, &e));
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n])
+                        .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
+                    bytes += n as u64;
+                }
+                file.sync_all()
+                    .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
+                Ok(bytes)
+            },
+            None,
+            MAX_BODY_BYTES,
+        )
+    }
+
+    /// One text GET, ordinary or designated recovery: the
+    /// shared body of [`HttpClient::get_with`] and
+    /// [`HttpClient::get_with_recovery`] on the production
+    /// client.
+    fn get_text(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        recovery: bool,
+    ) -> Result<String, GeectlError> {
+        // The endpoint selection for this read: public or
+        // authenticated, reported once per call, not per attempt.
+        self.debug_endpoint(url, credentials);
+        self.get_with_body(
+            url,
+            credentials,
+            Some("application/xml"),
+            &[],
+            true,
+            false,
+            recovery,
+            |resp, _attempt| {
+                let text = self.read_response_body(resp.into_body().into_reader(), "GET", url)?;
+                self.debug_body("response", "GET", url, &text);
+                Ok(text)
+            },
+            None,
+            MAX_BODY_BYTES,
+        )
     }
 
     /// The retry executor, counted: one `http_errors` increment
@@ -1688,6 +1892,7 @@ impl UreqClient {
         credentials: &Credentials,
         emit_debug_attempts: bool,
         retry_timeouts: bool,
+        recovery: bool,
         io_error_kind: ErrorKind,
         retry_body_error: impl Fn(&GeectlError) -> bool,
         make_request: impl FnMut() -> Result<
@@ -1707,6 +1912,7 @@ impl UreqClient {
             credentials,
             emit_debug_attempts,
             retry_timeouts,
+            recovery,
             io_error_kind,
             retry_body_error,
             make_request,
@@ -1756,6 +1962,7 @@ impl UreqClient {
         credentials: &Credentials,
         emit_debug_attempts: bool,
         retry_timeouts: bool,
+        recovery: bool,
         io_error_kind: ErrorKind,
         retry_body_error: impl Fn(&GeectlError) -> bool,
         mut make_request: impl FnMut() -> Result<
@@ -1772,7 +1979,7 @@ impl UreqClient {
         // Credentials never travel over cleartext http, except to a
         // loopback host (see require_credentials_transport).
         require_credentials_transport(url, credentials)?;
-        let breaker_key = self.breaker_check(url, credentials)?;
+        let breaker_admission = self.breaker_check(url, credentials, recovery)?;
         let mut last_error: Option<GeectlError>;
         let mut last_desc: String;
         // Whether an earlier attempt already failed ambiguously (a
@@ -1810,7 +2017,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_key.as_ref(), &applied, status);
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop the refused cookie even when the
                         // one Basic retry is already spent (a
@@ -2139,7 +2346,7 @@ impl UreqClient {
         >,
     ) -> Result<String, GeectlError> {
         require_credentials_transport(url, credentials)?;
-        let breaker_key = self.breaker_check(url, credentials)?;
+        let breaker_admission = self.breaker_check(url, credentials, false)?;
         debug_assert!(
             !is_retryable_method(method),
             "{method} must stay non-retryable; {non_retryable_reason}"
@@ -2161,7 +2368,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_key.as_ref(), &applied, status);
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop even when the retry is spent, as
                         // in the retry executor.
@@ -2250,9 +2457,9 @@ impl UreqClient {
     /// attempt already consumed the timeout budget, and retrying
     /// it multiplies the documented total into a multi-minute
     /// stall.
-    // Ten parameters: the loop is shared by every GET shape, and
-    // the timeout-retry flag is a deliberate per-caller policy knob,
-    // not a parameter to bundle away. The agent is a parameter so
+    // Eleven parameters: the loop is shared by every GET shape, and
+    // the timeout-retry and recovery flags are deliberate per-caller
+    // policy knobs, not parameters to bundle away. The agent is a parameter so
     // the capped read can run on its recording agent; every other
     // caller passes the client's own. The last two are the ranged
     // read's: `empty_on_status` and `error_body_cap` (see
@@ -2268,6 +2475,7 @@ impl UreqClient {
         extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
         retry_timeouts: bool,
+        recovery: bool,
         read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
         empty_on_status: EmptyOnStatus<'_, T>,
         error_body_cap: usize,
@@ -2278,6 +2486,7 @@ impl UreqClient {
             credentials,
             emit_debug_attempts,
             retry_timeouts,
+            recovery,
             ErrorKind::NetworkError,
             |e| is_retryable_body_error(e, retry_timeouts),
             || {
@@ -2311,6 +2520,7 @@ impl UreqClient {
         extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
         retry_timeouts: bool,
+        recovery: bool,
         read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
         empty_on_status: EmptyOnStatus<'_, T>,
         error_body_cap: usize,
@@ -2323,6 +2533,7 @@ impl UreqClient {
             extra_headers,
             emit_debug_attempts,
             retry_timeouts,
+            recovery,
             read_body,
             empty_on_status,
             error_body_cap,
@@ -2356,7 +2567,7 @@ impl UreqClient {
         // anyway — the guard still runs per hop, so a credentialed
         // first hop over plain http fails here instead of leaking.
         require_credentials_transport(url, credentials)?;
-        let breaker_key = self.breaker_check(url, credentials)?;
+        let breaker_admission = self.breaker_check(url, credentials, false)?;
         // A session cookie refused with 401 drops and the hop
         // retries once with Basic auth, like every other path.
         // Later hops carry no credentials (the caller strips
@@ -2373,7 +2584,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
-                    self.breaker_record(breaker_key.as_ref(), &applied, status);
+                    self.breaker_record(breaker_admission.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         self.drop_session_cookie(&applied);
                         if !cookie_retry_used {
@@ -2715,8 +2926,9 @@ impl UreqClient {
             "PUT",
             url,
             credentials,
-            true, // emit_debug_attempts: PUT always emits attempt lines
-            true, // retry_timeouts: PUT always retries a timeout
+            true,  // emit_debug_attempts: PUT always emits attempt lines
+            true,  // retry_timeouts: PUT always retries a timeout
+            false, // recovery: a PUT is never the proving step
             // A socket error after connect means the request
             // was sent and the outcome is unknown — the PUT may
             // have applied while its response was lost. It
@@ -4042,24 +4254,15 @@ impl HttpClient for UreqClient {
     }
 
     fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
-        // The endpoint selection for this read: public or
-        // authenticated, reported once per call, not per attempt.
-        self.debug_endpoint(url, credentials);
-        self.get_with_body(
-            url,
-            credentials,
-            Some("application/xml"),
-            &[],
-            true,
-            false,
-            |resp, _attempt| {
-                let text = self.read_response_body(resp.into_body().into_reader(), "GET", url)?;
-                self.debug_body("response", "GET", url, &text);
-                Ok(text)
-            },
-            None,
-            MAX_BODY_BYTES,
-        )
+        self.get_text(url, credentials, false)
+    }
+
+    fn get_with_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        self.get_text(url, credentials, true)
     }
 
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
@@ -4075,6 +4278,7 @@ impl HttpClient for UreqClient {
             None,
             headers,
             true,
+            false,
             false,
             |resp, _attempt| {
                 let text = self.read_response_body(resp.into_body().into_reader(), "GET", url)?;
@@ -4096,6 +4300,7 @@ impl HttpClient for UreqClient {
             &[],
             true,
             false,
+            false,
             |resp, _attempt| {
                 let text = read_response_body_transcoded(resp.into_body().into_reader())?;
                 self.debug_body("response", "GET", url, &text);
@@ -4107,17 +4312,15 @@ impl HttpClient for UreqClient {
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
-        self.get_with_body(
-            url,
-            credentials,
-            None,
-            &[],
-            false,
-            false,
-            |resp, _attempt| read_body_bytes_capped(resp.into_body().into_reader()),
-            None,
-            MAX_BODY_BYTES,
-        )
+        self.get_bytes_inner(url, credentials, false)
+    }
+
+    fn get_bytes_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.get_bytes_inner(url, credentials, true)
     }
 
     fn get_bytes_with_headers(
@@ -4160,72 +4363,16 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_with_body(
-            url,
-            credentials,
-            None,
-            &[],
-            false,
-            true,
-            |resp, attempt| {
-                let mut file = std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
-                // Copy in a loop, not `io::copy`: a read failure is the
-                // network, a write failure is the disk, and the two must
-                // not share one error kind.
-                let mut reader = resp.into_body().into_reader();
-                let mut buf = [0u8; 65536];
-                let mut bytes: u64 = 0;
-                loop {
-                    // `io::copy` retries `Interrupted` reads internally;
-                    // the manual loop must do the same, or a transient
-                    // EINTR fails the whole download.
-                    let n = match reader.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            // A read timeout is a timeout, not a network
-                            // error: a stalled transfer must be
-                            // distinguishable from a severed one. The
-                            // error retries either way (see
-                            // `get_with_body`), but the kind decides what
-                            // the caller sees when the budget runs out
-                            // (see `download_io_error`).
-                            // A retry follows, so the partial file goes
-                            // first: the next attempt creates it
-                            // exclusively, and a stale partial would
-                            // read as a name collision instead. On the
-                            // final attempt the partial stays, as the
-                            // trait documents — the caller deletes it.
-                            // If the delete fails the retry cannot
-                            // proceed, so the read error is reported at
-                            // once instead of being masked behind the
-                            // collision the next attempt would hit.
-                            if attempt < RETRY_POLICY.max_retries
-                                && std::fs::remove_file(path).is_err()
-                            {
-                                return Err(download_io_error(DownloadIoPhase::Read, path, &e));
-                            }
-                            return Err(download_io_error(DownloadIoPhase::Read, path, &e));
-                        }
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    file.write_all(&buf[..n])
-                        .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
-                    bytes += n as u64;
-                }
-                file.sync_all()
-                    .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
-                Ok(bytes)
-            },
-            None,
-            MAX_BODY_BYTES,
-        )
+        self.get_to_file_inner(url, credentials, path, false)
+    }
+
+    fn get_to_file_recovery(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file_inner(url, credentials, path, true)
     }
 
     fn get_event_stream(
@@ -8351,6 +8498,100 @@ mod tests {
         second.get_with(&url, &basic("alice")).unwrap();
         let requests = server.requests();
         assert_eq!(requests.len(), 5, "{requests:?}");
+    }
+
+    #[test]
+    fn auth_breaker_recovery_request_runs_past_the_bound_and_stops_when_rejected() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        // Proven success, then resource-specific 401s exhaust
+        // the in-process bound: an ordinary request is refused
+        // locally, the designated recovery request runs and
+        // its success resets the bound. Exhausted again, the
+        // recovery request runs once and its 401 stops both
+        // ordinary and further recovery requests.
+        let server = SessionServer::serve(vec![
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+        ]);
+        let url = server.url();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        client.get_with_recovery(&url, &basic("alice")).unwrap();
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let err = client.get_with_recovery(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let err = client.get_with_recovery(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 9, "{requests:?}");
+    }
+
+    #[test]
+    fn auth_breaker_recovery_downloads_run_past_the_bound() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        // The warmed download and its streamed completion are
+        // designated recovery requests like the warm listing:
+        // bound-exhausted ordinary downloads are refused
+        // locally, recovery downloads run.
+        let server = SessionServer::serve(vec![
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let err = client.get_bytes(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(
+            client.get_bytes_recovery(&url, &basic("alice")).unwrap(),
+            b"ok"
+        );
+        for _ in 0..3 {
+            let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("auth-breaker-recovery-file");
+        let path = dir.0.join("download.bin");
+        let err = client
+            .get_to_file(&url, &basic("alice"), &path)
+            .unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(
+            client
+                .get_to_file_recovery(&url, &basic("alice"), &path)
+                .unwrap(),
+            2
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 9, "{requests:?}");
     }
 
     #[test]

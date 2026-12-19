@@ -249,7 +249,16 @@ credential that already proved itself in the process does
 not persist a trip on a later 401 — that refusal is
 resource-specific (a download-on-demand binary answers 401
 to valid credentials) — but consecutive 401s after a proven
-success are bounded in-process. When no state directory can
+success are bounded in-process. The designated recovery
+requests (the warm listing after an unfetched binary refuses
+its download, and the warmed download completing it) run
+past that bound, never past a trip:
+parallel dep downloads can exhaust the bound with binary
+401s before any warm listing returns, and refusing the
+listing would fail valid credentials. A recovery request
+rejected past the bound stops further recovery requests
+until the next proven success, so a genuinely rejected
+credential still stops. When no state directory can
 be resolved the breaker still applies for the life of the
 client.
 

@@ -167,7 +167,12 @@ cookie-authenticated 401 never trip it, a cookie-authenticated
 2xx proves the session for that login, and a credential
 that already proved itself in the process does not persist a
 trip on a resource-specific 401 (consecutive 401s are still
-bounded in-process).
+bounded in-process; the designated recovery requests — the
+warm listing after an unfetched binary refuses its download
+and the warmed download completing it — run past that bound,
+never past a trip, and a recovery
+request rejected past the bound stops further recovery
+requests until the next proven success).
 
 ## Auth (`src/auth.rs`, `src/http.rs`)
 
