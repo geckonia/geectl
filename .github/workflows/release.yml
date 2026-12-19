@@ -69,7 +69,7 @@ jobs:
       # minus the `v`, or the dispatch input) and requires exact
       # equality with the [package] version in Cargo.toml, failing
       # closed on a workspace-inherited version with no literal.
-      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/check-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: version
         with:
           version: ${{ inputs.version }}
@@ -128,7 +128,7 @@ jobs:
       # line that moves the release toolchain. The shared
       # read-rust-version step exports RUSTUP_TOOLCHAIN so the
       # derived version outranks rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -214,7 +214,7 @@ jobs:
       # than shipping unsigned artifacts. Every published file (the
       # tarballs, their per-asset checksums, the combined checksums)
       # gets a detached `.asc` signature; every glob must match.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/sign-artifacts@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -227,7 +227,7 @@ jobs:
 
       # Attest the tarballs' build provenance between download and release, so
       # a provenance failure costs the tag and leaves nothing published.
-      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/attest-provenance@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           # Only the tarballs: the checksums and signatures are
           # generated in this job, not received from the build jobs,
@@ -305,7 +305,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -314,7 +314,7 @@ jobs:
       # version already on the registry (registry versions are
       # immutable, so a re-run is safe), and fails loudly on an
       # unknown registry state instead of publishing over it.
-      - uses: geckonia/shared-ci-actions/crates-publish@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/crates-publish@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           crates: geectl
           version: ${{ needs.check-version.outputs.version }}
@@ -348,12 +348,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           released: ${{ needs.check-version.outputs.version }}
