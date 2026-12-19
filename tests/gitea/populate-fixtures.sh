@@ -100,13 +100,6 @@ if [ -z "$TOKEN" ]; then
     exit 1
 fi
 
-# GET status code only, no body: the token is in the header and the
-# body is never printed. Exits non-zero only on a transport failure.
-status() {
-    curl --max-time 10 -s -o /dev/null -w "%{http_code}" \
-        -H "Authorization: token $TOKEN" "$1"
-}
-
 # POST a JSON body; on an HTTP error curl -f exits non-zero and prints
 # only its own error line — the response body is suppressed, not
 # shown. On success the body is discarded (>/dev/null). The token is
@@ -118,7 +111,8 @@ post_json() {
         -d "$2" "$1" >/dev/null
 }
 
-org_code="$(status "$BASE_URL/api/v1/orgs/pool")" || org_code=000
+# Status code only, no body: the token is in the header.
+org_code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/orgs/pool")" || org_code=000
 if [ "$org_code" = "000" ]; then
     echo "org pool check failed: transport error" >&2
     exit 1
@@ -130,7 +124,8 @@ else
     echo "org pool created"
 fi
 
-code="$(status "$BASE_URL/api/v1/repos/pool/systemd")" || code=000
+# Status code only, no body: the token is in the header.
+code="$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" -H "Authorization: token $TOKEN" "$BASE_URL/api/v1/repos/pool/systemd")" || code=000
 if [ "$code" = "000" ]; then
     echo "repo pool/systemd check failed: transport error" >&2
     exit 1

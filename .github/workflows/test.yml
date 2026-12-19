@@ -39,11 +39,12 @@ jobs:
       # asserts it is the one in use.
       # A failed curl transfer can still print an HTTP status, so a
       # capture that discards curl's exit status can dispatch on a
-      # truncated answer. The guard's self-test carries the planted
-      # shapes it must catch; the scan covers every workflow, test
-      # and script, since the lockfile and provision scripts capture
-      # HTTP statuses the same way. An empty scan or a checker error
-      # fails, never passes silently.
+      # truncated answer. The guard is an allowlist: only the
+      # canonical capture (|| code=000) and plain assignment
+      # captures pass, checked as logical lines with quoting
+      # stripped for scrutiny. The scan covers every workflow,
+      # test and script. An empty
+      # scan or a checker error fails, never passes silently.
       - name: Run the curl-status guard
         run: |
           set -euo pipefail
