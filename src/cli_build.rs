@@ -56,11 +56,11 @@ use crate::http::{Timeout, UreqClient};
 use crate::local_build::default_cache_dir;
 use crate::obs::build::wipe_binaries_scope_suffix;
 use crate::obs::{
-    BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
-    BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
-    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome,
-    VerdictScope, WipeBinariesOptions, WipeCode, parse_build_log_url, results_across_instances,
-    summarize_build_log,
+    BinaryFile, BuildDisplay, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary,
+    BuildLogVerdict, BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults,
+    JobHistoryEntry, JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery,
+    VerdictOutcome, VerdictScope, WipeBinariesOptions, WipeCode, parse_build_log_url,
+    results_across_instances, summarize_build_log,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::mutation_result;
@@ -180,6 +180,19 @@ pub enum BuildCommand {
         /// Wake the wait on the OBS event bus between polls.
         #[arg(long)]
         event_bus: bool,
+    },
+    /// Read the revision-bound build display for a package at
+    /// one unexpanded source revision: one row per
+    /// repository/architecture/flavor cell, each state proven
+    /// for the revision or reported unbound/`unknown`.
+    Display {
+        /// The project the package is in.
+        project: String,
+        /// The package to read the display for.
+        package: String,
+        /// The unexpanded source srcmd5 to bind rows to.
+        #[arg(long)]
+        revision: String,
     },
     /// Read the build log for a package.
     BuildLog {
@@ -917,6 +930,17 @@ pub fn run_build(
         // Unreachable: check-sonames returns before dispatch.
         BuildCommand::CheckSonames { .. } => {
             unreachable!("check-sonames returns before dispatch")
+        }
+        BuildCommand::Display {
+            project,
+            package,
+            revision,
+        } => {
+            let display = client.build_display(&project, &package, &revision)?;
+            Ok((
+                display_payload(&display),
+                with_header(&header, render_display_text(&display)),
+            ))
         }
         BuildCommand::Results {
             project,
@@ -1713,6 +1737,48 @@ fn check_sonames_text(audit: &rpm::SonameAudit, source: &str) -> String {
     lines.join("\n")
 }
 
+/// The `display` payload: rows carry `flavor` only for flavor
+/// builds, so a row copies into a display file as-is.
+fn display_payload(display: &BuildDisplay) -> Value {
+    json!({
+        "project": display.project,
+        "package": display.package,
+        "revision": display.revision,
+        "expanded_srcmd5": display.expanded_srcmd5,
+        "rows": display.rows.iter().map(|row| {
+            let mut row_json = json!({
+                "repository": row.repository,
+                "arch": row.arch,
+                "package": row.package,
+                "state": row.state,
+                "revision_bound": row.revision_bound,
+            });
+            if let Some(flavor) = &row.flavor {
+                row_json["flavor"] = json!(flavor);
+            }
+            row_json
+        }).collect::<Vec<_>>(),
+        "incomplete": display.incomplete,
+    })
+}
+
+fn render_display_text(display: &BuildDisplay) -> String {
+    let mut lines = vec![format!("revision: {}", display.revision)];
+    if let Some(expanded) = &display.expanded_srcmd5 {
+        lines.push(format!("expanded_srcmd5: {expanded}"));
+    }
+    for row in &display.rows {
+        lines.push(format!(
+            "{} {} {} {} revision_bound={}",
+            row.repository, row.arch, row.package, row.state, row.revision_bound
+        ));
+    }
+    if display.incomplete {
+        lines.push("incomplete: true".to_string());
+    }
+    lines.join("\n")
+}
+
 /// One header line echoing the query coordinates (design rule 1):
 /// the required positionals, in the order
 /// project, package, repository, arch — `project: p package: k
@@ -1733,6 +1799,9 @@ fn coordinates_header(command: &BuildCommand) -> String {
             }
         }
         BuildCommand::Verdict {
+            project, package, ..
+        }
+        | BuildCommand::Display {
             project, package, ..
         } => {
             coords.push(format!("project: {project}"));
