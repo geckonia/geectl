@@ -1720,6 +1720,7 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
                 | "else"
                 | "unsafe"
                 | "async"
+                | "move"
                 | "const"
                 | "loop"
         ),
@@ -1753,8 +1754,9 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
 /// fragment method call (`$b.$m()`, with a turbofish
 /// `$b.$m::<_, _>()`), and a grouped simple receiver
 /// (`($b).spawn()`, `(&b).spawn()`, `(&mut $b).spawn()`,
-/// `{ $b }.spawn()`, `({ $b }).spawn()`), which reads
-/// the same as the plain receiver. A
+/// `{ $b }.spawn()`, `({ $b }).spawn()`,
+/// `{ unsafe { $b } }.spawn()`, `{ 'a: { $b } }.spawn()`),
+/// which reads the same as the plain receiver. A
 /// `.spawn(` on a chained receiver reads as a group boundary
 /// before the dot and is left alone here: the chain root is
 /// not visible in the token stream, and clippy resolves the
@@ -1897,9 +1899,10 @@ fn macro_bypasses(
         // A grouped simple receiver (`($b).spawn()`,
         // `(&b).spawn()`, `(&mut $b).spawn()`,
         // `(self.cmd).spawn()`, `{ $b }.spawn()`,
-        // `({ $b }).spawn()`): the group
-        // before the dot holds only the receiver, so it
-        // reads the same as the plain shape.
+        // `({ $b }).spawn()`, `{ unsafe { $b } }.spawn()`):
+        // the group before the dot holds only the
+        // receiver, so it reads the same as the plain
+        // shape.
         if matches!(name, "spawn" | "spawn_scoped")
             && at >= 2
             && punct_at(at - 1, '.')
@@ -1934,9 +1937,12 @@ fn macro_bypasses(
                 let mut inner = &tokens[open + 1..at - 2];
                 let mut inner_at = open + 1;
                 // Unwrap nested groups and references, with
-                // the `mut` of a mutable borrow (`&mut $b`).
-                // A nested brace group unwraps only as a
-                // block, not as macro arguments.
+                // the `mut` of a mutable borrow (`&mut $b`),
+                // and a block keyword or label before a
+                // nested brace group (`{ unsafe { $b } }`,
+                // `{ 'a: { $b } }`). A nested brace group
+                // unwraps only as a block, not as macro
+                // arguments.
                 loop {
                     let grouped = inner.len() >= 2
                         && matches!(inner.last(), Some(MacroToken::Close))
@@ -1947,12 +1953,64 @@ fn macro_bypasses(
                             }
                             _ => false,
                         };
+                    // A block keyword (`unsafe`, `const`,
+                    // `async`, `loop`, with the `move` of
+                    // `async move`) or a label (`'a:`)
+                    // directly before a nested brace group,
+                    // or a label before such a keyword: the
+                    // group is the block, so skip the prefix
+                    // and keep unwrapping.
+                    let block_prefix = match inner {
+                        [MacroToken::Ident(name, _), MacroToken::Open('{'), ..]
+                            if matches!(name.as_str(), "unsafe" | "const" | "async" | "loop") =>
+                        {
+                            1
+                        }
+                        [
+                            MacroToken::Ident(name, _),
+                            MacroToken::Ident(mv, _),
+                            MacroToken::Open('{'),
+                            ..,
+                        ] if name == "async" && mv == "move" => 2,
+                        [
+                            MacroToken::Punct('\''),
+                            MacroToken::Ident(..),
+                            MacroToken::Punct(':'),
+                            MacroToken::Open('{'),
+                            ..,
+                        ] => 3,
+                        [
+                            MacroToken::Punct('\''),
+                            MacroToken::Ident(..),
+                            MacroToken::Punct(':'),
+                            MacroToken::Ident(name, _),
+                            ..,
+                        ] if matches!(name.as_str(), "unsafe" | "const" | "async" | "loop") => 3,
+                        _ => 0,
+                    };
                     if grouped {
                         inner = &inner[1..inner.len() - 1];
                         inner_at += 1;
+                    } else if block_prefix > 0 && matches!(inner.last(), Some(MacroToken::Close)) {
+                        inner = &inner[block_prefix..];
+                        inner_at += block_prefix;
                     } else if matches!(inner.first(), Some(MacroToken::Punct('&'))) {
                         inner = &inner[1..];
                         inner_at += 1;
+                        // A reference lifetime (`&'a mut $b`)
+                        // or raw reference (`&raw const $b`)
+                        // before the receiver.
+                        let reference_prefix = match inner {
+                            [MacroToken::Punct('\''), MacroToken::Ident(..), ..] => 2,
+                            [MacroToken::Ident(raw, _), MacroToken::Ident(kind, _), ..]
+                                if raw == "raw" && matches!(kind.as_str(), "const" | "mut") =>
+                            {
+                                2
+                            }
+                            _ => 0,
+                        };
+                        inner = &inner[reference_prefix..];
+                        inner_at += reference_prefix;
                         if matches!(
                             inner.first(),
                             Some(MacroToken::Ident(name, _)) if name == "mut"
@@ -3285,6 +3343,30 @@ mod tests {
             "macro_rules! m { ($b:ident) => { fn f() { let v = { { $b } }.spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = { ($b) }.spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = unsafe { $b }.spawn(|| {}); } } }",
+            // A block keyword or label before the nested
+            // brace group composes the same receiver.
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (unsafe { $b }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident, $s:ident) => { fn f() { let v = unsafe { unsafe { $b } }.spawn_scoped($s, || {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = ({ unsafe { $b } }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (*unsafe { $b }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { 'a: { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { const { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (const { $b }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { &unsafe { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = unsafe { 'a: { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = ('a: { $b }).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { async { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { async move { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = async move { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { loop { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe { const { $b } } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { const { unsafe { $b } } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe { &mut $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (&'a $b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (&'a mut $b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { &'a mut $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (&raw const $b).spawn(|| {}); } } }",
             "fn f(b: std::thread::Builder) { { b }.spawn(|| {}); }",
             "fn f() { let cmd = { std::thread::Builder::new() }; cmd.spawn(|| {}); }",
         ] {
@@ -3373,7 +3455,16 @@ mod tests {
             "macro_rules! m { ($b:ident) => { make_cmd{$b}.spawn() } }",
             "macro_rules! m { ($b:ident) => { cmds[($b)].spawn() } }",
             "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { cmd }.spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { unsafe { cmd } }.spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { (unsafe { cmd }).spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { 'a: { cmd } }.spawn(); } } }",
+            "macro_rules! m { ($b:ident) => { { make_cmd!{$b} }.spawn() } }",
+            "macro_rules! m { ($b:ident) => { { unsafe { make_cmd!{$b} } }.spawn() } }",
+            "macro_rules! m { ($b:ident) => { { unsafe { make_cmd{$b} } }.spawn() } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { (&'a mut cmd).spawn(); } } }",
             "fn f(cmd: &mut std::process::Command) { { cmd }.spawn(); }",
+            "fn f(cmd: &mut std::process::Command) { { unsafe { cmd } }.spawn(); }",
+            "fn f(cmd: &mut std::process::Command) { 'a: { cmd }.spawn(); }",
             "fn f(cmd: &mut std::process::Command) { unsafe { cmd }.spawn(); }",
             "fn f() { { crate::env::command(\"git\") }.spawn(); }",
             "fn f() { let x = { crate::env::command(\"git\") }; x.spawn(); }",
