@@ -27,8 +27,15 @@ lines with capture spans located by a small shell tokenizer:
   line, masked outside the capture by `|| true`/`:`/`echo`/
   `printf`/`exit 0`, by a lookup naming one of those
   words (`command -v -p true`, `command -v curl true`,
-  `type true`, `which true`), by a pipeline, by a
-  background `&`, or by a following `; true`.
+  `type true`, `which true`) or naming no word
+  (`command -v`, `type`, `hash`), by a negated lookup
+  that cannot succeed (`! type -x true`, `! which exit`),
+  by a pipeline, by a background `&`, or by a following
+  `; true`. Lookup flags are validated where the tool
+  rejects them (`type -x true`, `hash -d true` do not
+  mask), and a PATH-only lookup (`which`, `type -P`)
+  masks only on the external words (`true`/`echo`/
+  `printf`), not the builtin-only `exit`/`return`/`:`.
 
 Command words are decoded (quotes, locale quotes
 `$"..."`, escapes, ANSI-C including octal and `\\U`
@@ -36,7 +43,9 @@ escapes, path spellings) and
 resolved through assignment, redirect, and keyword
 (`do`, `then`, ...) command position and through
 `command`/`builtin`/`exec`/`env` prefixes with their flags
-(`-p`, `--`, `-i`, `-u VAR`, ...), for the capture command,
+(`-p`, `--`, `-i`, `-u VAR`, ...), with a redirect
+anywhere among the prefix flags, lookup flags, and
+operands not counting as argv, for the capture command,
 the dispatch head, and the masking command alike; an
 `env -S`/`--split-string` argument is argv, so the command
 inside the split string resolves the same way, with the
@@ -49,11 +58,12 @@ The scan is bounded: it sees direct `curl`/`status` command
 words in captures. An alias, `eval`, a variable holding the
 command, a renamed status helper, dispatch on a captured
 variable whose status was never checked, `timeout`/`nice`
-wrappers, `|| ((1))`/`|| test` masking, a lookup of a
-non-masking word (`command -v curl`), process
-substitution, and a heredoc nested inside a capture are
-outside it; review owns those. A clean scan means no listed
-shape matched.
+wrappers, `|| ((1))`/`|| test` masking, a lookup naming
+only non-masking words (`command -v curl`), `which` flag
+validity, an invalid `env`/`exec`/`time`/`xargs` prefix
+flag, process substitution, and a heredoc nested inside
+a capture are outside it; review owns those. A clean
+scan means no listed shape matched.
 
 Usage:
     scripts/check-curl-status.py FILE...
@@ -75,6 +85,9 @@ _STATUS_COMMANDS = {"curl", "status"}
 _DISPATCH_WORDS = {"[[", "[", "test", "case", "expr"}
 # Words whose lookup (`command -v true`) exits 0 and masks.
 _MASKING_WORDS = {"true", ":", "echo", "printf", "exit", "return"}
+# Masking words a PATH-only lookup (`which`, `type -P`) can
+# find; `exit`, `return`, and `:` are builtin-only.
+_EXTERNAL_MASKING_WORDS = {"true", "echo", "printf"}
 # Keywords after which a command word follows.
 _COMMAND_KEYWORDS = {
     "if",
@@ -734,25 +747,91 @@ def _skip_redirect(tokens, i):
     return i + 1
 
 
+def _skip_redirects(tokens, i):
+    """The first index at or after `i` that is no redirect.
+
+    A redirect is not argv, wherever it sits in a simple
+    command: before the command word, between a prefix and
+    its flag, or before a lookup operand.
+    """
+    while i < len(tokens) and tokens[i].kind == "redirect":
+        i = _skip_redirect(tokens, i)
+    return i
+
+
+def _argv_words(tokens):
+    """The word tokens of one simple command, redirects out.
+
+    Stops at the first operator, so words of a following
+    command are not operands of this one.
+    """
+    words = []
+    i = 0
+    while i < len(tokens):
+        i = _skip_redirects(tokens, i)
+        if i >= len(tokens) or tokens[i].kind != "word":
+            break
+        words.append(tokens[i])
+        i += 1
+    return words
+
+
+def _after_flag_arg(tokens, i):
+    """The index after the flag at `i` and its argument.
+
+    The argument is the next argv word, so a redirect
+    between the flag and its argument is skipped.
+    """
+    arg = _skip_redirects(tokens, i + 1)
+    if arg < len(tokens) and tokens[arg].kind == "word":
+        return arg + 1
+    return i + 1
+
+
+def _lookup_masks(named, external_only):
+    """True when a lookup naming `named` exits 0 and masks.
+
+    A path-spelled operand counts by its basename: whether
+    `./true` exists is not visible to the scan.
+    """
+    if "/" in named:
+        return named.rsplit("/", 1)[-1] in _MASKING_WORDS
+    words = _EXTERNAL_MASKING_WORDS if external_only else _MASKING_WORDS
+    return named in words
+
+
 class _Resolved:
     """The command a command position resolves to.
 
     `word` is the decoded command word (None for a
     `command -v`/`-V` lookup, whose masking named word,
-    or first named word when none masks, is `lookup`),
-    `raw` its raw spelling, `end` the offset
-    just past it, `args` the tokens after it, and
-    `negated` whether a `!` prefix inverts it.
+    first named word when none masks, or empty string when
+    it names no word, is `lookup`), `raw` its raw
+    spelling, `end` the offset just past it, `args` the
+    tokens after it, `lookup_failed` whether a lookup or
+    prefix flag is invalid so nothing runs, and `negated`
+    whether a `!` prefix inverts it.
     """
 
-    __slots__ = ("word", "raw", "end", "args", "lookup", "negated")
+    __slots__ = (
+        "word",
+        "raw",
+        "end",
+        "args",
+        "lookup",
+        "lookup_failed",
+        "negated",
+    )
 
-    def __init__(self, word, raw, end, args, lookup=None, negated=False):
+    def __init__(
+        self, word, raw, end, args, lookup=None, lookup_failed=False, negated=False
+    ):
         self.word = word
         self.raw = raw
         self.end = end
         self.args = args
         self.lookup = lookup
+        self.lookup_failed = lookup_failed
         self.negated = negated
 
     @property
@@ -816,7 +895,10 @@ def _resolve_command(tokens, i):
             continue
         if word in ("command", "builtin"):
             i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
+            while True:
+                i = _skip_redirects(tokens, i)
+                if i >= len(tokens) or tokens[i].kind != "word":
+                    break
                 flag = tokens[i].word
                 if flag == "--":
                     i += 1
@@ -825,16 +907,17 @@ def _resolve_command(tokens, i):
                     break
                 if word == "command" and any(mark in flag for mark in "vV"):
                     # Lookup flags (`-p`, `-v`, `-V` clusters)
-                    # and `--` precede the named words; every
+                    # and `--` precede the named words, with
+                    # redirects anywhere among them; every
                     # word after the first named word is an
                     # operand, and a masking operand masks
                     # wherever it sits. An invalid option
-                    # before any operand is no lookup.
+                    # before any operand runs nothing; a
+                    # lookup naming no word exits 0.
                     operands = []
                     dashed = False
-                    for following in tokens[i + 1 :]:
-                        if following.kind != "word":
-                            break
+                    failed = not re.fullmatch(r"-[pVv]+", flag)
+                    for following in _argv_words(tokens[i + 1 :]):
                         named = following.word
                         if not operands and not dashed:
                             if named == "--":
@@ -843,36 +926,62 @@ def _resolve_command(tokens, i):
                             if re.fullmatch(r"-[pVv]+", named):
                                 continue
                             if named.startswith("-") and named != "-":
+                                failed = True
                                 break
                         operands.append(named)
                     lookup = next(
                         (
                             named
                             for named in operands
-                            if named.rsplit("/", 1)[-1] in _MASKING_WORDS
+                            if _lookup_masks(named, external_only=False)
                         ),
-                        operands[0] if operands else None,
+                        operands[0] if operands else "",
                     )
                     return _Resolved(
-                        None, token.raw, token.end, tokens[i + 1 :],
-                        lookup=lookup, negated=negated,
+                        None,
+                        token.raw,
+                        token.end,
+                        tokens[i + 1 :],
+                        lookup=None if failed else lookup,
+                        lookup_failed=failed,
+                        negated=negated,
+                    )
+                if word == "builtin" or not re.fullmatch(r"-p+", flag):
+                    # An invalid prefix flag runs nothing:
+                    # `command -x true` does not run `true`.
+                    return _Resolved(
+                        None,
+                        token.raw,
+                        token.end,
+                        tokens[i + 1 :],
+                        lookup_failed=True,
+                        negated=negated,
                     )
                 i += 1
             continue
         if word == "exec":
             i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
+            while True:
+                i = _skip_redirects(tokens, i)
+                if i >= len(tokens) or tokens[i].kind != "word":
+                    break
                 flag = tokens[i].word
                 if flag == "--":
                     i += 1
                     break
                 if not flag.startswith("-") or flag == "-":
                     break
-                i += 2 if flag == "-a" else 1
+                if flag == "-a":
+                    i = _after_flag_arg(tokens, i)
+                else:
+                    i += 1
             continue
         if word == "env":
             i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
+            while True:
+                i = _skip_redirects(tokens, i)
+                if i >= len(tokens) or tokens[i].kind != "word":
+                    break
                 flag = tokens[i].word
                 if flag == "--":
                     i += 1
@@ -881,7 +990,7 @@ def _resolve_command(tokens, i):
                     i += 1
                     continue
                 if flag in ("-u", "--unset", "-C", "--chdir"):
-                    i += 2
+                    i = _after_flag_arg(tokens, i)
                     continue
                 # -S/--split-string: the argument is argv.
                 # Separate, attached (`-S'...'`, `-iS...`),
@@ -891,22 +1000,21 @@ def _resolve_command(tokens, i):
                 split = None
                 consumed = 1
                 if flag in ("-S", "--split-string"):
-                    if i + 1 < len(tokens) and tokens[i + 1].kind == "word":
-                        split = tokens[i + 1].word
-                        consumed = 2
+                    arg = _skip_redirects(tokens, i + 1)
+                    if arg < len(tokens) and tokens[arg].kind == "word":
+                        split = tokens[arg].word
+                        consumed = arg - i + 1
                 elif flag.startswith("--split-string="):
                     split = flag[len("--split-string=") :]
                 else:
                     cluster = re.match(r"^-[i0v]*S(.*)$", flag, re.DOTALL)
                     if cluster and cluster.group(1):
                         split = cluster.group(1)
-                    elif (
-                        cluster
-                        and i + 1 < len(tokens)
-                        and tokens[i + 1].kind == "word"
-                    ):
-                        split = tokens[i + 1].word
-                        consumed = 2
+                    elif cluster:
+                        arg = _skip_redirects(tokens, i + 1)
+                        if arg < len(tokens) and tokens[arg].kind == "word":
+                            split = tokens[arg].word
+                            consumed = arg - i + 1
                 if split is not None:
                     end = tokens[i + consumed - 1].end
                     tokens[i : i + consumed] = _split_string_tokens(split, end)
@@ -921,7 +1029,10 @@ def _resolve_command(tokens, i):
             continue
         if word == "time":
             i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
+            while True:
+                i = _skip_redirects(tokens, i)
+                if i >= len(tokens) or tokens[i].kind != "word":
+                    break
                 flag = tokens[i].word
                 if flag == "--":
                     i += 1
@@ -932,11 +1043,17 @@ def _resolve_command(tokens, i):
             continue
         if word == "xargs":
             i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
+            while True:
+                i = _skip_redirects(tokens, i)
+                if i >= len(tokens) or tokens[i].kind != "word":
+                    break
                 flag = tokens[i].word
                 if not flag.startswith("-") or flag == "-":
                     break
-                i += 2 if flag in ("-I", "-n", "-P", "-L", "-s", "-E", "-a", "-d") else 1
+                if flag in ("-I", "-n", "-P", "-L", "-s", "-E", "-a", "-d"):
+                    i = _after_flag_arg(tokens, i)
+                else:
+                    i += 1
             continue
         return _Resolved(word, token.raw, token.end, tokens[i + 1 :], negated=negated)
     return None
@@ -1130,6 +1247,63 @@ def _decode_word(text):
     return "".join(out)
 
 
+def _lookup_masking(tool, args):
+    """Whether a `type`/`which`/`hash` lookup masks.
+
+    True when it exits 0 naming a masking word (or, for
+    `type`/`hash`, naming no word), False when it cannot
+    succeed (an invalid `type`/`hash` flag, a `hash`
+    delete/print operand, a builtin-only word in a
+    PATH-only `which`/`type -P` lookup, `which` naming
+    no word), and None when it names only other words,
+    whose existence the scan cannot see. Redirects among
+    the flags and operands are not argv. `which` flags
+    are not validated: GNU `which` still looks the word
+    up after an invalid option, and `-s` is the BSD
+    silent flag.
+    """
+    operands = []
+    dashed = False
+    external_only = tool == "which"
+    hash_flags = ""
+    for token in _argv_words(args):
+        named = token.word
+        if not operands and not dashed and named.startswith("-") and named != "-":
+            if named == "--":
+                dashed = True
+                continue
+            if tool == "type":
+                if not re.fullmatch(r"-[afpPt]+", named):
+                    return False
+                external_only = external_only or "P" in named
+            elif tool == "hash":
+                if not re.fullmatch(r"-[lrdpt]+", named):
+                    return False
+                hash_flags += named[1:]
+            continue
+        operands.append(named)
+    if tool == "hash":
+        if "p" in hash_flags:
+            # The first operand is the pathname to hash
+            # under; the names after it are the lookup.
+            operands = operands[1:]
+            if not operands:
+                return False
+        elif "d" in hash_flags or "t" in hash_flags:
+            return False
+    if not operands:
+        return tool != "which"
+    if any(_lookup_masks(named, external_only) for named in operands):
+        return True
+    if external_only and all(
+        named in _MASKING_WORDS - _EXTERNAL_MASKING_WORDS for named in operands
+    ):
+        # Every word named is builtin-only and the lookup
+        # searches PATH only, so it cannot succeed.
+        return False
+    return None
+
+
 def _masking_rhs(rhs, semicolon):
     """True when the command after || or ; masks a status.
 
@@ -1159,30 +1333,22 @@ def _masking_rhs(rhs, semicolon):
     negated = resolved.negated
     # A lookup naming a masking word (`command -v -p
     # true`, `command -v curl true`, `type true`,
-    # `which true`) exits 0 and masks the same way the
-    # word itself does.
-    lookup = resolved.lookup
-    if lookup is None and resolved.word in ("type", "which", "hash"):
-        operands = []
-        for token in resolved.args:
-            if token.kind != "word":
-                break
-            if not operands and token.word.startswith("-") and token.word != "-":
-                continue
-            operands.append(token.word)
-        lookup = next(
-            (
-                named
-                for named in operands
-                if named.rsplit("/", 1)[-1] in _MASKING_WORDS
-            ),
-            operands[0] if operands else None,
-        )
-    if lookup is not None:
-        return (
-            not negated
-            and lookup.rsplit("/", 1)[-1] in _MASKING_WORDS
-        )
+    # `which true`), or naming no word at all, exits 0
+    # and masks the same way the word itself does; a
+    # lookup that cannot succeed masks only negated. A
+    # lookup naming only other words is outside the scan
+    # either way, since whether they exist is not visible.
+    if resolved.lookup_failed:
+        return negated
+    if resolved.lookup is not None:
+        if resolved.lookup == "":
+            return not negated
+        if _lookup_masks(resolved.lookup, external_only=False):
+            return not negated
+        return False
+    if resolved.word in ("type", "which", "hash"):
+        masks = _lookup_masking(resolved.word, resolved.args)
+        return masks is not None and masks != negated
     if not resolved.word:
         return False
     word = resolved.word.rsplit("/", 1)[-1]
@@ -1192,16 +1358,20 @@ def _masking_rhs(rhs, semicolon):
     if word == "false":
         return negated
     if word == ":":
-        return True
+        return not negated
     if word in ("echo", "printf"):
         # A diagnostic to stderr is not a fallback value; after
         # a semicolon an echo is logging, not masking.
         if semicolon or ">&2" in rest.split(";")[0]:
             return False
-        return True
+        return not negated
     if word in ("exit", "return"):
-        arg = re.match(r"\s+([^\s;|&()<>]+)", rest)
-        return bool(arg) and _decode_word(arg.group(1)) == "0"
+        # The status argument is the first argv word, with
+        # redirects and a `--` before it not argv.
+        words = [token.word for token in _argv_words(resolved.args)]
+        if words[:1] == ["--"]:
+            words = words[1:]
+        return bool(words) and words[0] == "0"
     return False
 
 
@@ -1622,6 +1792,42 @@ _HIT_CASES = [
     'code=$(curl -w "$fmt" https://x) || hash curl true',
     "code=$(curl -w \"$fmt\" https://x) || env -S 'command -v -p true'",
     'code=$(curl -w "$fmt" https://x) || $"command" -v -p $"true"',
+    # A redirect before the named word, the lookup flag, or
+    # a prefix flag is not argv: the lookup still masks.
+    'code=$(curl -w "$fmt" https://x) || command -v >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || command -v -p >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || command -v > /dev/null true',
+    'code=$(curl -w "$fmt" https://x) || command -v curl >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || command >/dev/null -v true',
+    'code=$(curl -w "$fmt" https://x) || command >/dev/null -p true',
+    'code=$(curl -w "$fmt" https://x) || type >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || type curl >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || which >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || hash >/dev/null true',
+    'code=$(curl -w "$fmt" https://x) || env >/dev/null -i true',
+    'code=$(curl -w "$fmt" https://x) || exit >/dev/null 0',
+    # A lookup naming no word exits 0 and masks, except
+    # `which`, which fails with no operand.
+    'code=$(curl -w "$fmt" https://x) || command -v',
+    'code=$(curl -w "$fmt" https://x) || command -v >/dev/null',
+    'code=$(curl -w "$fmt" https://x) || type',
+    'code=$(curl -w "$fmt" https://x) || hash',
+    # Valid lookup flags and the words each lookup finds:
+    # `type -f`/`-p`/`-t` and `hash` find builtins, a
+    # PATH-only lookup finds the external masking words.
+    'code=$(curl -w "$fmt" https://x) || type -f exit',
+    'code=$(curl -w "$fmt" https://x) || type -p exit',
+    'code=$(curl -w "$fmt" https://x) || type -t exit',
+    'code=$(curl -w "$fmt" https://x) || type -P true',
+    'code=$(curl -w "$fmt" https://x) || hash exit',
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true true',
+    'code=$(curl -w "$fmt" https://x) || which echo',
+    'code=$(curl -w "$fmt" https://x) || which printf',
+    # A negated lookup that cannot succeed masks.
+    'code=$(curl -w "$fmt" https://x) || ! type -x true',
+    'code=$(curl -w "$fmt" https://x) || ! hash -d true',
+    'code=$(curl -w "$fmt" https://x) || ! which exit',
+    'code=$(curl -w "$fmt" https://x) || ! command -v -x true',
 ]
 
 _MISS_CASES = [
@@ -1661,6 +1867,32 @@ _MISS_CASES = [
     'code=$(curl -w "$fmt" https://x) || ! command -v -p true',
     'code=$(curl -w "$fmt" https://x) || command -v -x true',
     'cat <<$"EOF"\ncode=$(curl -w "$fmt" https://x || true)\nEOF',
+    # An invalid lookup flag, a hash delete/print operand,
+    # and a builtin-only word in a PATH-only lookup do not
+    # mask, redirect or not.
+    'code=$(curl -w "$fmt" https://x) || type -x true',
+    'code=$(curl -w "$fmt" https://x) || type >/dev/null -x true',
+    'code=$(curl -w "$fmt" https://x) || hash -x true',
+    'code=$(curl -w "$fmt" https://x) || hash -d true',
+    'code=$(curl -w "$fmt" https://x) || hash >/dev/null -d true',
+    'code=$(curl -w "$fmt" https://x) || hash -t true',
+    'code=$(curl -w "$fmt" https://x) || hash -p true',
+    'code=$(curl -w "$fmt" https://x) || which exit',
+    'code=$(curl -w "$fmt" https://x) || which return',
+    'code=$(curl -w "$fmt" https://x) || which :',
+    'code=$(curl -w "$fmt" https://x) || which >/dev/null exit',
+    'code=$(curl -w "$fmt" https://x) || type -P exit',
+    'code=$(curl -w "$fmt" https://x) || type -aP exit',
+    'code=$(curl -w "$fmt" https://x) || which',
+    # An invalid command/builtin prefix flag runs nothing.
+    'code=$(curl -w "$fmt" https://x) || command -x true',
+    'code=$(curl -w "$fmt" https://x) || command -vx true',
+    'code=$(curl -w "$fmt" https://x) || builtin -x true',
+    # A negated masking command does not mask.
+    'code=$(curl -w "$fmt" https://x) || ! type true',
+    'code=$(curl -w "$fmt" https://x) || ! which true',
+    'code=$(curl -w "$fmt" https://x) || ! echo 404',
+    'code=$(curl -w "$fmt" https://x) || ! :',
 ]
 
 
