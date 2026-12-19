@@ -538,16 +538,48 @@ fn assignment_value(body: &str, pos: usize, shape: ValueShape) -> Option<(usize,
     Some((start, i))
 }
 
-/// The text content of the credential element opening at `body[i]`
-/// (`<name>text</name>`, with an optional namespace prefix, or
-/// `<tag name="credential">text</tag>` where the `name` attribute
-/// carries the credential name — the shape OBS token responses use:
-/// `<data name="token">SECRET</data>`):
-/// returns the text's byte range, ending at the next `<` (or the
-/// end of the body). `None` when the tag at `i` is not a credential
-/// element — a non-credential name, a closing tag, a self-closing
-/// tag, or a tag carrying attributes but no credential `name`
-/// attribute.
+/// The end of the structured value opening at `body[start]`
+/// (`[` or `{`): just past its matching close, with quoted
+/// strings skipped whole, or the end of the body when it never
+/// closes. Bracket kinds are not matched against each other —
+/// a mismatched close still ends the value.
+fn structured_value_end(body: &str, start: usize) -> usize {
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = scan_quoted(body, i, bytes[i]).map_or(bytes.len(), |close| close + 1);
+                continue;
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The content of the credential element opening at `body[i]`
+/// (`<name>text</name>`, with an optional namespace prefix and
+/// any attributes, or `<tag name="credential">text</tag>` where
+/// the `name` attribute carries the credential name — the shape
+/// OBS token responses use: `<data name="token">SECRET</data>`):
+/// returns the content's byte range, running to the matching
+/// close tag (nested markup included) or the end of the body.
+/// A malformed tag on a credential element — an unquoted or
+/// valueless attribute, an unterminated quote — still masks the
+/// content, from just past the tag name. `None` when the tag at
+/// `i` is not a credential element: a non-credential name with
+/// no credential `name` attribute, a closing tag, or a
+/// self-closing tag.
 fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
     let (mut pos, mut name) = read_name(body, i + 1)?;
@@ -556,59 +588,262 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
         name = local;
         pos = local_end;
     }
+    let full_name = &body[i + 1..pos];
+    let tag_name_end = pos;
     let tag_is_credential = crate::url::is_credential_name(name);
-    // A tag carrying attributes is left alone — unless one of them
-    // is a `name` attribute whose value is a credential name: the
-    // element text is then the credential's value.
-    let mut has_attributes = false;
     let mut named_credential = false;
     loop {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
         if pos >= bytes.len() {
-            return None;
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
         }
         if bytes[pos] == b'>' {
-            if !named_credential && !(tag_is_credential && !has_attributes) {
+            if !tag_is_credential && !named_credential {
                 return None;
             }
-            let text_start = pos + 1;
-            let mut text_end = text_start;
-            while text_end < bytes.len() && bytes[text_end] != b'<' {
-                text_end += 1;
-            }
-            return Some((text_start, text_end));
+            let content_start = pos + 1;
+            let content_end = element_content_end(body, content_start, full_name);
+            return Some((content_start, content_end));
         }
-        // A self-closing tag has no element text; anything else
-        // here is not an attribute, so the tag is malformed.
         if bytes[pos] == b'/' {
-            return None;
+            // A self-closing tag has no content; a stray `/`
+            // is a malformed tag.
+            if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                return None;
+            }
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
         }
-        let (attr_end, attr_name) = read_name(body, pos)?;
+        let Some((attr_end, attr_name)) = read_name(body, pos) else {
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
+        };
         pos = attr_end;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
         if pos >= bytes.len() || bytes[pos] != b'=' {
-            return None;
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
         }
         pos += 1;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
         if pos >= bytes.len() || (bytes[pos] != b'"' && bytes[pos] != b'\'') {
-            return None;
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
         }
-        let close = scan_quoted(body, pos, bytes[pos])?;
-        has_attributes = true;
+        let Some(close) = scan_quoted(body, pos, bytes[pos]) else {
+            return malformed_credential_range(
+                body,
+                tag_name_end,
+                full_name,
+                tag_is_credential || named_credential,
+            );
+        };
         if attr_name.eq_ignore_ascii_case("name")
-            && crate::url::is_credential_name(&body[pos + 1..close])
+            && decoded_name_is_credential(&body[pos + 1..close])
         {
             named_credential = true;
         }
         pos = close + 1;
     }
+}
+
+/// Whether a `name` attribute value names a credential, with
+/// entity spellings decoded. An unknown reference reads as
+/// either nothing or a space, so neither reading smuggles the
+/// name past.
+fn decoded_name_is_credential(value: &str) -> bool {
+    let decoded = decode_entities(value);
+    crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, ""))
+        || crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, " "))
+}
+
+/// The masked range for a malformed tag on a credential
+/// element: from just past the tag name to the matching close
+/// or EOF. The raw tag remainder is also checked for a
+/// credential `name` attribute the attribute walk never
+/// reached. `None` when the element is not credential-bearing.
+fn malformed_credential_range(
+    body: &str,
+    tag_name_end: usize,
+    full_name: &str,
+    credential_known: bool,
+) -> Option<(usize, usize)> {
+    if credential_known || raw_name_attr_is_credential(body, tag_name_end) {
+        let content_end = element_content_end(body, tag_name_end, full_name);
+        if content_end > tag_name_end {
+            return Some((tag_name_end, content_end));
+        }
+    }
+    None
+}
+
+/// Whether the raw tag remainder at `from` (up to the next `>`
+/// or the end of the body) carries a `name` attribute whose
+/// value is a credential name, in quoted (entity spellings
+/// decoded) or unquoted form. Used when the attribute walk
+/// stops at a malformation before reaching it.
+fn raw_name_attr_is_credential(body: &str, from: usize) -> bool {
+    let bytes = body.as_bytes();
+    let tag_end = body[from..]
+        .find('>')
+        .map_or(bytes.len(), |offset| from + offset);
+    let mut pos = from;
+    while pos < tag_end {
+        let Some((name_end, attr_name)) = read_name(body, pos) else {
+            pos += 1;
+            continue;
+        };
+        pos = name_end;
+        if !attr_name.eq_ignore_ascii_case("name") {
+            continue;
+        }
+        let mut value_pos = pos;
+        while value_pos < tag_end && bytes[value_pos].is_ascii_whitespace() {
+            value_pos += 1;
+        }
+        if value_pos >= tag_end || bytes[value_pos] != b'=' {
+            continue;
+        }
+        value_pos += 1;
+        while value_pos < tag_end && bytes[value_pos].is_ascii_whitespace() {
+            value_pos += 1;
+        }
+        if value_pos >= tag_end {
+            return false;
+        }
+        if bytes[value_pos] == b'"' || bytes[value_pos] == b'\'' {
+            let Some(close) = scan_quoted(body, value_pos, bytes[value_pos]) else {
+                return false;
+            };
+            if decoded_name_is_credential(&body[value_pos + 1..close.min(tag_end)]) {
+                return true;
+            }
+            pos = close + 1;
+        } else if let Some((value_end, value)) = read_name(body, value_pos) {
+            if crate::url::is_credential_name(value) {
+                return true;
+            }
+            pos = value_end;
+        }
+    }
+    false
+}
+
+/// The end of an element's content starting at `from`: the
+/// matching `</full_name>` close, counting nested elements of
+/// the same name and skipping CDATA sections and comments, or
+/// the end of the body when the element never closes — open
+/// credential content masks through EOF.
+fn element_content_end(body: &str, from: usize, full_name: &str) -> usize {
+    let bytes = body.as_bytes();
+    let mut depth = 1usize;
+    let mut pos = from;
+    while pos < bytes.len() {
+        let Some(offset) = body[pos..].find('<') else {
+            return bytes.len();
+        };
+        let lt = pos + offset;
+        let rest = &body[lt..];
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            pos = cdata
+                .find("]]>")
+                .map_or(bytes.len(), |close| lt + "<![CDATA[".len() + close + 3);
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            pos = comment
+                .find("-->")
+                .map_or(bytes.len(), |close| lt + "<!--".len() + close + 3);
+            continue;
+        }
+        let (closing, name_start) = if rest.starts_with("</") {
+            (true, lt + 2)
+        } else {
+            (false, lt + 1)
+        };
+        if body[name_start..].starts_with(full_name) {
+            let after = name_start + full_name.len();
+            let boundary = after >= bytes.len()
+                || bytes[after].is_ascii_whitespace()
+                || matches!(bytes[after], b'>' | b'/');
+            if boundary {
+                if closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        return lt;
+                    }
+                } else if !(after + 1 < bytes.len()
+                    && bytes[after] == b'/'
+                    && bytes[after + 1] == b'>')
+                {
+                    depth += 1;
+                }
+            }
+        }
+        pos = lt + 1;
+    }
+    bytes.len()
+}
+
+/// The value of a credential assignment whose value is
+/// structured (`[`/`{`, to its matching close) or a quoted
+/// string that never closes (to the end of the body): a
+/// truncated credential value in a body no parser claims is
+/// still a credential, so it masks whole instead of copying
+/// through. `pos` is just past the credential name.
+fn truncated_assignment_value(body: &str, pos: usize) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut i = pos;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'[' || bytes[i] == b'{' {
+        return Some((i, structured_value_end(body, i)));
+    }
+    if (bytes[i] == b'"' || bytes[i] == b'\'')
+        && scan_quoted(body, i, bytes[i]).is_none()
+        && i + 1 < bytes.len()
+    {
+        return Some((i + 1, bytes.len()));
+    }
+    None
 }
 
 /// Try to redact a quoted credential name starting at `body[i]`
@@ -623,6 +858,7 @@ fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usi
         return None;
     }
     assignment_value(body, close + 1, value_shape(name))
+        .or_else(|| truncated_assignment_value(body, close + 1))
 }
 
 /// Redact credential shapes that carry no name next to them: an
@@ -1288,6 +1524,12 @@ fn redact_xml_body(body: &str) -> Option<String> {
                 // or tag) redacts whole; completed spans and open
                 // frames close at its start.
                 flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
+                if !saw_element && spans.is_empty() {
+                    // Nothing markup-shaped was read (`<3
+                    // hearts`, one unterminated construct): the
+                    // name scan judges the whole body.
+                    return None;
+                }
                 if start < body.len() {
                     spans.push((start, body.len(), None));
                 }
@@ -2011,9 +2253,10 @@ fn redact_body_scan(body: &str) -> String {
 /// `name=value`, quoted or unquoted), element text
 /// (`<name>value</name>`, including a namespace prefix, or
 /// `<tag name="credential">value</tag>`) — redacts the value,
-/// keeping the name and quote style. Malformed input is left
-/// alone: an unterminated quote or an empty value copies through
-/// verbatim.
+/// keeping the name and quote style. A malformed credential
+/// element or an unterminated quoted or structured value masks
+/// through its close or the end of the body; an empty value
+/// copies through verbatim.
 fn redact_body_scan_plain(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
@@ -2050,6 +2293,7 @@ fn redact_body_scan_plain(body: &str) -> String {
             if crate::url::is_credential_name(name)
                 && let Some((value_start, value_end)) =
                     assignment_value(body, after_name, value_shape(name))
+                        .or_else(|| truncated_assignment_value(body, after_name))
             {
                 out.push_str(&body[i..value_start]);
                 out.push_str(REDACTED);
@@ -2726,6 +2970,95 @@ Host: api.opensuse.org";
     }
 
     #[test]
+    fn redact_body_redacts_malformed_xml_credential_content() {
+        // Malformed markup must not discard the spans already
+        // collected: an unmatched end tag, an element left open
+        // at EOF, a malformed tag, or a parse error in the tail
+        // still masks the credential content.
+        for body in [
+            r#"<password id="1">MARKERvalue123</password></stray>"#,
+            r#"<password id="1">MARKERvalue123"#,
+            r#"</stray><password id="1">MARKERvalue123</password>"#,
+            r#"<status>ok</status></stray><password id="1">MARKERvalue123</password>"#,
+            r#"<status><password id="1">MARKERvalue123</password>"#,
+            r#"<status><password>MARKERvalue123"#,
+            r#"<password id="1">MARKERvalue123<"#,
+            r#"<password id="1">MARKERvalue123<broken"#,
+            r#"<password id="1>MARKERvalue123"#,
+            r#"<password id=1>MARKERvalue123</password>"#,
+            r#"<password id>MARKERvalue123</password>"#,
+            r#"<data name="token" broken>MARKERvalue123</data>"#,
+            r#"<data broken name="token">MARKERvalue123</data>"#,
+            r#"<data name="tok&#xZZ;en">MARKERvalue123</data>"#,
+            r#"<password id="1"><value>MARKERvalue123</value>"#,
+            r#"<password id="1"><![CDATA[MARKERvalue123]]>"#,
+            r#"<?xml token="MARKERvalue123"?><status>ok</status>"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        // Non-credential content around the malformation stays.
+        let redacted = redact_body(r#"<status>ok</status><password id="1">MARKERvalue123"#);
+        assert!(redacted.contains("ok"), "{redacted}");
+        let body = r#"<package name="geectl"><title>Keep</title>"#;
+        assert_eq!(redact_body(body), body);
+        let body = "<status>ok</status></stray>";
+        assert_eq!(redact_body(body), body);
+        let body = "<3 hearts and keep";
+        assert_eq!(redact_body(body), body);
+    }
+
+    #[test]
+    fn redact_body_redacts_credential_elements_in_prose() {
+        // A credential element embedded in prose goes through the
+        // name scan, which must judge it as the parser path does:
+        // attributes on the tag, a malformed tag, nested markup,
+        // and an entity-spelled `name` attribute all still mask
+        // the content.
+        for body in [
+            r#"error <password id="1">MARKERvalue123</password> end"#,
+            r#"error <password id="1">MARKERvalue123"#,
+            r#"error <password id=1>MARKERvalue123</password> end"#,
+            r#"error <password id>MARKERvalue123</password> end"#,
+            r#"error <password id="1>MARKERvalue123"#,
+            r#"error <password><value>MARKERvalue123</value></password> end"#,
+            r#"error <password><value>ok</value>MARKERvalue123 keep"#,
+            r#"error <data name="token" broken>MARKERvalue123</data> end"#,
+            r#"error <data broken name="token">MARKERvalue123</data> end"#,
+            r#"error <data name="tok&#101;n">MARKERvalue123</data> end"#,
+            r#"error <data name=token>MARKERvalue123</data> end"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        let redacted = redact_body(r#"error <password id="1">MARKERvalue123</password> end"#);
+        assert!(redacted.contains("end"), "{redacted}");
+        let body = r#"error <data name="id">1</data> end"#;
+        assert_eq!(redact_body(body), body);
+        let body = r#"error <package name="geectl">keep</package> end"#;
+        assert_eq!(redact_body(body), body);
+    }
+
+    #[test]
+    fn redact_body_redacts_malformed_structured_assignments() {
+        // A structured credential value in a body no parser
+        // claims (truncated JSON, a flow sequence) redacts whole,
+        // as does an unterminated quoted value.
+        for body in [
+            r#"{"token": ["MARKERvalue123"]"#,
+            r#"{"token": {"value": "MARKERvalue123"}"#,
+            r#"{"name": "keep", "token": ["MARKERvalue123"],}"#,
+            r#"{"token": "MARKERvalue123}"#,
+            "token: [MARKERvalue123, other] and keep",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        let redacted = redact_body("token: [MARKERvalue123, other] and keep");
+        assert!(redacted.contains("keep"), "{redacted}");
+    }
+
+    #[test]
     fn redact_body_redacts_form_encoded_credential_names() {
         let redacted = redact_body("tok%65n=tok-fake&name=keep");
         assert!(!redacted.contains("tok-fake"), "{redacted}");
@@ -2978,9 +3311,9 @@ Host: api.opensuse.org";
     }
 
     #[test]
-    fn redact_body_leaves_unterminated_quotes_alone() {
-        let body = r#"password="hunter2-fake"#;
-        assert_eq!(redact_body(body), body);
+    fn redact_body_redacts_unterminated_quoted_values() {
+        let redacted = redact_body(r#"password="hunter2-fake"#);
+        assert!(!redacted.contains("hunter2-fake"), "{redacted}");
     }
 
     #[test]
