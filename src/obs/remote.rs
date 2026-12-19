@@ -511,6 +511,9 @@ pub(crate) struct LinkInfo {
     pub baserev: Option<String>,
     /// The linked package's expanded srcmd5.
     pub xsrcmd5: Option<String>,
+    /// The unexpanded srcmd5 the link was expanded from: the
+    /// revision an `expand=1&rev=<srcmd5>` read binds to.
+    pub lsrcmd5: Option<String>,
     /// The linked package's srcmd5 at the last revision where the
     /// link expanded, when the server was asked for it.
     pub lastworking: Option<String>,
@@ -592,6 +595,15 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
                 return Err(malformed());
             }
             info.lastworking = Some(value);
+        }
+        if let Some(value) = find_attr(tag, "lsrcmd5") {
+            // The lsrcmd5 is a checksum, like the xsrcmd5: a
+            // value that is not exactly 32 hex digits is
+            // malformed, not a revision to bind to.
+            if !is_md5(&value) {
+                return Err(malformed());
+            }
+            info.lsrcmd5 = Some(value);
         }
         if let Some(value) = find_attr(tag, "error") {
             info.error = Some(value);
