@@ -8899,6 +8899,32 @@ fn copy_package_to_apiurl_dry_run_text_echoes_the_target_instance() {
 }
 // --- build commands integration tests (isolated env) ---
 
+/// Assert a group `--help` lists exactly `names`: every name is
+/// present and the Commands entry count matches, so a new leaf
+/// cannot land without joining the list. The +1 is clap's
+/// auto-generated `help` subcommand. An entry line is two spaces
+/// plus a name; wrapped descriptions are deeper-indented
+/// continuations.
+fn assert_help_lists_exactly(text: &str, group: &str, names: &[&str]) {
+    for name in names {
+        assert!(text.contains(name), "{group} --help misses {name}");
+    }
+    let entries = text
+        .lines()
+        .skip_while(|line| !line.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter(|line| {
+            line.starts_with("  ") && line.chars().nth(2).is_some_and(|c| !c.is_whitespace())
+        })
+        .count();
+    assert_eq!(
+        entries,
+        names.len() + 1,
+        "{group} --help lists a subcommand the test does not name"
+    );
+}
+
 #[test]
 fn build_help_lists_all_subcommands() {
     let out = geectl().args(["build", "--help"]).output().unwrap();
@@ -8908,6 +8934,7 @@ fn build_help_lists_all_subcommands() {
         "results",
         "wait-for-results",
         "verdict",
+        "display",
         "build-log",
         "build-status",
         "job-status",
@@ -8929,27 +8956,7 @@ fn build_help_lists_all_subcommands() {
         "list-repositories",
         "check-sonames",
     ];
-    for name in names {
-        assert!(text.contains(name), "build --help misses {name}");
-    }
-    // The list is the whole surface, not just a sample: count the
-    // Commands entries (an entry line is two spaces plus a name;
-    // wrapped descriptions are deeper-indented continuations). The
-    // +1 is clap's auto-generated `help` subcommand.
-    let entries = text
-        .lines()
-        .skip_while(|line| !line.starts_with("Commands:"))
-        .skip(1)
-        .take_while(|line| !line.trim().is_empty())
-        .filter(|line| {
-            line.starts_with("  ") && line.chars().nth(2).is_some_and(|c| !c.is_whitespace())
-        })
-        .count();
-    assert_eq!(
-        entries,
-        names.len() + 1,
-        "build --help lists a subcommand the test does not name"
-    );
+    assert_help_lists_exactly(&text, "build", &names);
 }
 
 #[test]
@@ -19136,9 +19143,7 @@ fn prjconf_help_lists_the_subcommands() {
     let out = geectl().args(["prjconf", "--help"]).output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    for name in ["show", "validate", "clean"] {
-        assert!(text.contains(name), "prjconf --help misses {name}");
-    }
+    assert_help_lists_exactly(&text, "prjconf", &["show", "set", "validate", "clean"]);
 }
 
 #[test]
