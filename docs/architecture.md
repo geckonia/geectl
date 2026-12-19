@@ -188,7 +188,11 @@ A token takes precedence over a Basic pair for
 the same instance: both set resolve to the token. A 401 on a token
 request fails closed — the client never falls back to the password —
 and a token is never printed or logged. The SSH key must be a PEM
-private key in a file mode 0600 or stricter (unix).
+private key in a file mode 0600 or stricter (unix), and a `*_FILE`
+secret file is refused at a looser mode the same way. Child
+processes are spawned through `crate::env::command`, which removes
+the credential variables from the child environment; the git
+runner also resets credential helpers and disables askpass.
 
 The HTTP client (`src/http.rs`) applies the credentials per request:
 Basic as an `Authorization: Basic` header, Bearer as

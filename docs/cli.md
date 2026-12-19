@@ -117,6 +117,13 @@ Gitea token, resolved strictly when the index is consulted; a
 missing token fails closed with `MissingCredentials` before the
 fetch. The OBS credentials are never attached to it.
 
+A `*_FILE` secret file must not be readable by group or others on
+Unix (mode 0600 or stricter, like the SSH key); a looser mode fails
+as a config error naming the file. Child processes (`git`, `ssh`,
+`podman`, `tar`, scheduler commands) are spawned without the
+credential variables in their environment, and `git` runs with
+credential helpers and askpass disabled.
+
 Git transport is outside this contract for the leaves that create
 a checkout: `checkout`, `adopt`, and `checkout-pr` may invoke Git
 without geectl-managed Gitea credentials — an SSH key or agent, or

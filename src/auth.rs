@@ -563,11 +563,30 @@ pub fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>,
     Ok((mode, text))
 }
 
-/// Read a secret file in production: the contents only (the mode is
-/// not needed for passwords and tokens). See
-/// [`open_secret_file_production`] for the guards.
+/// Read a secret file in production: the contents, refused when
+/// the file is readable by group or other (unix mode `& 0o077`
+/// must be zero) — the same rule as the SSH key in
+/// [`resolve_gitea_ssh_key`] and the `.env` file in
+/// [`load_dotenv_at`]. A password or token other users can read
+/// is a misconfiguration, not a secret, so the refusal names the
+/// path, the mode, and the fix, never the content. On non-Unix
+/// there is no mode to check (`None`). See
+/// [`open_secret_file_production`] for the other guards.
 pub fn read_secret_file_production(path: &Path) -> std::io::Result<String> {
-    open_secret_file_production(path).map(|(_, content)| content)
+    let (mode, content) = open_secret_file_production(path)?;
+    if let Some(mode) = mode
+        && mode & 0o077 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "readable by group or other (mode {:o}); run `chmod 600 {}`",
+                mode & 0o777,
+                path.display()
+            ),
+        ));
+    }
+    Ok(content)
 }
 
 /// Read a secret from a file: the whole file is the secret. The caller
@@ -3983,7 +4002,43 @@ mod tests {
     #[test]
     fn production_secret_reader_accepts_a_small_file() {
         let file = TempSecretFile::write(b"tok3n\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(read_secret_file_production(&file.0).unwrap(), "tok3n\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn production_secret_reader_refuses_group_or_other_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o644, 0o640, 0o604, 0o666] {
+            let file = TempSecretFile::write(b"tok3n\n");
+            std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = read_secret_file_production(&file.0).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "mode {mode:o}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.contains("readable by group or other") && text.contains("chmod 600"),
+                "mode {mode:o}: {text}"
+            );
+            assert!(!text.contains("tok3n"), "mode {mode:o}: {text}");
+        }
+        for mode in [0o600, 0o400] {
+            let file = TempSecretFile::write(b"tok3n\n");
+            std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                read_secret_file_production(&file.0).unwrap(),
+                "tok3n\n",
+                "mode {mode:o}"
+            );
+        }
     }
 
     #[test]

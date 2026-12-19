@@ -286,17 +286,58 @@ fn windows_temp_fallback(
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
-/// Build a child-process command. Under `cfg(test)` the
-/// thread's pinned overrides ride in the child's own
-/// environment — a pinned `PATH`, `HOME`, or `GIT_*` date must
-/// reach the `git` / `ssh` / `podman` child exactly as a
-/// process-environment value would — and a variable pinned as
-/// unset is removed from the child's environment. Later
-/// `env` / `env_remove` calls on the command still win, so a
-/// caller's scrub list keeps scrubbing.
+/// The credential variable bases scrubbed from every child
+/// process: the OBS username/password/API key, the Gitea token
+/// and SSH key, and the SCM token, each with its `_FILE` form
+/// and per-instance alias suffix (`GEECTL_GITEA_TOKEN_<ALIAS>`,
+/// `GEECTL_GITEA_TOKEN_FILE_<ALIAS>`, and friends — see
+/// `crate::auth`). A name matches when it is a base or a base
+/// followed by `_` and a suffix, compared case-insensitively:
+/// Windows environment names are case-insensitive, so a
+/// lower-case spelling is the same variable there.
+const CREDENTIAL_VAR_BASES: &[&str] = &[
+    "GEECTL_OBS_USERNAME",
+    "GEECTL_OBS_PASSWORD",
+    "GEECTL_OBS_APIKEY",
+    "GEECTL_GITEA_TOKEN",
+    "GEECTL_GITEA_SSH_KEY",
+    "GEECTL_SCM_TOKEN",
+];
+
+/// True when `name` is a geectl credential variable (see
+/// [`CREDENTIAL_VAR_BASES`]).
+fn is_credential_var(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    CREDENTIAL_VAR_BASES.iter().any(|base| {
+        upper == *base
+            || upper
+                .strip_prefix(base)
+                .is_some_and(|suffix| suffix.starts_with('_'))
+    })
+}
+
+/// Build a child-process command. The geectl credential
+/// variables are removed from the child's environment: no
+/// child — `git` and the credential helpers and transports it
+/// spawns, `ssh`, `podman` and the build scripts it runs,
+/// `tar`, a scheduler command — needs them, and a helper or
+/// script that inherits them can read secrets it was never
+/// handed. A caller that means to hand a variable to its
+/// child sets it with `env` after construction; later `env` /
+/// `env_remove` calls still win, so a caller's scrub list
+/// keeps scrubbing. Under `cfg(test)` the thread's pinned
+/// overrides ride in the child's own environment — a pinned
+/// `PATH`, `HOME`, or `GIT_*` date must reach the child
+/// exactly as a process-environment value would — and a
+/// variable pinned as unset is removed from the child's
+/// environment; a pinned credential variable is scrubbed like
+/// a process-environment one, so a test that needs one in a
+/// child sets it explicitly after construction.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
-    #[cfg_attr(not(test), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(test)]
     OVERRIDES.with(|overrides| {
@@ -308,6 +349,19 @@ pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
                 None => {
                     cmd.env_remove(name);
                 }
+            }
+        }
+    });
+    for (name, _) in std::env::vars_os() {
+        if is_credential_var(&name) {
+            cmd.env_remove(&name);
+        }
+    }
+    #[cfg(test)]
+    OVERRIDES.with(|overrides| {
+        for name in overrides.borrow().keys() {
+            if is_credential_var(OsStr::new(name)) {
+                cmd.env_remove(name);
             }
         }
     });
@@ -664,6 +718,60 @@ mod tests {
         assert!(envs.contains(&(OsStr::new("GEectl_ENV_OVERRIDE_REMOVED"), None)));
         restore_override("GEectl_ENV_OVERRIDE_CHILD", set);
         restore_override("GEectl_ENV_OVERRIDE_REMOVED", removed);
+    }
+
+    #[test]
+    fn command_scrubs_credential_variables_from_the_child() {
+        let pins: Vec<_> = [
+            "GEECTL_OBS_USERNAME",
+            "GEECTL_OBS_PASSWORD",
+            "GEECTL_OBS_PASSWORD_FILE",
+            "GEECTL_OBS_PASSWORD_EXAMPLE",
+            "GEECTL_OBS_PASSWORD_FILE_EXAMPLE",
+            "GEECTL_OBS_APIKEY",
+            "GEECTL_OBS_APIKEY_FILE_EXAMPLE",
+            "GEECTL_GITEA_TOKEN",
+            "GEECTL_GITEA_TOKEN_EXAMPLE",
+            "GEECTL_GITEA_TOKEN_FILE_EXAMPLE",
+            "GEECTL_SCM_TOKEN",
+            "GEECTL_SCM_TOKEN_FILE",
+            "GEECTL_GITEA_SSH_KEY",
+            "GEECTL_GITEA_SSH_KEY_EXAMPLE",
+        ]
+        .iter()
+        .map(|name| (*name, set_override(name, Some(OsString::from("secret")))))
+        .collect();
+        let url = set_override(
+            "GEECTL_OBS_URL",
+            Some(OsString::from("https://example.org")),
+        );
+        let cmd = command("git");
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        for (name, _) in &pins {
+            assert!(
+                envs.contains(&(OsStr::new(name), None)),
+                "{name} must be removed from the child environment: {envs:?}"
+            );
+        }
+        // A non-credential variable still rides along, and an
+        // explicit env call after construction still wins: the
+        // scrub is the default, not a ban on a caller that means
+        // to hand a variable to its child.
+        assert!(envs.contains(&(
+            OsStr::new("GEECTL_OBS_URL"),
+            Some(OsStr::new("https://example.org"))
+        )));
+        let mut explicit = command("git");
+        explicit.env("GEECTL_GITEA_TOKEN", "explicit");
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = explicit.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("GEECTL_GITEA_TOKEN"),
+            Some(OsStr::new("explicit"))
+        )));
+        restore_override("GEECTL_OBS_URL", url);
+        for (name, pin) in pins.into_iter().rev() {
+            restore_override(name, pin);
+        }
     }
 
     #[test]

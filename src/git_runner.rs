@@ -81,9 +81,19 @@ pub(crate) const GIT_ENV_SCRUB: &[&str] = &[
 /// user hooks must not run on synthesized commits, rebases, or
 /// pushes. No color: parsed output (`stash list` and friends)
 /// must never carry ANSI escapes, whatever `color.ui` the user
-/// set. `globals` are `git`-level options placed before the
-/// subcommand (`--literal-pathspecs`); `extra_env` is applied
-/// after the scrub.
+/// set. No credential helper and no askpass program: geectl
+/// credentials come from the environment or a secret file,
+/// never from a helper, and a helper would run with the token
+/// header (`GIT_CONFIG_VALUE_0`) in its environment — an empty
+/// `credential.helper` resets the configured helper list and
+/// an empty `core.askPass` leaves no askpass program. A
+/// per-URL `credential.<url>.helper` the user configured for
+/// one host still applies to that host; the geectl credential
+/// variables are already scrubbed from the child environment
+/// (see `crate::env::command`). `globals` are `git`-level
+/// options placed before the subcommand
+/// (`--literal-pathspecs`); `extra_env` is applied after the
+/// scrub.
 pub(crate) fn git_command(
     dir: &Path,
     globals: &[&str],
@@ -102,6 +112,10 @@ pub(crate) fn git_command(
         .arg("core.hooksPath=/dev/null")
         .arg("-c")
         .arg("color.ui=false")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg("-c")
+        .arg("core.askPass=")
         .args(globals)
         .arg(subcommand)
         .args(args);
@@ -323,6 +337,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn git_command_disables_credential_helpers_and_askpass() {
+        // Geectl credentials come from the environment or a secret
+        // file, never from a git credential helper or an askpass
+        // program: both would run as git subprocesses with the
+        // token header in their environment. An empty
+        // credential.helper resets the configured helper list, and
+        // an empty core.askPass leaves no askpass program.
+        let cmd = git_command(Path::new("."), &[], "status", &[], &[]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "credential.helper="),
+            "credential helpers must be reset: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "core.askPass="),
+            "askpass must be disabled: {args:?}"
+        );
+    }
 
     #[test]
     fn git_error_redacts_a_credential_bearing_remote_url() {
