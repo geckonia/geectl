@@ -304,6 +304,22 @@ pub struct PrjconfCleanResult {
     pub skipped: Vec<PrjconfSkipped>,
 }
 
+/// The result of setting one project's prjconf to a candidate
+/// text. `config` is the candidate: written when `applied`,
+/// would-be-written in a dry run, and already current when
+/// `changed` is false. `findings` are the candidate's local
+/// evaluation findings; error findings refuse the set before any
+/// write, so a returned result carries warnings at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrjconfSetResult {
+    pub project: String,
+    pub applied: bool,
+    /// Whether the candidate differs from the current config.
+    pub changed: bool,
+    pub config: String,
+    pub findings: Vec<PrjconfFinding>,
+}
+
 /// The result of injecting the rpmcrab stanza into one project's
 /// prjconf. `config` is the resulting full text: written when
 /// `applied`, would-be-written in a dry run, and the unchanged
@@ -2809,6 +2825,39 @@ fn append_rpmcrab_lines(config: &str, lines: &[&str]) -> String {
     out
 }
 
+/// Evaluate a candidate own config locally, as the whole
+/// buildconfig of one repository: the `prjconf set` gate. The
+/// synthetic header mirrors the server's own-section markers, so
+/// `FromScratch:` position, stray `%endif` and unclosed `%if`
+/// judge exactly as `validate` judges them. Findings carry the
+/// candidate's own line numbers.
+fn evaluate_candidate_config(project: &str, config: &str) -> Vec<PrjconfFinding> {
+    let header = format!(
+        "### from {project}\n%define _repository standard\n%define _project {project}\n%define _is_this_project 1\n"
+    );
+    let buildconfig = format!("{header}{config}");
+    let header_lines = header.matches('\n').count();
+    let line_map: HashMap<usize, usize> = (1..=config.lines().count())
+        .map(|line| (header_lines + line, line))
+        .collect();
+    // Only the path-independent kinds judge a candidate: a dead
+    // branch, duplicate or shadowed avoid in this one synthetic
+    // evaluation says nothing about the project's repositories —
+    // that is `validate`'s cross-repository judgement.
+    evaluate_buildconfig(&buildconfig, "x86_64", "standard", project, &line_map)
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                PrjconfFindingKind::ParseError
+                    | PrjconfFindingKind::UnclosedIf
+                    | PrjconfFindingKind::UnknownKeyword
+            )
+        })
+        .collect()
+}
+
 impl ObsClient<'_> {
     /// Read a project's raw prjconf (`GET /source/<project>/_config`).
     /// An absent config reads as an empty string, not a 404.
@@ -2867,6 +2916,72 @@ impl ObsClient<'_> {
                 ),
             ))
         }
+    }
+
+    /// Set a project's prjconf to `config`
+    /// (`PUT /source/<project>/_config`): the validated write
+    /// behind `prjconf set`. Dry-run by default; `--live` applies
+    /// the write. An empty `config` deletes the config.
+    ///
+    /// The candidate is evaluated locally before any request: a
+    /// candidate with error findings (a parse error, an unclosed
+    /// `%if`) refuses with `ValidationFailed` and nothing is
+    /// written, in dry-run as in live. Warning findings ride the
+    /// result. The current config is read first: an unchanged
+    /// candidate writes nothing, and a live write re-reads just
+    /// before the PUT and refuses when the config changed in
+    /// between, so an edit in between is never silently
+    /// overwritten. Shares `project_config`'s credential gate and
+    /// name check.
+    pub fn set_project_config(
+        &self,
+        project: &str,
+        config: &str,
+        dry_run: &DryRun,
+    ) -> Result<PrjconfSetResult, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        let findings = evaluate_candidate_config(project, config);
+        if findings
+            .iter()
+            .any(|f| f.severity == PrjconfSeverity::Error)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ValidationFailed,
+                format!(
+                    "prjconf candidate has parse errors; refusing to set\n{}",
+                    format_prjconf_report(&findings, &[])
+                ),
+            ));
+        }
+        let current = self.project_config(project)?;
+        let changed = current != config;
+        let applied = if !changed {
+            false
+        } else if dry_run.allow(&format!("put config for {project}")) {
+            let reread = self.project_config(project)?;
+            if reread != current {
+                return Err(GeectlError::new(
+                    ErrorKind::ValidationFailed,
+                    "project config changed since it was read; refusing to set",
+                ));
+            }
+            self.put_project_config(project, config)?;
+            true
+        } else {
+            false
+        };
+        Ok(PrjconfSetResult {
+            project: project.to_string(),
+            applied,
+            changed,
+            config: config.to_string(),
+            findings,
+        })
     }
 
     /// Validate a project's prjconf across its repositories: every
@@ -5416,6 +5531,124 @@ mod tests {
     /// constants that build it, so a drift from the home stanza
     /// fails here.
     const RPMCRAB_STANZA: &str = "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.\n# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,\n# so when a branched package BuildRequires either of them, the solver picks\n# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for\n# all package builds in this project.\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat";
+
+    #[test]
+    fn set_project_config_live_puts_the_candidate() {
+        let http = inject_http("Prefer: foo\n").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let candidate = "Prefer: foo\nPrefer: bar\n";
+        let result = client
+            .set_project_config("home:test", candidate, &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(result.changed);
+        assert_eq!(result.config, candidate);
+        assert!(result.findings.is_empty());
+        assert_eq!(http.put_calls().len(), 1);
+        assert_eq!(http.put_calls()[0].1, candidate);
+    }
+
+    #[test]
+    fn set_project_config_dry_run_writes_nothing() {
+        let http = inject_http("Prefer: foo\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let result = client
+            .set_project_config("home:test", "Prefer: bar\n", &dry)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(result.changed);
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: put config for home:test".to_string()]
+        );
+    }
+
+    #[test]
+    fn set_project_config_unchanged_writes_nothing() {
+        let http = inject_http("Prefer: foo\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config("home:test", "Prefer: foo\n", &live)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(!result.changed);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_config_refuses_a_parse_error_candidate() {
+        // A stray %endif and an unclosed %if refuse before any
+        // request: no GET, no PUT, in dry-run as in live.
+        for candidate in [
+            "Prefer: foo\n%endif\n",
+            "%if 1\nPrefer: foo\n",
+            "Prefer: foo\nFromScratch:\n",
+            "%if 0\n%endif\n%endif\n",
+        ] {
+            let http = FakeHttp::new();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let live = DryRun::new(false);
+            let err = client
+                .set_project_config("home:test", candidate, &live)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ValidationFailed, "{candidate:?}");
+            assert!(http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_project_config_unknown_keyword_warns_but_writes() {
+        let http = inject_http("").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .set_project_config("home:test", "Boguskeyword: foo\n", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].kind, PrjconfFindingKind::UnknownKeyword);
+        assert_eq!(result.findings[0].line, Some(1));
+    }
+
+    #[test]
+    fn set_project_config_refuses_when_config_changed_since_read() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:test/_config",
+                &["Prefer: foo\n", "Prefer: other\n"],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:test/_config",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let err = client
+            .set_project_config("home:test", "Prefer: bar\n", &live)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_config_without_credentials_fails_closed() {
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("set without credentials must fail at construction");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.put_calls().is_empty());
+    }
 
     fn inject_http(own: &str) -> FakeHttp {
         FakeHttp::new().with_get("https://api.opensuse.org/source/home:test/_config", own)
