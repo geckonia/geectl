@@ -100,7 +100,7 @@ use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
     DirCommitted, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
-    has_pending_url_downloads, partition_findings, refuse_for_missing_podman,
+    has_pending_url_downloads, partition_findings,
 };
 use crate::working_copy::md5_of_file;
 
@@ -1229,12 +1229,12 @@ impl<'a> LocalBuild<'a> {
         self
     }
 
-    /// Whether the podman binary resolves on this host: the
-    /// submission-path URL check refuses without it, so the run
-    /// sites probe before building the ctx instead of failing
-    /// the downloads.
-    pub(crate) fn podman_available(&self) -> bool {
-        PodmanContainer::resolve_podman(&self.podman).is_ok()
+    pub(crate) fn submission_downloader(&self) -> &(dyn UrlDownloader + Send + Sync) {
+        if PodmanContainer::resolve_podman(&self.podman).is_ok() {
+            self
+        } else {
+            &InProcessDownloader
+        }
     }
 
     /// Pin the memory-controller probe outcome (default: probe
@@ -10662,22 +10662,12 @@ impl<'a> LocalBuild<'a> {
             ));
             None
         };
-        // The URL validator downloads through this vertical, with
-        // the source directory as its committed side — the local
-        // files are what a download compares against. When podman
-        // is absent the downloads cannot run, so the ctx carries
-        // no downloader and the validator reports `skipped`
-        // instead of failing the mechanism; the two-stage rule
-        // (§5) refuses registry errors first, otherwise a missing
-        // podman. Podman is probed only when a pure scan confirms
-        // a download is still pending — a package whose URL
-        // sources are all pure-skipped never probes podman at all.
+        // Compare against the local files, probing podman only for pending downloads.
         let names: HashSet<String> = new_view.names().into_iter().map(str::to_string).collect();
         let committed = DirCommitted::new(source_dir, &names);
-        let has_pending_downloads = has_pending_url_downloads(&new_view, &committed);
-        let podman_available = !has_pending_downloads || self.podman_available();
         let ctx = ValidationCtx {
-            downloader: if podman_available { Some(self) } else { None },
+            downloader: has_pending_url_downloads(&new_view, &committed)
+                .then(|| self.submission_downloader()),
             committed: Some(&committed),
             ..ValidationCtx::default()
         };
@@ -10693,15 +10683,6 @@ impl<'a> LocalBuild<'a> {
                         .map(|finding| flatten_one_line(&finding.render()))
                         .collect::<Vec<_>>()
                         .join("; ")
-                ),
-            ));
-        }
-        if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing the precommit gate for {project}/{package}: podman is required to verify URL Source: entries but the podman binary ({}) was not found",
-                    self.podman.display()
                 ),
             ));
         }
@@ -11619,8 +11600,7 @@ const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
 /// metadata refresh) gets this long before the run fails.
 const SOURCE_URL_INSTALL_BUDGET_SECS: u64 = 600;
 
-/// One URL download inside the service container, for `check
-/// source-urls`.
+/// One URL source download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceUrlOutcome {
     /// The download completed: the bytes' md5 hex digest and byte
@@ -11647,9 +11627,7 @@ pub(crate) fn local_build_for_check<'a>(
         .map(|vertical| vertical.with_debug(debug.clone()))
 }
 
-/// Downloads URL sources inside the local-build service container.
-/// The trait is the seam `check source-urls` tests through: the
-/// real download needs podman, the tests fake it.
+/// Downloads URL sources for comparison with committed files.
 pub trait UrlDownloader {
     /// Download each URL, in order, into the scratch `workdir`
     /// (a caller-owned temp dir the container mounts, never the
@@ -11668,6 +11646,49 @@ impl UrlDownloader for LocalBuild<'_> {
         urls: &[String],
     ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
         self.download_urls_in_service_container(workdir, urls)
+    }
+}
+
+struct InProcessDownloader;
+
+impl UrlDownloader for InProcessDownloader {
+    fn download_urls(
+        &self,
+        _workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        let agent =
+            crate::http::source_agent(Duration::from_secs(SOURCE_URL_DOWNLOAD_TIMEOUT_SECS));
+        Ok(urls
+            .iter()
+            .map(|url| download_source(&agent, url))
+            .collect())
+    }
+}
+
+fn download_source(agent: &ureq::Agent, url: &str) -> ServiceUrlOutcome {
+    let Ok(response) = agent.get(url).header("Accept-Encoding", "identity").call() else {
+        return ServiceUrlOutcome::Unreachable;
+    };
+    if response.status() != ureq::http::StatusCode::OK {
+        return ServiceUrlOutcome::Unreachable;
+    }
+    let body = response.into_body();
+    if body
+        .content_length()
+        .is_some_and(|len| len > SOURCE_URL_MAX_BYTES)
+    {
+        return ServiceUrlOutcome::TooLarge;
+    }
+    let mut reader = body.into_reader().take(SOURCE_URL_MAX_BYTES + 1);
+    let mut digest = md5::Context::new();
+    match std::io::copy(&mut reader, &mut digest) {
+        Ok(size) if size > SOURCE_URL_MAX_BYTES => ServiceUrlOutcome::TooLarge,
+        Ok(size) => ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", digest.finalize()),
+            size,
+        },
+        Err(_) => ServiceUrlOutcome::Unreachable,
     }
 }
 
@@ -28707,6 +28728,41 @@ exit 0
         }
 
         #[test]
+        fn in_process_downloads_follow_redirects_and_preserve_outcome_order() {
+            use crate::http::tests::LoopbackServer;
+            let _proxy = crate::http::tests::pin_proxy_env_unset();
+            let target = LoopbackServer::serve("bytes");
+            let redirect = LoopbackServer::serve_redirect(&target.url());
+            let missing = LoopbackServer::serve_raw(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            );
+            let large = LoopbackServer::serve_raw(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    SOURCE_URL_MAX_BYTES + 1
+                )
+                .into_bytes(),
+            );
+            let outcomes = InProcessDownloader
+                .download_urls(
+                    TempDir::new().path(),
+                    &[redirect.url(), missing.url(), large.url()],
+                )
+                .unwrap();
+            assert_eq!(
+                outcomes,
+                [
+                    ServiceUrlOutcome::Downloaded {
+                        md5: format!("{:x}", md5::compute(b"bytes")),
+                        size: 5
+                    },
+                    ServiceUrlOutcome::Unreachable,
+                    ServiceUrlOutcome::TooLarge,
+                ]
+            );
+        }
+
+        #[test]
         fn download_urls_in_service_container_downloads_and_hashes() {
             let dir = TempDir::new();
             let work = dir.path().join("work");
@@ -29969,17 +30025,15 @@ exit 0
         }
 
         #[test]
-        fn precommit_refuses_without_podman_when_url_sources_are_present() {
-            // Podman absent, a URL Source: present, the registry
-            // otherwise clean: the two-stage rule refuses naming
-            // podman — the URL check cannot run, so the gate does
-            // not pass a package it could not verify.
+        fn precommit_verifies_url_sources_without_podman() {
+            let _proxy = crate::http::tests::pin_proxy_env_unset();
+            let server = crate::http::tests::LoopbackServer::serve("committed-bytes");
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: https://example.com/foo-1.0.tar.gz\n%changelog\n",
+                format!("# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: {}/foo-1.0.tar.gz\n%changelog\n", server.url()),
             )
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
@@ -30001,21 +30055,21 @@ exit 0
             let client = client_with(&http);
             let registry = ValidatorRegistry::new();
             let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
-            let err = vertical
+            vertical
                 .run_source_validators(&src, Some("home:alice"), &registry)
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                .unwrap();
             assert!(
-                err.to_string().contains("podman"),
-                "refusal names podman: {err}"
+                server
+                    .request()
+                    .unwrap()
+                    .starts_with("GET /test/foo-1.0.tar.gz ")
             );
         }
 
         #[test]
-        fn precommit_refusal_names_the_registry_error_not_podman_when_podman_is_absent() {
-            // Podman absent, a URL Source: present, and a registry
-            // error: the two-stage rule refuses with the registry
-            // error first — the podman refusal never masks it.
+        fn precommit_reports_registry_and_url_errors_without_podman() {
+            let _proxy = crate::http::tests::pin_proxy_env_unset();
+            let server = crate::http::tests::LoopbackServer::serve("different-bytes");
             use crate::validators::{Finding, SourceValidator, ValidationCtx};
             struct ErrorValidator;
             impl SourceValidator for ErrorValidator {
@@ -30038,7 +30092,7 @@ exit 0
             fs::create_dir_all(&src).unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: https://example.com/foo-1.0.tar.gz\n%changelog\n",
+                format!("# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: {}/foo-1.0.tar.gz\n%changelog\n", server.url()),
             )
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
@@ -30070,8 +30124,8 @@ exit 0
                 "refusal names the registry error: {err}"
             );
             assert!(
-                !err.to_string().contains("podman"),
-                "refusal does not name podman: {err}"
+                err.to_string().contains("source-url-mismatch"),
+                "refusal names the mismatch: {err}"
             );
         }
 
