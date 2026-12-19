@@ -1633,7 +1633,8 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
 /// with a fragment tail (`env::$b`, `Command::$b`), a
 /// fragment method call (`$b.$m()`, with a turbofish
 /// `$b.$m::<_, _>()`), and a parenthesised simple
-/// receiver (`($b).spawn()`, `(&b).spawn()`), which reads
+/// receiver (`($b).spawn()`, `(&b).spawn()`,
+/// `(&mut $b).spawn()`), which reads
 /// the same as the plain receiver. A
 /// `.spawn(` on a chained receiver reads as a group boundary
 /// before the dot and is left alone here: the chain root is
@@ -1770,7 +1771,8 @@ fn macro_bypasses(
             }
         }
         // A parenthesised simple receiver (`($b).spawn()`,
-        // `(&b).spawn()`, `(self.cmd).spawn()`): the group
+        // `(&b).spawn()`, `(&mut $b).spawn()`,
+        // `(self.cmd).spawn()`): the group
         // before the dot holds only the receiver, so it
         // reads the same as the plain shape.
         if matches!(name, "spawn" | "spawn_scoped")
@@ -1795,14 +1797,23 @@ fn macro_bypasses(
             }
             if let Some(open) = open {
                 let mut inner = &tokens[open + 1..at - 2];
-                // Unwrap nested groups and references.
+                // Unwrap nested groups and references, with
+                // the `mut` of a mutable borrow (`&mut $b`).
                 loop {
                     if inner.len() >= 2
                         && matches!(inner.first(), Some(MacroToken::Open(_)))
                         && matches!(inner.last(), Some(MacroToken::Close))
                     {
                         inner = &inner[1..inner.len() - 1];
-                    } else if matches!(inner.first(), Some(MacroToken::Punct('&' | '*'))) {
+                    } else if matches!(inner.first(), Some(MacroToken::Punct('&'))) {
+                        inner = &inner[1..];
+                        if matches!(
+                            inner.first(),
+                            Some(MacroToken::Ident(name, _)) if name == "mut"
+                        ) {
+                            inner = &inner[1..];
+                        }
+                    } else if matches!(inner.first(), Some(MacroToken::Punct('*'))) {
                         inner = &inner[1..];
                     } else {
                         break;
@@ -3033,6 +3044,7 @@ mod tests {
             "fn make_builder() -> std::thread::Builder { std::thread::Builder::new() } fn f() { make_builder().spawn(|| {}); }",
             "fn f() { let b = std::thread::Builder::new(); (b).spawn(|| {}); }",
             "fn f() { std::thread::scope(|s| { (&*s).spawn(|| {}); }); }",
+            "fn f(s: &mut std::thread::Scope) { (&mut s).spawn(|| {}); }",
             // An exact command name the file shows as a thread
             // builder, bound or typed.
             "fn f() { let cmd = std::thread::Builder::new(); cmd.spawn(|| {}); }",
@@ -3090,6 +3102,10 @@ mod tests {
             "#[cfg(target_os = \"freebsd\")] macro_rules! m { ($a:ident, $b:ident) => { fn f() { let v = $a::$b(\"X\"); } } }",
             "#[cfg(target_os = \"freebsd\")] macro_rules! m { ($b:ident) => { fn f() { ($b).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { (&$b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { (&mut $b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident, $s:ident) => { fn f() { (&mut $b).spawn_scoped($s, || {}); } } }",
+            "macro_rules! m { () => { fn f(b: std::thread::Builder) { (&mut b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { ((*&mut $b)).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident, $s:ident) => { fn f() { ($b).spawn_scoped($s, || {}); } } }",
             "macro_rules! m { () => { fn f(b: std::thread::Builder) { (b).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = env::$b(\"X\"); } } }",
@@ -3163,6 +3179,8 @@ mod tests {
             "macro_rules! m { ($m:ident) => { $m::len() } }",
             "macro_rules! m { ($a:ident) => { #[$a(dead_code)] fn f() {} } }",
             "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { (cmd).spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { (&mut cmd).spawn(); } } }",
+            "fn f(cmd: &mut std::process::Command) { (&mut cmd).spawn(); }",
             "macro_rules! m { ($m:ident) => { fn f() { let v = crate::env::$m(\"X\"); } } }",
             "macro_rules! m { ($m:ident) => { fn f() { let v = clap::Command::$m(\"x\"); } } }",
             "macro_rules! m { ($m:ident) => { fn f() { let v = crate::env::$m::<_>(\"X\"); } } }",
