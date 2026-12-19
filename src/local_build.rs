@@ -2526,6 +2526,12 @@ impl<'a> LocalBuild<'a> {
                     format!("build root marker {} is corrupt ({}); wipe the root with build-wipe and rebuild", path.display(), e),
                 )
             })?,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot read build root marker {}: {e}", path.display()),
+                ));
+            }
             Err(_) => RootMarker {
                 project: req.project.clone(),
                 package: package.to_string(),
@@ -2571,17 +2577,37 @@ impl<'a> LocalBuild<'a> {
     /// corrupt marker disabling later verification leaves a line
     /// instead of failing silently.
     fn record_verified_rpmlist(&self, root: &Path, rpmlist: &str) {
+        let digest = rpmlist_digest(rpmlist);
+        self.update_root_marker(root, "verified rpmlist", |marker| {
+            marker.verified_rpmlist_digest = Some(digest);
+        });
+    }
+
+    /// Best-effort read-modify-write of the root marker for the
+    /// marker records: the marker is re-read from disk (it may
+    /// have been refreshed since the build started), `mutate`
+    /// applies the record, and the marker is rewritten atomically.
+    /// A failure at any stage is traced on the debug channel
+    /// naming the stage and what was being recorded, never
+    /// propagated: losing the record must not fail the build, and
+    /// a silently dropped update would leave the protection it
+    /// carries unrecorded while the build reported green.
+    fn update_root_marker(&self, root: &Path, what: &str, mutate: impl FnOnce(&mut RootMarker)) {
         let marker_path = root.join(ROOT_MARKER);
         let recorded = (|| -> Result<(), String> {
-            let text = fs::read_to_string(&marker_path).map_err(|e| e.to_string())?;
-            let mut marker: RootMarker = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-            marker.verified_rpmlist_digest = Some(rpmlist_digest(rpmlist));
-            let text = serde_json::to_string(&marker).map_err(|e| e.to_string())?;
-            write_atomic(&marker_path, text.as_bytes()).map_err(|e| e.to_string())
+            let text =
+                fs::read_to_string(&marker_path).map_err(|e| format!("cannot read marker: {e}"))?;
+            let mut marker: RootMarker =
+                serde_json::from_str(&text).map_err(|e| format!("cannot parse marker: {e}"))?;
+            mutate(&mut marker);
+            let text = serde_json::to_string(&marker)
+                .map_err(|e| format!("cannot serialize marker: {e}"))?;
+            write_atomic(&marker_path, text.as_bytes())
+                .map_err(|e| format!("cannot write marker: {e}"))
         })();
         if let Err(e) = recorded {
             self.debug.emit(&format!(
-                "local-build: cannot record verified rpmlist in {}: {e}",
+                "local-build: cannot record {what} in {}: {e}",
                 marker_path.display()
             ));
         }
@@ -2596,21 +2622,10 @@ impl<'a> LocalBuild<'a> {
     /// update would leave the digest unprotected while the build
     /// reported green.
     fn record_last_success(&self, root: &Path, image_digest: Option<String>) {
-        let marker_path = root.join(ROOT_MARKER);
-        let recorded = (|| -> Result<(), String> {
-            let text = fs::read_to_string(&marker_path).map_err(|e| e.to_string())?;
-            let mut marker: RootMarker = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        self.update_root_marker(root, "last successful build", |marker| {
             marker.last_success_digest = image_digest;
             marker.last_build_unix = now_unix();
-            let text = serde_json::to_string(&marker).map_err(|e| e.to_string())?;
-            write_atomic(&marker_path, text.as_bytes()).map_err(|e| e.to_string())
-        })();
-        if let Err(e) = recorded {
-            self.debug.emit(&format!(
-                "local-build: cannot record last successful build in {}: {e}",
-                marker_path.display()
-            ));
-        }
+        });
     }
 
     /// Canonicalize `path`, falling back to the nearest existing
@@ -5489,7 +5504,7 @@ static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// requested packages is known. Only this failure — and a
 /// package download failure, see
 /// [`is_repo_download_failure`] — retries against the fallback
-/// mirror; a package-not-found or other install failure reports
+/// repository; a package-not-found or other install failure reports
 /// as-is.
 ///
 /// The match is robust to the two ways the live text varies:
@@ -5557,7 +5572,7 @@ fn is_repo_download_failure(stdout: &str, stderr: &str) -> bool {
 }
 
 /// Whether a failed install is a repository-side failure the
-/// fallback mirror can cure: metadata retrieval or package
+/// fallback repository can cure: metadata retrieval or package
 /// download. Both streams are read for both shapes — zypper
 /// splits its detail across them.
 fn is_install_repo_failure(output: &std::process::Output) -> bool {
@@ -5590,9 +5605,9 @@ fn install_failure_detail(output: &std::process::Output) -> String {
 }
 
 /// The argv that re-points the container's `repo-oss` at the
-/// fallback mirror: drop the baked-in entry and add the mirror
-/// under the same alias, with autorefresh on so the retry
-/// install refreshes it like the original.
+/// fallback base URL: drop the baked-in entry and add the
+/// fallback repository under the same alias, with autorefresh
+/// on so the retry install refreshes it like the original.
 fn swap_repo_oss_to_fallback_argv(fallback_url: &str) -> [Vec<String>; 2] {
     [
         vec![
@@ -5634,9 +5649,10 @@ fn service_swap_repo_oss_to_fallback_argv(fallback_url: &str) -> [Vec<String>; 2
 type ContainerExec<'a> =
     &'a dyn Fn(&[String], std::time::Instant) -> Result<std::process::Output, GeectlError>;
 
-/// Run a zypper install in a container, retrying once against the
-/// fallback mirror when the install fails because the repository
-/// metadata or a package file cannot be retrieved from it. Any other failure — or a failed
+/// Run a zypper install in a container, retrying once against
+/// the fallback repository when the install fails because the
+/// repository metadata or a package file cannot be retrieved
+/// from it. Any other failure — or a failed
 /// re-point command — reports the original install's output, so the
 /// caller's error keeps the failure that actually happened. A
 /// re-point the exec cannot run at all (a transport error)
@@ -20655,6 +20671,23 @@ exit 0
                 "debug lines:\n{}",
                 lines.join("\n")
             );
+            // Each line names the stage that failed, in order:
+            // the missing marker fails the read, the corrupt one
+            // the parse.
+            let recorded: Vec<&String> = lines
+                .iter()
+                .filter(|line| line.contains("cannot record last successful build"))
+                .collect();
+            assert!(
+                recorded[0].contains("cannot read marker"),
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
+            assert!(
+                recorded[1].contains("cannot parse marker"),
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
         }
 
         #[test]
@@ -20708,9 +20741,46 @@ exit 0
                 "debug lines:\n{}",
                 lines.join("\n")
             );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("cannot write marker")),
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
             let marker: RootMarker =
                 serde_json::from_str(&fs::read_to_string(root.join(ROOT_MARKER)).unwrap()).unwrap();
             assert_eq!(marker.last_success_digest, None);
+        }
+
+        #[test]
+        fn ensure_marker_propagates_an_unreadable_marker() {
+            // A marker that exists but cannot be read is not a
+            // missing marker: resetting it would silently drop
+            // `created_unix` and the recorded digests. Only
+            // `NotFound` starts fresh; other read errors
+            // propagate, stage-named. A directory at the marker
+            // path fails the read deterministically, DAC
+            // override included.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let root = dir.path().join("root");
+            fs::create_dir_all(root.join(ROOT_MARKER)).unwrap();
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let image = ImageInfo { digest: None };
+            let err = vertical
+                .ensure_marker(&root, &req, "foo", &image, &None, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                err.context.contains("cannot read build root marker"),
+                "{}",
+                err.context
+            );
         }
 
         #[test]
@@ -21894,10 +21964,10 @@ exit 0
         }
 
         #[test]
-        fn engine_install_retries_once_on_the_fallback_mirror_after_a_metadata_failure() {
+        fn engine_install_retries_once_on_the_fallback_repository_after_a_metadata_failure() {
             // The container's repo-oss fails to retrieve its
             // metadata (the live Tumbleweed 404 on appdata.xml.gz):
-            // the install re-points repo-oss at the fallback mirror
+            // the install re-points repo-oss at the fallback repository
             // and retries once, and the build succeeds.
             let dir = TempDir::new();
             fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
@@ -21928,7 +21998,7 @@ exit 0
         }
 
         #[test]
-        fn engine_install_failure_without_a_metadata_error_does_not_swap_the_mirror() {
+        fn engine_install_failure_without_a_metadata_error_does_not_swap_the_repository() {
             // A plain install failure (no metadata error) reports
             // as-is: no re-point, no retry.
             let dir = TempDir::new();
@@ -28780,10 +28850,10 @@ exit 0
         }
 
         #[test]
-        fn service_run_retries_the_install_on_the_fallback_mirror_after_a_metadata_failure() {
+        fn service_run_retries_the_install_on_the_fallback_repository_after_a_metadata_failure() {
             // The service install hits the same repo-oss metadata
             // failure as the engine install: the container
-            // re-points repo-oss at the fallback mirror, retries
+            // re-points repo-oss at the fallback repository, retries
             // once, and the run succeeds.
             let dir = TempDir::new();
             let src = dir.path().join("source");
@@ -32738,7 +32808,7 @@ exit 0
         }
 
         #[test]
-        fn spec_cleaner_install_retries_on_the_fallback_mirror_after_a_metadata_failure() {
+        fn spec_cleaner_install_retries_on_the_fallback_repository_after_a_metadata_failure() {
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
