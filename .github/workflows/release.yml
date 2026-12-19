@@ -9,13 +9,16 @@
 # release is published, the post-release-bump job opens the X.Y.(Z+1)
 # development bump PR.
 #
-# Signing is required for tag builds: the `GPG_PRIVATE_KEY` secret must
-# hold the dedicated signing SUBKEY (ASCII-armored; never the primary
-# key), `GPG_PASSPHRASE` its passphrase, and `GPG_SIGNING_FINGERPRINT`
-# the subkey's fingerprint. A missing secret fails the job rather than
-# shipping unsigned artifacts. Every published file (tarballs, their
-# per-asset checksums, the combined checksums) gets a detached `.asc`
-# signature, signed as the pinned subkey.
+# Signing is required for tag builds, with no opt-out: the
+# `GPG_PRIVATE_KEY` secret must hold exactly the one dedicated signing
+# SUBKEY (ASCII-armored; never the primary key), `GPG_PASSPHRASE` its
+# passphrase, and `GPG_SIGNING_FINGERPRINT` the subkey's fingerprint.
+# A missing secret fails the job rather than shipping unsigned
+# artifacts. Every published file (tarballs, their per-asset
+# checksums, the combined checksums) gets a detached `.asc` signature,
+# signed as the pinned subkey, and release-publish verifies every
+# signature against the `GPG_PUBLIC_KEY` repository variable before
+# anything publishes.
 #
 # Deliberately not here: no benchmark job (geectl has no release corpus
 # to A/B against), no OBS submission (separate packaging track), and no
@@ -66,34 +69,21 @@ jobs:
         with:
           persist-credentials: false
       # The shared check-version action derives the version (tag
-      # minus the `v`, or the dispatch input) and requires exact
+      # minus the `v`, or the dispatch input), requires exact
       # equality with the [package] version in Cargo.toml, failing
-      # closed on a workspace-inherited version with no literal.
-      - uses: geckonia/shared-ci-actions/check-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      # closed on a workspace-inherited version with no literal, and
+      # requires a tag commit to tip main: a matching-version tag on
+      # a feature branch or a stale commit never publishes, and the
+      # post-release bump assumes main. Dispatch runs build only, so
+      # the main-tip gate applies to tag pushes only.
+      - uses: geckonia/shared-ci-actions/check-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: version
         with:
           version: ${{ inputs.version }}
-      # A tag must point at main's tip: a matching-version tag on a
-      # feature branch or a stale commit never publishes, and the
-      # post-release bump assumes main. `ahead_by` alone is
-      # one-sided — a stale ancestor is 0 ahead — so `behind_by`
-      # is checked too; only 0/0 (the tag commit is main's tip)
-      # passes. Dispatch runs build only.
-      - name: Require the tag at main's tip
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # Two calls, not one stringified pair: a jq string result
-          # is JSON-quoted ("0 0"), which would never equal 0, while
-          # the bare numbers print raw.
-          ahead=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .ahead_by)
-          behind=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .behind_by)
-          if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
-            echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to release" >&2
-            exit 1
-          fi
+          require-main-tip: ${{ github.event_name == 'push' && 'true' || 'false' }}
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          sha: ${{ github.sha }}
 
   build:
     needs: check-version
@@ -128,7 +118,7 @@ jobs:
       # line that moves the release toolchain. The shared
       # read-rust-version step exports RUSTUP_TOOLCHAIN so the
       # derived version outranks rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -139,6 +129,10 @@ jobs:
       # state can never influence published artifacts.
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      # Packaging stays local: the shared release-package action
+      # supports macOS and Linux runners, and the Windows leg builds
+      # natively, so one local packaging step covers every leg
+      # instead of splitting the tarball shape by runner.
       - name: Package
         id: package
         shell: bash
@@ -179,8 +173,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # gh release create/upload resolve the repo from git remotes, so the job
-      # needs a checkout even though it builds nothing itself.
+      # The release actions run in the checkout holding dist/, even
+      # though this job builds nothing itself.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -191,22 +185,13 @@ jobs:
           merge-multiple: true
           if-no-files-found: error
 
-      - name: Write combined checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          # Completeness gate: the matrix has three legs (x86_64,
-          # aarch64, Windows). A skipped or cancelled leg must never
-          # publish a partial release, so the tarball count and the
-          # checksum coverage are asserted before anything is attested
-          # or published.
-          count=$(find . -maxdepth 1 -type f -name 'geectl-*.tar.gz' | wc -l)
-          test "$count" = "3" || { echo "expected 3 tarballs, found $count" >&2; exit 1; }
-          cat ./*.sha256 > SHA256SUMS
-          shasum -a 256 -c SHA256SUMS
-          for t in geectl-*.tar.gz; do
-            grep -Fq "$t" SHA256SUMS || { echo "$t has no checksum entry" >&2; exit 1; }
-          done
+      # The shared release-checksums action writes and verifies the
+      # combined SHA256SUMS. The matrix has three legs (x86_64,
+      # aarch64, Windows); the exact count is asserted so a skipped
+      # or cancelled leg never publishes a partial release.
+      - uses: geckonia/shared-ci-actions/release-checksums@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+        with:
+          expected-count: "3"
 
       # Signing is required for tag builds: the shared sign-artifacts
       # action fails closed on a missing secret, a primary key, or a
@@ -214,7 +199,7 @@ jobs:
       # than shipping unsigned artifacts. Every published file (the
       # tarballs, their per-asset checksums, the combined checksums)
       # gets a detached `.asc` signature; every glob must match.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/sign-artifacts@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -225,70 +210,25 @@ jobs:
             geectl-*.tar.gz.sha256
             SHA256SUMS
 
-      # Attest the tarballs' build provenance between download and release, so
-      # a provenance failure costs the tag and leaves nothing published.
-      - uses: geckonia/shared-ci-actions/attest-provenance@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      # The shared release-publish action attests the tarballs,
+      # verifies every signature against the GPG_PUBLIC_KEY variable
+      # and the pinned subkey, and creates or recovers the GitHub
+      # release with the assets riding the create call, so a
+      # provenance or signature failure leaves nothing published.
+      # Only the tarballs are attestation subjects: the checksums
+      # and signatures are generated in this job, not received from
+      # the build jobs. The release stays untitled with
+      # GitHub-generated notes; the trigger admits bare vX.Y.Z only,
+      # so every tag reaching this job is a plain release.
+      - uses: geckonia/shared-ci-actions/release-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
-          # Only the tarballs: the checksums and signatures are
-          # generated in this job, not received from the build jobs,
-          # so attesting them would misrepresent provenance.
-          subject-path: |
-            dist/*.tar.gz
-
-      - name: Create or update GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          # The trigger admits bare vX.Y.Z only and check-version
-          # requires exact equality with the manifest, so every tag
-          # reaching this job is a plain release, never a pre-release.
-          # The release stays untitled (version tag only, no name): the
-          # notes body is generated first — a read-only API call that
-          # creates nothing — and handed to the create calls below as a
-          # file. Neither --title nor --generate-notes may reach them:
-          # either flag alone titles the release after the tag.
-          gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
-            -f tag_name="$tag" --jq .body > notes.md
-          # Assets ride the create call, not a later upload: gh creates as a
-          # draft, uploads, then publishes, which is the only sequence an
-          # immutable release accepts (a published release freezes its
-          # assets, so create-then-upload 422s). Recovery by leftover kind:
-          # a published release with assets is left alone; a draft (with or
-          # without assets) is deleted and recreated; a published mutable
-          # asset-less leftover is deleted and recreated; a published
-          # immutable asset-less release fails loudly — deleting it would
-          # retire the tag name without any release to recreate, so the way
-          # out is a new version, not a re-run.
-          # Existence check: only a 404 reads as "no release yet".
-          # Any other failure (network, auth, rate limit) fails loudly
-          # instead of attempting create over an existing release and
-          # masking the root cause.
-          view_err=$(mktemp)
-          if info="$(gh release view "$tag" --json isDraft,isImmutable,assets 2>"$view_err")"; then
-            :
-          elif grep -qi "404\|not found" "$view_err"; then
-            gh release create "$tag" --notes-file notes.md dist/*
-            exit 0
-          else
-            echo "::error::gh release view failed for $tag:" >&2
-            cat "$view_err" >&2
-            exit 1
-          fi
-          if [ "$(jq -r .isDraft <<<"$info")" = "false" ] \
-            && [ -n "$(jq -r '.assets[].name' <<<"$info")" ]; then
-            echo "release $tag already published with assets; leaving it alone"
-          elif [ "$(jq -r .isDraft <<<"$info")" = "true" ]; then
-            gh release delete "$tag" --yes
-            gh release create "$tag" --notes-file notes.md dist/*
-          elif [ "$(jq -r .isImmutable <<<"$info")" = "true" ]; then
-            echo "::error::release $tag is published, immutable, and has no assets; the tag name is retired and cannot back another release — bump the version and tag again"
-            exit 1
-          else
-            gh release delete "$tag" --yes
-            gh release create "$tag" --notes-file notes.md dist/*
-          fi
+          token: ${{ github.token }}
+          tag: ${{ github.ref_name }}
+          repository: ${{ github.repository }}
+          assets: dist/*
+          subject-path: dist/*.tar.gz
+          gpg-public-key: ${{ vars.GPG_PUBLIC_KEY }}
+          gpg-signing-fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
 
   # Publish the crate to crates.io after the GitHub release is out, so a
   # failed registry publish never burns a version without a release
@@ -305,7 +245,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -314,7 +254,7 @@ jobs:
       # version already on the registry (registry versions are
       # immutable, so a re-run is safe), and fails loudly on an
       # unknown registry state instead of publishing over it.
-      - uses: geckonia/shared-ci-actions/crates-publish@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/crates-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           crates: geectl
           version: ${{ needs.check-version.outputs.version }}
@@ -348,12 +288,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/post-release-bump@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           released: ${{ needs.check-version.outputs.version }}

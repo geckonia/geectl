@@ -67,7 +67,7 @@ jobs:
             exit 1
           fi
           echo "ok: no script discards curl's exit status"
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       # The scmsync harness is a standalone Python script: its unit
       # tests need no live instance and run here, with the system
@@ -94,7 +94,7 @@ jobs:
       # Warm the build (toolchain, cache, all-targets check) before
       # provisioning Gitea: the instance must not sit through the
       # cold compile before the live tests reach it.
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -121,7 +121,7 @@ jobs:
       # unconditionally today (explicit tripwire), charset is off by
       # default and can arrive through feature unification, and
       # Body::into_reader() transcodes non-UTF-8 charsets with it on.
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -136,7 +136,7 @@ jobs:
         run: bash tests/gitea/teardown.sh
       # Format and lint after the suite: the Gitea instance must not
       # sit idle through fmt/clippy before the live tests reach it.
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -157,7 +157,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: beta
           components: rustfmt, clippy
@@ -179,14 +179,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: msrv
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. The shared read step exports RUSTUP_TOOLCHAIN, so
       # the MSRV is actually used despite rust-toolchain.toml
       # outranking the rustup default; rust-checks asserts it.
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
           checks: check
@@ -207,9 +207,9 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; rust-checks asserts it.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -233,9 +233,9 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; rust-checks asserts it.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
-      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           # Derived from Cargo.toml rust-version, not floating stable.
           toolchain: ${{ steps.toolchain.outputs.value }}
@@ -256,4 +256,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-deny@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/rust-deny@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
