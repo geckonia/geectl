@@ -2034,7 +2034,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::ConfigError);
-        assert!(err.context.contains(VC_MAILADDR_VAR), "{}", err.context);
+        assert!(err.context.contains(VC_MAILADDR_VAR));
     }
 
     #[test]
@@ -2113,11 +2113,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("invalid OBS login name"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("invalid OBS login name"));
     }
 
     #[test]
@@ -2138,7 +2134,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InternalError);
-        assert!(err.context.contains("bad config"), "{}", err.context);
+        assert!(err.context.contains("bad config"));
     }
 
     #[test]
@@ -2171,7 +2167,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::ConfigError);
-        assert!(err.context.contains("SSH key"), "{}", err.context);
+        assert!(err.context.contains("SSH key"));
     }
 
     #[test]
@@ -2205,7 +2201,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::MissingCredentials);
-        assert!(err.context.contains("example"), "{}", err.context);
+        assert!(err.context.contains("example"));
     }
 
     #[test]
@@ -2239,7 +2235,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::CredentialsNotForwarded);
-        assert!(err.context.contains("default instance"), "{}", err.context);
+        assert!(err.context.contains("default instance"));
     }
 
     #[test]
@@ -2273,7 +2269,7 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::AuthFailed);
-        assert!(err.context.contains("401"), "{}", err.context);
+        assert!(err.context.contains("401"));
     }
 
     #[test]
@@ -2321,16 +2317,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no changelog identity"),
-            "{}",
-            err.context
-        );
-        assert!(
-            !err.context.contains("unexpected OBS person response"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no changelog identity"));
+        assert!(!err.context.contains("unexpected OBS person response"));
     }
 
     #[test]
@@ -2346,14 +2334,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no changelog identity"),
-            "{}",
-            err.context
-        );
-        assert!(err.context.contains("[identity]"), "{}", err.context);
-        assert!(err.context.contains("VC_REALNAME"), "{}", err.context);
-        assert!(err.context.contains("--author"), "{}", err.context);
+        assert!(err.context.contains("no changelog identity"));
+        assert!(err.context.contains("[identity]"));
+        assert!(err.context.contains("VC_REALNAME"));
+        assert!(err.context.contains("--author"));
     }
 
     #[test]
@@ -2433,7 +2417,7 @@ mod tests {
             Some(|| Ok(Some(obs_identity()))),
         )
         .unwrap_err();
-        assert!(err.context.contains(VC_MAILADDR_VAR), "{}", err.context);
+        assert!(err.context.contains(VC_MAILADDR_VAR));
     }
 
     fn test_person(realname: Option<&str>, email: Option<&str>) -> Person {
@@ -2640,7 +2624,7 @@ mod tests {
             None,
         )
         .expect_err("a bare update is an entry-needs-detail finding");
-        assert!(err.context.contains("finding(s)"), "{}", err.context);
+        assert!(err.context.contains("finding(s)"));
         let lines = lines.lock().unwrap();
         assert!(
             lines
@@ -2698,11 +2682,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no changelog identity"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no changelog identity"));
     }
 
     #[test]
@@ -2892,11 +2872,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = load_target_dir(dir.path()).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no .spec file in target directory"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no .spec file in target directory"));
     }
 
     #[test]
@@ -2912,11 +2888,7 @@ mod tests {
         .unwrap();
         let err = load_target_dir(dir.path()).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no .spec file in target directory"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no .spec file in target directory"));
     }
 
     #[test]
@@ -2947,7 +2919,7 @@ mod tests {
         );
         let err = snapshot_load_error(dir, procfs, "target directory");
         assert_eq!(err.kind, ErrorKind::ProcfsUnavailable);
-        assert!(err.context.contains("procfs"), "{}", err.context);
+        assert!(err.context.contains("procfs"));
         let spoof = snapshot_load_error(
             dir,
             std::io::Error::new(
@@ -2973,11 +2945,7 @@ mod tests {
         let (_dir, _root, pkg) = two_commit_package_repo();
         let err = load_git_ref_snapshot(&pkg, "HEAD~1").unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no .spec file at ref HEAD~1"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no .spec file at ref HEAD~1"));
         let (snapshot, _) = load_git_ref_snapshot(&pkg, "HEAD").unwrap();
         assert!(!snapshot.spec_names().is_empty());
     }
@@ -2997,11 +2965,7 @@ mod tests {
         .unwrap();
         let err = load_git_ref_snapshot(&other, "HEAD").unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("no .spec file at ref HEAD"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("no .spec file at ref HEAD"));
     }
 
     /// One level of a link chain for the `fetch_target_file` tests:
@@ -3060,12 +3024,7 @@ mod tests {
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
         assert_eq!(err.kind, ErrorKind::ServerError);
-        assert_eq!(
-            err.remediation(),
-            "check the _link files for a cycle",
-            "got {}",
-            err.context
-        );
+        assert_eq!(err.remediation(), "check the _link files for a cycle");
         // The expansion refused at depth five: it listed l6 but
         // never reached l7.
         let calls = http.get_calls();
@@ -3094,9 +3053,7 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("no level of the link chain carries it"),
-            "{}",
-            err.context
+                .contains("no level of the link chain carries it")
         );
     }
 
@@ -3109,7 +3066,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(err.context.contains("could not be read"), "{}", err.context);
+        assert!(err.context.contains("could not be read"));
     }
 
     #[test]
@@ -3567,11 +3524,7 @@ mod tests {
         )
         .expect_err("--submission without a target is refused");
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("--submission needs a target"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("--submission needs a target"));
     }
 
     #[test]
@@ -4195,11 +4148,7 @@ mod tests {
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("ghost.spec") && err.context.contains("could not be read"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("ghost.spec") && err.context.contains("could not be read"));
     }
 
     #[test]
@@ -4229,7 +4178,7 @@ mod tests {
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .expect_err("a dangling link is an error, not a new package");
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(err.context.contains("dangling"), "{}", err.context);
+        assert!(err.context.contains("dangling"));
     }
 
     #[test]
@@ -4280,7 +4229,7 @@ mod tests {
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .expect_err("a file that vanishes after the expansion fails closed");
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(err.context.contains("could not be read"), "{}", err.context);
+        assert!(err.context.contains("could not be read"));
     }
 
     #[test]
@@ -4468,7 +4417,7 @@ mod tests {
             None,
         )
         .expect_err("an unmentioned new patch is a finding");
-        assert!(err.context.contains("finding(s)"), "{}", err.context);
+        assert!(err.context.contains("finding(s)"));
         // Mentioned, the same tree passes — and the text names the ref.
         let mentioned = format!(
             "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{committed}"
@@ -4532,7 +4481,7 @@ mod tests {
             None,
         )
         .expect_err("an unmentioned new patch is a finding");
-        assert!(err.context.contains("finding(s)"), "{}", err.context);
+        assert!(err.context.contains("finding(s)"));
         let mentioned = format!(
             "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{base}"
         );
