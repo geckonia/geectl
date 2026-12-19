@@ -25,17 +25,20 @@ lines with capture spans located by a small shell tokenizer:
   (`404|200) test ...`) counts in its split segment;
 - an `http_code`/`response_code` line, or a curl write-out
   line, masked outside the capture by `|| true`/`:`/`echo`/
-  `printf`/`exit 0`, by a lookup naming one of those
+  `printf`, by `exit`/`return` with a status argument
+  evaluating to 0, by a lookup naming one of those
   words (`command -v -p true`, `command -v curl true`,
   `type true`, `which true`) or naming no word
-  (`command -v`, `type`, `hash`), by a negated lookup
+  (`command -v`, `type`, `hash`), by a `hash -p`
+  assignment naming a word, by a negated lookup
   that cannot succeed (`! type -x true`, `! which exit`),
   by a pipeline, by a background `&`, or by a following
   `; true`. Lookup flags are validated where the tool
   rejects them (`type -x true`, `hash -d true` do not
   mask), and a PATH-only lookup (`which`, `type -P`)
   masks only on the external words (`true`/`echo`/
-  `printf`), not the builtin-only `exit`/`return`/`:`.
+  `printf`): a builtin-only `exit`/`return`/`:` operand
+  among others makes it fail.
 
 Command words are decoded (quotes, locale quotes
 `$"..."`, escapes, ANSI-C including octal and `\\U`
@@ -1251,23 +1254,28 @@ def _lookup_masking(tool, args):
     """Whether a `type`/`which`/`hash` lookup masks.
 
     True when it exits 0 naming a masking word (or, for
-    `type`/`hash`, naming no word), False when it cannot
+    `type`/`hash`, naming no word, and for a `hash -p`
+    assignment naming a word), False when it cannot
     succeed (an invalid `type`/`hash` flag, a `hash`
-    delete/print operand, a builtin-only word in a
-    PATH-only `which`/`type -P` lookup, `which` naming
-    no word), and None when it names only other words,
-    whose existence the scan cannot see. Redirects among
-    the flags and operands are not argv. `which` flags
-    are not validated: GNU `which` still looks the word
-    up after an invalid option, and `-s` is the BSD
-    silent flag.
+    delete/print operand, a `hash -p` assignment with no
+    name, a builtin-only operand in a PATH-only
+    `which`/`type -P` lookup, `which` naming no word),
+    and None when it names only other words, whose
+    existence the scan cannot see. Redirects among the
+    flags and operands are not argv. `which` flags are
+    not validated: GNU `which` still looks the word up
+    after an invalid option, and `-s` is the BSD silent
+    flag.
     """
     operands = []
     dashed = False
     external_only = tool == "which"
     hash_flags = ""
-    for token in _argv_words(args):
-        named = token.word
+    words = [token.word for token in _argv_words(args)]
+    at = 0
+    while at < len(words):
+        named = words[at]
+        at += 1
         if not operands and not dashed and named.startswith("-") and named != "-":
             if named == "--":
                 dashed = True
@@ -1277,30 +1285,48 @@ def _lookup_masking(tool, args):
                     return False
                 external_only = external_only or "P" in named
             elif tool == "hash":
-                if not re.fullmatch(r"-[lrdpt]+", named):
-                    return False
-                hash_flags += named[1:]
+                # `l`/`r`/`d`/`t` are flags; `p` takes the
+                # rest of the cluster, or the next word, as
+                # the pathname to hash under. Options keep
+                # parsing after the pathname until the
+                # first name.
+                cluster = named[1:]
+                for offset, flag in enumerate(cluster):
+                    if flag in "lrdt":
+                        hash_flags += flag
+                        continue
+                    if flag != "p":
+                        return False
+                    hash_flags += flag
+                    if offset + 1 == len(cluster):
+                        if at >= len(words):
+                            return False
+                        at += 1
+                    break
             continue
         operands.append(named)
     if tool == "hash":
+        if "t" in hash_flags:
+            return False
         if "p" in hash_flags:
-            # The first operand is the pathname to hash
-            # under; the names after it are the lookup.
-            operands = operands[1:]
-            if not operands:
-                return False
-        elif "d" in hash_flags or "t" in hash_flags:
+            # An assignment succeeds with a name to hash
+            # under, whatever the name is, and fails
+            # without one.
+            return bool(operands)
+        if "d" in hash_flags:
             return False
     if not operands:
         return tool != "which"
-    if any(_lookup_masks(named, external_only) for named in operands):
-        return True
-    if external_only and all(
+    if external_only and any(
         named in _MASKING_WORDS - _EXTERNAL_MASKING_WORDS for named in operands
     ):
-        # Every word named is builtin-only and the lookup
-        # searches PATH only, so it cannot succeed.
+        # A builtin-only operand cannot be found on PATH,
+        # so the lookup fails however many other words it
+        # names. A path-spelled operand is not in the set:
+        # whether the path exists is not visible.
         return False
+    if any(_lookup_masks(named, external_only) for named in operands):
+        return True
     return None
 
 
@@ -1366,12 +1392,27 @@ def _masking_rhs(rhs, semicolon):
             return False
         return not negated
     if word in ("exit", "return"):
-        # The status argument is the first argv word, with
-        # redirects and a `--` before it not argv.
+        # The status argument is the only argv word, with
+        # redirects and a `--` before it not argv. It masks
+        # when it evaluates to 0: any numeric spelling,
+        # including a multiple of 256, within the signed
+        # 64-bit range bash parses; an extra argument or
+        # an out-of-range value fails instead.
         words = [token.word for token in _argv_words(resolved.args)]
         if words[:1] == ["--"]:
             words = words[1:]
-        return bool(words) and words[0] == "0"
+        if len(words) != 1:
+            return False
+        match = re.fullmatch(r"\s*([+-]?)([0-9]+)\s*", words[0])
+        if not match:
+            return False
+        digits = match.group(2).lstrip("0") or "0"
+        if len(digits) > 19:
+            return False
+        value = int(digits)
+        if match.group(1) == "-":
+            value = -value
+        return -(2**63) <= value < 2**63 and value % 256 == 0
     return False
 
 
@@ -1828,6 +1869,35 @@ _HIT_CASES = [
     'code=$(curl -w "$fmt" https://x) || ! hash -d true',
     'code=$(curl -w "$fmt" https://x) || ! which exit',
     'code=$(curl -w "$fmt" https://x) || ! command -v -x true',
+    # A builtin-only operand makes a PATH-only lookup fail
+    # however many other words it names, so the negated
+    # lookup masks.
+    'code=$(curl -w "$fmt" https://x) || ! which exit true',
+    'code=$(curl -w "$fmt" https://x) || ! type -P exit true',
+    'code=$(curl -w "$fmt" https://x) || ! which return printf',
+    'code=$(curl -w "$fmt" https://x) || ! which exit curl',
+    # An exit/return status argument that evaluates to 0
+    # masks in any numeric spelling.
+    'code=$(curl -w "$fmt" https://x) || exit 00',
+    'code=$(curl -w "$fmt" https://x) || return 00',
+    'code=$(curl -w "$fmt" https://x) || exit +0',
+    'code=$(curl -w "$fmt" https://x) || exit -0',
+    "code=$(curl -w \"$fmt\" https://x) || exit ' 0'",
+    'code=$(curl -w "$fmt" https://x) || exit 256',
+    'code=$(curl -w "$fmt" https://x) || return 256',
+    'code=$(curl -w "$fmt" https://x) || exit -- 00',
+    'code=$(curl -w "$fmt" https://x) || exit >/dev/null 00',
+    # A `hash -p` assignment with a name succeeds whatever
+    # the name is; with no name, or in `-t` print mode, it
+    # fails, so those mask only negated.
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || hash -p/bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || hash -dp /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || hash -pt curl',
+    'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true',
+    'code=$(curl -w "$fmt" https://x) || ! hash -t -p /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true -t curl',
+    'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true -x curl',
 ]
 
 _MISS_CASES = [
@@ -1893,6 +1963,24 @@ _MISS_CASES = [
     'code=$(curl -w "$fmt" https://x) || ! which true',
     'code=$(curl -w "$fmt" https://x) || ! echo 404',
     'code=$(curl -w "$fmt" https://x) || ! :',
+    # A builtin-only operand among others makes a PATH-only
+    # lookup fail, so it does not mask unnegated.
+    'code=$(curl -w "$fmt" https://x) || which exit true',
+    'code=$(curl -w "$fmt" https://x) || type -P exit true',
+    'code=$(curl -w "$fmt" https://x) || which : true',
+    'code=$(curl -w "$fmt" https://x) || which exit /bin/true',
+    # An exit/return argument that is not a single status
+    # evaluating to 0 does not mask.
+    'code=$(curl -w "$fmt" https://x) || exit 0 extra',
+    'code=$(curl -w "$fmt" https://x) || exit 00 extra',
+    'code=$(curl -w "$fmt" https://x) || exit 257',
+    'code=$(curl -w "$fmt" https://x) || exit 9223372036854775808',
+    # A `hash -p` assignment masks only unnegated, and
+    # only with a name outside `-t` print mode.
+    'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true',
+    'code=$(curl -w "$fmt" https://x) || hash -t -p /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true -t curl',
 ]
 
 
