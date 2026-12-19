@@ -4009,9 +4009,9 @@ fn json_error_message(body: &str) -> Option<String> {
     value.get("message")?.as_str().map(str::to_string)
 }
 
-/// Clean a server diagnosis for the error message: strip terminal controls, collapse to one line, cap it. An empty result is no diagnosis.
+/// Clean a server diagnosis for the error message: strip terminal controls, redact credential shapes (the diagnosis is echoed into the error and the debug retry line, so a credential the server names must not ride along), collapse to one line, cap it. Redaction runs before the cap, so a secret cannot straddle the cap boundary. An empty result is no diagnosis.
 fn clean_summary(raw: &str) -> Option<String> {
-    let summary = strip_terminal_controls(raw);
+    let summary = crate::debug::redact_body(&strip_terminal_controls(raw));
     let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary: String = summary.chars().take(STATUS_SUMMARY_MAX_CHARS).collect();
     if summary.is_empty() {
@@ -7516,6 +7516,34 @@ pub(crate) mod tests {
     fn status_summary_strips_controls_and_collapses_to_one_line() {
         let body = "<status code=\"400\"><summary>bad \u{1b}[2J input&#27;[1m line\nnext</summary></status>";
         assert_eq!(status_summary(body).as_deref(), Some("bad input line next"));
+    }
+
+    #[test]
+    fn status_summary_redacts_credential_shapes() {
+        // The server's diagnosis is echoed into the error and the
+        // debug retry line: a credential it names must not ride
+        // along, in assignment, scheme, URL, or prefix shape.
+        for body in [
+            "<status code=\"401\"><summary>token=tok-fake refused</summary></status>",
+            "<status code=\"401\"><summary>Bearer abcdef0123456789fake refused</summary></status>",
+            r#"{"message": "see https://alice:pw-fake@host.example/x"}"#,
+            r#"{"message": "key ghp_0123456789abcdefghijFAKE refused"}"#,
+        ] {
+            let summary = status_summary(body).expect("a summary is present");
+            for secret in [
+                "tok-fake",
+                "abcdef0123456789fake",
+                "pw-fake",
+                "ghp_0123456789abcdefghijFAKE",
+            ] {
+                assert!(!summary.contains(secret), "{body} -> {summary}");
+            }
+        }
+        // An ordinary diagnosis passes through unchanged.
+        assert_eq!(
+            status_summary("<status code=\"400\"><summary>bad input</summary></status>").as_deref(),
+            Some("bad input")
+        );
     }
 
     #[test]
