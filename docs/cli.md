@@ -257,8 +257,8 @@ directory's `.env` only.
 
 - `geectl remote cat <PROJECT> <PACKAGE> <FILE>` — Print a source file to standard output; key flags: --rev <REV>
 - `geectl remote download --output <OUTPUT> <PROJECT> <PACKAGE> <FILE>` — Download a source file to a local path; key flags: --rev <REV>
-- `geectl remote list-files <PROJECT> <PACKAGE>` — List the files of a package; key flags: --rev <REV>, --include-deleted
-- `geectl remote list-packages <PROJECT>` — List the packages of a project.
+- `geectl remote list-files <PROJECT> <PACKAGE>` — List the files of a package; key flags: --rev <REV>, --include-deleted, --expand (the link-resolved listing, failing when the link did not resolve; JSON carries the expanded `srcmd5` and the `link_lsrcmd5` binding it to the unexpanded revision; the plain listing's text carries `link_error` when the link is broken)
+- `geectl remote list-packages <PROJECT>` — List the packages of a project, authenticated: a project that is not publicly visible lists as the credentials see it.
 - `geectl remote list-projects` — List the top-level projects on the instance.
 - `geectl remote list-staging-projects <PROJECT>` — List the staging projects of a workflow project; key flags: --no-requests, --no-status
 - `geectl remote staging-project <PROJECT> <NAME>` — Show one staging project of a workflow project; key flags: --no-requests, --no-status

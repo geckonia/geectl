@@ -6,8 +6,8 @@ use crate::debug::{Debug, flatten_one_line};
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::LocalBuild;
 use crate::obs::{
-    DevelGuardBypass, DirectoryListing, DryRun, LinkOptions, ObsClient, Repository, RevisionSpec,
-    VerdictOutcome, VerdictScope,
+    DevelGuardBypass, DirectoryListing, DryRun, ExpandedPin, LinkOptions, ObsClient, Repository,
+    RevisionSpec, VerdictOutcome, VerdictScope,
 };
 use crate::validators::ValidatorRegistry;
 use crate::working_copy::{self, ServiceSkips};
@@ -99,22 +99,25 @@ pub fn create(
         ));
     }
     let pin_rev = RevisionSpec::parse(pin)?;
-    let source = client.authed_directory_listing(
+    // The pin is the raw revision the unexpanded listing
+    // reported: the expanded listing binds to it as its
+    // unexpanded revision, on the link or service binding
+    // evidence, before any manifest is built from it.
+    let source = client.list_files_expanded_pinned(
         opts.source.project,
         package,
-        &[("expand", "1"), ("rev", pin)],
+        ExpandedPin::Unexpanded(pin),
     )?;
-    if source.srcmd5.is_none() || source.link_error.is_some() {
+    if source.srcmd5.is_none() {
         return Err(invalid("the pinned PTF source could not be expanded"));
     }
-    if raw.linkinfo.is_some() || raw.entries.iter().any(|entry| entry.name == "_link") {
+    if raw.link_present || raw.entries.iter().any(|entry| entry.name == "_link") {
         let link = client.expand_link(opts.source.project, package, Some(&pin_rev))?;
         if link.levels.len() < 2 || link.levels.iter().any(|level| level.rev.is_none()) {
             return Err(invalid("the pinned PTF source contains a moving link"));
         }
     }
-    let mut source_files = manifest(&source)?;
-    source_files.remove("_link");
+    let source_files = manifest(&source)?;
     if source_files.contains_key(patch_name) {
         return Err(invalid(
             "a file with the patch name already exists in the pinned source",
@@ -682,6 +685,128 @@ mod tests {
             assert!(plan.contains(step), "{plan}");
         }
         assert!(http.mutation_calls().is_empty());
+    }
+
+    #[test]
+    fn rejects_an_expanded_source_bound_to_another_revision() {
+        // The expanded listing names the pinned package and its
+        // expanded srcmd5 may legitimately differ from the pin,
+        // but its link binding names a different unexpanded
+        // revision: the manifest must not be built from it.
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other = "cccccccccccccccccccccccccccccccc";
+        let base = "https://api.opensuse.org/source/Updates/example";
+        let raw = format!(
+            "<directory name=\"example\" srcmd5=\"{pin}\"><entry name=\"example.spec\" md5=\"{md5}\"/></directory>"
+        );
+        let expanded = format!(
+            "<directory name=\"example\" srcmd5=\"{md5}\"><linkinfo project=\"Devel\" package=\"example\" xsrcmd5=\"{md5}\" lsrcmd5=\"{other}\" /><entry name=\"example.spec\" md5=\"{md5}\"/><entry name=\"example.changes\" md5=\"{md5}\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/Updates/_meta", "<project name=\"Updates\"><repository name=\"product\"><arch>x86_64</arch></repository></project>")
+            .with_get(&format!("{base}?rev={pin}"), &raw)
+            .with_get(&format!("{base}?expand=1&rev={pin}"), &expanded);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("fix.patch");
+        std::fs::write(&patch, b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+        let debug = Debug::disabled();
+        let mode = crate::plan::dry_run_for(false, &debug);
+        let err = match create(
+            &client,
+            &CreatePtf {
+                source: ReleasedBuild {
+                    project: "Updates",
+                    package: "example",
+                    repository: "product",
+                    arch: "x86_64",
+                },
+                revision: &RevisionSpec::parse(pin).unwrap(),
+                bug: "100",
+                base_build: Some("4"),
+                seq: 0,
+                patch: &patch,
+                message: "Fix the problem (bsc#100)",
+                author: "Example Author <author@example.com>",
+                wait_secs: 0,
+            },
+            &Config::default(),
+            &debug,
+            &mode,
+        ) {
+            Ok(_) => panic!("a conflicting link binding must not build the manifest"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ServerError, "{}", err.context);
+        assert!(http.mutation_calls().is_empty());
+    }
+
+    #[test]
+    fn rejects_an_expanded_source_without_unexpanded_evidence() {
+        // Creation pins the raw revision: a linked expanded
+        // listing carrying no lsrcmd5 evidences no raw revision,
+        // and one whose expanded srcmd5 alone equals the pin
+        // binds to a different raw revision. Neither builds the
+        // manifest.
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other = "cccccccccccccccccccccccccccccccc";
+        let base = "https://api.opensuse.org/source/Updates/example";
+        let raw = format!(
+            "<directory name=\"example\" srcmd5=\"{pin}\"><entry name=\"example.spec\" md5=\"{md5}\"/></directory>"
+        );
+        for expanded in [
+            format!(
+                "<directory name=\"example\" srcmd5=\"{md5}\"><linkinfo project=\"Devel\" package=\"example\" xsrcmd5=\"{md5}\" /><entry name=\"example.spec\" md5=\"{md5}\"/><entry name=\"example.changes\" md5=\"{md5}\"/></directory>"
+            ),
+            format!(
+                "<directory name=\"example\" srcmd5=\"{pin}\"><linkinfo project=\"Devel\" package=\"example\" xsrcmd5=\"{pin}\" lsrcmd5=\"{other}\" /><entry name=\"example.spec\" md5=\"{md5}\"/><entry name=\"example.changes\" md5=\"{md5}\"/></directory>"
+            ),
+        ] {
+            let http = FakeHttp::new()
+                .with_get("https://api.opensuse.org/source/Updates/_meta", "<project name=\"Updates\"><repository name=\"product\"><arch>x86_64</arch></repository></project>")
+                .with_get(&format!("{base}?rev={pin}"), &raw)
+                .with_get(&format!("{base}?expand=1&rev={pin}"), &expanded)
+                .with_get_bytes(
+                    &format!("{base}/example.spec?expand=1&rev={pin}"),
+                    SPEC.as_bytes(),
+                )
+                .with_get_bytes(&format!("{base}/example.changes?expand=1&rev={pin}"), b"");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let patch = dir.path().join("fix.patch");
+            std::fs::write(&patch, b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+            let debug = Debug::disabled();
+            let mode = crate::plan::dry_run_for(false, &debug);
+            let err = match create(
+                &client,
+                &CreatePtf {
+                    source: ReleasedBuild {
+                        project: "Updates",
+                        package: "example",
+                        repository: "product",
+                        arch: "x86_64",
+                    },
+                    revision: &RevisionSpec::parse(pin).unwrap(),
+                    bug: "100",
+                    base_build: Some("4"),
+                    seq: 0,
+                    patch: &patch,
+                    message: "Fix the problem (bsc#100)",
+                    author: "Example Author <author@example.com>",
+                    wait_secs: 0,
+                },
+                &Config::default(),
+                &debug,
+                &mode,
+            ) {
+                Ok(_) => panic!("an expanded source without raw evidence must not build"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{}", err.context);
+            assert!(http.mutation_calls().is_empty());
+        }
     }
 
     #[test]

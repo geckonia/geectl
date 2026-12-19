@@ -10742,13 +10742,29 @@ impl<'a> LocalBuild<'a> {
         };
         // A link that does not resolve keeps the plain listing:
         // the check runs on the delta instead of failing a gate
-        // for a broken link.
+        // for a broken link. The fallback arms match the filing
+        // check's: a 400, or an expanded listing that answers
+        // without resolving (the read's unresolved-link signal),
+        // each only when the plain listing already reports the
+        // link broken; any other failure — another package's
+        // listing, a malformed document — propagates.
         let (listing, expanded) = if listing.entries.iter().any(|entry| entry.name == "_link") {
             match self.obs_listing_expanded(obs, project, package) {
                 Ok(expanded) => (expanded, true),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     self.debug.emit(&format!(
                         "decision: link in {project}/{package} does not resolve; validating the link delta"
+                    ));
+                    (listing, false)
+                }
+                Err(err)
+                    if listing.link_error.is_some()
+                        && ((err.kind() == ErrorKind::InvalidInput
+                            && err.status() == Some(400))
+                            || err.unresolved_link()) =>
+                {
+                    self.debug.emit(&format!(
+                        "decision: link in {project}/{package} is broken; validating the link delta"
                     ));
                     (listing, false)
                 }
@@ -10815,7 +10831,7 @@ impl<'a> LocalBuild<'a> {
         project: &str,
         package: &str,
     ) -> Result<DirectoryListing, GeectlError> {
-        obs.authed_directory_listing(project, package, &[("expand", "1")])
+        obs.list_files_expanded(project, package, None)
     }
 
     /// Run `spec-cleaner` on `spec` in the container. `spec` is a
@@ -13409,6 +13425,64 @@ mod tests {
         )
         .unwrap();
         source
+    }
+
+    #[test]
+    fn base_package_wrong_package_or_malformed_expanded_listing_propagates() {
+        // The plain listing reports the link broken, but the
+        // expanded answer names another package, or is not a
+        // directory document at all: neither is an unresolved
+        // link, so the gate does not fall back to the plain delta.
+        for body in [
+            "<directory name=\"openSUSE:Factory/bar\"><entry name=\"bar.spec\"/></directory>",
+            "garbage",
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                    "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                    body,
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dir = TempDir::new();
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
+            let err = vertical
+                .base_package_files(&client, "openSUSE:Factory", "foo")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn base_package_unresolved_link_reads_the_delta() {
+        // A genuinely unresolved expansion — a link error, or a
+        // residual `_link` entry — with the plain listing already
+        // reporting the link broken still validates the delta.
+        for body in [
+            "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                    "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                    body,
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dir = TempDir::new();
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
+            let view = vertical
+                .base_package_files(&client, "openSUSE:Factory", "foo")
+                .unwrap()
+                .expect("a base view");
+            assert_eq!(view.names(), vec!["_link"], "{body}");
+        }
     }
 
     #[test]

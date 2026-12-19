@@ -5964,10 +5964,11 @@ impl<'a> SrFiling<'a> {
                     error: Some(error.clone()),
                 },
                 (None, None)
-                    if source_listing
-                        .entries
-                        .iter()
-                        .any(|entry| entry.name == "_link") =>
+                    if source_listing.link_present
+                        || source_listing
+                            .entries
+                            .iter()
+                            .any(|entry| entry.name == "_link") =>
                 {
                     SourceLinkStatus::LinkBroken { error: None }
                 }
@@ -6377,13 +6378,7 @@ impl<'a> SrFiling<'a> {
         project: &str,
         package: &str,
     ) -> Result<DirectoryListing, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs
-                .authed_directory_listing(project, package, &[("expand", "1")])
-        } else {
-            self.obs
-                .directory_listing_expanded_rev(project, package, None)
-        }
+        self.obs.list_files_expanded(project, package, None)
     }
 
     /// Read one file of a package with the link expanded, on the
@@ -6442,7 +6437,12 @@ impl<'a> SrFiling<'a> {
     /// reports the link broken — OBS refuses to expand a broken
     /// link — while any other status, or a 400 without a recorded
     /// link error, propagates: a 405 or 422 is an unrelated
-    /// refusal, not a broken link.
+    /// refusal, not a broken link. An expanded listing that
+    /// answers but does not resolve — the read's unresolved-link
+    /// signal — is the same fallback on the same condition;
+    /// every other validation failure (another package's
+    /// listing, a malformed document, a server error carrying
+    /// an HTTP status) propagates.
     fn listing_expanded_when_linked(
         &self,
         project: &str,
@@ -6457,6 +6457,15 @@ impl<'a> SrFiling<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.debug.emit(&format!(
                     "decision: link in {project}/{package} does not resolve; validating the link delta"
+                ));
+                Ok((plain, false))
+            }
+            Err(err) if err.unresolved_link() && plain.link_error.is_some() => {
+                // The expanded listing answered without resolving
+                // the link, and the plain listing already reports
+                // it broken: run on the delta, like the 400 below.
+                self.debug.emit(&format!(
+                    "decision: link in {project}/{package} is broken; validating the link delta"
                 ));
                 Ok((plain, false))
             }
@@ -13196,6 +13205,141 @@ mod tests {
     }
 
     #[test]
+    fn new_dep_in_broken_link_target_unresolved_listing_reads_the_delta() {
+        // The expanded listing answers without resolving the
+        // link (link error plus a residual `_link` entry), and
+        // the plain listing already reports the expansion error,
+        // so the link is confirmed broken: the check falls back
+        // to the plain delta instead of failing the filing.
+        // The source carries `qux`, which Factory does not hold,
+        // so the check must refuse on it: the refusal and the
+        // probes it rests on are the assertion, and the test fails
+        // if the dependency check were skipped after attempting
+        // the expansion.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        // The refusal proves the check ran; the recorded calls
+        // prove it ran through the expansion attempt and the
+        // Factory probe, not around them.
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1"),
+            "{:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta"),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn expanded_listing_wrong_package_or_malformed_propagates_despite_plain_link_error() {
+        // The plain listing reports the link broken, but the
+        // expanded answer names another package, or is not a
+        // directory document at all: neither is an unresolved
+        // link, so neither falls back to the plain delta.
+        for body in [
+            "<directory name=\"openSUSE:Factory/bar\"><entry name=\"bar.spec\"/></directory>",
+            "garbage",
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                body,
+            );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+            let plain = crate::obs::parse_directory(
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .unwrap();
+            let err = filing
+                .listing_expanded_when_linked("openSUSE:Factory", "foo", plain)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn expanded_listing_unresolved_link_reads_the_delta() {
+        // A genuinely unresolved expansion — a link error, or a
+        // residual `_link` entry — with the plain listing already
+        // reporting the link broken still validates the delta.
+        for body in [
+            "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                body,
+            );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+            let plain = crate::obs::parse_directory(
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .unwrap();
+            let (listing, expanded) = filing
+                .listing_expanded_when_linked("openSUSE:Factory", "foo", plain)
+                .unwrap();
+            assert!(!expanded, "{body}");
+            assert_eq!(listing.entries.len(), 1, "{body}");
+            assert_eq!(listing.entries[0].name, "_link", "{body}");
+        }
+    }
+
+    #[test]
     fn new_dep_in_broken_link_target_four_hundred_without_link_error_propagates() {
         // The expanded fetch 400s but the plain listing reports
         // no link error, so the link is not confirmed broken:
@@ -17373,6 +17517,22 @@ mod tests {
                 .any(|line| line == "[dry-run] source carries a _link the server cannot resolve"),
             "plan names the unresolvable link: {:?}",
             dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_targetless_linkinfo_as_broken() {
+        // A `<linkinfo>` naming no target is still a link: the
+        // filing reports it broken, never as no link.
+        let http = link_status_http("<linkinfo/>", false);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert_eq!(filing.file(&factory_payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinkBroken { error: None })
         );
         assert!(http.post_calls().is_empty());
     }
