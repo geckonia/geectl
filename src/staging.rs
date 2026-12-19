@@ -1057,29 +1057,38 @@ impl GiteaClient<'_> {
         warnings: &mut Vec<String>,
     ) -> Result<GiteaPullRequest, GeectlError> {
         let live = DryRun::new(false);
+        let check_target = |target: &GiteaPullRequest| -> Result<(), GeectlError> {
+            if target.state != "open" {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "target pull request {target_ref} is not open (the state is {:?})",
+                        target.state
+                    ),
+                ));
+            }
+            let coords = base_coords(target, target_ref)?;
+            if !coords.0.eq_ignore_ascii_case(target_owner)
+                || !coords.1.eq_ignore_ascii_case(target_repo)
+                || coords.2 != target_branch
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "target pull request {target_ref} targets {}/{} branch {}, not {target_owner}/{target_repo} branch {target_branch}",
+                        coords.0, coords.1, coords.2
+                    ),
+                ));
+            }
+            Ok(())
+        };
         let target = self.pr_get(&target_ref.owner, &target_ref.repo, target_ref.number)?;
-        if target.state != "open" {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "target pull request {target_ref} is not open (the state is {:?})",
-                    target.state
-                ),
-            ));
-        }
-        let coords = base_coords(&target, target_ref)?;
-        if !coords.0.eq_ignore_ascii_case(target_owner)
-            || !coords.1.eq_ignore_ascii_case(target_repo)
-            || coords.2 != target_branch
-        {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "target pull request {target_ref} targets {}/{} branch {}, not {target_owner}/{target_repo} branch {target_branch}",
-                    coords.0, coords.1, coords.2
-                ),
-            ));
-        }
+        check_target(&target)?;
+        // Re-read the target before editing it: a reference
+        // added since the first read must survive the PATCH,
+        // which is built from the fresh body.
+        let target = self.pr_get(&target_ref.owner, &target_ref.repo, target_ref.number)?;
+        check_target(&target)?;
         let body = add_pr_references(
             target.body.as_deref().unwrap_or(""),
             references,
@@ -1410,13 +1419,15 @@ impl GiteaClient<'_> {
                     ),
                 )
             })?;
-        // The pull-request head may still name the pre-push
-        // commit while the instance catches up with the
-        // push; any other head is a concurrent push.
-        let head_known = fresh.head.sha.eq_ignore_ascii_case(&commit)
-            || (!target.head.sha.is_empty()
-                && fresh.head.sha.eq_ignore_ascii_case(&target.head.sha));
-        if fresh.state != "open" || !head_known {
+        // The fresh head must name the removal commit
+        // itself. A head still naming the pre-push commit
+        // proves nothing about the branch — the instance may
+        // be lagging behind a concurrent re-stage push just
+        // as well as behind the removal — so it is the same
+        // recoverable conflict as any other head: the body
+        // edit and the closing wait for a retry that reads
+        // the removal commit as the head.
+        if fresh.state != "open" || !fresh.head.sha.eq_ignore_ascii_case(&commit) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -1448,7 +1459,58 @@ impl GiteaClient<'_> {
         let mut closed = Vec::new();
         let mut warnings = Vec::new();
         if options.close_removed {
+            // Re-read the target before closing anything: a
+            // package re-staged after the body edit — named
+            // in the body again, or standing on a head past
+            // the removal commit — stays open.
+            let (restaged, named_in_body): (Vec<StagingPrRef>, bool) = match self.pr_get(
+                &target_ref.owner,
+                &target_ref.repo,
+                target_ref.number,
+            ) {
+                Ok(fresh) if fresh.head.sha.eq_ignore_ascii_case(&commit) => {
+                    match parse_pr_references(fresh.body.as_deref().unwrap_or(""), self.base_url())
+                    {
+                        Ok(refs) => (
+                            options
+                                .remove
+                                .iter()
+                                .filter(|reference| refs.iter().any(|known| known.same(reference)))
+                                .cloned()
+                                .collect(),
+                            true,
+                        ),
+                        Err(err) => {
+                            warnings.push(format!(
+                                "unable to re-read pull request {target_ref} before closing the removed pull requests: {err}"
+                            ));
+                            (options.remove.clone(), false)
+                        }
+                    }
+                }
+                Ok(fresh) => {
+                    warnings.push(format!(
+                        "pull request {target_ref} head moved to {} after the removal; leaving the removed pull requests open",
+                        fresh.head.sha
+                    ));
+                    (options.remove.clone(), false)
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "unable to re-read pull request {target_ref} before closing the removed pull requests: {err}"
+                    ));
+                    (options.remove.clone(), false)
+                }
+            };
             for reference in &options.remove {
+                if restaged.iter().any(|known| known.same(reference)) {
+                    if named_in_body {
+                        warnings.push(format!(
+                            "pull request {reference} is referenced in {target_ref} again; leaving it open"
+                        ));
+                    }
+                    continue;
+                }
                 match self.pr_close(&reference.owner, &reference.repo, reference.number, &live) {
                     Ok(_) => closed.push(reference.clone()),
                     Err(err) => {
@@ -1467,9 +1529,9 @@ impl GiteaClient<'_> {
     }
 
     /// The git half of a staging removal: clone the target's
-    /// head branch, revert each removed package's submodule
-    /// to its base commit (or drop it when the base carries
-    /// none), commit per package, and push when the head
+    /// head branch, revert each removed package's submodules
+    /// to their base commits (or drop them when the base
+    /// carries none), commit per package, and push when the head
     /// moved. A package whose submodule is already gone
     /// recovers only through a verified removal commit in
     /// the head history (see `verified_removal_commit`); the
@@ -1556,14 +1618,35 @@ impl GiteaClient<'_> {
         // without one recovers only through its verified
         // pushed removal commit. Anything else refuses the
         // whole removal, with nothing pushed.
-        let mut plan: Vec<(&StagingPrRef, Option<&Submodule>)> = Vec::with_capacity(remove.len());
+        let mut plan: Vec<(&StagingPrRef, Vec<&Submodule>)> = Vec::with_capacity(remove.len());
         for reference in remove {
-            let submodule = submodules
+            // Every slot the package stands in: removing
+            // only the first would leave the rest staged
+            // with no body reference naming them.
+            let slots: Vec<&Submodule> = submodules
                 .iter()
-                .find(|submodule| submodule_matches(submodule, target_ref, reference));
+                .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+                .collect();
+            // A path another package's slot shares cannot
+            // be dropped or reverted without orphaning that
+            // slot: refuse the whole removal.
+            for slot in &slots {
+                if let Some(other) = submodules.iter().find(|submodule| {
+                    submodule.path == slot.path
+                        && !submodule_matches(submodule, target_ref, reference)
+                }) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "submodule path {} is shared by {} and {}; removing {reference} would orphan the other slot",
+                            slot.path, slot.name, other.name
+                        ),
+                    ));
+                }
+            }
             let body_names_it = !unreferenced.iter().any(|known| known.same(reference));
-            match submodule {
-                Some(submodule) if body_names_it => plan.push((reference, Some(submodule))),
+            match slots.is_empty() {
+                false if body_names_it => plan.push((reference, slots)),
                 _ => {
                     if verified_removal_commit(&dir, &base_sha, target_ref, reference)?.is_none() {
                         return Err(if body_names_it {
@@ -1582,34 +1665,73 @@ impl GiteaClient<'_> {
                             )
                         });
                     }
-                    plan.push((reference, None));
+                    plan.push((reference, Vec::new()));
                 }
             }
         }
-        // Two references to one package share one submodule:
-        // the first removes it, the rest stage nothing.
+        let base_submodules = read_submodules_at(&dir, &base_sha)?;
+        // Two references to one package share its slots:
+        // the first removes them, the rest stage nothing.
         let mut removed_paths: Vec<&str> = Vec::new();
-        for (reference, submodule) in plan {
-            let Some(submodule) = submodule else {
-                continue;
-            };
-            if removed_paths.contains(&submodule.path.as_str()) {
+        for (reference, slots) in plan {
+            if slots.is_empty() {
                 continue;
             }
-            removed_paths.push(&submodule.path);
-            match gitlink_at(&dir, &base_sha, &submodule.path)? {
-                Some(base_commit) => {
-                    let cacheinfo = format!("160000,{base_commit},{}", submodule.path);
-                    git(&dir, "update-index", &["--cacheinfo", &cacheinfo])?;
-                }
-                None => {
-                    git(&dir, "rm", &["--", &submodule.path])?;
+            for submodule in slots {
+                match gitlink_at(&dir, &base_sha, &submodule.path)? {
+                    Some(base_commit) => {
+                        if !removed_paths.contains(&submodule.path.as_str()) {
+                            removed_paths.push(&submodule.path);
+                            let cacheinfo = format!("160000,{base_commit},{}", submodule.path);
+                            git(&dir, "update-index", &["--cacheinfo", &cacheinfo])?;
+                        }
+                        // The section reconciles to the base
+                        // too: one the base does not record
+                        // is removed, one whose URL or branch
+                        // drifted is restored. Leaving either
+                        // would point the reverted gitlink at
+                        // the removed package.
+                        reconcile_gitmodules_section(&dir, submodule, &base_submodules)?;
+                    }
+                    None => {
+                        if removed_paths.contains(&submodule.path.as_str())
+                            || gitlink_at(&dir, "HEAD", &submodule.path)?.is_none()
+                        {
+                            // The gitlink is already gone (a
+                            // second slot at the same path, or
+                            // a slot with no gitlink): only its
+                            // .gitmodules section remains.
+                            remove_gitmodules_section(&dir, &submodule.name)?;
+                        } else {
+                            removed_paths.push(&submodule.path);
+                            git(&dir, "rm", &["--", &submodule.path])?;
+                            // `git rm` drops one .gitmodules
+                            // section for the path; drop this
+                            // slot's own as well when it is not
+                            // the one git picked.
+                            remove_gitmodules_section(&dir, &submodule.name)?;
+                        }
+                    }
                 }
             }
             // `git rm` stages .gitmodules itself; the revert
             // path stages only the gitlink. Stage .gitmodules
             // either way so a removal that emptied it lands.
-            let _ = git_status(&dir, "add", &["--", ".gitmodules"])?;
+            // A failure with the file present, or tracked
+            // but deleted, refuses before anything pushes;
+            // only a repo that never carried the file has
+            // nothing to stage.
+            let (staged, _, stderr) = git_status(&dir, "add", &["--", ".gitmodules"])?;
+            if !staged {
+                let (tracked, _, _) =
+                    git_status(&dir, "ls-files", &["--error-unmatch", "--", ".gitmodules"])?;
+                if tracked || dir.join(".gitmodules").exists() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("unable to stage .gitmodules: {}", stderr.trim()),
+                    ));
+                }
+            }
             // A submodule already standing at its base commit
             // stages nothing: the reference drop in the body
             // is the whole removal for that package.
@@ -1662,6 +1784,7 @@ fn base_missing(target_ref: &StagingPrRef) -> GeectlError {
 /// the URL `.gitmodules` records for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Submodule {
+    pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) url: String,
     pub(crate) branch: Option<String>,
@@ -1680,6 +1803,130 @@ fn submodule_matches(
     })
 }
 
+/// Remove one submodule's section from `.gitmodules` in
+/// `dir`. A section already gone — `git rm` dropped it, or
+/// it was the last section and the file went with it — is
+/// the removal already standing. Any other failure
+/// refuses: stale section metadata must not survive a
+/// removal silently.
+fn remove_gitmodules_section(dir: &Path, name: &str) -> Result<(), GeectlError> {
+    if !dir.join(".gitmodules").exists() {
+        return Ok(());
+    }
+    let section = format!("submodule.{name}");
+    let (removed, _, stderr) = git_status(
+        dir,
+        "config",
+        &["-f", ".gitmodules", "--remove-section", &section],
+    )?;
+    if removed {
+        return delete_empty_gitmodules(dir);
+    }
+    // Tolerate only a section that is actually absent:
+    // no key under it remains in the file.
+    let (listed, stdout, list_stderr) =
+        git_status(dir, "config", &["-f", ".gitmodules", "--list", "--null"])?;
+    if !listed {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("unable to parse .gitmodules: {}", list_stderr.trim()),
+        ));
+    }
+    // Compare the section before each key's last dot to
+    // the exact section name: a prefix match would
+    // mistake a dotted sibling (`systemd.old`) for the
+    // target (`systemd`) and abort a valid removal.
+    if config_list_keys(&stdout).any(|key| {
+        key.rsplit_once('.')
+            .is_some_and(|(owner, _)| owner == section)
+    }) {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "unable to remove .gitmodules section {section}: {}",
+                stderr.trim()
+            ),
+        ));
+    }
+    // `git rm` dropping the last section leaves the same
+    // empty file the success path deletes.
+    delete_empty_gitmodules(dir)
+}
+
+/// Delete `.gitmodules` in `dir` when it stands empty:
+/// the last section leaving must not push an empty file
+/// the base did not carry.
+fn delete_empty_gitmodules(dir: &Path) -> Result<(), GeectlError> {
+    let path = dir.join(".gitmodules");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 0) {
+        std::fs::remove_file(&path).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("unable to delete empty .gitmodules: {e}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The keys in `git config --list --null` output. A
+/// valueless entry carries no newline: the whole entry
+/// is its key.
+fn config_list_keys(list: &str) -> impl Iterator<Item = &str> {
+    list.split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.split_once('\n').map_or(entry, |(key, _)| key))
+}
+
+/// Reconcile one reverted slot's `.gitmodules` section to
+/// the base: remove a section the base does not record for
+/// the slot's name and path, restore the base URL and
+/// branch on one that drifted.
+fn reconcile_gitmodules_section(
+    dir: &Path,
+    submodule: &Submodule,
+    base_submodules: &[Submodule],
+) -> Result<(), GeectlError> {
+    let Some(base) = base_submodules
+        .iter()
+        .find(|base| base.name == submodule.name && base.path == submodule.path)
+    else {
+        return remove_gitmodules_section(dir, &submodule.name);
+    };
+    if base.url != submodule.url {
+        let key = format!("submodule.{}.url", submodule.name);
+        git(dir, "config", &["-f", ".gitmodules", &key, &base.url])?;
+    }
+    if base.branch != submodule.branch {
+        let key = format!("submodule.{}.branch", submodule.name);
+        match &base.branch {
+            Some(branch) => {
+                git(dir, "config", &["-f", ".gitmodules", &key, branch])?;
+            }
+            None => {
+                let (unset, _, stderr) =
+                    git_status(dir, "config", &["-f", ".gitmodules", "--unset", &key])?;
+                if !unset {
+                    // Tolerate only a key already absent.
+                    let (listed, stdout, _) =
+                        git_status(dir, "config", &["-f", ".gitmodules", "--list", "--null"])?;
+                    if !listed || config_list_keys(&stdout).any(|k| k == key) {
+                        return Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "unable to restore .gitmodules section submodule.{}: {}",
+                                submodule.name,
+                                stderr.trim()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read `.gitmodules` in `dir` through git's own config
 /// parser. A repo without the file has no submodules.
 fn read_submodules(dir: &Path) -> Result<Vec<Submodule>, GeectlError> {
@@ -1694,7 +1941,7 @@ fn read_submodules(dir: &Path) -> Result<Vec<Submodule>, GeectlError> {
             format!("unable to parse .gitmodules: {}", stderr.trim()),
         ));
     }
-    Ok(parse_submodules(&stdout))
+    parse_submodules(&stdout)
 }
 
 /// Read `.gitmodules` as `rev` records it, through git's own
@@ -1714,55 +1961,107 @@ fn read_submodules_at(dir: &Path, rev: &str) -> Result<Vec<Submodule>, GeectlErr
             format!("unable to parse .gitmodules at {rev}: {}", stderr.trim()),
         ));
     }
-    Ok(parse_submodules(&stdout))
+    parse_submodules(&stdout)
 }
 
 /// Parse `git config --list --null` output over a
-/// `.gitmodules` file into its submodules. An entry without
-/// a URL names no package and is skipped.
-fn parse_submodules(list: &str) -> Vec<Submodule> {
+/// `.gitmodules` file into its submodules. A section
+/// carrying no complete slot refuses — a path without a
+/// URL, a URL without a path, branch or extra keys
+/// alone, a valueless key, an empty path or URL: it
+/// names a slot no removal or verification could
+/// attribute, and stale metadata must not read as
+/// absent. A repeated `submodule.<name>.<key>` entry
+/// refuses: two slots sharing one name collapse to the
+/// last entry read, and the shadowed slot would be
+/// neither removed nor verified.
+fn parse_submodules(list: &str) -> Result<Vec<Submodule>, GeectlError> {
     let mut paths: BTreeMap<String, String> = BTreeMap::new();
     let mut urls: BTreeMap<String, String> = BTreeMap::new();
     let mut branches: BTreeMap<String, String> = BTreeMap::new();
+    let mut sections: BTreeMap<String, ()> = BTreeMap::new();
+    let incomplete = |name: &str| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "incomplete .gitmodules entry submodule.{name}: no complete path and URL slot can be verified"
+            ),
+        )
+    };
     for entry in list.split('\0') {
-        let Some((key, value)) = entry.split_once('\n') else {
+        if entry.is_empty() {
+            continue;
+        }
+        let (key, value) = match entry.split_once('\n') {
+            Some((key, value)) => (key, Some(value)),
+            None => (entry, None),
+        };
+        let Some(owner) = key.rsplit_once('.').map(|(owner, _)| owner) else {
             continue;
         };
-        let Some(rest) = key.strip_prefix("submodule.") else {
+        if owner == "submodule" {
+            return Err(incomplete(""));
+        }
+        if !owner.starts_with("submodule.") {
+            continue;
+        }
+        let name = &owner["submodule.".len()..];
+        if name.is_empty() {
+            return Err(incomplete(name));
+        }
+        sections.insert(name.to_string(), ());
+        let Some(value) = value else {
+            return Err(incomplete(name));
+        };
+        let map = if key.ends_with(".path") {
+            &mut paths
+        } else if key.ends_with(".url") {
+            &mut urls
+        } else if key.ends_with(".branch") {
+            &mut branches
+        } else {
             continue;
         };
-        if let Some(name) = rest.strip_suffix(".path") {
-            paths.insert(name.to_string(), value.to_string());
-        } else if let Some(name) = rest.strip_suffix(".url") {
-            urls.insert(name.to_string(), value.to_string());
-        } else if let Some(name) = rest.strip_suffix(".branch") {
-            branches.insert(name.to_string(), value.to_string());
+        if value.is_empty() && !key.ends_with(".branch") {
+            return Err(incomplete(name));
+        }
+        if map.insert(name.to_string(), value.to_string()).is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "duplicate .gitmodules entry {key}: submodule {name} is recorded more than once, so every slot cannot be verified"
+                ),
+            ));
         }
     }
     let mut submodules = Vec::new();
-    for (name, path) in paths {
-        if let Some(url) = urls.get(&name) {
-            submodules.push(Submodule {
-                path,
-                url: url.clone(),
-                branch: branches.get(&name).cloned(),
-            });
-        }
+    for name in sections.keys() {
+        let (Some(path), Some(url)) = (paths.get(name), urls.get(name)) else {
+            return Err(incomplete(name));
+        };
+        submodules.push(Submodule {
+            branch: branches.get(name).cloned(),
+            name: name.clone(),
+            path: path.clone(),
+            url: url.clone(),
+        });
     }
-    submodules
+    Ok(submodules)
 }
 
 /// The pushed removal commit for `reference`'s package in
 /// the head history beyond `base_sha`, when one verifies: a
 /// commit subject naming a removal of that package (any of
-/// its pull requests — they share one submodule), whose
-/// parent still carried the package's submodule, and whose
-/// tree and the head tree carry no gitlink at that path any
-/// more, or only the base gitlink the removal reverted to.
-/// The newest such subject decides: a subject that
-/// does not verify is not a recovery, and an older removal
-/// behind it does not rescue it. `None` when no removal
-/// commit verifies — a genuinely missing submodule.
+/// its pull requests — they share its submodules), whose
+/// parent still carried the package's submodules, and whose
+/// tree and the head tree carry no gitlink at any of those
+/// paths any more, or only the base gitlink the removal
+/// reverted to. A slot the head tree carries for the
+/// package must likewise stand removed. The newest such
+/// subject decides: a subject that does not verify is not
+/// a recovery, and an older removal behind it does not
+/// rescue it. `None` when no removal commit verifies — a
+/// genuinely missing submodule.
 fn verified_removal_commit(
     dir: &Path,
     base_sha: &str,
@@ -1790,21 +2089,79 @@ fn verified_removal_commit(
             return Ok(None);
         };
         let parent_submodules = read_submodules_at(dir, &parent)?;
-        let Some(removed) = parent_submodules
+        let removed: Vec<&Submodule> = parent_submodules
             .iter()
-            .find(|submodule| submodule_matches(submodule, target_ref, reference))
-        else {
+            .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+            .collect();
+        if removed.is_empty() {
             return Ok(None);
-        };
-        let base_gitlink = gitlink_at(dir, base_sha, &removed.path)?;
-        let stands_removed = |rev: &str| -> Result<bool, GeectlError> {
-            Ok(match gitlink_at(dir, rev, &removed.path)? {
+        }
+        let stands_removed = |rev: &str, path: &str| -> Result<bool, GeectlError> {
+            let base_gitlink = gitlink_at(dir, base_sha, path)?;
+            Ok(match gitlink_at(dir, rev, path)? {
                 None => true,
                 Some(gitlink) => base_gitlink.as_deref() == Some(gitlink.as_str()),
             })
         };
-        if !stands_removed(sha)? || !stands_removed("HEAD")? {
-            return Ok(None);
+        for submodule in &removed {
+            if !stands_removed(sha, &submodule.path)? || !stands_removed("HEAD", &submodule.path)? {
+                return Ok(None);
+            }
+        }
+        // A path another package's slot shared in the
+        // parent must still stand intact for that slot —
+        // section and gitlink — at the removal commit and
+        // the head: dropping the shared gitlink orphans
+        // it, which the removal plan refuses outright.
+        for other in parent_submodules.iter().filter(|other| {
+            !submodule_matches(other, target_ref, reference)
+                && removed.iter().any(|slot| slot.path == other.path)
+        }) {
+            for rev in [sha, "HEAD"] {
+                let section_intact = read_submodules_at(dir, rev)?
+                    .iter()
+                    .any(|slot| slot == other);
+                let gitlink_intact =
+                    gitlink_at(dir, rev, &other.path)? == gitlink_at(dir, &parent, &other.path)?;
+                if !section_intact || !gitlink_intact {
+                    return Ok(None);
+                }
+            }
+        }
+        // A matching section surviving at the removal
+        // commit or the head, beyond the slot the base
+        // itself records, is stale metadata the removal
+        // left behind, not a verified removal. A slot
+        // added after the removal commit likewise stands
+        // re-staged unless it too carries no gitlink beyond
+        // its base one and no section beyond the base one.
+        let base_submodules = read_submodules_at(dir, base_sha)?;
+        let section_beyond_base = |submodule: &Submodule| {
+            !base_submodules.iter().any(|base| {
+                base.name == submodule.name
+                    && base.path == submodule.path
+                    && base.url == submodule.url
+                    && base.branch == submodule.branch
+            })
+        };
+        for rev in [sha, "HEAD"] {
+            for submodule in read_submodules_at(dir, rev)?
+                .iter()
+                .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+            {
+                if section_beyond_base(submodule) {
+                    return Ok(None);
+                }
+            }
+        }
+        let head_submodules = read_submodules_at(dir, "HEAD")?;
+        for submodule in head_submodules
+            .iter()
+            .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+        {
+            if !stands_removed("HEAD", &submodule.path)? {
+                return Ok(None);
+            }
         }
         return Ok(Some(sha.to_string()));
     }
@@ -2157,7 +2514,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &edited, &edited],
+                &[&target, &target, &edited, &edited],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2263,7 +2620,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &edited, &edited],
+                &[&target, &target, &edited, &edited],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2323,7 +2680,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &edited, &edited],
+                &[&target, &target, &edited, &edited],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2383,7 +2740,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &edited, &edited],
+                &[&target, &target, &edited, &edited],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2566,25 +2923,92 @@ mod tests {
         head_packages: &[&str],
         base_packages: &[&str],
     ) -> StagingRemoveFixture {
-        fn gitmodules(packages: &[&str]) -> String {
-            packages
+        let head_slots: Vec<(&str, &str)> = head_packages
+            .iter()
+            .map(|package| (*package, *package))
+            .collect();
+        let base_slots: Vec<(&str, &str)> = base_packages
+            .iter()
+            .map(|package| (*package, *package))
+            .collect();
+        staging_remove_fixture_slots(&head_slots, &base_slots)
+    }
+
+    /// The same fixture with explicit submodule slots:
+    /// `(path, package)` pairs, so one package can stand in
+    /// several slots at different paths.
+    fn staging_remove_fixture_slots<'a>(
+        head_slots: &[(&'a str, &'a str)],
+        base_slots: &[(&'a str, &'a str)],
+    ) -> StagingRemoveFixture {
+        let named = |slots: &[(&'a str, &'a str)]| -> Vec<(&'a str, &'a str, &'a str)> {
+            slots
                 .iter()
-                .map(|package| {
+                .map(|(path, package)| (*path, *path, *package))
+                .collect()
+        };
+        staging_remove_fixture_named_slots(&named(head_slots), &named(base_slots))
+    }
+
+    /// The same fixture with explicit submodule names:
+    /// `(name, path, package)` triples, so two slots can
+    /// share one name at different paths.
+    fn staging_remove_fixture_named_slots(
+        head_slots: &[(&str, &str, &str)],
+        base_slots: &[(&str, &str, &str)],
+    ) -> StagingRemoveFixture {
+        staging_remove_fixture_orphan_sections(head_slots, base_slots, &[])
+    }
+
+    /// The same fixture with extra head `.gitmodules`
+    /// sections carrying no gitlink: orphan slots, and
+    /// slots sharing a path with a gitlink slot.
+    fn staging_remove_fixture_orphan_sections(
+        head_slots: &[(&str, &str, &str)],
+        base_slots: &[(&str, &str, &str)],
+        head_orphans: &[(&str, &str, &str)],
+    ) -> StagingRemoveFixture {
+        staging_remove_fixture_base_gitlinks(head_slots, base_slots, head_orphans, &[])
+    }
+
+    /// The same fixture with base gitlinks carrying no
+    /// `.gitmodules` section: `(name, path, package)`
+    /// triples whose path stands in the base tree only.
+    fn staging_remove_fixture_base_gitlinks(
+        head_slots: &[(&str, &str, &str)],
+        base_slots: &[(&str, &str, &str)],
+        head_orphans: &[(&str, &str, &str)],
+        base_gitlink_only: &[(&str, &str, &str)],
+    ) -> StagingRemoveFixture {
+        fn gitmodules(slots: &[(&str, &str, &str)]) -> String {
+            slots
+                .iter()
+                .map(|(name, path, package)| {
                     format!(
-                        "[submodule \"{package}\"]\n\tpath = {package}\n\turl = ../../pool/{package}\n"
+                        "[submodule \"{name}\"]\n\tpath = {path}\n\turl = ../../pool/{package}\n"
                     )
                 })
                 .collect()
         }
-        fn stage_packages(dir: &std::path::Path, packages: &[&str], seed: u64) {
-            if packages.is_empty() {
+        fn stage_packages(
+            dir: &std::path::Path,
+            slots: &[(&str, &str, &str)],
+            orphans: &[(&str, &str, &str)],
+            gitlink_only: &[(&str, &str, &str)],
+            seed: u64,
+        ) {
+            if slots.is_empty() && orphans.is_empty() {
                 let _ = std::fs::remove_file(dir.join(".gitmodules"));
             } else {
-                std::fs::write(dir.join(".gitmodules"), gitmodules(packages)).unwrap();
+                let sections: Vec<(&str, &str, &str)> =
+                    slots.iter().chain(orphans.iter()).copied().collect();
+                std::fs::write(dir.join(".gitmodules"), gitmodules(&sections)).unwrap();
                 git(dir, "add", &["--", ".gitmodules"]).unwrap();
             }
-            for (index, package) in packages.iter().enumerate() {
-                let cacheinfo = format!("160000,{:040x},{}", seed + index as u64, package);
+            for (index, (_name, path, _package)) in
+                slots.iter().chain(gitlink_only.iter()).enumerate()
+            {
+                let cacheinfo = format!("160000,{:040x},{}", seed + index as u64, path);
                 git(dir, "update-index", &["--add", "--cacheinfo", &cacheinfo]).unwrap();
             }
         }
@@ -2620,7 +3044,7 @@ mod tests {
         .unwrap();
         std::fs::write(work.join("README"), "factory\n").unwrap();
         git(&work, "add", &["--", "README"]).unwrap();
-        stage_packages(&work, base_packages, 0x1000);
+        stage_packages(&work, base_slots, &[], base_gitlink_only, 0x1000);
         git(&work, "commit", &["--quiet", "-m", "base"]).unwrap();
         let base_sha = head_sha(&work).unwrap();
         git(
@@ -2633,9 +3057,17 @@ mod tests {
             ],
         )
         .unwrap();
-        std::fs::write(work.join("staged"), head_packages.join("\n")).unwrap();
+        std::fs::write(
+            work.join("staged"),
+            head_slots
+                .iter()
+                .map(|(_name, path, _package)| *path)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
         git(&work, "add", &["--", "staged"]).unwrap();
-        stage_packages(&work, head_packages, 0x2000);
+        stage_packages(&work, head_slots, head_orphans, &[], 0x2000);
         git(&work, "commit", &["--quiet", "-m", "stage packages"]).unwrap();
         let initial_head = head_sha(&work).unwrap();
         git(
@@ -2696,8 +3128,22 @@ mod tests {
         );
         // The retry must not push again: the head repo now
         // refuses pushes, and the body still names the package.
+        // Its body edit fails once more before the last retry
+        // finishes the removal.
         fixture.reject_pushes();
         let target = target_pr_json(body, &pushed, &fixture.base_sha);
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch_error(&fixture.target_url(), ErrorKind::ServerError);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&pushed),
+            "the error names the pushed commit; error: {err}"
+        );
+        assert_eq!(fixture.head_branch_sha(), pushed);
         let edited = target_pr_json("PR: pool/vim#3", &pushed, &fixture.base_sha);
         let http = FakeHttp::new()
             .with_get(&fixture.target_url(), &target)
@@ -2822,11 +3268,26 @@ mod tests {
             .with_get(&fixture.package_url("vim", 3), &vim)
             .with_patch(&fixture.target_url(), &edited);
         let options = remove_options(&["pool/systemd#12", "pool/vim#3"], false);
+        // Vim's removal pushes, but the fresh read still
+        // names the pre-push head: a recoverable conflict,
+        // and the retry finishes on the pushed commit.
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        fixture.reject_pushes();
+        let target = target_pr_json(body, &pushed, &fixture.base_sha);
+        let edited = target_pr_json("", &pushed, &fixture.base_sha);
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &systemd)
+            .with_get(&fixture.package_url("vim", 3), &vim)
+            .with_patch(&fixture.target_url(), &edited);
         let result = client_at(&http, &fixture.base_url)
             .staging_remove(&options, &DryRun::new(false))
             .unwrap()
             .unwrap();
-        assert_ne!(result.commit, pushed, "vim's removal is a new push");
+        assert_eq!(result.commit, pushed);
         assert_eq!(fixture.head_branch_sha(), result.commit);
         let subjects = git(
             &fixture.head_repo,
@@ -3032,6 +3493,834 @@ mod tests {
         );
         assert_eq!(fixture.head_branch_sha(), spoofed_head);
         assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_remove_lagging_head_is_recoverable_conflict() {
+        // The removal push lands, but the fresh read still
+        // names the pre-push head and carries a concurrent
+        // re-stage reference: the pre-push head proves
+        // nothing about the branch, so the body edit and the
+        // closing wait for a retry that reads the removal
+        // commit as the head.
+        let fixture = staging_remove_fixture(&["systemd"], &[]);
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let stale = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let restaged = target_pr_json(
+            "PR: pool/systemd#12\nPR: pool/vim#3\nPR: pool/emacs#7",
+            &fixture.initial_head,
+            &fixture.base_sha,
+        );
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get_sequence(&fixture.target_url(), &[&stale, &restaged])
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(&pushed) && err.to_string().contains("retry"),
+            "the lagging head is a recoverable conflict; error: {err}"
+        );
+        assert!(
+            http.patch_calls().is_empty(),
+            "neither the body edit nor the closing runs on a lagging head: {:?}",
+            http.patch_calls()
+        );
+        // The retry reads the removal commit as the head and
+        // finishes: the concurrent reference survives, the
+        // removed reference drops, the package closes.
+        fixture.reject_pushes();
+        let target = target_pr_json(
+            "PR: pool/systemd#12\nPR: pool/vim#3\nPR: pool/emacs#7",
+            &pushed,
+            &fixture.base_sha,
+        );
+        let edited = target_pr_json(
+            "PR: pool/vim#3\nPR: pool/emacs#7",
+            &pushed,
+            &fixture.base_sha,
+        );
+        let close_url = format!("{}/api/v1/repos/pool/systemd/issues/12", fixture.base_url);
+        let http = FakeHttp::new()
+            .with_get_sequence(&fixture.target_url(), &[&target, &target, &edited])
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch(&fixture.target_url(), &edited)
+            .with_patch(
+                &close_url,
+                r#"{"number": 12, "title": "systemd", "body": "", "state": "closed", "user": {"login": "alice"}, "labels": [], "repository": {"full_name": "pool/systemd"}}"#,
+            );
+        let result = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.commit, pushed);
+        assert_eq!(result.closed.len(), 1);
+        let patches = http.patch_calls();
+        assert!(
+            patches[0].1.contains("pool/emacs#7") && !patches[0].1.contains("pool/systemd#12"),
+            "the retry preserves the concurrent reference; body: {}",
+            patches[0].1
+        );
+    }
+
+    #[test]
+    fn staging_remove_duplicate_submodule_slots_all_removed() {
+        // One package standing in two submodule slots: the
+        // removal drops every slot, and the retry verifies
+        // the pushed commit against both.
+        let fixture = staging_remove_fixture_slots(
+            &[("systemd", "systemd"), ("systemd-copy", "systemd")],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        let tree = git(
+            &fixture.head_repo,
+            "ls-tree",
+            &["-r", "refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        assert!(
+            !tree
+                .lines()
+                .any(|line| line.ends_with("\tsystemd") || line.ends_with("\tsystemd-copy")),
+            "both gitlinks are gone; tree: {tree}"
+        );
+        fixture.reject_pushes();
+        let target = target_pr_json(body, &pushed, &fixture.base_sha);
+        let edited = target_pr_json("PR: pool/vim#3", &pushed, &fixture.base_sha);
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch(&fixture.target_url(), &edited);
+        let result = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.commit, pushed);
+        assert_eq!(fixture.head_branch_sha(), pushed);
+    }
+
+    #[test]
+    fn staging_remove_orphan_and_duplicate_path_sections_removed() {
+        // Sections with no gitlink of their own — one
+        // sharing the removed slot's path, one orphan at a
+        // path with no gitlink at all — are removed with
+        // the package; an unrelated section remains. The
+        // pushed commit's .gitmodules is the proof:
+        // checking gitlinks alone misses stale sections.
+        let fixture = staging_remove_fixture_orphan_sections(
+            &[("systemd", "systemd", "systemd"), ("vim", "vim", "vim")],
+            &[],
+            &[
+                ("systemd-copy", "systemd", "systemd"),
+                ("systemd-stale", "systemd-stale", "systemd"),
+            ],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        let remaining = read_submodules_at(&fixture.head_repo, &pushed).unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|submodule| submodule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["vim"],
+            "only the unrelated section remains in the pushed .gitmodules"
+        );
+        assert!(
+            gitlink_at(&fixture.head_repo, &pushed, "systemd")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            gitlink_at(&fixture.head_repo, &pushed, "vim")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn staging_remove_dotted_sibling_section_survives() {
+        // Removing `systemd` when a dotted sibling
+        // `systemd.old` stands beside it: `git rm` drops
+        // the `systemd` section, and the already-removed
+        // check must not mistake the sibling's keys for
+        // the target's and abort a valid removal. The
+        // pushed .gitmodules keeps the sibling.
+        let fixture = staging_remove_fixture_named_slots(
+            &[
+                ("systemd", "systemd", "systemd"),
+                ("systemd.old", "systemd.old", "vim"),
+                ("vim", "vim", "vim"),
+            ],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        let remaining = read_submodules_at(&fixture.head_repo, &pushed).unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|submodule| submodule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["systemd.old", "vim"],
+            "the dotted sibling section survives in the pushed .gitmodules"
+        );
+        assert!(
+            gitlink_at(&fixture.head_repo, &pushed, "systemd")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            gitlink_at(&fixture.head_repo, &pushed, "systemd.old")
+                .unwrap()
+                .is_some()
+        );
+        let sibling = remaining
+            .iter()
+            .find(|submodule| submodule.name == "systemd.old")
+            .expect("the sibling section remains");
+        assert_eq!(sibling.path, "systemd.old");
+        assert_eq!(sibling.url, "../../pool/vim");
+    }
+
+    #[test]
+    fn staging_remove_duplicate_slots_revert_to_base() {
+        // Both slots stand in the base too: the removal
+        // reverts every slot to its base gitlink.
+        let fixture = staging_remove_fixture_slots(
+            &[("systemd", "systemd"), ("systemd-copy", "systemd")],
+            &[("systemd", "systemd"), ("systemd-copy", "systemd")],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the revert was pushed");
+        for path in ["systemd", "systemd-copy"] {
+            let head_gitlink = gitlink_at(&fixture.head_repo, &pushed, path).unwrap();
+            let base_gitlink = gitlink_at(&fixture.head_repo, &fixture.base_sha, path).unwrap();
+            assert_eq!(
+                head_gitlink, base_gitlink,
+                "{path} stands at its base gitlink"
+            );
+            assert!(head_gitlink.is_some(), "{path} still carries a gitlink");
+        }
+    }
+
+    #[test]
+    fn staging_remove_retry_refuses_partially_removed_duplicate_slots() {
+        // A removal commit that dropped only the first of two
+        // slots does not verify: the second gitlink still
+        // stands, so a body that no longer names the package
+        // is not a finished removal and nothing closes.
+        let fixture = staging_remove_fixture_slots(
+            &[("systemd", "systemd"), ("systemd-copy", "systemd")],
+            &[],
+        );
+        let dir = TestTempDir::new("staging-remove-partial");
+        let head_repo = fixture.head_repo.to_string_lossy().into_owned();
+        git(&dir.0, "clone", &["--quiet", &head_repo, "work"]).unwrap();
+        let work = dir.0.join("work");
+        git(&work, "config", &["--local", "user.name", "geectl"]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+        )
+        .unwrap();
+        git(&work, "rm", &["--quiet", "--", "systemd"]).unwrap();
+        git(
+            &work,
+            "commit",
+            &[
+                "--quiet",
+                "-m",
+                "Remove package pull request pool/systemd#12",
+            ],
+        )
+        .unwrap();
+        git(
+            &work,
+            "push",
+            &["--quiet", "origin", "HEAD:refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        let partial_head = fixture.head_branch_sha();
+        assert_ne!(partial_head, fixture.initial_head);
+        let target = target_pr_json("PR: pool/vim#3", &partial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not referenced"), "error: {err}");
+        assert_eq!(fixture.head_branch_sha(), partial_head);
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_remove_retry_refuses_orphan_section_left_behind() {
+        // A removal commit that dropped the gitlink but
+        // left a matching .gitmodules section behind does
+        // not verify: stale metadata is not a finished
+        // removal, so a body that no longer names the
+        // package refuses and nothing closes.
+        let fixture = staging_remove_fixture_orphan_sections(
+            &[("systemd", "systemd", "systemd"), ("vim", "vim", "vim")],
+            &[],
+            &[("systemd-copy", "systemd", "systemd")],
+        );
+        let dir = TestTempDir::new("staging-remove-orphan");
+        let head_repo = fixture.head_repo.to_string_lossy().into_owned();
+        git(&dir.0, "clone", &["--quiet", &head_repo, "work"]).unwrap();
+        let work = dir.0.join("work");
+        git(&work, "config", &["--local", "user.name", "geectl"]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+        )
+        .unwrap();
+        git(&work, "rm", &["--quiet", "--", "systemd"]).unwrap();
+        git(
+            &work,
+            "commit",
+            &[
+                "--quiet",
+                "-m",
+                "Remove package pull request pool/systemd#12",
+            ],
+        )
+        .unwrap();
+        git(
+            &work,
+            "push",
+            &["--quiet", "origin", "HEAD:refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        let partial_head = fixture.head_branch_sha();
+        assert_ne!(partial_head, fixture.initial_head);
+        let target = target_pr_json("PR: pool/vim#3", &partial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not referenced"), "error: {err}");
+        assert_eq!(fixture.head_branch_sha(), partial_head);
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_remove_revert_removes_section_base_does_not_record() {
+        // The base carries the gitlink but no section; the
+        // head added the section. Reverting the gitlink
+        // removes the section too, and the unrelated
+        // section remains.
+        let fixture = staging_remove_fixture_base_gitlinks(
+            &[("systemd", "systemd", "systemd"), ("vim", "vim", "vim")],
+            &[],
+            &[],
+            &[("systemd", "systemd", "systemd")],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the revert was pushed");
+        let remaining = read_submodules_at(&fixture.head_repo, &pushed).unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|submodule| submodule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["vim"],
+            "only the unrelated section remains in the pushed .gitmodules"
+        );
+        assert_eq!(
+            gitlink_at(&fixture.head_repo, &pushed, "systemd").unwrap(),
+            gitlink_at(&fixture.head_repo, &fixture.base_sha, "systemd").unwrap(),
+            "the gitlink stands at its base commit"
+        );
+    }
+
+    #[test]
+    fn staging_remove_revert_restores_drifted_section_url() {
+        // The base section records another package; the
+        // head drifted its URL to the removed package.
+        // Reverting restores the base URL.
+        let fixture = staging_remove_fixture_named_slots(
+            &[("systemd", "systemd", "systemd"), ("vim", "vim", "vim")],
+            &[("systemd", "systemd", "other")],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        let remaining = read_submodules_at(&fixture.head_repo, &pushed).unwrap();
+        let systemd = remaining
+            .iter()
+            .find(|submodule| submodule.name == "systemd")
+            .expect("the base section remains");
+        assert_eq!(systemd.url, "../../pool/other");
+    }
+
+    #[test]
+    fn staging_remove_refuses_path_shared_with_other_package() {
+        // Another package's slot shares the removed slot's
+        // path: dropping the gitlink would orphan it, so
+        // the removal refuses before pushing.
+        let fixture = staging_remove_fixture_named_slots(
+            &[("systemd", "systemd", "systemd"), ("vim", "systemd", "vim")],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("shared"), "error: {err}");
+        assert_eq!(fixture.head_branch_sha(), fixture.initial_head);
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_remove_orphan_only_deletes_empty_gitmodules() {
+        // Removing the only section, an orphan with no
+        // gitlink, deletes .gitmodules instead of pushing
+        // an empty file.
+        let fixture = staging_remove_fixture_orphan_sections(
+            &[],
+            &[],
+            &[("systemd-stale", "systemd-stale", "systemd")],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        let tree = git(
+            &fixture.head_repo,
+            "ls-tree",
+            &["-r", "refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        assert!(
+            !tree.lines().any(|line| line.ends_with("\t.gitmodules")),
+            "no .gitmodules in the pushed tree; tree: {tree}"
+        );
+    }
+
+    #[test]
+    fn staging_remove_last_slot_deletes_empty_gitmodules() {
+        // `git rm` dropping the last section leaves an
+        // empty .gitmodules; the removal deletes it
+        // instead of pushing an empty file.
+        let fixture = staging_remove_fixture_named_slots(&[("systemd", "systemd", "systemd")], &[]);
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        assert_ne!(pushed, fixture.initial_head, "the removal was pushed");
+        let tree = git(
+            &fixture.head_repo,
+            "ls-tree",
+            &["-r", "refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        assert!(
+            !tree.lines().any(|line| line.ends_with("\t.gitmodules")),
+            "no .gitmodules in the pushed tree; tree: {tree}"
+        );
+    }
+
+    #[test]
+    fn staging_remove_retry_refuses_shared_path_orphan() {
+        // A removal commit that dropped a gitlink another
+        // package's slot shared does not verify: the other
+        // section stands orphaned while the body still
+        // names it, so nothing closes.
+        let fixture = staging_remove_fixture_named_slots(
+            &[("systemd", "systemd", "systemd"), ("vim", "systemd", "vim")],
+            &[],
+        );
+        let dir = TestTempDir::new("staging-remove-shared");
+        let head_repo = fixture.head_repo.to_string_lossy().into_owned();
+        git(&dir.0, "clone", &["--quiet", &head_repo, "work"]).unwrap();
+        let work = dir.0.join("work");
+        git(&work, "config", &["--local", "user.name", "geectl"]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+        )
+        .unwrap();
+        git(&work, "rm", &["--quiet", "--", "systemd"]).unwrap();
+        let _ = git_status(
+            &work,
+            "config",
+            &["-f", ".gitmodules", "--remove-section", "submodule.systemd"],
+        )
+        .unwrap();
+        git(
+            &work,
+            "config",
+            &["-f", ".gitmodules", "submodule.vim.path", "systemd"],
+        )
+        .unwrap();
+        git(
+            &work,
+            "config",
+            &["-f", ".gitmodules", "submodule.vim.url", "../../pool/vim"],
+        )
+        .unwrap();
+        git(&work, "add", &["--", ".gitmodules"]).unwrap();
+        git(
+            &work,
+            "commit",
+            &[
+                "--quiet",
+                "-m",
+                "Remove package pull request pool/systemd#12",
+            ],
+        )
+        .unwrap();
+        git(
+            &work,
+            "push",
+            &["--quiet", "origin", "HEAD:refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        let partial_head = fixture.head_branch_sha();
+        assert_ne!(partial_head, fixture.initial_head);
+        let target = target_pr_json("PR: pool/vim#3", &partial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not referenced"), "error: {err}");
+        assert_eq!(fixture.head_branch_sha(), partial_head);
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn reconcile_gitmodules_section_restores_and_unsets_branch() {
+        // A drifted branch restores to the base branch; a
+        // branch the base does not record unsets, dotted
+        // name included.
+        let dir = TestTempDir::new("staging-reconcile-branch");
+        std::fs::write(
+            dir.0.join(".gitmodules"),
+            "[submodule \"systemd.old\"]\n\tpath = systemd\n\turl = ../../pool/other\n\tbranch = drifted\n",
+        )
+        .unwrap();
+        let slot = Submodule {
+            branch: Some("drifted".to_string()),
+            name: "systemd.old".to_string(),
+            path: "systemd".to_string(),
+            url: "../../pool/other".to_string(),
+        };
+        let base = Submodule {
+            branch: Some("stable".to_string()),
+            ..slot.clone()
+        };
+        reconcile_gitmodules_section(&dir.0, &slot, &[base]).unwrap();
+        let read = read_submodules(&dir.0).unwrap();
+        assert_eq!(read[0].branch.as_deref(), Some("stable"));
+        let slot = Submodule {
+            branch: Some("stable".to_string()),
+            ..slot
+        };
+        let base = Submodule {
+            branch: None,
+            ..slot.clone()
+        };
+        reconcile_gitmodules_section(&dir.0, &slot, &[base]).unwrap();
+        let read = read_submodules(&dir.0).unwrap();
+        assert_eq!(read[0].branch, None);
+        assert_eq!(read[0].name, "systemd.old");
+    }
+
+    #[test]
+    fn parse_submodules_refuses_duplicate_keys_but_reads_split_sections() {
+        // A split section records each key once and reads
+        // as one submodule.
+        let split = "submodule.vim.path\nvim\0submodule.vim.url\n../../pool/vim\0";
+        let submodules = parse_submodules(split).unwrap();
+        assert_eq!(submodules.len(), 1);
+        assert_eq!(submodules[0].path, "vim");
+        // Extra keys on a complete slot read as that slot.
+        let extra = "submodule.vim.path\nvim\0submodule.vim.url\n../../pool/vim\0submodule.vim.update\nnone\0";
+        assert_eq!(parse_submodules(extra).unwrap().len(), 1);
+        // Any repeated key for one name refuses, whichever
+        // key repeats: the earlier entry would collapse
+        // into the later one.
+        // An incomplete section refuses whichever half is
+        // missing: it cannot be attributed to a package.
+        // A section carrying no complete slot refuses
+        // whichever shape it takes: branch-only, extra
+        // keys only, valueless keys, empty values.
+        for list in [
+            "submodule.vim.path\nvim\0",
+            "submodule.vim.url\n../../pool/vim\0",
+            "submodule.vim.branch\nmain\0",
+            "submodule.vim.update\nnone\0",
+            "submodule.vim.path\0submodule.vim.url\0",
+            "submodule.vim.path\n\0submodule.vim.url\n../../pool/vim\0",
+            "submodule.vim.path\nvim\0submodule.vim.url\n\0",
+        ] {
+            let err = parse_submodules(list).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("incomplete"), "error: {err}");
+        }
+        for list in [
+            "submodule.vim.path\nvim\0submodule.vim.path\nvim-copy\0submodule.vim.url\n../../pool/vim\0",
+            "submodule.vim.path\nvim\0submodule.vim.url\n../../pool/vim\0submodule.vim.url\n../../pool/vim-copy\0",
+            "submodule.vim.path\nvim\0submodule.vim.url\n../../pool/vim\0submodule.vim.branch\na\0submodule.vim.branch\nb\0",
+        ] {
+            let err = parse_submodules(list).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("duplicate"), "error: {err}");
+        }
+    }
+
+    #[test]
+    fn staging_remove_refuses_same_name_duplicate_slots() {
+        // Two slots sharing one submodule name at different
+        // paths: git config records both, but a name-keyed
+        // read keeps only the last, so the shadowed gitlink
+        // would stay staged unverified. The removal refuses
+        // before pushing anything.
+        let fixture = staging_remove_fixture_named_slots(
+            &[
+                ("systemd", "systemd", "systemd"),
+                ("systemd", "systemd-copy", "systemd"),
+            ],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("duplicate") && err.to_string().contains("systemd"),
+            "error names the duplicate submodule entry: {err}"
+        );
+        assert_eq!(
+            fixture.head_branch_sha(),
+            fixture.initial_head,
+            "nothing was pushed"
+        );
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_remove_does_not_close_restaged_reference() {
+        // The body edit lands, but the target names the
+        // removed package again before the closing: the
+        // package stands re-staged, so it stays open.
+        let fixture = staging_remove_fixture(&["systemd"], &[]);
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package);
+        let options = remove_options(&["pool/systemd#12"], true);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let pushed = fixture.head_branch_sha();
+        fixture.reject_pushes();
+        let target = target_pr_json(body, &pushed, &fixture.base_sha);
+        let restaged = target_pr_json(body, &pushed, &fixture.base_sha);
+        let edited = target_pr_json("PR: pool/vim#3", &pushed, &fixture.base_sha);
+        let close_url = format!("{}/api/v1/repos/pool/systemd/issues/12", fixture.base_url);
+        let http = FakeHttp::new()
+            .with_get_sequence(&fixture.target_url(), &[&target, &target, &restaged])
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch(&fixture.target_url(), &edited)
+            .with_patch(
+                &close_url,
+                r#"{"number": 12, "title": "systemd", "body": "", "state": "closed", "user": {"login": "alice"}, "labels": [], "repository": {"full_name": "pool/systemd"}}"#,
+            );
+        let result = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(result.closed.is_empty(), "the re-staged package stays open");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("pool/systemd#12")),
+            "warnings: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn staging_group_into_existing_preserves_concurrent_target_reference() {
+        // A reference added to the target after its first
+        // read survives the grouping edit: the PATCH is built
+        // from the re-read body.
+        let source = pr_json(1, "PR: pool/systemd#12", &["staging/Backlog"], "alice");
+        let target = pr_json(9, "PR: pool/vim#3", &["staging/Backlog"], "alice");
+        let concurrent = pr_json(
+            9,
+            "PR: pool/vim#3\nPR: pool/emacs#7",
+            &["staging/Backlog"],
+            "alice",
+        );
+        let edited = pr_json(
+            9,
+            "PR: pool/vim#3\nPR: pool/emacs#7\nPR: pool/systemd#12",
+            &["staging/Backlog", "staging/In Progress"],
+            "alice",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/1",
+                &source,
+            )
+            .with_get_sequence(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
+                &[&target, &concurrent, &edited, &edited],
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
+                &edited,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/labels?page=1&limit=50",
+                r#"[{"id": 11, "name": "staging/Backlog"}, {"id": 12, "name": "staging/In Progress"}]"#,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/issues/9/labels",
+                r#"[{"id": 11, "name": "staging/Backlog"}, {"id": 12, "name": "staging/In Progress"}]"#,
+            )
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/issues/9/labels/11",
+                "",
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/issues/1",
+                r#"{"number": 1, "title": "staging 1", "body": "", "state": "closed", "user": {"login": "alice"}, "labels": [], "repository": {"full_name": "openSUSE/Factory"}}"#,
+            );
+        let options = StagingGroupOptions {
+            sources: vec![StagingPrRef::parse("openSUSE/Factory#1").unwrap()],
+            target: Some(StagingPrRef::parse("openSUSE/Factory#9").unwrap()),
+            ..Default::default()
+        };
+        let result = client(&http)
+            .staging_group(&options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.closed.len(), 1);
+        let patches = http.patch_calls();
+        assert!(
+            patches[0].1.contains("pool/emacs#7") && patches[0].1.contains("pool/systemd#12"),
+            "the concurrent target reference survives; body: {}",
+            patches[0].1
+        );
     }
 
     fn group_branch_http(group_sha: &str) -> FakeHttp {
