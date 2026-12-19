@@ -4023,7 +4023,7 @@ pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
         if !valid_obs_filename(name) || name.contains('\\') {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("invalid file name in the directory listing: {name:?}"),
+                format!("invalid file name: {name:?}"),
             ));
         }
         // A case-insensitive checkout (macOS, Windows) cannot hold
@@ -4034,9 +4034,7 @@ pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
         if let Some(first) = seen.get(&folded) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!(
-                    "file names in the directory listing collide case-insensitively: {first:?} and {name:?}"
-                ),
+                format!("file names collide case-insensitively: {first:?} and {name:?}"),
             ));
         }
         seen.insert(folded, name);
@@ -4079,6 +4077,16 @@ fn existing_checkout_target_error(target: &Path) -> GeectlError {
             target.display()
         ),
     )
+}
+
+/// Whether the package is git-backed (scmsync), without
+/// checking it out.
+pub(crate) fn package_is_git_backed(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<bool, GeectlError> {
+    Ok(discover_scmsync(client, project, package)?.is_some())
 }
 
 fn discover_scmsync(
@@ -7802,6 +7810,16 @@ pub fn addremove(wc: &WorkingCopy, dry_run: &DryRun) -> Result<Option<()>, Geect
         git_literal(&wc.root, "rm", &args, &[])?;
     }
     Ok(Some(()))
+}
+
+/// The tracked file paths in the checkout index, in index order.
+pub fn tracked_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
+    let out = git_literal(&wc.root, "ls-files", &["--cached", "-z"], &[])?;
+    Ok(out
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// A snapshot of the tracked files' worktree content before the

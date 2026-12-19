@@ -187,6 +187,32 @@ fn run(
         Some(Command::Addremove) => {
             geectl::cli_working_copy::addremove(debug, cli.live).map(CommandOutput::from)?
         }
+
+        Some(Command::ImportSrcpkg {
+            srpm,
+            project,
+            name,
+            title,
+            description,
+            delete_old_files,
+            commit,
+            message,
+        }) => geectl::cli_working_copy::import_srcpkg(
+            &geectl::cli_working_copy::ImportSrcpkgOptions {
+                srpm: &srpm,
+                project: &project,
+                name: name.as_deref(),
+                title: title.as_deref(),
+                description: description.as_deref(),
+                delete_old_files,
+                commit,
+                message: message.as_deref(),
+            },
+            debug,
+            cli.live,
+            instance,
+        )
+        .map(CommandOutput::from)?,
         Some(Command::Commit {
             message,
             noservice,

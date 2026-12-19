@@ -26,7 +26,7 @@ jobs:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
           # Mirrors deny.toml.
-          allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
+          allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, BSD-2-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
           # rust-cache is CI-only; r-efi is OR-licensed with a
           # disallowed disjunct, which dependency-review fails on.
           allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/r-efi'
