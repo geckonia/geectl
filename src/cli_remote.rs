@@ -54,7 +54,9 @@
 //! URL prefix (`url-prefix:`). `create-token` echoes the operation
 //! (`operation:`), plus the project and package when the token is
 //! scoped (`project:` + `package:`). `versions` echoes the package
-//! (`package:`).
+//! (`package:`); `published-version` echoes the project, the
+//! repository and the package (`project:` + `repository:` +
+//! `package:`).
 //!
 //! The group's mutations follow the
 //! CLI-wide rule: dry-run by default, the global `--live` performs
@@ -111,9 +113,9 @@ use crate::obs::{
     DeleteProjectOptions, DevelGuardBypass, DevelRecord, DownloadMaster, DryRun, ExpandedLink,
     FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
     PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
-    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
-    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    ProjectMatch, ProjectMeta, PublishedVersion, ReleaseOptions, ReleaseTarget, Repository,
+    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
+    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
     validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
     validate_meta_url, validate_role,
@@ -748,6 +750,26 @@ pub enum RemoteCommand {
     Versions {
         /// The package to look up.
         package: String,
+    },
+    /// Show the version of a package published in a distribution
+    /// repository (for example openSUSE:Tumbleweed `standard`), or
+    /// no version when the repository carries no such binary: the
+    /// read a caller polls while a dependent submission waits for
+    /// a version to reach the snapshot. A download-on-demand
+    /// repository answers from its repository metadata; a
+    /// repository OBS publishes answers from the published-binary
+    /// index.
+    PublishedVersion {
+        /// The project holding the repository.
+        project: String,
+        /// The repository name.
+        repository: String,
+        /// The package (binary) name to look up.
+        package: String,
+        /// The architecture to read (default: x86_64; a noarch
+        /// binary counts for every architecture).
+        #[arg(long)]
+        arch: Option<String>,
     },
     /// Add a repository to a project. A mutation: dry-run is the
     /// default (only the plan is printed); `--live` performs the
@@ -2001,6 +2023,16 @@ pub fn run_remote(
         RemoteCommand::Versions { package } => {
             let versions = client.package_versions(&package)?;
             versions_result(&package, versions)
+        }
+        RemoteCommand::PublishedVersion {
+            project,
+            repository,
+            package,
+            arch,
+        } => {
+            let arch = arch.as_deref().unwrap_or("x86_64");
+            let versions = client.published_version(&project, &repository, &package, arch)?;
+            published_version_result(&project, &repository, &package, arch, versions)
         }
         RemoteCommand::DiffPackages {
             old_project,
@@ -5904,6 +5936,85 @@ fn versions_result(
     ))
 }
 
+/// The `published-version` result: the payload carries the query
+/// coordinates and one row per published version (the project and
+/// repository carrying it, its architecture, epoch, version,
+/// release, file name and answering index); the text carries the
+/// coordinate header and the same rows as a table, or the
+/// no-version line when the repository carries no such binary.
+fn published_version_result(
+    project: &str,
+    repository: &str,
+    package: &str,
+    arch: &str,
+    versions: Vec<PublishedVersion>,
+) -> Result<(Value, String), GeectlError> {
+    // The version fields are server text: the payload keeps them
+    // raw, like the other builders, and only the table strips them
+    // at the render, leaving a marker where characters were
+    // removed.
+    let payload = json!({
+        "project": project,
+        "repository": repository,
+        "package": package,
+        "arch": arch,
+        "versions": versions
+            .iter()
+            .map(|entry| json!({
+                "project": entry.project,
+                "repository": entry.repository,
+                "arch": entry.arch,
+                "epoch": entry.epoch,
+                "version": entry.version,
+                "release": entry.release,
+                "filename": entry.filename,
+                "source": entry.source.as_str(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let header = format!("project: {project} repository: {repository} package: {package}");
+    if versions.is_empty() {
+        return Ok((
+            payload,
+            with_header(&header, "no published version".to_string()),
+        ));
+    }
+    let rows: Vec<Vec<String>> = versions
+        .iter()
+        .map(|entry| {
+            let version = match &entry.epoch {
+                Some(epoch) => format!("{epoch}:{}", entry.version),
+                None => entry.version.clone(),
+            };
+            vec![
+                strip_terminal_controls_marked(&entry.project),
+                strip_terminal_controls_marked(&entry.repository),
+                strip_terminal_controls_marked(&entry.arch),
+                strip_terminal_controls_marked(&version),
+                strip_terminal_controls_marked(&entry.release),
+                entry.source.as_str().to_string(),
+            ]
+        })
+        .collect();
+    Ok((
+        payload,
+        with_header(
+            &header,
+            render_table(
+                &[
+                    "project",
+                    "repository",
+                    "arch",
+                    "version",
+                    "release",
+                    "source",
+                ],
+                &rows,
+            )?,
+        ),
+    ))
+}
+
 /// Keep only exact-name matches when `exact` is set; otherwise the
 /// matches as returned (substring matches on name, title, and
 /// description). The library has no exact search, so the filter runs
@@ -8720,6 +8831,44 @@ mod tests {
         assert!(matches!(
             parsed,
             RemoteCommand::Versions { package } if package == "vim"
+        ));
+    }
+
+    #[test]
+    fn published_version_parses_coordinates_and_arch() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "published-version",
+            "openSUSE:Tumbleweed",
+            "standard",
+            "bash",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::PublishedVersion {
+                ref project,
+                ref repository,
+                ref package,
+                arch: None,
+            } if project == "openSUSE:Tumbleweed" && repository == "standard" && package == "bash"
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "published-version",
+            "openSUSE:Tumbleweed",
+            "standard",
+            "bash",
+            "--arch",
+            "aarch64",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::PublishedVersion {
+                arch: Some(ref arch),
+                ..
+            } if arch == "aarch64"
         ));
     }
 
@@ -15590,6 +15739,57 @@ mod tests {
         );
         assert!(text.contains("1.0\u{2026}2.0"));
         assert!(!text.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn published_version_result_carries_the_rows() {
+        let (payload, text) = published_version_result(
+            "openSUSE:Tumbleweed",
+            "standard",
+            "bash",
+            "x86_64",
+            vec![PublishedVersion {
+                project: "openSUSE:Tumbleweed".to_string(),
+                repository: "dod".to_string(),
+                arch: "x86_64".to_string(),
+                epoch: None,
+                version: "5.3.20".to_string(),
+                release: "11.1".to_string(),
+                filename: Some("bash-5.3.20-11.1.x86_64.rpm".to_string()),
+                source: crate::obs::PublishedVersionSource::RepositoryMetadata,
+            }],
+        )
+        .expect("table renders");
+        assert_eq!(payload["project"], "openSUSE:Tumbleweed");
+        assert_eq!(payload["repository"], "standard");
+        assert_eq!(payload["package"], "bash");
+        assert_eq!(payload["arch"], "x86_64");
+        assert_eq!(payload["versions"][0]["repository"], "dod");
+        assert_eq!(payload["versions"][0]["version"], "5.3.20");
+        assert_eq!(payload["versions"][0]["release"], "11.1");
+        assert_eq!(payload["versions"][0]["epoch"], Value::Null);
+        assert_eq!(payload["versions"][0]["source"], "repository-metadata");
+        assert_eq!(
+            text,
+            "project: openSUSE:Tumbleweed repository: standard package: bash\nproject             repository arch   version release source\nopenSUSE:Tumbleweed dod        x86_64 5.3.20  11.1    repository-metadata"
+        );
+    }
+
+    #[test]
+    fn published_version_result_reports_no_version() {
+        let (payload, text) = published_version_result(
+            "openSUSE:Tumbleweed",
+            "standard",
+            "nosuchpkg",
+            "x86_64",
+            Vec::new(),
+        )
+        .expect("empty result renders");
+        assert_eq!(payload["versions"], json!([]));
+        assert_eq!(
+            text,
+            "project: openSUSE:Tumbleweed repository: standard package: nosuchpkg\nno published version"
+        );
     }
 
     #[test]

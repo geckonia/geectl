@@ -12,6 +12,7 @@ use super::RevisionSpec;
 use super::SourceUpdate;
 use super::SrFiling;
 use super::SrPayload;
+use super::collection_has_duplicate_attr;
 use super::common::map_maintenance_permission_denied;
 use super::parse_created_request;
 use super::parse_request_ids;
@@ -27,6 +28,8 @@ use super::payload::{
 };
 use super::remote::is_md5;
 use super::remote::parse_linkinfo;
+use super::strip_xml_comments;
+use super::tag_has_duplicate_attr;
 use super::{
     expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
 };
@@ -2250,7 +2253,9 @@ fn parse_request_collection_checked(
     if limit == Some(0) {
         return None;
     }
-    if !body.contains("<collection") {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let matches = parse_search_matches(body)?;
@@ -2266,6 +2271,9 @@ fn parse_request_collection_checked(
         }
         let end = after_tag.find('>')?;
         let tag = &after_tag[..end];
+        if tag_has_duplicate_attr(&format!("<request{tag}>")) {
+            return None;
+        }
         parsed += 1;
         if tag.trim_end().ends_with('/') {
             // Self-closing: no children, so not a whole request.

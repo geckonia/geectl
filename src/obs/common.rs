@@ -345,8 +345,247 @@ pub(crate) fn is_production_obs_base(base: &str) -> bool {
 /// Extract the `matches` count from an OBS search response
 /// (`<collection matches="N">...</collection>`). None when the
 /// response does not carry a count.
+/// Whether a start-tag string carries a duplicate attribute name.
+/// The search response is parsed from tag strings, so a duplicate
+/// must be refused here rather than read first-wins.
+pub(crate) fn tag_has_duplicate_attr(element: &str) -> bool {
+    let mut rest = element.trim_start_matches('<');
+    // Skip the tag name.
+    rest = rest.trim_start_matches(|c: char| !c.is_whitespace() && c != '/' && c != '>');
+    let mut seen: Vec<&str> = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('>') {
+            return false;
+        }
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            // Only `/>` ends the tag. A bare `/` before another
+            // attribute (`name="a"/name="b"`) is malformed markup
+            // whose attributes still count: stopping here would
+            // let the duplicate read first-wins.
+            let after_slash = after_slash.trim_start();
+            if after_slash.is_empty() || after_slash.starts_with('>') {
+                return false;
+            }
+            rest = after_slash;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '=' || c == '/' || c == '>')
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.is_empty() {
+            return true;
+        }
+        if seen.contains(&name) {
+            return true;
+        }
+        seen.push(name);
+        rest = rest[name_end..].trim_start();
+        // A bare or unquoted attribute is malformed markup: it
+        // must not read as an absent attribute.
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            return true;
+        };
+        rest = after_eq.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            return true;
+        };
+        let Some(end) = rest[1..].find(quote) else {
+            return true;
+        };
+        rest = &rest[end + 2..];
+    }
+}
+
+/// Resolve one XML general reference (`amp`, `#115`, `#x62`) to
+/// its text. An unknown or invalid reference is malformed
+/// metadata, never silently dropped text.
+pub(crate) fn resolve_general_ref(name: &str) -> Option<String> {
+    let resolved = match name {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        _ => {
+            let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => name.strip_prefix('#')?.parse::<u32>().ok()?,
+            };
+            if !valid_xml_char(code) {
+                return None;
+            }
+            char::from_u32(code)?.to_string()
+        }
+    };
+    Some(resolved)
+}
+
+/// Whether a code point is a valid XML 1.0 character.
+pub(crate) fn valid_xml_char(code: u32) -> bool {
+    matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+/// Whether every `&` in a raw attribute value starts a resolvable
+/// entity or character reference. An unknown reference must not
+/// pass through unescaping as fabricated text.
+pub(crate) fn valid_entity_refs(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(at) = rest.find('&') {
+        let after = &rest[at + 1..];
+        let Some(end) = after.find(';') else {
+            return false;
+        };
+        if resolve_general_ref(&after[..end]).is_none() {
+            return false;
+        }
+        rest = &after[end + 1..];
+    }
+    true
+}
+
 pub(crate) fn parse_search_matches(body: &str) -> Option<u32> {
-    quoted_attr_value(body, "matches")?.parse::<u32>().ok()
+    let raw = quoted_attr_value(collection_opening_tag(body)?, "matches")?;
+    if !valid_entity_refs(&raw) {
+        return None;
+    }
+    xml_unescape(&raw).trim().parse::<u32>().ok()
+}
+
+/// The opening `<collection ...>` tag of a search response,
+/// found outside comments, CDATA sections, processing
+/// instructions, and DOCTYPEs: a `<collection>` mentioned in a
+/// comment is not the envelope, and its `matches` must not answer
+/// for the document. None when the first real element is not a
+/// collection.
+pub(crate) fn collection_opening_tag(body: &str) -> Option<&str> {
+    let mut rest = body;
+    loop {
+        let at = rest.find('<')?;
+        rest = &rest[at..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = &comment[comment.find("-->")? + 3..];
+        } else if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            rest = &cdata[cdata.find("]]>")? + 3..];
+        } else if let Some(pi) = rest.strip_prefix("<?") {
+            rest = &pi[pi.find("?>")? + 2..];
+        } else if rest.starts_with("<!") {
+            // DOCTYPE or another declaration: skip to its `>`,
+            // respecting an internal subset in brackets and
+            // quoted text.
+            let mut depth = 0usize;
+            let mut quote: Option<char> = None;
+            let mut end = None;
+            for (at, ch) in rest.char_indices() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None if ch == '[' => depth += 1,
+                    None if ch == ']' => depth = depth.saturating_sub(1),
+                    None if ch == '>' && depth == 0 => {
+                        end = Some(at);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            rest = &rest[end? + 1..];
+        } else {
+            break;
+        }
+    }
+    let after_name = rest.strip_prefix("<collection")?;
+    let first = after_name.chars().next()?;
+    if !(first.is_whitespace() || first == '/' || first == '>') {
+        return None;
+    }
+    let end = find_tag_end(rest)?;
+    Some(&rest[..=end])
+}
+
+/// Whether the `<collection>` opening tag carries a duplicate
+/// attribute, which would read first-wins and could prove absence
+/// from a malformed document. A missing envelope also reads as
+/// duplicate: the response is refused either way.
+/// The body with XML comments removed, quote-aware so a comment
+/// opener inside an attribute value survives. Hand scanners that
+/// search for element tags must not read commented markup as
+/// real rows. An unterminated comment removes the rest: the
+/// document is malformed and the caller's count checks refuse it.
+pub(crate) fn strip_xml_comments(body: &str) -> std::borrow::Cow<'_, str> {
+    if !body.contains("<!--") && !body.contains("<![CDATA[") && !body.contains("<?") {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        // Find a comment or CDATA opener outside a tag's quoted
+        // attribute values. Quotes in text content do not count.
+        let mut in_tag = false;
+        let mut quote: Option<char> = None;
+        let mut at = None;
+        for (i, ch) in rest.char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if in_tag && (ch == '"' || ch == '\'') => quote = Some(ch),
+                None if ch == '<' && rest[i..].starts_with("<!--") => {
+                    at = Some((i, "-->"));
+                    break;
+                }
+                None if ch == '<' && rest[i..].starts_with("<![CDATA[") => {
+                    at = Some((i, "]]>"));
+                    break;
+                }
+                None if ch == '<' && rest[i..].starts_with("<?") => {
+                    at = Some((i, "?>"));
+                    break;
+                }
+                None if ch == '<' => in_tag = true,
+                None if ch == '>' => in_tag = false,
+                None => {}
+            }
+        }
+        let Some((at, terminator)) = at else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let opener = match terminator {
+            "-->" => 4,
+            "]]>" => 9,
+            _ => 2,
+        };
+        let content = &rest[at + opener..];
+        match content.find(terminator) {
+            Some(end) => {
+                if terminator == "]]>" {
+                    // CDATA is text: keep it, escaped, so markup
+                    // inside cannot fabricate rows and legitimate
+                    // title/description text survives.
+                    for ch in content[..end].chars() {
+                        match ch {
+                            '&' => out.push_str("&amp;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            _ => out.push(ch),
+                        }
+                    }
+                }
+                rest = &content[end + terminator.len()..];
+            }
+            None => break,
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn collection_has_duplicate_attr(body: &str) -> bool {
+    match collection_opening_tag(body) {
+        Some(tag) => tag_has_duplicate_attr(tag),
+        None => true,
+    }
 }
 
 /// The value of attribute `name` in `element` (the text between a
@@ -425,35 +664,42 @@ pub(crate) fn quoted_attr_value(element: &str, name: &str) -> Option<String> {
 /// stand on its own — `valid="..."` or `grid="..."` must not match —
 /// so the character before `id=` has to be whitespace.
 fn request_tag_id(element: &str) -> Option<String> {
+    // A malformed occurrence (unquoted, unterminated, non-numeric)
+    // does not stop the scan: a later well-formed occurrence still
+    // carries the id. Spaced `id = "1"`, entity, and padded forms
+    // are the same id.
     let mut rest = element;
-    while let Some(pos) = rest.find("id=") {
+    while let Some(pos) = rest.find("id") {
         if pos > 0 && !rest.as_bytes()[pos - 1].is_ascii_whitespace() {
-            rest = &rest[pos + "id=".len()..];
+            rest = &rest[pos + 2..];
             continue;
         }
-        let after_eq = &rest[pos + "id=".len()..];
-        // A malformed occurrence (an unquoted value, a value whose
-        // closing quote never comes, or a non-numeric value) does not
-        // stop the scan: a later well-formed occurrence still carries
-        // the id. Same treatment as `quoted_attr_value`.
-        let Some(quote) = after_eq.chars().next() else {
+        let after_name = rest[pos + 2..].trim_start();
+        let Some(after_eq) = after_name.strip_prefix('=') else {
+            rest = &rest[pos + 2..];
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq
+            .chars()
+            .next()
+            .filter(|ch| *ch == '"' || *ch == '\'')
+        else {
             rest = after_eq;
             continue;
         };
-        if quote != '"' && quote != '\'' {
-            rest = after_eq;
-            continue;
-        }
         let Some(close) = after_eq[1..].find(quote) else {
             rest = &after_eq[1..];
             continue;
         };
-        let id = &after_eq[1..1 + close];
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
-            rest = &after_eq[1 + close + 1..];
-            continue;
+        let raw = &after_eq[1..1 + close];
+        if valid_entity_refs(raw) {
+            let id = xml_unescape(raw).trim().to_string();
+            if !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()) {
+                return Some(id);
+            }
         }
-        return Some(id.to_string());
+        rest = &after_eq[1 + close + 1..];
     }
     None
 }
@@ -469,6 +715,8 @@ fn request_tag_id(element: &str) -> Option<String> {
 /// maintenance sweep can classify a concurrent filing's owner
 /// without a username.
 pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
     let mut rest = body;
     while let Some(pos) = rest.find("<request") {
         let after_tag = &rest[pos + "<request".len()..];
@@ -481,12 +729,15 @@ pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
         }
         let end = after_tag.find('>')?;
         let tag = &after_tag[..end];
-        let id = request_tag_id(tag)?;
-        let creator = tag_attr(tag, "creator")?;
-        if creator.is_empty() {
+        if tag_has_duplicate_attr(&format!("<request{tag}>")) {
             return None;
         }
-        return Some((id, creator));
+        let id = request_tag_id(tag)?;
+        let creator = tag_attr(tag, "creator")?;
+        if creator.is_empty() || !valid_entity_refs(&creator) {
+            return None;
+        }
+        return Some((id, xml_unescape(&creator).trim().to_string()));
     }
     None
 }
@@ -508,7 +759,9 @@ pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
 /// from inside each request tag, so the attribute order does not
 /// matter and either quote style works.
 pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
-    if !body.contains("<collection") {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let matches = parse_search_matches(body)?;
@@ -526,6 +779,9 @@ pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
         // The tag ends at the first `>`: an unterminated request tag
         // is a malformed collection, not a skippable element.
         let end = after_tag.find('>')?;
+        if tag_has_duplicate_attr(&format!("<request{}>", &after_tag[..end])) {
+            return None;
+        }
         let id = request_tag_id(&after_tag[..end])?;
         ids.push(id);
         rest = &after_tag[end..];
@@ -611,7 +867,9 @@ pub(crate) fn parse_request_ids_with_creators(
     action_type: &str,
     shape: ActionShape<'_>,
 ) -> Option<Vec<(String, Option<String>)>> {
-    if !body.contains("<collection") {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let matches = parse_search_matches(body)?;
@@ -631,6 +889,9 @@ pub(crate) fn parse_request_ids_with_creators(
         // is a malformed collection, not a skippable element.
         let end = after_tag.find('>')?;
         let tag = &after_tag[..end];
+        if tag_has_duplicate_attr(&format!("<request{tag}>")) {
+            return None;
+        }
         let id = request_tag_id(tag)?;
         parsed += 1;
         if tag.trim_end().ends_with('/') {
@@ -644,7 +905,17 @@ pub(crate) fn parse_request_ids_with_creators(
         // match: the parse fails so the caller reports a server
         // error instead of treating the request as blocking.
         if request_block_matches_action(&inner[..close], action_type, shape)? {
-            ids.push((id, tag_attr(tag, "creator")));
+            let creator = tag_attr(tag, "creator");
+            if creator
+                .as_deref()
+                .is_some_and(|value| !valid_entity_refs(value))
+            {
+                return None;
+            }
+            ids.push((
+                id,
+                creator.map(|value| xml_unescape(&value).trim().to_string()),
+            ));
         }
         rest = &inner[close + "</request>".len()..];
     }
@@ -718,10 +989,17 @@ pub(crate) fn matching_action_target_package(
             return None;
         };
         let tag = &after_tag[..end];
-        if action_tag_type(tag).as_deref() == Some(action_type) {
+        if tag_has_duplicate_attr(&format!("<action{tag}>")) {
+            return None;
+        }
+        if tag_attr(tag, "type").is_some_and(|value| !valid_entity_refs(&value)) {
+            return None;
+        }
+        let action_type_value = action_tag_type(tag);
+        if action_type_value.as_deref() == Some(action_type) {
             if tag.trim_end().ends_with('/') {
                 // Self-closing: no children, so no target.
-                if shape.matches_action(None) {
+                if shape.matches_action(None)? {
                     return None;
                 }
             } else {
@@ -736,7 +1014,7 @@ pub(crate) fn matching_action_target_package(
                 // `request_block_matches_action` does — shadowing
                 // `inner` to `&inner[..close]` first would slice
                 // past its end below.
-                if shape.matches_action(Some(&inner[..close])) {
+                if shape.matches_action(Some(&inner[..close]))? {
                     return find_element_tag(&inner[..close], "target")
                         .and_then(|tag| tag_attr(tag, "package"));
                 }
@@ -760,7 +1038,9 @@ pub(crate) fn parse_request_ids_with_targets(
     action_type: &str,
     shape: ActionShape<'_>,
 ) -> Option<Vec<(String, Option<String>)>> {
-    if !body.contains("<collection") {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let matches = parse_search_matches(body)?;
@@ -780,6 +1060,9 @@ pub(crate) fn parse_request_ids_with_targets(
         // is a malformed collection, not a skippable element.
         let end = after_tag.find('>')?;
         let tag = &after_tag[..end];
+        if tag_has_duplicate_attr(&format!("<request{tag}>")) {
+            return None;
+        }
         let id = request_tag_id(tag)?;
         parsed += 1;
         if tag.trim_end().ends_with('/') {
@@ -835,11 +1118,18 @@ pub(crate) fn request_block_matches_action(
             return None;
         };
         let tag = &after_tag[..end];
-        if action_tag_type(tag).as_deref() == Some(action_type) {
+        if tag_has_duplicate_attr(&format!("<action{tag}>")) {
+            return None;
+        }
+        if tag_attr(tag, "type").is_some_and(|value| !valid_entity_refs(&value)) {
+            return None;
+        }
+        let action_type_value = action_tag_type(tag);
+        if action_type_value.as_deref() == Some(action_type) {
             if tag.trim_end().ends_with('/') {
                 // Self-closing: no children, so no target — the shape
                 // reads it as carrying nothing.
-                if shape.matches_action(None) {
+                if shape.matches_action(None)? {
                     return Some(true);
                 }
             } else {
@@ -849,7 +1139,7 @@ pub(crate) fn request_block_matches_action(
                     // truncated.
                     return None;
                 };
-                if shape.matches_action(Some(&inner[..close])) {
+                if shape.matches_action(Some(&inner[..close]))? {
                     return Some(true);
                 }
                 rest = &inner[close + "</action>".len()..];
@@ -867,7 +1157,7 @@ pub(crate) fn request_block_matches_action(
 /// own — `subtype="..."` must not match — so the character before
 /// `type=` has to be whitespace.
 pub(crate) fn action_tag_type(element: &str) -> Option<String> {
-    tag_attr(element, "type")
+    tag_attr(element, "type").map(|value| xml_unescape(&value).trim().to_string())
 }
 
 /// The `<status ...>` element of `body` (without the closing
@@ -1721,6 +2011,61 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"1\"><action type=\"submit\"</request></collection>"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_refuse_duplicate_and_entity_forms() {
+        assert!(
+            parse_request_ids(r#"<collection matches="1"><request id="1" id="2"/></collection>"#)
+                .is_none()
+        );
+        assert!(parse_request_ids(
+            r#"<!-- <collection matches="0"> --><collection matches="1"><request id="7"/></collection>"#
+        )
+        .is_some_and(|ids| ids == vec!["7".to_string()]));
+        // Inner action type duplicate/entity fabricates absence.
+        assert!(parse_request_ids_with_creators(
+            r#"<collection matches="1"><request id="1" creator="alice"><action type="delete" type="submit"><target project="openSUSE:Factory" package="bash"/></action></request></collection>"#,
+            "submit",
+            ActionShape::Any,
+        )
+        .is_none());
+        assert!(parse_request_ids_with_creators(
+            r#"<collection matches="1"><request id="1" creator="ali&bogus;ce"><action type="submit"><target project="openSUSE:Factory" package="bash"/></action></request></collection>"#,
+            "submit",
+            ActionShape::Any,
+        )
+        .is_none());
+        assert!(parse_request_ids_with_targets(
+            r#"<collection matches="1"><request id="1" id="2"><action type="submit"><target project="openSUSE:Factory" package="bash"/></action></request></collection>"#,
+            "submit",
+            ActionShape::Any,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn commented_markup_and_known_entities() {
+        // Commented rows are not rows.
+        assert_eq!(
+            parse_request_ids(r#"<collection matches="0"><!-- <request id="9"/> --></collection>"#),
+            Some(Vec::new())
+        );
+        // Known entities resolve before comparison.
+        let ids = parse_request_ids_with_creators(
+            r#"<collection matches="1"><request id="1" creator="ali&#99;e"><action type="sub&#109;it"><target project="openSUSE:Factory" package="bash"/></action></request></collection>"#,
+            "submit",
+            ActionShape::Any,
+        )
+        .expect("entity forms parse");
+        assert_eq!(ids, vec![("1".to_string(), Some("alice".to_string()))]);
+        // DOCTYPE before the envelope is skipped.
+        assert_eq!(
+            parse_request_ids(
+                r#"<!DOCTYPE collection><collection matches="1"><request id="7"/></collection>"#
+            ),
+            Some(vec!["7".to_string()])
         );
     }
 

@@ -6,11 +6,15 @@ use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
 use super::MaintenanceIncidentResult;
 use super::ObsClient;
+use super::collection_has_duplicate_attr;
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
+use super::strip_xml_comments;
 use super::tag_attr;
+use super::tag_has_duplicate_attr;
 use super::valid_attribute_name;
+use super::valid_entity_refs;
 use super::validate_search_term;
 use crate::auth::{OBS_CREDENTIALS_HINT, snapshot_env};
 use crate::error::ErrorKind;
@@ -20,6 +24,7 @@ use crate::obs_name::{
     valid_obs_name,
 };
 use crate::url::build_url;
+use crate::xml::xml_unescape;
 
 /// Refuse a write into a maintained product: the target project
 /// is a released product or a maintenance project. The name
@@ -333,7 +338,9 @@ pub(crate) fn refuse_delete_of_devel_package(
 /// network name that is not a valid OBS name is malformed, never
 /// stored: an invalid target would only fail later, when reused.
 pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedInstance>> {
-    if !body.contains("<collection") {
+    let stripped = strip_xml_comments(body);
+    let body = &*stripped;
+    if collection_has_duplicate_attr(body) {
         return None;
     }
     let mut instances = Vec::new();
@@ -347,6 +354,9 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
         }
         let end = after_tag.find('>')?;
         let tag = &after_tag[..end];
+        if tag_has_duplicate_attr(&format!("<package{tag}>")) {
+            return None;
+        }
         let source_project = tag_attr(tag, "project")?;
         let source_package = tag_attr(tag, "package")?;
         if tag.trim_end().ends_with('/') {
@@ -358,6 +368,30 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
         let inner = &after_open[..close];
         // Optional <devel project package/>: only when the package
         // has a devel package to copy newer sources from.
+        if find_element_tag(inner, "devel").is_some_and(tag_has_duplicate_attr)
+            || find_element_tag(inner, "target").is_some_and(tag_has_duplicate_attr)
+        {
+            return None;
+        }
+        // A second devel/target element reads first-wins: refuse.
+        for element in ["devel", "target"] {
+            let mut occurrences = 0usize;
+            let mut rest = inner;
+            while let Some(pos) = rest.find(&format!("<{element}")) {
+                let after = &rest[pos + element.len() + 1..];
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '/' || ch == '>')
+                {
+                    occurrences += 1;
+                }
+                rest = after;
+            }
+            if occurrences > 1 {
+                return None;
+            }
+        }
         let (devel_project, devel_package) = match find_element_tag(inner, "devel") {
             Some(devel_tag) => (
                 Some(tag_attr(devel_tag, "project")?),
@@ -372,10 +406,25 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
         // the live branch translates `:` to `_`, so the listing does
         // the same — otherwise it would report a package name that
         // never lands.
-        let target_package = tag_attr(target_tag, "package")?.replace(':', "_");
+        let target_package = tag_attr(target_tag, "package")?;
         // Every network name is validated before it is stored: an
         // invalid name from the server is a malformed report, not a
         // listing to hand back.
+        if !valid_entity_refs(&source_project)
+            || !valid_entity_refs(&source_package)
+            || !valid_entity_refs(&target_project)
+            || !valid_entity_refs(&target_package)
+            || !devel_project.as_deref().is_none_or(valid_entity_refs)
+            || !devel_package.as_deref().is_none_or(valid_entity_refs)
+        {
+            return None;
+        }
+        let source_project = xml_unescape(&source_project);
+        let source_package = xml_unescape(&source_package);
+        let target_project = xml_unescape(&target_project);
+        let target_package = xml_unescape(&target_package).replace(':', "_");
+        let devel_project = devel_project.map(|value| xml_unescape(&value));
+        let devel_package = devel_package.map(|value| xml_unescape(&value));
         if !valid_obs_name(&source_project)
             || !valid_obs_name(&source_package)
             || !valid_obs_name(&target_project)
