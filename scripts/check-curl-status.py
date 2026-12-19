@@ -38,7 +38,11 @@ lines with capture spans located by a small shell tokenizer:
   mask), and a PATH-only lookup (`which`, `type -P`)
   masks only on the external words (`true`/`echo`/
   `printf`): a builtin-only `exit`/`return`/`:` operand
-  among others makes it fail.
+  among others makes it fail. A dash-spelled, empty, or
+  directory lookup operand (`type true -x`, `which -- -x`,
+  `type ''`, `which ..`) cannot be found and makes the
+  lookup fail the same way, except as a `hash -p`
+  assignment name, and `hash` records a slash name.
 
 Command words are decoded (quotes, locale quotes
 `$"..."`, escapes, ANSI-C including octal and `\\U`
@@ -803,6 +807,30 @@ def _lookup_masks(named, external_only):
     return named in words
 
 
+def _lookup_name_impossible(named, external_only, hash_tool=False):
+    """True when a lookup operand cannot name a command.
+
+    An empty word and a directory spelling (a trailing
+    slash, a `.`/`..` basename, a bare `..`, and a bare
+    `.` in a PATH-only lookup, where the builtin is not
+    found) name nothing a lookup can succeed on. `hash`
+    records a slash name as given, so only an empty word
+    and a bare `..` are impossible there. A dash spelling
+    is positional (an option before the first operand, a
+    name after it or after `--`) and is judged by the
+    caller, which sees the position.
+    """
+    if named == "":
+        return True
+    if hash_tool:
+        return named == ".."
+    if named.endswith("/"):
+        return True
+    if named.rsplit("/", 1)[-1] in (".", ".."):
+        return "/" in named or named == ".." or external_only
+    return False
+
+
 class _Resolved:
     """The command a command position resolves to.
 
@@ -914,9 +942,15 @@ def _resolve_command(tokens, i):
                     # redirects anywhere among them; every
                     # word after the first named word is an
                     # operand, and a masking operand masks
-                    # wherever it sits. An invalid option
-                    # before any operand runs nothing; a
-                    # lookup naming no word exits 0.
+                    # wherever it sits: the lookup succeeds
+                    # when any operand is found, so an
+                    # impossible operand (a dash spelling
+                    # in operand position, an empty word,
+                    # a directory spelling) fails it only
+                    # when every operand is impossible.
+                    # An invalid option before any operand
+                    # runs nothing; a lookup naming no word
+                    # exits 0.
                     operands = []
                     dashed = False
                     failed = not re.fullmatch(r"-[pVv]+", flag)
@@ -931,15 +965,38 @@ def _resolve_command(tokens, i):
                             if named.startswith("-") and named != "-":
                                 failed = True
                                 break
-                        operands.append(named)
-                    lookup = next(
+                        impossible = (
+                            named.startswith("-")
+                            or _lookup_name_impossible(
+                                named, external_only=False
+                            )
+                        )
+                        operands.append((named, impossible))
+                    masking = next(
                         (
                             named
-                            for named in operands
+                            for named, _ in operands
                             if _lookup_masks(named, external_only=False)
                         ),
-                        operands[0] if operands else "",
+                        None,
                     )
+                    if masking is not None:
+                        lookup = masking
+                    elif operands and all(
+                        impossible for _, impossible in operands
+                    ):
+                        lookup = None
+                        failed = True
+                    else:
+                        # An empty operand is not the
+                        # no-word lookup: name the first
+                        # non-empty operand, whose existence
+                        # is not visible, or no word when
+                        # there is no operand at all.
+                        lookup = next(
+                            (named for named, _ in operands if named),
+                            "",
+                        )
                     return _Resolved(
                         None,
                         token.raw,
@@ -1259,16 +1316,24 @@ def _lookup_masking(tool, args):
     succeed (an invalid `type`/`hash` flag, a `hash`
     delete/print operand, a `hash -p` assignment with no
     name, a builtin-only operand in a PATH-only
-    `which`/`type -P` lookup, `which` naming no word),
-    and None when it names only other words, whose
-    existence the scan cannot see. Redirects among the
-    flags and operands are not argv. `which` flags are
-    not validated: GNU `which` still looks the word up
-    after an invalid option, and `-s` is the BSD silent
-    flag.
+    `which`/`type -P` lookup, a dash-spelled, empty, or
+    directory operand, `which` naming no word), and None
+    when it names only other words, whose existence the
+    scan cannot see. A dash spelling is an operand the
+    lookup cannot find after the first operand or after
+    `--`, and a bare `-` is one anywhere; `which` still
+    parses options after an operand, so a dash spelling
+    there is an option, not a name, until a `--` there
+    ends the options. A `hash -p` assignment name is
+    exempt: it succeeds whatever the name is. Redirects
+    among the flags and operands are not argv. `which`
+    flags are not validated: GNU `which` still looks
+    the word up after an invalid option, and `-s` is
+    the BSD silent flag.
     """
     operands = []
     dashed = False
+    dash_impossible = False
     external_only = tool == "which"
     hash_flags = ""
     words = [token.word for token in _argv_words(args)]
@@ -1304,7 +1369,13 @@ def _lookup_masking(tool, args):
                         at += 1
                     break
             continue
+        if named.startswith("-") and (
+            named == "-" or dashed or (tool != "which" and operands)
+        ):
+            dash_impossible = True
         operands.append(named)
+        if tool == "which" and named == "--":
+            dashed = True
     if tool == "hash":
         if "t" in hash_flags:
             return False
@@ -1317,6 +1388,13 @@ def _lookup_masking(tool, args):
             return False
     if not operands:
         return tool != "which"
+    if dash_impossible or any(
+        _lookup_name_impossible(
+            named, external_only, hash_tool=tool == "hash"
+        )
+        for named in operands
+    ):
+        return False
     if external_only and any(
         named in _MASKING_WORDS - _EXTERNAL_MASKING_WORDS for named in operands
     ):
@@ -1898,6 +1976,55 @@ _HIT_CASES = [
     'code=$(curl -w "$fmt" https://x) || ! hash -t -p /bin/true curl',
     'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true -t curl',
     'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true -x curl',
+    # A dash-spelled, empty, or directory lookup operand
+    # cannot be found, so the negated lookup masks. The
+    # dash spelling counts after the first operand or
+    # after `--` (`which` still parses options after an
+    # operand), and a bare `-` or empty word counts
+    # anywhere; `hash` records a slash name, so only
+    # `..` is a directory operand there.
+    'code=$(curl -w "$fmt" https://x) || ! type true -x',
+    'code=$(curl -w "$fmt" https://x) || ! hash true -x',
+    'code=$(curl -w "$fmt" https://x) || ! type -- -x',
+    'code=$(curl -w "$fmt" https://x) || ! hash -- -x',
+    'code=$(curl -w "$fmt" https://x) || ! which -- -x',
+    'code=$(curl -w "$fmt" https://x) || ! command -v -- -x',
+    'code=$(curl -w "$fmt" https://x) || ! type -',
+    'code=$(curl -w "$fmt" https://x) || ! hash -',
+    'code=$(curl -w "$fmt" https://x) || ! which -',
+    'code=$(curl -w "$fmt" https://x) || ! command -v -',
+    "code=$(curl -w \"$fmt\" https://x) || ! type ''",
+    "code=$(curl -w \"$fmt\" https://x) || ! hash ''",
+    "code=$(curl -w \"$fmt\" https://x) || ! which ''",
+    "code=$(curl -w \"$fmt\" https://x) || ! command -v ''",
+    "code=$(curl -w \"$fmt\" https://x) || ! type true ''",
+    "code=$(curl -w \"$fmt\" https://x) || ! which true ''",
+    'code=$(curl -w "$fmt" https://x) || ! type true --',
+    'code=$(curl -w "$fmt" https://x) || ! hash true --',
+    'code=$(curl -w "$fmt" https://x) || ! which -- true --',
+    'code=$(curl -w "$fmt" https://x) || ! which true -',
+    'code=$(curl -w "$fmt" https://x) || ! type /',
+    'code=$(curl -w "$fmt" https://x) || ! which true/',
+    'code=$(curl -w "$fmt" https://x) || ! type true ..',
+    'code=$(curl -w "$fmt" https://x) || ! which ..',
+    'code=$(curl -w "$fmt" https://x) || ! hash ..',
+    'code=$(curl -w "$fmt" https://x) || ! command -v /',
+    'code=$(curl -w "$fmt" https://x) || ! command -v ..',
+    "code=$(curl -w \"$fmt\" https://x) || ! command -v '' -x",
+    'code=$(curl -w "$fmt" https://x) || ! which true -- -x',
+    # Controls: `which` options after an operand, a
+    # `hash -p` assignment name, and a `command -v`
+    # masking operand beside an impossible one still
+    # succeed, as does a `hash` slash name.
+    'code=$(curl -w "$fmt" https://x) || which true -x',
+    'code=$(curl -w "$fmt" https://x) || which true -a',
+    'code=$(curl -w "$fmt" https://x) || which true --',
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true -- -x',
+    "code=$(curl -w \"$fmt\" https://x) || hash -p /bin/true ''",
+    'code=$(curl -w "$fmt" https://x) || hash -p /bin/true ..',
+    'code=$(curl -w "$fmt" https://x) || command -v true -x',
+    'code=$(curl -w "$fmt" https://x) || command -v -- -x true',
+    'code=$(curl -w "$fmt" https://x) || hash true /',
 ]
 
 _MISS_CASES = [
@@ -1981,6 +2108,36 @@ _MISS_CASES = [
     'code=$(curl -w "$fmt" https://x) || hash -p /bin/true',
     'code=$(curl -w "$fmt" https://x) || hash -t -p /bin/true curl',
     'code=$(curl -w "$fmt" https://x) || hash -p /bin/true -t curl',
+    # A dash-spelled, empty, or directory lookup operand
+    # cannot be found, so the unnegated lookup does not
+    # mask; the negated controls above mask instead.
+    'code=$(curl -w "$fmt" https://x) || type true -x',
+    'code=$(curl -w "$fmt" https://x) || hash true -x',
+    'code=$(curl -w "$fmt" https://x) || type -- -x',
+    'code=$(curl -w "$fmt" https://x) || hash -- -p /bin/true curl',
+    'code=$(curl -w "$fmt" https://x) || which -- -s true',
+    'code=$(curl -w "$fmt" https://x) || which -- true --',
+    "code=$(curl -w \"$fmt\" https://x) || command -v ''",
+    "code=$(curl -w \"$fmt\" https://x) || type ''",
+    "code=$(curl -w \"$fmt\" https://x) || which ''",
+    "code=$(curl -w \"$fmt\" https://x) || hash ''",
+    "code=$(curl -w \"$fmt\" https://x) || type true ''",
+    "code=$(curl -w \"$fmt\" https://x) || which true ''",
+    'code=$(curl -w "$fmt" https://x) || command -v -- -x',
+    'code=$(curl -w "$fmt" https://x) || type -',
+    'code=$(curl -w "$fmt" https://x) || which -',
+    'code=$(curl -w "$fmt" https://x) || type /',
+    'code=$(curl -w "$fmt" https://x) || which ..',
+    'code=$(curl -w "$fmt" https://x) || hash ..',
+    'code=$(curl -w "$fmt" https://x) || command -v /',
+    'code=$(curl -w "$fmt" https://x) || type true ..',
+    'code=$(curl -w "$fmt" https://x) || which true/',
+    'code=$(curl -w "$fmt" https://x) || ! which true -x',
+    'code=$(curl -w "$fmt" https://x) || ! hash -p /bin/true -- -x',
+    'code=$(curl -w "$fmt" https://x) || ! command -v true -x',
+    "code=$(curl -w \"$fmt\" https://x) || command -v '' curl",
+    "code=$(curl -w \"$fmt\" https://x) || ! command -v '' curl",
+    'code=$(curl -w "$fmt" https://x) || which true -- -x',
 ]
 
 
