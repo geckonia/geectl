@@ -2510,6 +2510,7 @@ mod tests {
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
         let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let _ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY_EXAMPLE");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
             instances: vec![("example".to_string(), "https://api.example.org".to_string())],
@@ -2544,6 +2545,7 @@ mod tests {
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
         let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _plain_ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
             instances: vec![],
@@ -2580,6 +2582,7 @@ mod tests {
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
             instances: vec![],
@@ -2616,11 +2619,13 @@ mod tests {
         let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
         let _alias_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
         let _alias_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
         let _alias_api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
         let _alias_api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
         let _alias_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let _alias_ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY_EXAMPLE");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
             instances: vec![("example".to_string(), "https://api.example.org".to_string())],

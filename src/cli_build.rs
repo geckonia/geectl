@@ -2710,7 +2710,7 @@ pub(crate) fn read_results_across_instances(
         // own variables: the plain variables must not apply to it
         // just because it is the call's base. The other endpoints
         // resolve per URL as before. No absent-alias gate here:
-        // the results read itself requires Basic credentials
+        // the results read itself requires OBS credentials
         // (`require_build_credentials`), so an absent alias fails
         // closed either way — and the strict resolve fails with
         // the alias-specific guidance, which the generic read

@@ -5520,7 +5520,9 @@ impl<'a> SrFiling<'a> {
             }
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "verifying the target devel record requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
@@ -5597,7 +5599,9 @@ impl<'a> SrFiling<'a> {
             }
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "verifying the devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "verifying the devel record requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);

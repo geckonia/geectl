@@ -3027,9 +3027,9 @@ impl AddRepositoryOutcome {
 }
 
 impl<'a> ObsClient<'a> {
-    /// Refuse a credentialed build read without OBS Basic
+    /// Refuse a credentialed build read without OBS
     /// credentials, before any request: every `/build` endpoint
-    /// requires Basic authentication, so a call without credentials
+    /// requires authentication, so a call without credentials
     /// would 401 — a failed lookup must fail closed, never read as
     /// "no build state".
     fn require_build_credentials(&self) -> Result<(), GeectlError> {
@@ -4413,7 +4413,7 @@ impl<'a> ObsClient<'a> {
     /// The build configuration for `project`/`repository`: the
     /// expanded `_buildconfig` the engine takes as `--dist`. The text
     /// passes through as-is — it is the build script's own format,
-    /// not XML, so there is nothing to type here. Requires OBS Basic
+    /// not XML, so there is nothing to type here. Requires OBS
     /// credentials. A 404 is an error (unknown project/repository).
     pub fn buildconfig(&self, project: &str, repository: &str) -> Result<String, GeectlError> {
         // No arch here: the buildconfig is per project/repository.
@@ -4781,7 +4781,7 @@ impl<'a> ObsClient<'a> {
     /// `repository`/`arch`: the RPM header fields plus the dependency
     /// lists. With `ext`, the `fileinfo_ext` view: each required
     /// dependency names the packages providing it, and each provided
-    /// dependency names the packages requiring it. Requires OBS Basic
+    /// dependency names the packages requiring it. Requires OBS
     /// credentials. A 404 is an error (the file does not exist).
     pub fn fileinfo(
         &self,
@@ -4813,7 +4813,7 @@ impl<'a> ObsClient<'a> {
     /// The build dependencies of the packages in `repository`/`arch`:
     /// which packages each package depends on for its build
     /// (whole-package dependencies, not individual binaries). With
-    /// `package`, only that package's dependencies. Requires OBS Basic
+    /// `package`, only that package's dependencies. Requires OBS
     /// credentials. A 404 is an error (unknown
     /// project/repository/architecture). An empty list means the
     /// repository has no packages with recorded dependencies.
@@ -4917,7 +4917,7 @@ impl<'a> ObsClient<'a> {
     /// so this is the one place a raw XML document crosses the
     /// public API. None posts an empty body, which the server
     /// accepts. An empty list means no worker satisfies the
-    /// constraints (or no worker is registered). Requires OBS Basic
+    /// constraints (or no worker is registered). Requires OBS
     /// credentials.
     pub fn check_constraints(
         &self,

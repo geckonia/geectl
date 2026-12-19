@@ -4142,7 +4142,7 @@ fn remote_list_projects_without_credentials_fails_with_auth_error() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
     );
     assert!(value["error"]["message"].is_string());
     assert!(value["error"]["remediation"].is_string());
@@ -4228,7 +4228,7 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
     );
 }
 
@@ -4993,7 +4993,7 @@ fn remote_set_package_meta_live_without_any_credentials_fails_with_missing_crede
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
     );
     let requests: Vec<(String, String, String)> = rx.try_iter().collect();
     assert!(
@@ -5045,7 +5045,7 @@ fn remote_set_project_meta_live_without_any_credentials_fails_with_missing_crede
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
     );
     let requests: Vec<(String, String, String)> = rx.try_iter().collect();
     assert!(
@@ -7412,7 +7412,7 @@ fn remote_repo_remove_live_with_half_set_credentials_fails_with_config_error() {
         value["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("is set but no password source is"),
+            .contains("is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "context: {}",
         value["error"]["context"]
     );
@@ -7450,7 +7450,7 @@ fn remote_live_mutation_with_half_set_credentials_fails(args: &[String]) {
         value["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("is set but no password source is"),
+            .contains("is set but no password source (GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or SSH key (GEECTL_OBS_SSH_KEY) is"),
         "context: {}",
         value["error"]["context"]
     );
@@ -9221,6 +9221,7 @@ fn service_trigger_dry_run_with_absent_instance_alias_plans() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert!(
@@ -9905,6 +9906,7 @@ fn request_accept_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -9938,6 +9940,7 @@ fn request_show_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -9978,6 +9981,7 @@ fn request_try_change_state_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10010,6 +10014,7 @@ fn service_list_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10059,6 +10064,7 @@ fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed()
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10113,6 +10119,7 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_fails_clos
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10146,6 +10153,7 @@ fn gitea_cleanup_forks_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10185,6 +10193,7 @@ fn pull_request_comment_obs_dry_run_with_absent_instance_alias_plans() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert!(
@@ -10267,6 +10276,7 @@ fn branch_package_dry_run_with_absent_instance_alias_plans() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10280,7 +10290,7 @@ fn branch_package_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE"
+        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE"
     );
 }
 
@@ -10306,6 +10316,7 @@ fn maintenance_branch_dry_run_with_absent_instance_alias_plans() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -10319,7 +10330,7 @@ fn maintenance_branch_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE"
+        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE"
     );
 }
 
@@ -10339,6 +10350,7 @@ fn prjconf_clean_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -13816,6 +13828,7 @@ fn pull_request_submit_obs_dry_run_with_instance_and_no_credentials_fails_closed
         .env_remove("GEECTL_OBS_APIKEY_OTHER")
         .env_remove("GEECTL_OBS_APIKEY_FILE_OTHER")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_OTHER")
+        .env_remove("GEECTL_OBS_SSH_KEY_OTHER")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -15359,7 +15372,7 @@ fn build_results_without_credentials_renders_text_error() {
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Text mode renders `error:` + `remediation:` lines, not JSON.
-    assert!(stderr.contains("error: no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"));
+    assert!(stderr.contains("error: no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"));
     assert!(stderr.contains("remediation: configure credentials and retry"));
     assert!(serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err());
 }
@@ -15532,6 +15545,7 @@ fn build_comment_env(
         // the read stays offline and deterministic.
         .env_remove("GEECTL_OBS_APIKEY")
         .env_remove("GEECTL_OBS_APIKEY_FILE")
+        .env_remove("GEECTL_OBS_SSH_KEY")
 }
 
 #[test]
@@ -15978,6 +15992,7 @@ fn gitea_build_comment_live_without_credentials_fails_with_missing_credentials_e
         ])
         .env_remove("GEECTL_OBS_APIKEY")
         .env_remove("GEECTL_OBS_APIKEY_FILE")
+        .env_remove("GEECTL_OBS_SSH_KEY")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -16591,6 +16606,7 @@ fn remote_public_read_with_instance_alias_reads_the_authenticated_route() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert!(
@@ -16907,6 +16923,7 @@ fn local_build_dry_run_build_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));
@@ -16920,6 +16937,7 @@ fn local_build_dry_run_build_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -18560,6 +18578,7 @@ fn changelog_identity_instance_without_credentials_falls_through_to_git() {
         .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("VC_REALNAME")
@@ -18600,6 +18619,7 @@ fn changelog_identity_instance_half_set_credential_still_errors() {
         .env("GEECTL_OBS_USERNAME_EXAMPLE", "Admin")
         .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("VC_REALNAME")
@@ -18641,6 +18661,7 @@ fn changelog_validate_target_read_with_missing_instance_credentials() {
         .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .output()
@@ -22292,6 +22313,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                     cmd.env("GEECTL_OBS_URL", "http://127.0.0.1:9")
                         .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
                         .env_remove("GEECTL_OBS_APIKEY")
+                        .env_remove("GEECTL_OBS_SSH_KEY")
                         .current_dir(&dir.0);
                     for (name, value) in *vars {
                         cmd.env(name, value);
@@ -22790,6 +22812,7 @@ fn assert_pull_request_cleanup_polarity(dir: &TempDir, checkout: &std::path::Pat
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert!(
@@ -22812,6 +22835,7 @@ fn assert_pull_request_cleanup_polarity(dir: &TempDir, checkout: &std::path::Pat
         .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
         .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_SSH_KEY_EXAMPLE")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(51));

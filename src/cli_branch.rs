@@ -21,8 +21,8 @@
 //! the renderer, not a gap — see the per-handler notes.
 //!
 //! Credentials in dry-run: this group fails fast on a half-configured
-//! credential pair (`GEECTL_OBS_USERNAME` with no password source, or
-//! vice versa) before any work, in dry-run too — a dry run that cannot
+//! credential (`GEECTL_OBS_USERNAME` with no password source or SSH
+//! key, or vice versa) before any work, in dry-run too — a dry run that cannot
 //! be performed live is not a useful preview. An unconfigured pair
 //! resolves to `None` and the operations fail closed themselves when
 //! they need credentials. How the other groups handle a half-configured
@@ -241,8 +241,9 @@ pub struct CopyPackageArgs {
     /// configured one. The target's credentials come from the
     /// instance alias matching that URL in the config file's
     /// `[instances]` table
-    /// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
-    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`;
+    /// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`,
+    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`, or
+    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`;
     /// see `auth::resolve_obs_for_url`) and the copy fails
     /// clearly when none are configured — the source instance's
     /// credentials are never forwarded to the target. The copy is

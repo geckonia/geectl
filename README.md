@@ -71,7 +71,7 @@ only — never from a config file, never prompted, never logged.
 
 | Service | Credential | Variables |
 | ------- | ---------- | --------- |
-| OBS | API token (Bearer) or username + password (Basic auth) | `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`) |
+| OBS | API token (Bearer), username + password (Basic auth), or username + SSH key (Signature auth) | `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`), or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY` |
 | Gitea | API token (Bearer) | `GEECTL_GITEA_TOKEN`, or `GEECTL_GITEA_TOKEN_FILE` — per instance, `GEECTL_GITEA_TOKEN_<ALIAS>` (see below) |
 | Gitea | SSH private key (git operations) | `GEECTL_GITEA_SSH_KEY` |
 
@@ -90,17 +90,41 @@ token header for a git transport). Setting both a variable and its `_FILE`
 form is an error, as is a half-configured pair with no token set
 for the same instance. For a Basic pair, both cases apply only when
 no token is set, since a set token short-circuits Basic validation.
-A token takes precedence over a Basic pair for the same instance:
-both set resolve to the token, and a 401 on the token fails closed
-instead of falling back to the password. A malformed value fails at
+A token takes precedence over a Basic pair for the same instance,
+and a Basic pair over an SSH key: both set resolve to the
+higher-precedence credential, and a 401 on it fails closed
+instead of falling back to the next one. A malformed value fails at
 startup as a config error naming the variable, never the value —
-except a malformed Basic value, which is ignored when a token is set
-for the same instance.
+except a malformed lower-precedence credential, which is
+ignored when a higher-precedence one is set for the same
+instance: a malformed Basic pair under a token, and a malformed
+or half-configured SSH key under a token or a Basic pair.
 
-An OBS session cookie from a Basic-authenticated response is
-reused instead of the Basic header for the same origin and
-login within one process, and dropped with one Basic retry on a
-401. Persisting it across processes is opt-in with
+`GEECTL_OBS_SSH_KEY` names an SSH private key file, a public key
+file whose private half an ssh-agent holds (`SSH_AUTH_SOCK`), or
+a `SHA256:` fingerprint naming an agent-held key; the public key
+must be registered on the OBS profile. A private key file must
+be a regular file (not a symlink) with mode 0600 or stricter on
+Unix. Signing runs OpenSSH `ssh-keygen`, so an encrypted
+private key file is never prompted for — load it into an agent
+instead. Prompt suppression is Unix-only: on Windows an encrypted
+key file, an agent confirm-required key, or a security-key PIN
+prompt is not suppressed, and signing fails closed at the 60-second
+signing timeout instead of at once. Signature auth is
+challenge-response, as in osc: the first request to an origin in a
+process goes unsigned, the server's 401 Signature challenge is
+answered once signed, the
+realm is remembered for the process, and later requests sign
+proactively. A server that answers the unsigned first request
+without a signable challenge — including a success served
+anonymously — is refused with an authentication error: the
+credential was never presented, so the answer cannot be the
+authenticated view.
+
+An OBS session cookie from a Basic- or Signature-authenticated
+response is reused instead of the `Authorization` header for the
+same origin and login within one process, and dropped with one
+credential retry on a 401. Persisting it across processes is opt-in with
 `GEECTL_OBS_SESSION_COOKIE=1` (a 0600 file per origin and login
 under `$XDG_STATE_HOME/geectl/session-cookies/`); the password
 itself is never stored.

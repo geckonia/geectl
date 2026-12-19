@@ -2411,6 +2411,7 @@ mod tests {
         let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
         let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _plain_ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
         let instances: Vec<(String, String)> = vec![];
         let err = EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances)
             .unwrap_err();

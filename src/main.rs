@@ -330,7 +330,8 @@ fn startup_line(argv: &[String]) -> String {
 /// reports what the commands would actually use: an alias-only
 /// setup reads as its kind, an alias with no credentials reads as
 /// `none`, a misconfiguration reads as `error`. `basic`, `bearer`,
-/// `ssh`, `none`, or `error`. Never a username, never a value —
+/// `ssh`, `signature`, `none`, or `error`. Never a username,
+/// never a value —
 /// the channel is stricter than `config show`.
 fn obs_auth_kind(
     url: &str,
@@ -353,6 +354,7 @@ fn obs_auth_kind(
         Ok(Credentials::Basic { .. }) => "basic",
         Ok(Credentials::Bearer { .. }) => "bearer",
         Ok(Credentials::SshKey { .. }) => "ssh",
+        Ok(Credentials::Signature { .. }) => "signature",
         Err(_) => "error",
     }
 }
@@ -612,7 +614,8 @@ fn obs_auth_status(
 
 /// The credential status as JSON for an already-resolved result:
 /// `{"status": "configured"}` plus, for Basic auth, the username
-/// (never the password); for an SSH key, the path; for a
+/// (never the password); for an SSH key, the path; for
+/// Signature auth, the username and the key; for a
 /// misconfiguration, `{"status": "error", "message": ...}` naming
 /// the variable, never the value.
 fn credentials_status(credentials: Result<Credentials, GeectlError>) -> serde_json::Value {
@@ -624,6 +627,9 @@ fn credentials_status(credentials: Result<Credentials, GeectlError>) -> serde_js
         Ok(Credentials::Bearer { .. }) => json!({"status": "configured"}),
         Ok(Credentials::SshKey { path }) => {
             json!({"status": "configured", "path": path.to_string_lossy()})
+        }
+        Ok(Credentials::Signature { username, key }) => {
+            json!({"status": "configured", "username": username, "key": key.describe()})
         }
         Err(e) => json!({
             "status": "error",
@@ -728,7 +734,12 @@ fn render_instances_text(instances: &serde_json::Value) -> String {
 fn render_auth_text(auth: &serde_json::Value) -> String {
     match auth["status"].as_str().unwrap_or("") {
         "configured" => {
-            if let Some(user) = auth.get("username").and_then(|v| v.as_str()) {
+            if let (Some(user), Some(key)) = (
+                auth.get("username").and_then(|v| v.as_str()),
+                auth.get("key").and_then(|v| v.as_str()),
+            ) {
+                format!("configured (username {user}, {key})")
+            } else if let Some(user) = auth.get("username").and_then(|v| v.as_str()) {
                 format!("configured (username {user})")
             } else if let Some(path) = auth.get("path").and_then(|v| v.as_str()) {
                 format!("configured ({path})")
@@ -751,7 +762,8 @@ fn render_config_init_text(payload: &serde_json::Value) -> String {
 /// `--apiurl` is passed, just the picked one otherwise), and the env
 /// lines to set per import. A single import keeps the 0.3.0 scalar
 /// fields (`alias`, `apiurl`, `username`, `username_var`,
-/// `password_var`, `set_username`, `outcome`), mirroring
+/// `password_var`, `ssh_key_var`, `set_username`, `outcome`),
+/// mirroring
 /// `imports[0]`; a multi-import reports only `imports`. The
 /// username is reported because it is not a secret (`config show`
 /// reports usernames too); the password is never stored, never
@@ -895,7 +907,7 @@ fn config_import_oscrc_payload(
             config::AddInstance::Replaced => "replaced",
             config::AddInstance::AlreadyPresent => "already_present",
         };
-        let (username_var, password_var, _, _, _) = obs_alias_vars(section_alias);
+        let (username_var, password_var, _, _, _, ssh_key_var) = obs_alias_vars(section_alias);
         imports_json.push(json!({
             "alias": section_alias,
             // The payload is diagnostics, not the import: the raw
@@ -906,6 +918,7 @@ fn config_import_oscrc_payload(
             "username": username,
             "username_var": username_var,
             "password_var": password_var,
+            "ssh_key_var": ssh_key_var,
             "set_username": format!("{username_var}={username}"),
             "outcome": outcome_str,
             "written": live && outcome != config::AddInstance::AlreadyPresent,
@@ -946,6 +959,7 @@ fn config_import_oscrc_payload(
                 "username",
                 "username_var",
                 "password_var",
+                "ssh_key_var",
                 "set_username",
                 "outcome",
             ] {
@@ -1014,6 +1028,10 @@ fn render_config_import_oscrc_text(payload: &serde_json::Value) -> String {
         lines.push(format!(
             "set: export {}=... (set this yourself; geectl never stores the password)",
             import["password_var"].as_str().unwrap_or("")
+        ));
+        lines.push(format!(
+            "or: export {}=... (an SSH key instead of the password)",
+            import["ssh_key_var"].as_str().unwrap_or("")
         ));
     }
     lines.join("\n")

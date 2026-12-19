@@ -16,7 +16,8 @@ use crate::http::HttpClient;
 /// search, owners, person, link target, project diff).
 ///
 /// The client holds the HTTP client and the OBS credentials — an
-/// API token (Bearer) or a username/password pair (Basic) —
+/// API token (Bearer), a username/password pair (Basic), or a
+/// username + SSH key (Signature) —
 /// resolved by the caller through geectl's auth surface, e.g.
 /// `EnvObsAuth`. Every remote read and the filing POST need
 /// credentials and fail loudly without them: there is no
@@ -134,16 +135,18 @@ pub(crate) fn admit_retry_delay(
 }
 
 impl<'a> ObsClient<'a> {
-    /// A client with OBS credentials. Accepts `Credentials::Basic`
-    /// and `Credentials::Bearer`; no credentials and an SSH key
-    /// cannot authenticate OBS and are refused with
+    /// A client with OBS credentials. Accepts Basic, Bearer,
+    /// and Signature credentials; no credentials and a git SSH
+    /// key cannot authenticate OBS and are refused with
     /// `MissingCredentials`.
     pub fn with_credentials(
         http: &'a dyn HttpClient,
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
         match &credentials {
-            Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(ObsClient {
+            Credentials::Basic { .. }
+            | Credentials::Bearer { .. }
+            | Credentials::Signature { .. } => Ok(ObsClient {
                 http,
                 base: OBS_API_BASE.to_string(),
                 credentials,
@@ -154,11 +157,14 @@ impl<'a> ObsClient<'a> {
             }),
             Credentials::None => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "no OBS credentials configured {}",
+                    crate::auth::OBS_CREDENTIALS_HINT
+                ),
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
             )),
         }
     }
@@ -177,7 +183,7 @@ impl<'a> ObsClient<'a> {
 
     /// A client for a custom OBS API base with OBS credentials.
     /// No credentials are refused with `MissingCredentials`, like
-    /// an SSH key.
+    /// a git SSH key.
     pub fn with_base_and_credentials(
         http: &'a dyn HttpClient,
         base: &str,
@@ -185,7 +191,9 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Self, GeectlError> {
         let base = Self::normalize_base(base)?;
         match &credentials {
-            Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(ObsClient {
+            Credentials::Basic { .. }
+            | Credentials::Bearer { .. }
+            | Credentials::Signature { .. } => Ok(ObsClient {
                 http,
                 base,
                 credentials,
@@ -196,11 +204,14 @@ impl<'a> ObsClient<'a> {
             }),
             Credentials::None => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "no OBS credentials configured {}",
+                    crate::auth::OBS_CREDENTIALS_HINT
+                ),
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
             )),
         }
     }
@@ -249,13 +260,14 @@ impl<'a> ObsClient<'a> {
         &self.credentials
     }
 
-    /// True when OBS credentials are configured: a Basic pair or
-    /// an API token. Operations that need the acting username
-    /// check [`Credentials::username`] themselves.
+    /// True when OBS credentials are configured: a Basic pair,
+    /// an API token, or a username + SSH key. Operations that
+    /// need the acting username check
+    /// [`Credentials::username`] themselves.
     pub(crate) fn has_auth(&self) -> bool {
         matches!(
             self.credentials,
-            Credentials::Basic { .. } | Credentials::Bearer { .. }
+            Credentials::Basic { .. } | Credentials::Bearer { .. } | Credentials::Signature { .. }
         )
     }
 }
@@ -281,11 +293,12 @@ mod tests {
 
     #[test]
     fn with_credentials_rejects_ssh_key_only() {
-        // An SSH key alone cannot authenticate an HTTP request, so it
-        // is refused at construction - as MissingCredentials per the
-        // boundary in error.rs (a configured credential that cannot
-        // authenticate this arm), not ConfigError. Basic and Bearer
-        // are accepted; no credentials are refused the same way.
+        // A git SSH key alone cannot authenticate an HTTP request, so
+        // it is refused at construction - as MissingCredentials per
+        // the boundary in error.rs (a configured credential that
+        // cannot authenticate this arm), not ConfigError. Basic,
+        // Bearer, and Signature (username + SSH key) are accepted;
+        // no credentials are refused the same way.
         let http = FakeHttp::new();
         assert!(
             ObsClient::with_credentials(
@@ -296,6 +309,17 @@ mod tests {
             )
             .is_ok()
         );
+        let client = ObsClient::with_credentials(
+            &http,
+            Credentials::Signature {
+                username: "alice".to_string(),
+                key: crate::auth::SignatureKey::File(std::path::PathBuf::from(
+                    "/home/user/.ssh/id_ed25519",
+                )),
+            },
+        )
+        .expect("a Signature client is accepted");
+        assert!(client.has_auth());
         let err = ObsClient::with_credentials(
             &http,
             Credentials::SshKey {

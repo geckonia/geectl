@@ -359,8 +359,8 @@ impl CommitFileEntry {
 pub struct CommitFilelistOptions {
     /// Commit message (`comment`).
     pub comment: String,
-    /// User the commit is recorded as. `None` resolves to the OBS
-    /// Basic username on the client.
+    /// User the commit is recorded as. `None` resolves to the
+    /// Basic-or-Signature username on the client.
     pub user: Option<String>,
     /// First (validation) pass: `withvalidate=1`.
     pub validate: bool,
