@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-wipe 1  "geectl-request-wipe 0.4.4" 
+.SH NAME
+geectl\-request\-wipe \- Wipe a submit request: change its state to deleted. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs it. Deleting a request is destructive and admin\-only on the server, so `\-\-confirm\-wipe` is required in both modes: naming the deletion is the confirmation. Revoke is the unguarded way to withdraw a request
+.SH SYNOPSIS
+\fBgeectl request wipe\fR [\fB\-\-confirm\-wipe\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIID\fR> 
+.SH DESCRIPTION
+Wipe a submit request: change its state to deleted. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs it. Deleting a request is destructive and admin\-only on the server, so `\-\-confirm\-wipe` is required in both modes: naming the deletion is the confirmation. Revoke is the unguarded way to withdraw a request
+.SH OPTIONS
+.TP
+\fB\-\-confirm\-wipe\fR
+Confirm the deletion: required, in dry\-run as in live
+.TP
+\fB\-\-comment\fR \fI<COMMENT>\fR [default: ]
+The message left with the deletion. Values starting with `\-` are taken literally: a comment may open with a `\- ` bullet
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIID\fR>
+The request id
+.SH VERSION
+v0.4.4
