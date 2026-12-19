@@ -22,6 +22,10 @@ allow = [
     # zstd-sys (the bundled zstd C library, for repository
     # metadata decompression) is BSD-3-Clause AND BSD-2-Clause.
     "BSD-2-Clause",
+    # libbz2-rs-sys (the bundled bzip2 C library, pulled in by the
+    # rpm crate bzip2-compression feature for src.rpm payloads) is
+    # bzip2-1.0.6, the permissive bzip2 license.
+    "bzip2-1.0.6",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

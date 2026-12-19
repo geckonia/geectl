@@ -187,6 +187,32 @@ fn run(
         Some(Command::Addremove) => {
             geectl::cli_working_copy::addremove(debug, cli.live).map(CommandOutput::from)?
         }
+
+        Some(Command::ImportSrcpkg {
+            srpm,
+            project,
+            name,
+            title,
+            description,
+            delete_old_files,
+            commit,
+            message,
+        }) => geectl::cli_working_copy::import_srcpkg(
+            &geectl::cli_working_copy::ImportSrcpkgOptions {
+                srpm: &srpm,
+                project: &project,
+                name: name.as_deref(),
+                title: title.as_deref(),
+                description: description.as_deref(),
+                delete_old_files,
+                commit,
+                message: message.as_deref(),
+            },
+            debug,
+            cli.live,
+            instance,
+        )
+        .map(CommandOutput::from)?,
         Some(Command::Commit {
             message,
             noservice,
@@ -1568,17 +1594,13 @@ fn run_branch_checkout(
             return ExitCode::from(err.exit_code() as u8);
         }
     };
-    let mut checkout = vec![
-        OsString::from("geectl"),
-        OsString::from("checkout"),
-        OsString::from(project),
-        OsString::from(package),
-        OsString::from("--live"),
-    ];
-    if let Some(alias) = instance {
-        checkout.push(OsString::from("--instance"));
-        checkout.push(OsString::from(alias));
-    }
+    let checkout = geectl::osc_shim::checkout_argv(
+        &project,
+        Some(&package),
+        None,
+        true,
+        instance.map(str::to_string),
+    );
     run_osc_step(debug, &checkout)
 }
 

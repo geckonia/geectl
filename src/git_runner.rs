@@ -77,7 +77,12 @@ pub(crate) const GIT_ENV_SCRUB: &[&str] = &[
 /// Build the `git` command: the fixed `-c` flags, the scrubbed
 /// environment, and the fixed environment, before the subcommand.
 /// No signing and no line-ending conversion: the working copy
-/// holds the server bytes exactly on every platform. No hooks:
+/// holds the server bytes exactly on every platform. No
+/// Unicode precomposition either: on macOS git otherwise
+/// rewrites an NFD file name to NFC in the index, so the
+/// tracked spelling stops matching the server spelling and a
+/// normalization-only rename's destination canonicalizes onto
+/// its source. No hooks:
 /// user hooks must not run on synthesized commits, rebases, or
 /// pushes. No color: parsed output (`stash list` and friends)
 /// must never carry ANSI escapes, whatever `color.ui` the user
@@ -112,6 +117,8 @@ pub(crate) fn git_command(
         .arg("merge.verifySignatures=false")
         .arg("-c")
         .arg("core.autocrlf=false")
+        .arg("-c")
+        .arg("core.precomposeunicode=false")
         .arg("-c")
         .arg("protocol.ext.allow=never")
         .arg("-c")
@@ -369,6 +376,7 @@ mod tests {
         // sign geectl's synthesized commits or pushes, or make a
         // fixture merge verify signatures.
         for pin in [
+            "core.precomposeunicode=false",
             "commit.gpgsign=false",
             "tag.gpgsign=false",
             "push.gpgsign=false",

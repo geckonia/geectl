@@ -552,6 +552,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl add <FILES>...` — Stage files for commit.
 - `geectl rm <FILES>...` — Remove files from the working copy.
 - `geectl addremove` — Stage new files and worktree deletions.
+- `geectl import-srcpkg <SRPM> --project <PROJECT>` — Import a local source RPM: create the package when absent, check it out under the current directory, extract the payload, and stage it; key flags: --name <NAME>, --title <TITLE>, --description <DESCRIPTION>, --delete-old-files, --commit, --message <MESSAGE>
 - `geectl commit --message <MESSAGE>` — Commit the staged changes, then sync the package meta from the spec (Summary to title, Url to URL, %description to description); key flags: --no-service, --no-meta-sync, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
@@ -691,7 +692,7 @@ osc rbl openSUSE:Factory vim standard x86_64 --last
 The translated verbs: `co`, `up`, `st`, `diff`, `log`, `add`,
 `commit` (`ci`, `checkin`), `submit-request` (`sr`, `submitreq`),
 `lbl`, `rbl` (plus `rbuildlog`, `remotebuildlog`), `mbranch`,
-`maintained`, `sm`, `mr`, `request` (`rq`). The mapping is mechanical
+`maintained`, `sm`, `importsrcpkg`, `mr`, `request` (`rq`). The mapping is mechanical
 (group + kebab-case leaf, positionals first): `osc rbl P Q R A -o
 -100 -s` reads the same log as `geectl build build-log P Q R A
 --start -100 --strip-time`. `-A/--apiurl` resolves a configured

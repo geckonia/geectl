@@ -1,0 +1,39 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-import-srcpkg 1  "geectl-import-srcpkg 0.4.4" 
+.SH NAME
+geectl\-import\-srcpkg \- Import a local source RPM into a project: create the package when absent, check it out under the current directory, extract the payload, and stage it
+.SH SYNOPSIS
+\fBgeectl import\-srcpkg\fR [\fB\-\-name\fR] [\fB\-\-title\fR] [\fB\-\-description\fR] [\fB\-\-delete\-old\-files\fR] [\fB\-\-commit\fR] [\fB\-m\fR|\fB\-\-message\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fISRPM\fR> 
+.SH DESCRIPTION
+Import a local source RPM into a project: create the package when absent, check it out under the current directory, extract the payload, and stage it
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The project to import into
+.TP
+\fB\-\-name\fR \fI<NAME>\fR
+The package name. The SRPM name when omitted
+.TP
+\fB\-\-title\fR \fI<TITLE>\fR
+The package title. The SRPM summary when omitted
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The package description. The SRPM description when omitted
+.TP
+\fB\-\-delete\-old\-files\fR
+Replace differing files and stage deletions of tracked files the SRPM does not carry
+.TP
+\fB\-\-commit\fR
+Commit the staged import
+.TP
+\fB\-m\fR, \fB\-\-message\fR \fI<MESSAGE>\fR
+The commit message. Needs `\-\-commit`
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fISRPM\fR>
+The local source RPM path
+.SH VERSION
+v0.4.4

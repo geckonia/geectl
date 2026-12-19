@@ -35,6 +35,11 @@ harness = false
 # PHC string form and RNG are not needed, only the raw KDF.
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 base64 = "0.23"
+# Unicode case folding for file-name collision checks: lowercase
+# is not case folding (final sigma, long s, micro sign fold to
+# spellings lowercase keeps apart), and a case-insensitive
+# checkout aliases those names.
+caseless = "0.2"
 chardetng = "1"
 clap = { version = "4", features = ["derive", "string"] }
 clap_complete = { version = "4", optional = true }
@@ -62,7 +67,13 @@ percent-encoding = "2.3"
 pulldown-cmark = "0.13"
 quick-xml = "0.42"
 regex = "1"
-rpm = { version = "0.30.2", default-features = false }
+rpm = { version = "0.30.2", default-features = false, features = [
+    "payload",
+    "gzip-compression",
+    "xz-compression",
+    "zstd-compression",
+    "bzip2-compression",
+] }
 sandogasa-rpmvercmp = "0.29.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -71,6 +82,11 @@ signal-hook = "0.4"
 tempfile = "3"
 time = { version = "0.3.55", default-features = false }
 toml = "1.2"
+# Canonical-equivalence folding for file-name collision checks:
+# a case/normalization-insensitive checkout (macOS, Windows)
+# cannot hold two names that fold to one, so the fold is the
+# dedicated library's, not hand-rolled.
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 # `gzip` stays on: the standalone text, byte, and file reads keep
 # ureq's gzip negotiation and decoding — a coded response arrives

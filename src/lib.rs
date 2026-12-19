@@ -110,6 +110,7 @@ pub mod error;
 pub mod gitea;
 pub mod http;
 pub(crate) mod http_recording;
+pub mod import_srcpkg;
 pub mod local_build;
 pub mod maintainership;
 pub mod membership;

@@ -3997,14 +3997,14 @@ pub fn checkout_target(dir: &Path, project: &str, package: &str) -> Result<PathB
     Ok(checkout_project_target(dir, project)?.join(path_segment(package)))
 }
 
-/// Refuse a directory listing whose entries are not plain file
-/// names: a name with a separator or a leading dot (for example
-/// `../evil`) would write outside the checkout when downloaded.
-/// The server's own file-name rule is the check, so a legitimate
-/// listing always passes; `\` is refused too, since it separates
-/// paths on Windows. Two entries that collide case-insensitively
-/// (`Foo.spec` vs `foo.spec`) are refused too: a case-insensitive
-/// checkout cannot hold both.
+/// Refuse a directory listing whose entries are not plain
+/// portable file names: a name with a separator or a leading
+/// dot (for example `../evil`) would write outside the
+/// checkout when downloaded, and a colon, trailing dot or
+/// space, or reserved device name cannot be held as written
+/// on Windows. Two entries that collide case-insensitively
+/// (`Foo.spec` vs `foo.spec`) are refused too: a
+/// case-insensitive checkout cannot hold both.
 fn check_listing_names(listing: &DirectoryListing) -> Result<(), GeectlError> {
     let names: Vec<&str> = listing
         .entries
@@ -4014,29 +4014,84 @@ fn check_listing_names(listing: &DirectoryListing) -> Result<(), GeectlError> {
     check_file_names(&names)
 }
 
+/// The fold a case/normalization-insensitive checkout applies
+/// to a file name: Unicode case folding, then canonical
+/// composition, so `Foo.spec`/`foo.spec`, the final-sigma and
+/// sigma spellings, and the NFC/NFD spellings of one name fold
+/// to the same key. Lowercase is not case folding: it keeps
+/// those spellings apart. Two names with one fold cannot
+/// coexist in such a checkout: the second write overwrites
+/// the first.
+pub(crate) fn folded_file_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    caseless::default_case_fold_str(name).nfc().collect()
+}
+
+/// Whether `name` can be held as written on Windows: no
+/// trailing dot or space (the filesystem strips them, so
+/// `foo.spec.` and `foo.spec` write one file) and no reserved
+/// device name (`CON`, `NUL`, `COM1`, ...), with or without an
+/// extension.
+pub(crate) fn portable_file_name(name: &str) -> bool {
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    !matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Refuse file names that are not plain file names, or that
 /// collide case-insensitively: the names a checkout downloads,
 /// whether from one listing or resolved across link levels.
 pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for &name in names {
-        if !valid_obs_filename(name) || name.contains('\\') {
+        // A colon is a drive prefix (`C:example.spec` joins
+        // onto the drive, replacing the checkout prefix on
+        // Windows) or an alternate stream separator there:
+        // never a portable plain file name.
+        if !valid_obs_filename(name)
+            || name.contains('\\')
+            || name.contains(':')
+            || !portable_file_name(name)
+        {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("invalid file name in the directory listing: {name:?}"),
+                format!("invalid file name: {name:?}"),
             ));
         }
         // A case-insensitive checkout (macOS, Windows) cannot hold
         // both `Foo.spec` and `foo.spec`: the second download
-        // overwrites the first. The fold is Unicode-aware, not
-        // ASCII-only, so it holds for non-ASCII names too.
-        let folded = name.to_lowercase();
+        // overwrites the first.
+        let folded = folded_file_name(name);
         if let Some(first) = seen.get(&folded) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!(
-                    "file names in the directory listing collide case-insensitively: {first:?} and {name:?}"
-                ),
+                format!("file names collide case-insensitively: {first:?} and {name:?}"),
             ));
         }
         seen.insert(folded, name);
@@ -4082,6 +4137,16 @@ fn existing_checkout_target_error(target: &Path) -> GeectlError {
             target.display()
         ),
     )
+}
+
+/// Whether the package is git-backed (scmsync), without
+/// checking it out.
+pub(crate) fn package_is_git_backed(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<bool, GeectlError> {
+    Ok(discover_scmsync(client, project, package)?.is_some())
 }
 
 fn discover_scmsync(
@@ -7261,7 +7326,25 @@ pub fn status(wc: &WorkingCopy) -> Result<Vec<StatusEntry>, GeectlError> {
         .collect();
     let mut seen: std::collections::HashSet<String> =
         entries.iter().map(|entry| entry.path.clone()).collect();
-    for path in split_nul(&untracked) {
+    let untracked = split_nul(&untracked);
+    // An untracked spelling of a tracked file (the NFC name on
+    // disk, the NFD name in the index, on a
+    // normalization-insensitive checkout) is that file, not a
+    // second one: reporting it would let `addremove` stage a
+    // duplicate alias entry.
+    let tracked = if untracked.is_empty() {
+        Vec::new()
+    } else {
+        tracked_files(wc)?
+    };
+    for path in untracked {
+        if tracked.iter().any(|name| {
+            name != &path
+                && folded_file_name(name) == folded_file_name(&path)
+                && same_worktree_file(&wc.root, name, &path)
+        }) {
+            continue;
+        }
         // A file staged for deletion that is still on disk is
         // both in the cached diff (Deleted) and untracked: report
         // it once, as the staged state.
@@ -7730,6 +7813,10 @@ pub fn add(
     )) {
         return Ok(None);
     }
+    // An alias spelling of a tracked file stages under the
+    // tracked spelling: adding the alias itself would leave
+    // two index entries for one worktree file.
+    let files = &resolve_tracked_aliases(wc, files)?;
     for file in files {
         // A file is stageable when it is in the index or on disk:
         // a tracked file deleted from the worktree stages as a
@@ -7785,6 +7872,10 @@ pub fn rm(wc: &WorkingCopy, files: &[String], dry_run: &DryRun) -> Result<Option
     )) {
         return Ok(None);
     }
+    // An alias spelling of a tracked file removes the tracked
+    // entry: deleting the worktree file alone would leave the
+    // index entry staged as nothing.
+    let files = &resolve_tracked_aliases(wc, files)?;
     // Every file is validated before anything is removed: a
     // missing file errors before a tracked file is removed or an
     // untracked file is deleted, so a failed `rm` leaves the
@@ -7829,6 +7920,263 @@ pub fn rm(wc: &WorkingCopy, files: &[String], dry_run: &DryRun) -> Result<Option
             )
         })?;
     }
+    Ok(Some(()))
+}
+
+/// Whether two worktree paths name the same file: the
+/// spelling-only alias a case- or normalization-insensitive
+/// checkout holds one file for (`Foo.spec`/`foo.spec`, the
+/// NFC/NFD spellings of one name), or two hard links to one
+/// inode. A symlink and its target are different files here:
+/// the link itself is what a rename moves.
+fn same_worktree_file(root: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(meta_a), Ok(meta_b)) = (
+        root.join(a).symlink_metadata(),
+        root.join(b).symlink_metadata(),
+    ) else {
+        return false;
+    };
+    let kind = |meta: &std::fs::Metadata| {
+        (
+            meta.file_type().is_symlink(),
+            meta.file_type().is_dir(),
+            meta.file_type().is_file(),
+        )
+    };
+    if kind(&meta_a) != kind(&meta_b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+    }
+    #[cfg(windows)]
+    {
+        // Canonicalizing keeps each spelling on Windows (the
+        // NFC and NFD names of one hardlinked file stay
+        // distinct paths), so identity comes from the handle
+        // information: volume serial, file index, and creation
+        // time, the same triple `local_build` judges by. A
+        // zero file index (a filesystem without one) never
+        // reads as the same file.
+        // A symlink identifies as the link itself, through a
+        // reparse-point open; anything else through the plain
+        // handle open. Two distinct links to one target are
+        // different files, as on unix.
+        let information = if meta_a.file_type().is_symlink() {
+            crate::auth::windows_link_information
+        } else {
+            crate::auth::windows_path_information
+        };
+        match (information(&root.join(a)), information(&root.join(b))) {
+            (Ok(info_a), Ok(info_b)) => {
+                info_a.file_index() != 0
+                    && info_a.volume_serial_number() == info_b.volume_serial_number()
+                    && info_a.file_index() == info_b.file_index()
+                    && info_a.creation_time() == info_b.creation_time()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No stable dev/ino pair: the canonical path carries
+        // the stored spelling, so two alias spellings of one
+        // file canonicalize alike.
+        match (
+            std::fs::canonicalize(root.join(a)),
+            std::fs::canonicalize(root.join(b)),
+        ) {
+            (Ok(path_a), Ok(path_b)) => path_a == path_b,
+            _ => false,
+        }
+    }
+}
+
+/// The tracked spelling for each of `files`: a file named by
+/// an alias spelling of a tracked file (same fold, same
+/// worktree file) resolves to the tracked spelling, so the
+/// index never gains a second entry for one file. Every
+/// other name passes through unchanged.
+fn resolve_tracked_aliases(wc: &WorkingCopy, files: &[String]) -> Result<Vec<String>, GeectlError> {
+    let tracked = tracked_files(wc)?;
+    let mut resolved: Vec<String> = Vec::new();
+    for file in files.iter().map(|file| {
+        if tracked.contains(file) {
+            return file.clone();
+        }
+        tracked
+            .iter()
+            .find(|name| {
+                folded_file_name(name) == folded_file_name(file)
+                    && same_worktree_file(&wc.root, name, file)
+            })
+            .cloned()
+            .unwrap_or_else(|| file.clone())
+    }) {
+        // Two spellings of one tracked file resolve to one
+        // entry: naming both must not stage or remove it
+        // twice.
+        if !resolved.contains(&file) {
+            resolved.push(file);
+        }
+    }
+    Ok(resolved)
+}
+
+/// The index entry (`mode`, blob SHA) for `path`: exactly one
+/// stage-0 entry, or a refusal. A conflicted path has no
+/// single entry to rename.
+fn index_entry(wc: &WorkingCopy, path: &str) -> Result<(String, String), GeectlError> {
+    let out = git_literal(&wc.root, "ls-files", &["-s", "-z", "--", path], &[])?;
+    let entries: Vec<&str> = out.split('\0').filter(|entry| !entry.is_empty()).collect();
+    let [entry] = entries.as_slice() else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no single tracked entry to rename: {path:?}"),
+        ));
+    };
+    let Some((meta, _name)) = entry.split_once('\t') else {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!("unparsable index entry for {path:?}"),
+        ));
+    };
+    let fields: Vec<&str> = meta.split_whitespace().collect();
+    let [mode, sha, stage] = fields.as_slice() else {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!("unparsable index entry for {path:?}"),
+        ));
+    };
+    if *stage != "0" {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("tracked file is conflicted, not renamable: {path:?}"),
+        ));
+    }
+    Ok((mode.to_string(), sha.to_string()))
+}
+
+/// Stage a rename whose old and new spellings name the same
+/// worktree file. `git mv` refuses that rename on a
+/// normalization-insensitive checkout (the destination
+/// canonicalizes onto the source), so the worktree file is
+/// respelled through a temporary name and the index entry is
+/// rewritten directly: `--cacheinfo` carries the old mode
+/// and blob under the new spelling, then the old entry is
+/// removed. The file itself is never rewritten, so its
+/// content, mode, and any unstaged edit survive.
+fn rename_tracked_same_file(
+    wc: &WorkingCopy,
+    old: &str,
+    new: &str,
+    tracked: &[String],
+) -> Result<(), GeectlError> {
+    let (mode, sha) = index_entry(wc, old)?;
+    let parent = match old.rfind('/') {
+        Some(at) => &old[..=at],
+        None => "",
+    };
+    let temp = (0..)
+        .map(|n| format!("{parent}.geectl-rename-{}-{n}", std::process::id()))
+        .find(|candidate| {
+            wc.root.join(candidate).symlink_metadata().is_err()
+                && !tracked
+                    .iter()
+                    .any(|name| folded_file_name(name) == folded_file_name(candidate))
+        })
+        .expect("an unused temporary name exists");
+    let rename = |from: &str, to: &str| {
+        std::fs::rename(wc.root.join(from), wc.root.join(to)).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("failed to rename {from:?} to {to:?}: {e}"),
+            )
+        })
+    };
+    rename(old, &temp)?;
+    if let Err(error) = rename(&temp, new) {
+        let _ = rename(&temp, old);
+        return Err(error);
+    }
+    let cacheinfo = format!("{mode},{sha},{new}");
+    let added = git(
+        &wc.root,
+        "update-index",
+        &["--add", "--cacheinfo", &cacheinfo],
+        &[],
+    );
+    let staged = added.and_then(|_| {
+        git_literal(
+            &wc.root,
+            "update-index",
+            &["--force-remove", "--", old],
+            &[],
+        )
+    });
+    if let Err(error) = staged {
+        // Roll both halves back: drop the new index entry if
+        // it landed, then respell the worktree file back.
+        let _ = git_literal(
+            &wc.root,
+            "update-index",
+            &["--force-remove", "--", new],
+            &[],
+        );
+        if rename(new, &temp).is_ok() {
+            let _ = rename(&temp, old);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Rename a tracked file in the index and the worktree,
+/// staging the rename. A spelling-only rename on a case- or
+/// normalization-insensitive checkout is the caller: the
+/// index keeps the old spelling when the new one is merely
+/// written and added, so the rename is staged explicitly
+/// before the new content lands. When both spellings name
+/// the same worktree file the rename is staged index-only
+/// (see `rename_tracked_same_file`); otherwise `git mv`
+/// moves the file. Returns `None` in dry-run.
+pub fn rename_tracked(
+    wc: &WorkingCopy,
+    old: &str,
+    new: &str,
+    dry_run: &DryRun,
+) -> Result<Option<()>, GeectlError> {
+    check_relative_paths(&[old.to_string(), new.to_string()])?;
+    check_no_symlink_parents(wc, &[old.to_string(), new.to_string()])?;
+    if !dry_run.allow(&format!("rename {old} to {new} in {}", wc.root.display())) {
+        return Ok(None);
+    }
+    let tracked = tracked_files(wc)?;
+    if !tracked.iter().any(|path| path == old) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no such tracked file in the working copy: {old:?}"),
+        ));
+    }
+    if tracked.iter().any(|path| path == new) {
+        return Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            format!("tracked file already exists: {new:?}"),
+        ));
+    }
+    if same_worktree_file(&wc.root, old, new) {
+        rename_tracked_same_file(wc, old, new, &tracked)?;
+        return Ok(Some(()));
+    }
+    // Forced: the destination spelling is the one the caller
+    // asked to stage; a same-name worktree file goes with it.
+    // Literal pathspecs: a user path is a path, never a glob.
+    git_literal(&wc.root, "mv", &["-f", "--", old, new], &[])?;
     Ok(Some(()))
 }
 
@@ -7888,6 +8236,16 @@ pub fn addremove(wc: &WorkingCopy, dry_run: &DryRun) -> Result<Option<()>, Geect
         git_literal(&wc.root, "rm", &args, &[])?;
     }
     Ok(Some(()))
+}
+
+/// The tracked file paths in the checkout index, in index order.
+pub fn tracked_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
+    let out = git_literal(&wc.root, "ls-files", &["--cached", "-z"], &[])?;
+    Ok(out
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// A snapshot of the tracked files' worktree content before the
@@ -16852,6 +17210,167 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Deleted)]);
+    }
+
+    #[test]
+    fn rename_tracked_same_file_alias_stages_the_new_spelling() {
+        // A spelling-only rename whose spellings name one
+        // worktree file: on a normalization-insensitive
+        // checkout the NFD destination is the NFC source, and
+        // `git mv` refuses it. The rename stages index-only
+        // and respells the worktree file, preserving mode and
+        // content. On a sensitive filesystem a hard link
+        // stands in for the alias, so both spellings name one
+        // inode there too.
+        let dir = TempDirGuard::new("rename-alias");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let old = "r\u{e9}sum\u{e9}.spec";
+        let new = "re\u{301}sume\u{301}.spec";
+        write_file(&dir.path, old, "Name: resume\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path.join(old), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        git_ok(&dir.path, &["add", "--", old]);
+        if dir.path.join(new).symlink_metadata().is_err() {
+            std::fs::hard_link(dir.path.join(old), dir.path.join(new)).unwrap();
+        }
+        assert!(same_worktree_file(&dir.path, old, new));
+        assert!(!same_worktree_file(&dir.path, old, "foo.spec"));
+        // The alias spelling on disk is the tracked file, not
+        // an untracked second file.
+        assert!(
+            status(&wc)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.code != StatusCode::Unknown),
+            "status: {:?}",
+            status(&wc).unwrap()
+        );
+        rename_tracked(&wc, old, new, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let tracked = tracked_files(&wc).unwrap();
+        assert!(tracked.contains(&new.to_string()), "{tracked:?}");
+        assert!(!tracked.contains(&old.to_string()), "{tracked:?}");
+        assert_eq!(read_file(&dir.path, new), "Name: resume\n");
+        // The old spelling is gone as a separate file: absent
+        // on a sensitive filesystem, the same file as the new
+        // spelling on an insensitive one.
+        assert!(
+            dir.path.join(old).symlink_metadata().is_err()
+                || same_worktree_file(&dir.path, old, new)
+        );
+        let staged = git(&dir.path, "show", &[&format!(":{new}")], &[]).unwrap();
+        assert_eq!(staged, "Name: resume\n");
+        #[cfg(unix)]
+        {
+            let entry = git_literal(&dir.path, "ls-files", &["-s", "-z", "--", new], &[]).unwrap();
+            assert!(entry.starts_with("100755 "), "{entry:?}");
+        }
+        // Adding the new content under the imported spelling
+        // keeps the one index entry: no alias duplicate.
+        write_file(&dir.path, new, "Name: resume\nVersion: 1\n");
+        add(&wc, &[new.to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let tracked = tracked_files(&wc).unwrap();
+        assert_eq!(
+            tracked
+                .iter()
+                .filter(|name| folded_file_name(name) == folded_file_name(new))
+                .count(),
+            1,
+            "{tracked:?}"
+        );
+    }
+
+    #[test]
+    fn add_and_rm_resolve_an_alias_spelling_to_the_tracked_file() {
+        // Naming a tracked file by its alias spelling stages
+        // and removes the tracked entry, never a duplicate
+        // alias entry or a bare worktree deletion.
+        let dir = TempDirGuard::new("add-rm-alias");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let tracked_name = "r\u{e9}sum\u{e9}.spec";
+        let alias = "re\u{301}sume\u{301}.spec";
+        write_file(&dir.path, tracked_name, "old\n");
+        git_ok(&dir.path, &["add", "--", tracked_name]);
+        if dir.path.join(alias).symlink_metadata().is_err() {
+            std::fs::hard_link(dir.path.join(tracked_name), dir.path.join(alias)).unwrap();
+        }
+        write_file(&dir.path, alias, "new\n");
+        add(&wc, &[alias.to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let tracked = tracked_files(&wc).unwrap();
+        assert!(tracked.contains(&tracked_name.to_string()), "{tracked:?}");
+        assert!(!tracked.contains(&alias.to_string()), "{tracked:?}");
+        let staged = git(&dir.path, "show", &[&format!(":{tracked_name}")], &[]).unwrap();
+        assert_eq!(staged, "new\n");
+        rm(&wc, &[alias.to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !tracked_files(&wc)
+                .unwrap()
+                .contains(&tracked_name.to_string())
+        );
+        assert!(dir.path.join(tracked_name).symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn add_and_rm_both_alias_spellings_act_once() {
+        // Naming both spellings of one tracked file stages
+        // and removes the one index entry once, never a
+        // duplicate alias entry or a double removal.
+        let dir = TempDirGuard::new("add-rm-both-alias");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let tracked_name = "r\u{e9}sum\u{e9}.spec";
+        let alias = "re\u{301}sume\u{301}.spec";
+        write_file(&dir.path, tracked_name, "old\n");
+        git_ok(&dir.path, &["add", "--", tracked_name]);
+        if dir.path.join(alias).symlink_metadata().is_err() {
+            std::fs::hard_link(dir.path.join(tracked_name), dir.path.join(alias)).unwrap();
+        }
+        write_file(&dir.path, alias, "new\n");
+        add(
+            &wc,
+            &[tracked_name.to_string(), alias.to_string()],
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        let tracked = tracked_files(&wc).unwrap();
+        assert_eq!(
+            tracked
+                .iter()
+                .filter(|name| folded_file_name(name) == folded_file_name(tracked_name))
+                .count(),
+            1,
+            "{tracked:?}"
+        );
+        rm(
+            &wc,
+            &[alias.to_string(), tracked_name.to_string()],
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !tracked_files(&wc)
+                .unwrap()
+                .iter()
+                .any(|name| folded_file_name(name) == folded_file_name(tracked_name))
+        );
     }
 
     #[test]
