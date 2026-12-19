@@ -325,6 +325,148 @@ fn remove_role_from_lists(
     Ok((persons, groups))
 }
 
+/// Validate a set-bugowner grant: the role is `bugowner` and
+/// exactly one of a person and a group is named. Returns the
+/// grantee phrase for the plan.
+fn validate_bugowner_grant(grant: &RoleGrant, what: &str) -> Result<String, GeectlError> {
+    if grant.role != "bugowner" {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "setting the bugowner on {what} takes the bugowner role, not {:?}",
+                grant.role
+            ),
+        ));
+    }
+    if grant.person.is_some() == grant.group.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("setting the bugowner on {what} names exactly one person or group"),
+        ));
+    }
+    grantee_phrase(grant)
+}
+
+/// Validate a direct maintainer change before any server read:
+/// the target names and the grant shape, on the same terms the
+/// role calls judge them. `action` is `add`, `delete`, or
+/// `set-bugowner`; a delete may name a server-held role, so only
+/// a grant judges the role against the local set.
+pub(crate) fn validate_maintainer_change(
+    action: &str,
+    project: &str,
+    package: Option<&str>,
+    grant: &RoleGrant,
+) -> Result<(), GeectlError> {
+    if !valid_obs_name(project) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS project name: {project:?}"),
+        ));
+    }
+    if let Some(package) = package
+        && !valid_obs_name(package)
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS package name: {package:?}"),
+        ));
+    }
+    match action {
+        "add" => {
+            validate_role(&grant.role, "a direct grant")?;
+            grantee_phrase(grant)?;
+        }
+        "set-bugowner" => {
+            validate_bugowner_grant(grant, "the target")?;
+        }
+        _ => {
+            grantee_phrase(grant)?;
+        }
+    }
+    Ok(())
+}
+
+/// The role lists with every bugowner entry replaced by the one
+/// in `grant`, plus the bugowner phrases that replacement
+/// removes (the entries other than the one named).
+fn set_bugowner_lists(
+    persons: &[NamedRole],
+    groups: &[NamedRole],
+    grant: &RoleGrant,
+) -> (Vec<NamedRole>, Vec<NamedRole>, Vec<String>) {
+    let mut replaced: Vec<String> = Vec::new();
+    for entry in persons.iter().filter(|entry| entry.role == "bugowner") {
+        if grant.person.as_deref() != Some(entry.name.as_str()) {
+            replaced.push(format!("person {}", entry.name));
+        }
+    }
+    for entry in groups.iter().filter(|entry| entry.role == "bugowner") {
+        if grant.group.as_deref() != Some(entry.name.as_str()) {
+            replaced.push(format!("group {}", entry.name));
+        }
+    }
+    // The named bugowner already held alone: the lists stand as
+    // they are, entry order included, so the caller plans a skip
+    // and writes nothing instead of rewriting the same roles in
+    // a new order.
+    let held = persons
+        .iter()
+        .chain(groups.iter())
+        .filter(|entry| entry.role == "bugowner")
+        .count();
+    if replaced.is_empty() && held == 1 {
+        return (persons.to_vec(), groups.to_vec(), replaced);
+    }
+    let persons: Vec<NamedRole> = persons
+        .iter()
+        .filter(|entry| entry.role != "bugowner")
+        .cloned()
+        .collect();
+    let groups: Vec<NamedRole> = groups
+        .iter()
+        .filter(|entry| entry.role != "bugowner")
+        .cloned()
+        .collect();
+    let (persons, groups) = add_role_to_lists(&persons, &groups, grant);
+    (persons, groups, replaced)
+}
+
+/// Refuse a live bugowner replacement without force: removing
+/// another bugowner's access is destructive, like a role
+/// removal. A dry-run plan needs no force.
+fn refuse_unforced_bugowner_replace(
+    replaced: &[String],
+    force: bool,
+    dry_run: &DryRun,
+    what: &str,
+) -> Result<(), GeectlError> {
+    if !dry_run.enabled() && !force && !replaced.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to replace bugowner {} on {what} without force: removing access is destructive; pass force to confirm",
+                replaced.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The dry-run plan qualifier for a bugowner replacement: the
+/// plan needs no force, so it names the live refusal when the
+/// replacement removes another bugowner and force is off.
+fn bugowner_replace_qualifier(replaced: &[String], force: bool) -> String {
+    if force || replaced.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (unverified: live refuses replacing bugowner {} without force)",
+            replaced.join(", ")
+        )
+    }
+}
+
 /// Validate one repository of a project meta write: its name,
 /// architectures, and path entries must be valid OBS names, its
 /// architectures must not repeat (case-insensitively: `x86_64` and
@@ -1116,7 +1258,8 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&format!("set project meta of {project}")) {
             return Ok(());
         }
-        self.write_project_meta(project, body, meta)
+        self.write_project_meta(project, body, meta)?;
+        Ok(())
     }
 
     /// Edit a fetched project meta document in place and PUT it back
@@ -1128,20 +1271,21 @@ impl<'a> ObsClient<'a> {
         project: &str,
         body: &str,
         meta: &ProjectMeta,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         let (doc, changed) = Self::edit_project_meta_doc(body, meta)?;
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
         if !changed {
-            return Ok(());
+            return Ok(false);
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         self.put_meta_doc(
             &url,
             &doc.render(),
             &format!("project meta for project {project}"),
-        )
+        )?;
+        Ok(true)
     }
 
     /// Apply the desired project meta to a fetched meta document
@@ -1348,7 +1492,8 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        self.write_package_meta(project, package, body, meta)
+        self.write_package_meta(project, package, body, meta)?;
+        Ok(())
     }
 
     /// Edit a fetched package meta document in place and PUT it back
@@ -1362,20 +1507,21 @@ impl<'a> ObsClient<'a> {
         package: &str,
         body: &str,
         meta: &PackageMeta,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         let (doc, changed) = Self::edit_package_meta_doc(body, project, package, meta)?;
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
         if !changed {
-            return Ok(());
+            return Ok(false);
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         self.put_meta_doc(
             &url,
             &doc.render(),
             &format!("package meta for package {project}/{package}"),
-        )
+        )?;
+        Ok(true)
     }
 
     /// Apply the desired package meta to a fetched meta document
@@ -1713,7 +1859,8 @@ impl<'a> ObsClient<'a> {
             return Ok(());
         }
         let (body, meta) = self.read_spec_meta(project, package, &spec)?;
-        self.write_package_meta(project, package, &body, &meta)
+        self.write_package_meta(project, package, &body, &meta)?;
+        Ok(())
     }
 
     /// Read the project meta through the authenticated source route
@@ -1771,6 +1918,9 @@ impl<'a> ObsClient<'a> {
     /// grant is recorded in the plan and nothing is written — the
     /// guard answers before the method's internal credentials check, like `create_package`.
     ///
+    /// Returns whether the meta changed, or would change in
+    /// dry-run; granting a role already held returns `false`.
+    ///
     /// An agent grants a role directly when the grant needs no
     /// review: the request-based `file_add_role` asks for a role
     /// instead.
@@ -1780,7 +1930,7 @@ impl<'a> ObsClient<'a> {
         grant: &RoleGrant,
         removed: &[(String, Vec<String>)],
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -1833,12 +1983,12 @@ impl<'a> ObsClient<'a> {
             dry_run.note(&format!(
                 "would skip: {role} role for {grantees} already present on project {project}"
             ));
-            return Ok(());
+            return Ok(false);
         }
         if !dry_run.allow(&format!(
             "add {role} role for {grantees} on project {project}"
         )) {
-            return Ok(());
+            return Ok(true);
         }
         meta.persons = persons;
         meta.groups = groups;
@@ -1850,6 +2000,9 @@ impl<'a> ObsClient<'a> {
     /// add the role, write it back). Same terms as
     /// [`ObsClient::role_add_project`].
     ///
+    /// Returns whether the meta changed, or would change in
+    /// dry-run; granting a role already held returns `false`.
+    ///
     /// An agent grants a package role directly when the grant needs
     /// no review: the request-based `file_add_role` asks for a role
     /// instead.
@@ -1860,7 +2013,7 @@ impl<'a> ObsClient<'a> {
         grant: &RoleGrant,
         removed: &[(String, Vec<String>)],
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
                 return Err(GeectlError::new(
@@ -1915,12 +2068,12 @@ impl<'a> ObsClient<'a> {
             dry_run.note(&format!(
                 "would skip: {role} role for {grantees} already present on package {project}/{package}"
             ));
-            return Ok(());
+            return Ok(false);
         }
         if !dry_run.allow(&format!(
             "add {role} role for {grantees} on package {project}/{package}"
         )) {
-            return Ok(());
+            return Ok(true);
         }
         meta.persons = persons;
         meta.groups = groups;
@@ -1944,6 +2097,9 @@ impl<'a> ObsClient<'a> {
     /// written — the guard answers before the method's internal credentials check, like
     /// `create_package`.
     ///
+    /// Returns whether the meta changed, or would change in
+    /// dry-run.
+    ///
     /// An agent removes a role directly when the removal needs no
     /// review.
     pub fn role_remove_project(
@@ -1952,7 +2108,7 @@ impl<'a> ObsClient<'a> {
         grant: &RoleGrant,
         force: bool,
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -2033,7 +2189,7 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&format!(
             "remove {role} role for {grantees} from project {project}{force_qualifier}"
         )) {
-            return Ok(());
+            return Ok(true);
         }
         meta.persons = persons;
         meta.groups = groups;
@@ -2047,6 +2203,9 @@ impl<'a> ObsClient<'a> {
     /// package maintainer is allowed: the project maintainers still
     /// cover the package.
     ///
+    /// Returns whether the meta changed, or would change in
+    /// dry-run.
+    ///
     /// An agent removes a package role directly when the removal
     /// needs no review.
     pub fn role_remove_package(
@@ -2056,7 +2215,7 @@ impl<'a> ObsClient<'a> {
         grant: &RoleGrant,
         force: bool,
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
                 return Err(GeectlError::new(
@@ -2117,7 +2276,119 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&format!(
             "remove {role} role for {grantees} from package {project}/{package}{force_qualifier}"
         )) {
-            return Ok(());
+            return Ok(true);
+        }
+        meta.persons = persons;
+        meta.groups = groups;
+        self.write_package_meta(project, package, &body, &meta)
+    }
+
+    /// Set the bugowner of project `project` to the person or
+    /// group in `grant` (direct write: read the project meta,
+    /// replace every bugowner entry with the one named, write it
+    /// back). The grant's role must be `bugowner` and it names
+    /// exactly one of a person and a group. Replacing bugowners
+    /// other than the one named is force-confirmed: without
+    /// `force` the live call refuses, while a dry-run plan names
+    /// that refusal. Setting the bugowner already held, or
+    /// setting one where none is held, needs no force and writes
+    /// nothing when nothing changes. Returns whether the meta
+    /// changed, or would change in dry-run; setting the bugowner
+    /// already held returns `false`. Requires credentials;
+    /// without them the call fails loudly before any request.
+    pub fn set_bugowner_project(
+        &self,
+        project: &str,
+        grant: &RoleGrant,
+        force: bool,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        let grantees = validate_bugowner_grant(grant, &format!("project {project:?}"))?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "cannot set the bugowner on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
+            ));
+        }
+        let (body, mut meta) = self.read_project_meta(project)?;
+        let (persons, groups, replaced) = set_bugowner_lists(&meta.persons, &meta.groups, grant);
+        if persons == meta.persons && groups == meta.groups {
+            if dry_run.enabled() {
+                dry_run.note(&format!(
+                    "would skip: bugowner for {grantees} already set on project {project}"
+                ));
+            }
+            return Ok(false);
+        }
+        refuse_unforced_bugowner_replace(&replaced, force, dry_run, &format!("project {project}"))?;
+        if !dry_run.allow(&format!(
+            "set bugowner for {grantees} on project {project}{}",
+            bugowner_replace_qualifier(&replaced, force)
+        )) {
+            return Ok(true);
+        }
+        meta.persons = persons;
+        meta.groups = groups;
+        self.write_project_meta(project, &body, &meta)
+    }
+
+    /// Set the bugowner of package `package` in project
+    /// `project` to the person or group in `grant`. Same terms
+    /// as [`ObsClient::set_bugowner_project`].
+    pub fn set_bugowner_package(
+        &self,
+        project: &str,
+        package: &str,
+        grant: &RoleGrant,
+        force: bool,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        let grantees = validate_bugowner_grant(grant, &format!("package {project:?}/{package:?}"))?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "cannot set the bugowner on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
+            ));
+        }
+        let (body, mut meta) = self.read_package_meta(project, package)?;
+        let (persons, groups, replaced) = set_bugowner_lists(&meta.persons, &meta.groups, grant);
+        if persons == meta.persons && groups == meta.groups {
+            if dry_run.enabled() {
+                dry_run.note(&format!(
+                    "would skip: bugowner for {grantees} already set on package {project}/{package}"
+                ));
+            }
+            return Ok(false);
+        }
+        refuse_unforced_bugowner_replace(
+            &replaced,
+            force,
+            dry_run,
+            &format!("package {project}/{package}"),
+        )?;
+        if !dry_run.allow(&format!(
+            "set bugowner for {grantees} on package {project}/{package}{}",
+            bugowner_replace_qualifier(&replaced, force)
+        )) {
+            return Ok(true);
         }
         meta.persons = persons;
         meta.groups = groups;
@@ -6120,14 +6391,14 @@ mod tests {
             );
         let client = project_client(&http);
         assert!(
-            client
+            !client
                 .role_add_project(
                     "home:scarabeus_iv",
                     &RoleGrant::person("alice", "maintainer"),
                     &[],
                     &DryRun::new(false)
                 )
-                .is_ok()
+                .unwrap()
         );
         assert!(http.put_calls().is_empty());
     }
@@ -6255,6 +6526,27 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn role_add_package_live_skips_a_grant_already_held() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
+        let client = project_client(&http);
+        assert!(
+            !client
+                .role_add_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::person("alice", "maintainer"),
+                    &[],
+                    &DryRun::new(false),
+                )
+                .unwrap()
+        );
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -6727,6 +7019,227 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("without force"), "{}", err.context);
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn set_bugowner_project_replaces_person_and_group_bugowners_with_force() {
+        let meta = "<project name=\"home:scarabeus_iv\"><title>T</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"carol\" role=\"bugowner\"/><group groupid=\"editors\" role=\"bugowner\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(
+            client
+                .set_bugowner_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "bugowner"),
+                    true,
+                    &DryRun::new(false),
+                )
+                .unwrap()
+        );
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"bob\" role=\"bugowner\"/>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(
+            puts[0]
+                .1
+                .contains("<person userid=\"alice\" role=\"maintainer\"/>"),
+            "{}",
+            puts[0].1
+        );
+        assert!(!puts[0].1.contains("carol"), "{}", puts[0].1);
+        assert!(!puts[0].1.contains("editors"), "{}", puts[0].1);
+    }
+
+    #[test]
+    fn set_bugowner_project_live_without_force_refuses_replacing_another() {
+        let meta = "<project name=\"home:scarabeus_iv\"><title>T</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"carol\" role=\"bugowner\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let err = client
+            .set_bugowner_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("bob", "bugowner"),
+                false,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("person carol"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+        // The dry-run plan names the same refusal and writes nothing.
+        let dry_run = DryRun::new(true);
+        client
+            .set_bugowner_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("bob", "bugowner"),
+                false,
+                &dry_run,
+            )
+            .unwrap();
+        assert!(http.put_calls().is_empty());
+        assert!(
+            dry_run.plan()[0].contains("live refuses replacing bugowner person carol"),
+            "{}",
+            dry_run.plan()[0]
+        );
+    }
+
+    #[test]
+    fn set_bugowner_package_without_an_existing_bugowner_needs_no_force() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                PACKAGE_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(
+            client
+                .set_bugowner_package(
+                    "home:scarabeus_iv",
+                    "foo",
+                    &RoleGrant::group("editors", "bugowner"),
+                    false,
+                    &DryRun::new(false),
+                )
+                .unwrap()
+        );
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0]
+                .1
+                .contains("<group groupid=\"editors\" role=\"bugowner\"/>"),
+            "{}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_bugowner_already_set_writes_nothing_and_plans_a_skip() {
+        let meta = "<project name=\"home:scarabeus_iv\"><title>T</title><person userid=\"bob\" role=\"bugowner\"/><person userid=\"alice\" role=\"maintainer\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(
+            !client
+                .set_bugowner_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "bugowner"),
+                    false,
+                    &DryRun::new(false),
+                )
+                .unwrap()
+        );
+        assert!(http.put_calls().is_empty());
+        let dry_run = DryRun::new(true);
+        assert!(
+            !client
+                .set_bugowner_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::person("bob", "bugowner"),
+                    false,
+                    &dry_run,
+                )
+                .unwrap()
+        );
+        assert!(
+            dry_run.plan()[0].contains("would skip"),
+            "{}",
+            dry_run.plan()[0]
+        );
+
+        // The group list has the same no-op shape: the sole
+        // bugowner group stands before a later unrelated group
+        // role, so setting it again writes nothing.
+        let meta = "<project name=\"home:scarabeus_iv\"><title>T</title><group groupid=\"editors\" role=\"bugowner\"/><group groupid=\"reviewers\" role=\"maintainer\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(
+            !client
+                .set_bugowner_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::group("editors", "bugowner"),
+                    false,
+                    &DryRun::new(false),
+                )
+                .unwrap()
+        );
+        assert!(http.put_calls().is_empty());
+        let dry_run = DryRun::new(true);
+        assert!(
+            !client
+                .set_bugowner_project(
+                    "home:scarabeus_iv",
+                    &RoleGrant::group("editors", "bugowner"),
+                    false,
+                    &dry_run,
+                )
+                .unwrap()
+        );
+        assert!(
+            dry_run.plan()[0].contains("would skip"),
+            "{}",
+            dry_run.plan()[0]
+        );
+    }
+
+    #[test]
+    fn set_bugowner_refuses_a_wrong_role_and_two_grantees() {
+        let http = FakeHttp::new();
+        let client = project_client(&http);
+        for grant in [
+            RoleGrant::person("bob", "maintainer"),
+            RoleGrant::new(Some("bob"), Some("editors"), "bugowner"),
+            RoleGrant::new(None, None, "bugowner"),
+        ] {
+            let err = client
+                .set_bugowner_project("home:scarabeus_iv", &grant, true, &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{grant:?}");
+        }
+        assert!(http.get_calls().is_empty());
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
