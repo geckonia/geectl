@@ -4340,6 +4340,198 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(attribute-show)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the attribute]:PROJECT:_default' \
+'--package=[The OBS package in \`--project\` holding the attribute; the project attribute when omitted]:PACKAGE:_default' \
+'--subpackage=[A subpackage of \`--package\` holding the attribute]:SUBPACKAGE:_default' \
+'--attribute=[Show only this attribute, as \`NAMESPACE\:NAME\`]:ATTRIBUTE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--with-defaults[Include default attribute values]' \
+'--with-project[Also show the project attributes (a package target only)]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(attribute-set)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the attribute]:PROJECT:_default' \
+'--package=[The OBS package in \`--project\` holding the attribute; the project attribute when omitted]:PACKAGE:_default' \
+'--subpackage=[A subpackage of \`--package\` holding the attribute]:SUBPACKAGE:_default' \
+'--attribute=[The attribute to set, as \`NAMESPACE\:NAME\`]:ATTRIBUTE:_default' \
+'*--value=[A value to set. Repeatable; no \`--value\` creates the attribute without values]:VALUES:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(attribute-add)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the attribute]:PROJECT:_default' \
+'--package=[The OBS package in \`--project\` holding the attribute; the project attribute when omitted]:PACKAGE:_default' \
+'--subpackage=[A subpackage of \`--package\` holding the attribute]:SUBPACKAGE:_default' \
+'--attribute=[The attribute to add values to, as \`NAMESPACE\:NAME\`]:ATTRIBUTE:_default' \
+'*--value=[A value to add. Repeatable; at least one is required]:VALUES:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(attribute-delete)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the attribute]:PROJECT:_default' \
+'--package=[The OBS package in \`--project\` holding the attribute; the project attribute when omitted]:PACKAGE:_default' \
+'--subpackage=[A subpackage of \`--package\` holding the attribute]:SUBPACKAGE:_default' \
+'--attribute=[The attribute to delete, as \`NAMESPACE\:NAME\`]:ATTRIBUTE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pattern-list)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the patterns]:PROJECT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pattern-show)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the pattern]:PROJECT:_default' \
+'--pattern=[The pattern name]:PATTERN:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pattern-set)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the pattern]:PROJECT:_default' \
+'--pattern=[The pattern name; the file'\''s \`<name>\` must match it]:PATTERN:_default' \
+'--from-file=[The file holding the pattern XML document]:FROM_FILE:_files' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pattern-delete)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project holding the pattern]:PROJECT:_default' \
+'--pattern=[The pattern name]:PATTERN:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(user-show)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':login -- The OBS login:_default' \
+&& ret=0
+;;
+(user-set)
+_arguments "${_arguments_options[@]}" : \
+'(--clear-realname)--realname=[The real name to set]:REALNAME:_default' \
+'(--clear-email)--email=[The email address to set]:EMAIL:_default' \
+'*--watch-project=[A watched project. Repeatable; replaces the watched projects (watched packages and requests stay)]:WATCH_PROJECTS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--clear-realname[Clear the real name]' \
+'--clear-email[Clear the email address]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':login -- The OBS login:_default' \
+&& ret=0
+;;
+(group-show)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':title -- The OBS group title:_default' \
+&& ret=0
+;;
+(group-set)
+_arguments "${_arguments_options[@]}" : \
+'(--clear-email)--email=[The email address to set]:EMAIL:_default' \
+'*--add-member=[A login to add as a member. Repeatable]:ADD_MEMBERS:_default' \
+'*--remove-member=[A login to remove from the members. Repeatable]:REMOVE_MEMBERS:_default' \
+'*--add-maintainer=[A login to add as a maintainer. Repeatable]:ADD_MAINTAINERS:_default' \
+'*--remove-maintainer=[A login to remove from the maintainers. Repeatable]:REMOVE_MAINTAINERS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--clear-email[Clear the email address]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':title -- The OBS group title:_default' \
+&& ret=0
+;;
+(blame)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project whose meta to blame]:PROJECT:_default' \
+'(--prjconf)--package=[Blame the meta of this package in \`--project\` instead of the project meta]:PACKAGE:_default' \
+'(--prjconf)--subpackage=[A subpackage of \`--package\`; attribute blame only]:SUBPACKAGE:_default' \
+'(--prjconf --attributes)--attribute=[Blame this attribute, as \`NAMESPACE\:NAME\`, instead of the meta]:ATTRIBUTE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'(--package --attribute --attributes)--prjconf[Blame the project config instead of the project meta]' \
+'(--prjconf --attribute)--attributes[Blame the attributes instead of the meta]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__meta__subcmd__help_commands" \
@@ -4353,6 +4545,58 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:geectl-meta-help-command-$line[1]:"
         case $line[1] in
             (set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(user-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(user-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(blame)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5749,6 +5993,58 @@ _arguments "${_arguments_options[@]}" : \
         curcontext="${curcontext%:*:*}:geectl-help-meta-command-$line[1]:"
         case $line[1] in
             (set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attribute-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pattern-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(user-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(user-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(blame)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -7487,13 +7783,91 @@ _geectl__subcmd__help__subcmd__maintenance__subcmd__submit_commands() {
 _geectl__subcmd__help__subcmd__meta_commands() {
     local commands; commands=(
 'set:Set the meta of an OBS project, an OBS package, or a Gitea repository\: the description and/or URL, or the whole meta from a file on the OBS arm. The target selects the backend\: \`--project\` (with \`--package\` for a package) writes OBS meta, \`--repo\` writes Gitea repo settings. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. \`--clear description\` / \`--clear url\` clears a field instead of setting it. \`--from-file\` instead replaces the whole meta\: fields the file omits are cleared' \
+'attribute-show:Show the attributes of an OBS project or package, or one named attribute (\`NAMESPACE\:NAME\`). \`--with-defaults\` includes default attribute values, \`--with-project\` (a package target only) also shows the project attributes. OBS only' \
+'attribute-set:Set an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package to the given values, replacing the current ones; no \`--value\` creates the attribute without values. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-add:Add values to an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package, keeping the current values; values already present are not duplicated. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-delete:Delete an attribute (\`NAMESPACE\:NAME\`) from an OBS project or package. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'pattern-list:List the patterns of an OBS project. OBS only' \
+'pattern-show:Show one pattern of an OBS project as its XML document. OBS only' \
+'pattern-set:Write a pattern of an OBS project from a file holding the pattern XML; the document'\''s \`<name>\` must match \`--pattern\`. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'pattern-delete:Delete a pattern from an OBS project. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'user-show:Show the user meta of an OBS login. OBS only' \
+'user-set:Edit the user meta of an OBS login\: the given fields change, the rest of the document is kept. \`--watch-project\` replaces the watched projects (watched packages and requests stay). A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'group-show:Show the group meta of an OBS group. OBS only' \
+'group-set:Edit the group meta of an OBS group\: the given fields change, the rest of the document is kept; the title does not change. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'blame:Show the blame annotation of a meta document\: who introduced each line, at which revision. The target is the project meta, the package meta with \`--package\`, the project config with \`--prjconf\`, or the attributes with \`--attributes\` / one attribute with \`--attribute NAMESPACE\:NAME\`. OBS only' \
     )
     _describe -t commands 'geectl help meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__attribute-add_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__attribute-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta attribute-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__attribute-delete_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__attribute-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta attribute-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__attribute-set_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__attribute-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta attribute-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__attribute-show_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__attribute-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta attribute-show commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__blame_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__blame_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta blame commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__group-set_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__group-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta group-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__group-show_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__group-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta group-show commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__pattern-delete_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__pattern-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta pattern-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__pattern-list_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__pattern-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta pattern-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__pattern-set_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__pattern-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta pattern-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__pattern-show_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__pattern-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta pattern-show commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__set_commands] )) ||
 _geectl__subcmd__help__subcmd__meta__subcmd__set_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help meta set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__user-set_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__user-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta user-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__meta__subcmd__user-show_commands] )) ||
+_geectl__subcmd__help__subcmd__meta__subcmd__user-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help meta user-show commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__person_commands] )) ||
 _geectl__subcmd__help__subcmd__person_commands() {
@@ -8508,32 +8882,188 @@ _geectl__subcmd__maintenance__subcmd__submit_commands() {
 _geectl__subcmd__meta_commands() {
     local commands; commands=(
 'set:Set the meta of an OBS project, an OBS package, or a Gitea repository\: the description and/or URL, or the whole meta from a file on the OBS arm. The target selects the backend\: \`--project\` (with \`--package\` for a package) writes OBS meta, \`--repo\` writes Gitea repo settings. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. \`--clear description\` / \`--clear url\` clears a field instead of setting it. \`--from-file\` instead replaces the whole meta\: fields the file omits are cleared' \
+'attribute-show:Show the attributes of an OBS project or package, or one named attribute (\`NAMESPACE\:NAME\`). \`--with-defaults\` includes default attribute values, \`--with-project\` (a package target only) also shows the project attributes. OBS only' \
+'attribute-set:Set an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package to the given values, replacing the current ones; no \`--value\` creates the attribute without values. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-add:Add values to an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package, keeping the current values; values already present are not duplicated. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-delete:Delete an attribute (\`NAMESPACE\:NAME\`) from an OBS project or package. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'pattern-list:List the patterns of an OBS project. OBS only' \
+'pattern-show:Show one pattern of an OBS project as its XML document. OBS only' \
+'pattern-set:Write a pattern of an OBS project from a file holding the pattern XML; the document'\''s \`<name>\` must match \`--pattern\`. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'pattern-delete:Delete a pattern from an OBS project. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'user-show:Show the user meta of an OBS login. OBS only' \
+'user-set:Edit the user meta of an OBS login\: the given fields change, the rest of the document is kept. \`--watch-project\` replaces the watched projects (watched packages and requests stay). A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'group-show:Show the group meta of an OBS group. OBS only' \
+'group-set:Edit the group meta of an OBS group\: the given fields change, the rest of the document is kept; the title does not change. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'blame:Show the blame annotation of a meta document\: who introduced each line, at which revision. The target is the project meta, the package meta with \`--package\`, the project config with \`--prjconf\`, or the attributes with \`--attributes\` / one attribute with \`--attribute NAMESPACE\:NAME\`. OBS only' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__attribute-add_commands] )) ||
+_geectl__subcmd__meta__subcmd__attribute-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta attribute-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__attribute-delete_commands] )) ||
+_geectl__subcmd__meta__subcmd__attribute-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta attribute-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__attribute-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__attribute-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta attribute-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__attribute-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__attribute-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta attribute-show commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__blame_commands] )) ||
+_geectl__subcmd__meta__subcmd__blame_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta blame commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__group-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__group-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta group-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__group-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__group-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta group-show commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__meta__subcmd__help_commands] )) ||
 _geectl__subcmd__meta__subcmd__help_commands() {
     local commands; commands=(
 'set:Set the meta of an OBS project, an OBS package, or a Gitea repository\: the description and/or URL, or the whole meta from a file on the OBS arm. The target selects the backend\: \`--project\` (with \`--package\` for a package) writes OBS meta, \`--repo\` writes Gitea repo settings. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. \`--clear description\` / \`--clear url\` clears a field instead of setting it. \`--from-file\` instead replaces the whole meta\: fields the file omits are cleared' \
+'attribute-show:Show the attributes of an OBS project or package, or one named attribute (\`NAMESPACE\:NAME\`). \`--with-defaults\` includes default attribute values, \`--with-project\` (a package target only) also shows the project attributes. OBS only' \
+'attribute-set:Set an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package to the given values, replacing the current ones; no \`--value\` creates the attribute without values. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-add:Add values to an attribute (\`NAMESPACE\:NAME\`) of an OBS project or package, keeping the current values; values already present are not duplicated. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'attribute-delete:Delete an attribute (\`NAMESPACE\:NAME\`) from an OBS project or package. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'pattern-list:List the patterns of an OBS project. OBS only' \
+'pattern-show:Show one pattern of an OBS project as its XML document. OBS only' \
+'pattern-set:Write a pattern of an OBS project from a file holding the pattern XML; the document'\''s \`<name>\` must match \`--pattern\`. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'pattern-delete:Delete a pattern from an OBS project. A mutation\: dry-run is the default; \`--live\` performs the delete. OBS only' \
+'user-show:Show the user meta of an OBS login. OBS only' \
+'user-set:Edit the user meta of an OBS login\: the given fields change, the rest of the document is kept. \`--watch-project\` replaces the watched projects (watched packages and requests stay). A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'group-show:Show the group meta of an OBS group. OBS only' \
+'group-set:Edit the group meta of an OBS group\: the given fields change, the rest of the document is kept; the title does not change. A mutation\: dry-run is the default; \`--live\` performs the write. OBS only' \
+'blame:Show the blame annotation of a meta document\: who introduced each line, at which revision. The target is the project meta, the package meta with \`--package\`, the project config with \`--prjconf\`, or the attributes with \`--attributes\` / one attribute with \`--attribute NAMESPACE\:NAME\`. OBS only' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl meta help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__attribute-add_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__attribute-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help attribute-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__attribute-delete_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__attribute-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help attribute-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__attribute-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__attribute-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help attribute-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__attribute-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__attribute-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help attribute-show commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__blame_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__blame_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help blame commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__group-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__group-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help group-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__group-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__group-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help group-show commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__meta__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'geectl meta help help commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__pattern-delete_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__pattern-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help pattern-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__pattern-list_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__pattern-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help pattern-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__pattern-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__pattern-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help pattern-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__pattern-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__pattern-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help pattern-show commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__set_commands] )) ||
 _geectl__subcmd__meta__subcmd__help__subcmd__set_commands() {
     local commands; commands=()
     _describe -t commands 'geectl meta help set commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__user-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__user-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help user-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__help__subcmd__user-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__help__subcmd__user-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta help user-show commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__pattern-delete_commands] )) ||
+_geectl__subcmd__meta__subcmd__pattern-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta pattern-delete commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__pattern-list_commands] )) ||
+_geectl__subcmd__meta__subcmd__pattern-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta pattern-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__pattern-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__pattern-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta pattern-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__pattern-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__pattern-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta pattern-show commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__meta__subcmd__set_commands] )) ||
 _geectl__subcmd__meta__subcmd__set_commands() {
     local commands; commands=()
     _describe -t commands 'geectl meta set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__user-set_commands] )) ||
+_geectl__subcmd__meta__subcmd__user-set_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta user-set commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__meta__subcmd__user-show_commands] )) ||
+_geectl__subcmd__meta__subcmd__user-show_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl meta user-show commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__person_commands] )) ||
 _geectl__subcmd__person_commands() {

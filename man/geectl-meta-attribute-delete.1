@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-attribute-delete 1  "geectl-meta-attribute-delete 0.4.4" 
+.SH NAME
+geectl\-meta\-attribute\-delete \- Delete an attribute (`NAMESPACE:NAME`) from an OBS project or package. A mutation: dry\-run is the default; `\-\-live` performs the delete. OBS only
+.SH SYNOPSIS
+\fBgeectl meta attribute\-delete\fR [\fB\-\-package\fR] [\fB\-\-subpackage\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-attribute\fR> 
+.SH DESCRIPTION
+Delete an attribute (`NAMESPACE:NAME`) from an OBS project or package. A mutation: dry\-run is the default; `\-\-live` performs the delete. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project holding the attribute
+.TP
+\fB\-\-package\fR \fI<PACKAGE>\fR
+The OBS package in `\-\-project` holding the attribute; the project attribute when omitted
+.TP
+\fB\-\-subpackage\fR \fI<SUBPACKAGE>\fR
+A subpackage of `\-\-package` holding the attribute
+.TP
+\fB\-\-attribute\fR \fI<ATTRIBUTE>\fR
+The attribute to delete, as `NAMESPACE:NAME`
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

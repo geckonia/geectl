@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-pattern-set 1  "geectl-meta-pattern-set 0.4.4" 
+.SH NAME
+geectl\-meta\-pattern\-set \- Write a pattern of an OBS project from a file holding the pattern XML; the document\*(Aqs `<name>` must match `\-\-pattern`. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH SYNOPSIS
+\fBgeectl meta pattern\-set\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-pattern\fR> <\fB\-\-from\-file\fR> 
+.SH DESCRIPTION
+Write a pattern of an OBS project from a file holding the pattern XML; the document\*(Aqs `<name>` must match `\-\-pattern`. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project holding the pattern
+.TP
+\fB\-\-pattern\fR \fI<PATTERN>\fR
+The pattern name; the file\*(Aqs `<name>` must match it
+.TP
+\fB\-\-from\-file\fR \fI<FROM_FILE>\fR
+The file holding the pattern XML document
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

@@ -1,0 +1,33 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-attribute-show 1  "geectl-meta-attribute-show 0.4.4" 
+.SH NAME
+geectl\-meta\-attribute\-show \- Show the attributes of an OBS project or package, or one named attribute (`NAMESPACE:NAME`). `\-\-with\-defaults` includes default attribute values, `\-\-with\-project` (a package target only) also shows the project attributes. OBS only
+.SH SYNOPSIS
+\fBgeectl meta attribute\-show\fR [\fB\-\-package\fR] [\fB\-\-subpackage\fR] [\fB\-\-attribute\fR] [\fB\-\-with\-defaults\fR] [\fB\-\-with\-project\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> 
+.SH DESCRIPTION
+Show the attributes of an OBS project or package, or one named attribute (`NAMESPACE:NAME`). `\-\-with\-defaults` includes default attribute values, `\-\-with\-project` (a package target only) also shows the project attributes. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project holding the attribute
+.TP
+\fB\-\-package\fR \fI<PACKAGE>\fR
+The OBS package in `\-\-project` holding the attribute; the project attribute when omitted
+.TP
+\fB\-\-subpackage\fR \fI<SUBPACKAGE>\fR
+A subpackage of `\-\-package` holding the attribute
+.TP
+\fB\-\-attribute\fR \fI<ATTRIBUTE>\fR
+Show only this attribute, as `NAMESPACE:NAME`
+.TP
+\fB\-\-with\-defaults\fR
+Include default attribute values
+.TP
+\fB\-\-with\-project\fR
+Also show the project attributes (a package target only)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

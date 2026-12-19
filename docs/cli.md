@@ -204,7 +204,7 @@ directory's `.env` only.
 - `geectl gitea` — Gitea operations: repository and branch reads and mutations on the configured instance.
 - `geectl pull-request` — Read and act on pull requests: OBS submit requests and Gitea pull requests as one surface.
 - `geectl person` — Search for a person: the OBS projects naming the login and the Gitea users matching the keyword, as one operation.
-- `geectl meta` — Set the meta of an OBS project, an OBS package, or a Gitea repository as one operation: the target selects the backend.
+- `geectl meta` — Set the meta of an OBS project, an OBS package, or a Gitea repository as one operation: the target selects the backend. The attribute, pattern, user, and group leaves and meta blame are OBS only.
 - `geectl changelog` — Validate and generate `.changes` entries in a package directory, pre-file, resolve the target the comparison runs against, and print the resolved entry author.
 - `geectl prjconf` — OBS only. Read, validate and clean a project's prjconf.
 - `geectl version` — Print version information as the result payload.
@@ -453,6 +453,20 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 ## `meta` — unified meta write
 
 - `geectl meta set` — Set the meta of an OBS project, an OBS package, or a Gitea repository: the description and/or URL. The target selects the backend: `--project` (with `--package` for a package) writes OBS meta, `--repo` writes Gitea repo settings. A mutation: dry-run is the default (only the plan is printed); `--live` performs the write. Only the given fields change; the rest of the meta is kept as it is. Clear a field with `--clear description` / `--clear url` instead of setting it; key flags: --project <PROJECT>, --package <PACKAGE>, --repo <REPO>, --description <DESCRIPTION>, --url <URL>, --clear <CLEAR>, --force; on the OBS package arm, with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
+
+- `geectl meta attribute-show --project <PROJECT>` — Show the attributes of an OBS project or package, or one named attribute (`NAMESPACE:NAME`); key flags: --package <PACKAGE>, --subpackage <SUBPACKAGE>, --attribute <ATTRIBUTE>, --with-defaults, --with-project; `--with-project` needs a package target. OBS only.
+- `geectl meta attribute-set --project <PROJECT> --attribute <ATTRIBUTE>` — Set an attribute (`NAMESPACE:NAME`) of an OBS project or package to the given values, replacing the current ones; no `--value` creates the attribute without values. A mutation: dry-run is the default; `--live` performs the write; key flags: --package <PACKAGE>, --subpackage <SUBPACKAGE>, --value <VALUE>. OBS only.
+- `geectl meta attribute-add --project <PROJECT> --attribute <ATTRIBUTE> --value <VALUE>` — Add values to an attribute of an OBS project or package, keeping the current values without duplicating values already present. A mutation: dry-run is the default; `--live` performs the write; key flags: --package <PACKAGE>, --subpackage <SUBPACKAGE>. OBS only.
+- `geectl meta attribute-delete --project <PROJECT> --attribute <ATTRIBUTE>` — Delete an attribute from an OBS project or package. A mutation: dry-run is the default; `--live` performs the delete; key flags: --package <PACKAGE>, --subpackage <SUBPACKAGE>. OBS only.
+- `geectl meta pattern-list --project <PROJECT>` — List the patterns of an OBS project. OBS only.
+- `geectl meta pattern-show --project <PROJECT> --pattern <PATTERN>` — Show one pattern of an OBS project as its XML document. OBS only.
+- `geectl meta pattern-set --project <PROJECT> --pattern <PATTERN> --from-file <FROM_FILE>` — Write a pattern of an OBS project from a file holding the pattern XML; the document's `<name>` must match `--pattern`. A mutation: dry-run is the default; `--live` performs the write. OBS only.
+- `geectl meta pattern-delete --project <PROJECT> --pattern <PATTERN>` — Delete a pattern from an OBS project. A mutation: dry-run is the default; `--live` performs the delete. OBS only.
+- `geectl meta user-show <LOGIN>` — Show the user meta of an OBS login. OBS only.
+- `geectl meta user-set <LOGIN>` — Edit the user meta of an OBS login: the given fields change, the rest of the document is kept; `--watch-project` replaces the watched projects (watched packages and requests stay). A mutation: dry-run is the default; `--live` performs the write; key flags: --realname <REALNAME>, --clear-realname, --email <EMAIL>, --clear-email, --watch-project <WATCH_PROJECT>. OBS only.
+- `geectl meta group-show <TITLE>` — Show the group meta of an OBS group. OBS only.
+- `geectl meta group-set <TITLE>` — Edit the group meta of an OBS group: the given fields change, the rest of the document is kept; the title does not change. A mutation: dry-run is the default; `--live` performs the write; key flags: --email <EMAIL>, --clear-email, --add-member <ADD_MEMBER>, --remove-member <REMOVE_MEMBER>, --add-maintainer <ADD_MAINTAINER>, --remove-maintainer <REMOVE_MAINTAINER>. OBS only.
+- `geectl meta blame --project <PROJECT>` — Show the blame annotation of a meta document: who introduced each line, at which revision. The target is the project meta, the package meta with `--package`, the project config with `--prjconf`, or the attributes with `--attributes` / one attribute with `--attribute NAMESPACE:NAME`; key flags: --package <PACKAGE>, --subpackage <SUBPACKAGE>, --prjconf, --attribute <ATTRIBUTE>, --attributes. OBS only.
 
 ## `ptf` — Program Temporary Fix
 

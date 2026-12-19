@@ -1,0 +1,33 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-blame 1  "geectl-meta-blame 0.4.4" 
+.SH NAME
+geectl\-meta\-blame \- Show the blame annotation of a meta document: who introduced each line, at which revision. The target is the project meta, the package meta with `\-\-package`, the project config with `\-\-prjconf`, or the attributes with `\-\-attributes` / one attribute with `\-\-attribute NAMESPACE:NAME`. OBS only
+.SH SYNOPSIS
+\fBgeectl meta blame\fR [\fB\-\-package\fR] [\fB\-\-subpackage\fR] [\fB\-\-prjconf\fR] [\fB\-\-attribute\fR] [\fB\-\-attributes\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> 
+.SH DESCRIPTION
+Show the blame annotation of a meta document: who introduced each line, at which revision. The target is the project meta, the package meta with `\-\-package`, the project config with `\-\-prjconf`, or the attributes with `\-\-attributes` / one attribute with `\-\-attribute NAMESPACE:NAME`. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project whose meta to blame
+.TP
+\fB\-\-package\fR \fI<PACKAGE>\fR
+Blame the meta of this package in `\-\-project` instead of the project meta
+.TP
+\fB\-\-subpackage\fR \fI<SUBPACKAGE>\fR
+A subpackage of `\-\-package`; attribute blame only
+.TP
+\fB\-\-prjconf\fR
+Blame the project config instead of the project meta
+.TP
+\fB\-\-attribute\fR \fI<ATTRIBUTE>\fR
+Blame this attribute, as `NAMESPACE:NAME`, instead of the meta
+.TP
+\fB\-\-attributes\fR
+Blame the attributes instead of the meta
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

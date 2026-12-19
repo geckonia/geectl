@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-attribute-add 1  "geectl-meta-attribute-add 0.4.4" 
+.SH NAME
+geectl\-meta\-attribute\-add \- Add values to an attribute (`NAMESPACE:NAME`) of an OBS project or package, keeping the current values; values already present are not duplicated. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH SYNOPSIS
+\fBgeectl meta attribute\-add\fR [\fB\-\-package\fR] [\fB\-\-subpackage\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-attribute\fR> <\fB\-\-value\fR> 
+.SH DESCRIPTION
+Add values to an attribute (`NAMESPACE:NAME`) of an OBS project or package, keeping the current values; values already present are not duplicated. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project holding the attribute
+.TP
+\fB\-\-package\fR \fI<PACKAGE>\fR
+The OBS package in `\-\-project` holding the attribute; the project attribute when omitted
+.TP
+\fB\-\-subpackage\fR \fI<SUBPACKAGE>\fR
+A subpackage of `\-\-package` holding the attribute
+.TP
+\fB\-\-attribute\fR \fI<ATTRIBUTE>\fR
+The attribute to add values to, as `NAMESPACE:NAME`
+.TP
+\fB\-\-value\fR \fI<VALUES>\fR
+A value to add. Repeatable; at least one is required
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

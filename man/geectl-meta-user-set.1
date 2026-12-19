@@ -1,0 +1,33 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-user-set 1  "geectl-meta-user-set 0.4.4" 
+.SH NAME
+geectl\-meta\-user\-set \- Edit the user meta of an OBS login: the given fields change, the rest of the document is kept. `\-\-watch\-project` replaces the watched projects (watched packages and requests stay). A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH SYNOPSIS
+\fBgeectl meta user\-set\fR [\fB\-\-realname\fR] [\fB\-\-clear\-realname\fR] [\fB\-\-email\fR] [\fB\-\-clear\-email\fR] [\fB\-\-watch\-project\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fILOGIN\fR> 
+.SH DESCRIPTION
+Edit the user meta of an OBS login: the given fields change, the rest of the document is kept. `\-\-watch\-project` replaces the watched projects (watched packages and requests stay). A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-realname\fR \fI<REALNAME>\fR
+The real name to set
+.TP
+\fB\-\-clear\-realname\fR
+Clear the real name
+.TP
+\fB\-\-email\fR \fI<EMAIL>\fR
+The email address to set
+.TP
+\fB\-\-clear\-email\fR
+Clear the email address
+.TP
+\fB\-\-watch\-project\fR \fI<WATCH_PROJECTS>\fR
+A watched project. Repeatable; replaces the watched projects (watched packages and requests stay)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fILOGIN\fR>
+The OBS login
+.SH VERSION
+v0.4.4

@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-pattern-delete 1  "geectl-meta-pattern-delete 0.4.4" 
+.SH NAME
+geectl\-meta\-pattern\-delete \- Delete a pattern from an OBS project. A mutation: dry\-run is the default; `\-\-live` performs the delete. OBS only
+.SH SYNOPSIS
+\fBgeectl meta pattern\-delete\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-pattern\fR> 
+.SH DESCRIPTION
+Delete a pattern from an OBS project. A mutation: dry\-run is the default; `\-\-live` performs the delete. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The OBS project holding the pattern
+.TP
+\fB\-\-pattern\fR \fI<PATTERN>\fR
+The pattern name
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

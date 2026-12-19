@@ -1,0 +1,36 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-meta-group-set 1  "geectl-meta-group-set 0.4.4" 
+.SH NAME
+geectl\-meta\-group\-set \- Edit the group meta of an OBS group: the given fields change, the rest of the document is kept; the title does not change. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH SYNOPSIS
+\fBgeectl meta group\-set\fR [\fB\-\-email\fR] [\fB\-\-clear\-email\fR] [\fB\-\-add\-member\fR] [\fB\-\-remove\-member\fR] [\fB\-\-add\-maintainer\fR] [\fB\-\-remove\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fITITLE\fR> 
+.SH DESCRIPTION
+Edit the group meta of an OBS group: the given fields change, the rest of the document is kept; the title does not change. A mutation: dry\-run is the default; `\-\-live` performs the write. OBS only
+.SH OPTIONS
+.TP
+\fB\-\-email\fR \fI<EMAIL>\fR
+The email address to set
+.TP
+\fB\-\-clear\-email\fR
+Clear the email address
+.TP
+\fB\-\-add\-member\fR \fI<ADD_MEMBERS>\fR
+A login to add as a member. Repeatable
+.TP
+\fB\-\-remove\-member\fR \fI<REMOVE_MEMBERS>\fR
+A login to remove from the members. Repeatable
+.TP
+\fB\-\-add\-maintainer\fR \fI<ADD_MAINTAINERS>\fR
+A login to add as a maintainer. Repeatable
+.TP
+\fB\-\-remove\-maintainer\fR \fI<REMOVE_MAINTAINERS>\fR
+A login to remove from the maintainers. Repeatable
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fITITLE\fR>
+The OBS group title
+.SH VERSION
+v0.4.4
