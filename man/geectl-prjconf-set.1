@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-prjconf-set 1  "geectl-prjconf-set 0.4.4" 
+.SH NAME
+geectl\-prjconf\-set \- Set a project\*(Aqs prjconf from a file. A mutation: dry\-run is the default
+.SH SYNOPSIS
+\fBgeectl prjconf set\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-from\-file\fR> <\fIPROJECT\fR> 
+.SH DESCRIPTION
+Set a project\*(Aqs prjconf from a file. A mutation: dry\-run is the default.
+.PP
+The candidate is validated locally before any request: a parse error or an unclosed `%if` refuses the set and nothing is written. An unchanged candidate writes nothing. An empty file deletes the config.
+.SH OPTIONS
+.TP
+\fB\-\-from\-file\fR \fI<FROM_FILE>\fR
+The file holding the new prjconf; `\-` reads stdin
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fIPROJECT\fR>
+The project to set the prjconf of
+.SH VERSION
+v0.4.4
