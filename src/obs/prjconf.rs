@@ -1444,10 +1444,12 @@ fn evaluate_buildconfig(
         if trimmed.starts_with('#') {
             continue;
         }
-        if is_injected_buildconfig_line(line) {
+        if !in_macros_section && is_injected_buildconfig_line(line) {
             // A server header line: it defines a macro, but it is
             // not content of the config (a `FromScratch:` after it is
-            // still the first content line).
+            // still the first content line). Inside a `Macros:`
+            // section the same shape is macro content and defines
+            // nothing.
             apply_macro_def_line(line, &mut macros, true);
             continue;
         }
@@ -2542,7 +2544,7 @@ fn map_buildconfig_to_own(
     let mut own_end = bc_lines.len();
     let mut in_macros = false;
     for (idx, line) in bc_lines.iter().enumerate() {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim();
         if trimmed.eq_ignore_ascii_case("macros:") {
             in_macros = true;
             continue;
@@ -2583,12 +2585,23 @@ fn map_buildconfig_to_own(
             (0, bc_lines.len())
         }
     };
-    let section: Vec<(usize, &str)> = bc_lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(off, line)| (start + off + 1, *line))
-        .filter(|(_, line)| !is_injected_buildconfig_line(line))
-        .collect();
+    // Injected header lines drop out of the section; the same
+    // shape inside a `Macros:` section is own content and stays.
+    let mut section: Vec<(usize, &str)> = Vec::new();
+    let mut in_macros = false;
+    for (off, line) in bc_lines[start..end].iter().enumerate() {
+        let trimmed = line.trim();
+        if in_macros {
+            if trimmed.eq_ignore_ascii_case(":macros") {
+                in_macros = false;
+            }
+        } else if trimmed.eq_ignore_ascii_case("macros:") {
+            in_macros = true;
+        } else if is_injected_buildconfig_line(line) {
+            continue;
+        }
+        section.push((start + off + 1, *line));
+    }
     let expected = expected_own_section_lines(own_config);
     // Try the section as-is; when the config holds a `:macros` line
     // the server flushes a `Macros:` ... `:Macros` block before the
@@ -5519,6 +5532,27 @@ mod tests {
     }
 
     #[test]
+    fn map_buildconfig_to_own_keeps_a_header_shaped_define_inside_macros() {
+        // A `%define _repository` line inside the own `Macros:`
+        // section is own content, not an injected server header:
+        // it stays in the section and maps to its own line.
+        let own = "Macros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let buildconfig = "### from home:test\n%define _repository standard\n%define _project home:test\n%define _is_this_project 1\nMacros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let map = map_buildconfig_to_own(buildconfig, own, "home:test").expect("maps");
+        assert_eq!(map.get(&5), Some(&1));
+        assert_eq!(map.get(&6), Some(&2));
+        assert_eq!(map.get(&8), Some(&4));
+        // The flushed block the server emits before the own lines
+        // can carry the same shape; it strips as one block and the
+        // own lines still map.
+        let flushed = "### from home:test\n%define _repository standard\n%define _project home:test\n%define _is_this_project 1\n\nMacros:\n%define _repository flushed9\n:Macros\n\nMacros:\n%define _repository other9\n:macros\nPrefer: foo\n";
+        let map = map_buildconfig_to_own(flushed, own, "home:test").expect("maps");
+        assert_eq!(map.get(&10), Some(&1));
+        assert_eq!(map.get(&11), Some(&2));
+        assert_eq!(map.get(&13), Some(&4));
+    }
+
+    #[test]
     fn map_buildconfig_to_own_handles_a_relocated_macros_section() {
         // The server's layout for a config holding an unclosed
         // `macros:` section: the section is relocated to the trailing
@@ -6588,6 +6622,12 @@ mod tests {
             "%define myrepo images\nPrefer: foo\n%if \"%{_repository}\" == \"%{myrepo}\"\nFromScratch:\n%endif\n",
             "Prefer: foo\n%if \"%{_repository}\" == \"_hidden\"\nFromScratch:\n%endif\n",
             "Prefer: foo\nDistmacro: %define myarch custom9\n%ifarch %{myarch}\nFromScratch:\n%endif\n",
+            // A header-shaped definition inside a `Macros:` section
+            // is macro content, not a server header: it does not
+            // override the synthetic repository/project, so the
+            // misplaced `FromScratch:` still judges.
+            "Macros:\n%define _repository other9\n:macros\nPrefer: foo\n%if \"%{_repository}\" == \"images\"\nFromScratch:\n%endif\n",
+            "Macros:\n%define _project other9\n:macros\nPrefer: foo\n%if \"%{_project}\" == \"home:test\"\nFromScratch:\n%endif\n",
         ] {
             for dry in [true, false] {
                 let http = FakeHttp::new();
