@@ -77,7 +77,16 @@ only — never from a config file, never prompted, never logged.
 
 The `*_FILE` variables name a file whose whole content is the secret
 (trailing newlines are trimmed); they are how a mounted secret (e.g.
-a container secret) is used. Setting both a variable and its `_FILE`
+a container secret) is used. On Unix the file must not be readable
+by group or others (mode 0600 or stricter, like the SSH key and the
+`.env` file); a looser mode is a config error naming the file and
+the `chmod 600` fix, so a mounted secret needs a restrictive mode
+(e.g. a Kubernetes secret volume with `defaultMode: 0600`). Child
+processes geectl spawns (`git`, `ssh`, `podman`, `tar`, scheduler
+commands) do not inherit the credential variables, and `git` runs
+with credential helpers and askpass disabled: credentials reach a
+child only where geectl hands them over explicitly (the scoped
+token header for a git transport). Setting both a variable and its `_FILE`
 form is an error, as is a half-configured pair with no token set
 for the same instance. For a Basic pair, both cases apply only when
 no token is set, since a set token short-circuits Basic validation.

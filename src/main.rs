@@ -2034,6 +2034,11 @@ pass = fake-password-9ZQ4
     fn write_import_oscrc(dir: &ImportTempDir, text: &str) -> std::path::PathBuf {
         let path = dir.0.join("oscrc");
         std::fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         path
     }
 

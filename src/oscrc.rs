@@ -156,8 +156,11 @@ pub fn resolve_oscrc_path(
 
 /// Read an oscrc file: a missing file is an error (unlike the geectl
 /// config — the user asked to import from this file), a FIFO or device
-/// is refused before any byte is read, the read is capped, and the
-/// content must be UTF-8. The content is returned as text; the caller
+/// is refused before any byte is read, a file readable by group or
+/// other is refused on Unix (it carries plaintext passwords — the
+/// same mode rule as a secret file, even though the import drops
+/// them), the read is capped, and the content must be UTF-8. The
+/// content is returned as text; the caller
 /// parses it with [`parse_oscrc`], which drops password values.
 pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
     let file = match open_file_nonblocking(path) {
@@ -170,7 +173,24 @@ pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
         }
     };
     match file.metadata() {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode();
+                if mode & 0o077 != 0 {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "{}: readable by group or other (mode {:o}); run `chmod 600 {}`",
+                            path.display(),
+                            mode & 0o777,
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(_) => {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -423,6 +443,25 @@ pass = fake-password-7XQ2
 user = otheruser
 pass = fake-password-9ZQ4
 ";
+
+    #[test]
+    #[cfg(unix)]
+    fn read_oscrc_refuses_a_group_or_other_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oscrc");
+        std::fs::write(&path, TWO_SECTIONS).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_oscrc(&path).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("readable by group or other") && text.contains("chmod 600"),
+            "{text}"
+        );
+        assert!(!text.contains("fake-password"), "{text}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_oscrc(&path).unwrap(), TWO_SECTIONS);
+    }
 
     #[test]
     fn parse_two_sections_returns_both_with_usernames() {

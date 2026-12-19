@@ -19948,6 +19948,11 @@ fn local_build_log_single_coordinate_is_refused() {
 fn write_oscrc(dir: &TempDir, content: &str) -> PathBuf {
     let path = dir.0.join("oscrc");
     fs::write(&path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     path
 }
 

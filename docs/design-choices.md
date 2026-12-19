@@ -90,6 +90,19 @@ geectl at startup, naming the variable or file to use instead.
 Rationale: the secure path is the default path for programmatic
 config writes.
 
+### Secret files are refused when group/other-readable; children inherit no credentials
+
+A `*_FILE` secret file, the SSH key, and a `.env` file carrying
+`GEECTL_*` keys must not be readable by group or others on Unix
+(mode 0600 or stricter); a looser mode is a config error. Child
+processes are spawned without the geectl credential variables in
+their environment, and `git` runs with credential helpers and
+askpass disabled.
+
+Rationale: a secret other users can read, or one a helper, build
+script, or transport subprocess inherits, is exposed beyond the
+operation it was configured for.
+
 ### Credential files are created 0600 from the first byte
 
 Any file that can contain a credential is created with mode 0600 from
