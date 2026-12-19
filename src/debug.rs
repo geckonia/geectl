@@ -242,11 +242,14 @@ fn has_userinfo(value: &str) -> bool {
 
 /// One argv value with its credentials masked: a userinfo-bearing
 /// URL collapses to `<url>` (the authority itself is the secret
-/// carrier), anything else keeps its shape with credential query
-/// values redacted.
+/// carrier), a value whose encoded layers carry a credential
+/// masks whole, anything else keeps its shape with credential
+/// query values redacted.
 fn mask_arg_value(value: &str) -> String {
     if has_userinfo(value) {
         "<url>".to_string()
+    } else if encoded_layers_carry_credential(value) {
+        REDACTED.to_string()
     } else {
         crate::url::redact_credentials_in_text(value)
     }
@@ -771,6 +774,116 @@ fn redact_pem_blocks(text: &str) -> String {
     }
 }
 
+/// One encoding layer peeled: form `+` spacing, percent-decoding,
+/// then XML entity decoding. A layer that changes the value
+/// shortens it (an entity spelling is longer than its character, a
+/// `%XX` sequence longer than its byte; a lossy replacement
+/// character is no longer than the sequence it came from and
+/// holds no further sequence), so peeling to a fixed point
+/// terminates.
+fn decode_layer(text: &str) -> String {
+    let percent = crate::url::percent_decode(&text.replace('+', " "));
+    match quick_xml::escape::unescape(&percent) {
+        Ok(unescaped) => unescaped.into_owned(),
+        Err(_) => percent,
+    }
+}
+
+/// The name scan, URL redaction, and credential-shape redaction
+/// together: the full check a decoded value gets, so an encoded
+/// credential is judged by the same rules as a literal one.
+fn redact_plain_text(text: &str) -> String {
+    redact_credential_shapes(&crate::url::redact_credentials_in_text(
+        &redact_body_scan_plain(text),
+    ))
+}
+
+/// The same checks over the full scan, encoded tokens included:
+/// the candidate form of a character-data span.
+fn redact_text(text: &str) -> String {
+    redact_credential_shapes(&crate::url::redact_credentials_in_text(&redact_body_scan(
+        text,
+    )))
+}
+
+/// True when an encoded layer of `value` carries a credential the
+/// plain checks redact: a percent- or entity-encoded URL, auth
+/// scheme, token prefix, or assignment is recoverable from the
+/// encoded spelling, so the encoded form is a credential too.
+/// Layers peel until a fixed point, so a doubly encoded value
+/// counts the same as a singly encoded one.
+fn encoded_layers_carry_credential(value: &str) -> bool {
+    if !value.contains(['%', '&', '+']) {
+        return false;
+    }
+    let mut current = value.to_string();
+    loop {
+        let decoded = decode_layer(&current);
+        if decoded == current {
+            return false;
+        }
+        if redact_plain_text(&decoded) != decoded {
+            return true;
+        }
+        current = decoded;
+    }
+}
+
+/// True when `value` itself, or any encoded layer of it, carries
+/// a credential.
+fn value_carries_credential(value: &str) -> bool {
+    redact_plain_text(value) != value || encoded_layers_carry_credential(value)
+}
+
+/// True when `name` is credential-bearing after peeling its
+/// encoding layers, so a doubly encoded form name counts the same
+/// as a singly encoded one.
+fn encoded_name_is_credential(name: &str) -> bool {
+    let mut current = name.to_string();
+    loop {
+        if crate::url::is_credential_name(&current) {
+            return true;
+        }
+        let decoded = decode_layer(&current);
+        if decoded == current {
+            return false;
+        }
+        current = decoded;
+    }
+}
+
+/// Replace each whitespace- or quote-delimited token whose encoded
+/// layers carry a credential with the marker, keeping the rest of
+/// the text: an encoded credential inside prose, a JSON string, or
+/// XML character data has no pair or element to redact, so the
+/// token is the unit that goes.
+fn redact_encoded_tokens(text: &str) -> String {
+    if !text.contains(['%', '&', '+']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut token_start = 0;
+    for (index, c) in text.char_indices() {
+        if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`') {
+            let token = &text[token_start..index];
+            if encoded_layers_carry_credential(token) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(token);
+            }
+            out.push(c);
+            token_start = index + c.len_utf8();
+        }
+    }
+    let token = &text[token_start..];
+    if encoded_layers_carry_credential(token) {
+        out.push_str(REDACTED);
+    } else {
+        out.push_str(token);
+    }
+    out
+}
+
 /// Parser-based JSON redaction: a body that parses as a JSON
 /// object or array is walked as a value — every value under a
 /// credential key redacts whole, whatever its type (string,
@@ -856,12 +969,42 @@ fn redact_xml_body(body: &str) -> Option<String> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut spans: Vec<(usize, usize, Option<String>)> = Vec::new();
     let mut saw_element = false;
+    // Consecutive character-data events (text, entity references,
+    // CDATA) form one span: a credential split across them
+    // (`Bearer&#32;...`, `Bearer <![CDATA[...]]>`) is one value
+    // to an XML reader, so it is judged as one here.
+    let mut pending: Option<(usize, usize, String)> = None;
     loop {
         let start = base + reader.buffer_position() as usize;
         let event = reader.read_event().ok()?;
         let end = base + reader.buffer_position() as usize;
         match event {
+            Event::Text(text) => {
+                let decoded = quick_xml::escape::unescape(&text)
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| text.to_string());
+                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
+            }
+            Event::CData(text) => {
+                push_character_data(body, &mut spans, &mut pending, start, end, &text);
+            }
+            Event::GeneralRef(reference) => {
+                let decoded = match reference.resolve_char_ref() {
+                    Ok(Some(c)) => c.to_string(),
+                    Ok(None) => match &*reference {
+                        "amp" => "&".to_string(),
+                        "lt" => "<".to_string(),
+                        "gt" => ">".to_string(),
+                        "apos" => "'".to_string(),
+                        "quot" => "\"".to_string(),
+                        _ => format!("&{};", &*reference),
+                    },
+                    Err(_) => format!("&{};", &*reference),
+                };
+                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
+            }
             Event::Start(tag) => {
+                flush_character_data(body, &mut spans, &mut pending);
                 saw_element = true;
                 let credential = xml_tag_credential(&tag, start, &mut spans)?;
                 stack.push(Frame {
@@ -871,10 +1014,12 @@ fn redact_xml_body(body: &str) -> Option<String> {
                 });
             }
             Event::Empty(tag) => {
+                flush_character_data(body, &mut spans, &mut pending);
                 saw_element = true;
                 xml_tag_credential(&tag, start, &mut spans)?;
             }
             Event::End(tag) => {
+                flush_character_data(body, &mut spans, &mut pending);
                 let name = tag.name().as_ref().to_string();
                 let pos = stack.iter().rposition(|frame| frame.name == name)?;
                 // Every drained frame judges: a mismatched close
@@ -886,12 +1031,16 @@ fn redact_xml_body(body: &str) -> Option<String> {
                     }
                 }
             }
-            Event::Eof => break,
-            // Character data, comments, and processing
-            // instructions are not credential elements, but their
-            // content can still carry a credential assignment:
-            // scan it and replace the span when the scan redacts.
-            Event::Text(_) | Event::CData(_) | Event::Comment(_) | Event::PI(_) => {
+            Event::Eof => {
+                flush_character_data(body, &mut spans, &mut pending);
+                break;
+            }
+            // Comments and processing instructions are not
+            // credential elements, but their content can still
+            // carry a credential assignment: scan it and replace
+            // the span when the scan redacts.
+            Event::Comment(_) | Event::PI(_) => {
+                flush_character_data(body, &mut spans, &mut pending);
                 let inner = &body[start..end];
                 let scanned = redact_body_scan(inner);
                 if scanned != inner {
@@ -900,8 +1049,11 @@ fn redact_xml_body(body: &str) -> Option<String> {
             }
             // A DOCTYPE can declare entities carrying anything:
             // it never rides the preview.
-            Event::DocType(_) => spans.push((start, end, None)),
-            _ => {}
+            Event::DocType(_) => {
+                flush_character_data(body, &mut spans, &mut pending);
+                spans.push((start, end, None));
+            }
+            _ => flush_character_data(body, &mut spans, &mut pending),
         }
     }
     if !saw_element || !stack.is_empty() {
@@ -922,6 +1074,84 @@ fn redact_xml_body(body: &str) -> Option<String> {
     }
     out.push_str(&body[copied..]);
     Some(out)
+}
+
+/// Append one character-data event to the pending span, flushing
+/// the previous span first when the events are not contiguous.
+fn push_character_data(
+    body: &str,
+    spans: &mut Vec<(usize, usize, Option<String>)>,
+    pending: &mut Option<(usize, usize, String)>,
+    start: usize,
+    end: usize,
+    decoded: &str,
+) {
+    match pending {
+        Some((_, pending_end, pending_decoded)) if *pending_end == start => {
+            *pending_end = end;
+            pending_decoded.push_str(decoded);
+        }
+        _ => {
+            flush_character_data(body, spans, pending);
+            *pending = Some((start, end, decoded.to_string()));
+        }
+    }
+}
+
+/// Judge one coalesced character-data span: the raw span scans as
+/// text, and the decoded concatenation is checked whole, so a
+/// credential split across text, entity, and CDATA events redacts
+/// even when no single event carries it. The scanned form stands
+/// when it no longer carries the credential; otherwise the whole
+/// span redacts.
+fn flush_character_data(
+    body: &str,
+    spans: &mut Vec<(usize, usize, Option<String>)>,
+    pending: &mut Option<(usize, usize, String)>,
+) {
+    let Some((start, end, decoded)) = pending.take() else {
+        return;
+    };
+    let raw = &body[start..end];
+    let scanned = redact_text(raw);
+    if value_carries_credential(&decoded)
+        && value_carries_credential(&decode_character_data(&scanned))
+    {
+        spans.push((start, end, None));
+    } else if scanned != raw {
+        spans.push((start, end, Some(scanned)));
+    }
+}
+
+/// The character data a raw span reads as: CDATA wrappers drop,
+/// entity spellings decode. Used to re-judge a scanned span.
+fn decode_character_data(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let Some(open) = rest.find("<![CDATA[") else {
+            out.push_str(&unescape_or_raw(rest));
+            return out;
+        };
+        out.push_str(&unescape_or_raw(&rest[..open]));
+        let after = &rest[open + "<![CDATA[".len()..];
+        match after.find("]]>") {
+            Some(close) => {
+                out.push_str(&after[..close]);
+                rest = &after[close + "]]>".len()..];
+            }
+            None => {
+                out.push_str(after);
+                return out;
+            }
+        }
+    }
+}
+
+fn unescape_or_raw(text: &str) -> String {
+    quick_xml::escape::unescape(text)
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| text.to_string())
 }
 
 /// Whether an XML tag is a credential element — its local name is
@@ -979,8 +1209,11 @@ fn xml_tag_credential(
 /// Parser-based form redaction: a body in
 /// `application/x-www-form-urlencoded` shape (`name=value` pairs
 /// joined by `&`, no whitespace or markup) has each pair name
-/// percent-decoded before the credential check, so an encoded
-/// spelling (`tok%65n=...`) cannot smuggle its value past.
+/// decoded layer by layer before the credential check, so an
+/// encoded spelling (`tok%65n=...`) cannot smuggle its value
+/// past, and each decoded value gets the full name-scan, URL, and
+/// credential-shape checks, so a neutral field carrying an
+/// encoded credentialed URL or auth scheme redacts whole.
 /// Non-credential pairs pass through verbatim. `None` when the
 /// body is not form-shaped.
 fn redact_form_body(body: &str) -> Option<String> {
@@ -1002,10 +1235,9 @@ fn redact_form_body(body: &str) -> Option<String> {
         if index > 0 {
             out.push('&');
         }
-        let decoded = crate::url::percent_decode(&name.replace('+', " "));
         let decoded_value = crate::url::percent_decode(&value.replace('+', " "));
-        let nested = redact_body_scan(&decoded_value) != decoded_value;
-        if (crate::url::is_credential_name(&decoded) || nested) && !value.is_empty() {
+        let nested = value_carries_credential(&decoded_value);
+        if (encoded_name_is_credential(name) || nested) && !value.is_empty() {
             out.push_str(name);
             out.push('=');
             out.push_str(REDACTED);
@@ -1036,6 +1268,13 @@ pub fn redact_body(body: &str) -> String {
     redact_credential_shapes(&crate::url::redact_credentials_in_text(&redacted))
 }
 
+/// The name scan plus the encoded-token pass: a token whose
+/// encoded layers carry a credential redacts even when no literal
+/// assignment is present.
+fn redact_body_scan(body: &str) -> String {
+    redact_encoded_tokens(&redact_body_scan_plain(body))
+}
+
 /// The name-scan fallback for bodies no parser claims: a credential
 /// name next to its value — an XML attribute (`name="value"`), a
 /// JSON pair (`"name": "value"`), a bare assignment (`name: value`,
@@ -1045,7 +1284,7 @@ pub fn redact_body(body: &str) -> String {
 /// keeping the name and quote style. Malformed input is left
 /// alone: an unterminated quote or an empty value copies through
 /// verbatim.
-fn redact_body_scan(body: &str) -> String {
+fn redact_body_scan_plain(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
     let mut i = 0;
@@ -1761,6 +2000,73 @@ Host: api.opensuse.org";
         let redacted = redact_body("tok%65n=tok-fake&name=keep");
         assert!(!redacted.contains("tok-fake"), "{redacted}");
         assert!(redacted.contains("name=keep"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_body_redacts_form_encoded_credential_values() {
+        // A neutral field can carry an encoded credential: the
+        // decoded value gets the URL and credential-shape checks,
+        // not only the name scan, before the pair is kept.
+        for body in [
+            "next=https%3A%2F%2Falice%3AMARKERpw%40host.example%2Fx&name=keep",
+            "next=Bearer+MARKERvalue123&name=keep",
+            "next=Bearer%20MARKERvalue123&name=keep",
+            "next=https%253A%252F%252Falice%253AMARKERpw%2540host.example%252Fx&name=keep",
+            "next=https%3A%2F%2Fhost.example%2Fx%3Ftoken%3DMARKERvalue123&name=keep",
+            "tok%2565n=MARKERvalue123&name=keep",
+            "next=ghp%5FMARKERvalue1234567890abcd&name=keep",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+            assert!(redacted.contains("name=keep"), "{body} -> {redacted}");
+        }
+        // An encoded value with no credential in it passes through.
+        let body = "next=https%3A%2F%2Fhost.example%2Fhome&name=keep";
+        assert_eq!(redact_body(body), body);
+    }
+
+    #[test]
+    fn redact_body_redacts_encoded_values_in_other_shapes() {
+        // The same encoded credential in a JSON string, XML text
+        // or attribute, or prose: no shape keeps it verbatim.
+        for body in [
+            r#"{"next":"https%3A%2F%2Fuser%3AMARKERpw%40host.example%2Fx","name":"keep"}"#,
+            r#"{"next":"Bearer%20MARKERvalue123","name":"keep"}"#,
+            "<next>https%3A%2F%2Fuser%3AMARKERpw%40host.example%2Fx</next>",
+            r#"<a href="Bearer%20MARKERvalue123">keep</a>"#,
+            "<next>Bearer&#32;MARKERvalue123</next>",
+            "<next>Bearer&#x20;MARKERvalue123</next>",
+            "<next>tok&#101;n=MARKERvalue123</next>",
+            "<next>Bearer <![CDATA[MARKERvalue123]]></next>",
+            "see https%3A%2F%2Fuser%3AMARKERpw%40host.example/x end",
+            "see Bearer%20MARKERvalue123 end",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        // Character data with a literal assignment keeps its
+        // surrounding text; only the value goes.
+        let redacted = redact_body("<summary>token=MARKERvalue123 and more</summary>");
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("and more"), "{redacted}");
+        let redacted = redact_body(r#"{"next":"https%3A%2F%2Fhost.example%2Fhome","name":"keep"}"#);
+        assert!(redacted.contains("keep"), "{redacted}");
+        assert!(redacted.contains("host.example"), "{redacted}");
+    }
+
+    #[test]
+    fn mask_argv_masks_encoded_credential_values() {
+        let args: Vec<String> = [
+            "--next=https%3A%2F%2Fuser%3AMARKERpw%40host.example/x",
+            "Bearer%20MARKERvalue123",
+            "--next=https%3A%2F%2Fhost.example%2Fhome",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let masked = mask_argv(&args).join(" ");
+        assert!(!masked.contains("MARKER"), "{masked}");
+        assert!(masked.contains("host.example%2Fhome"), "{masked}");
     }
 
     #[test]
