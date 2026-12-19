@@ -1,0 +1,33 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-search-binaries 1  "geectl-remote-search-binaries 0.4.4" 
+.SH NAME
+geectl\-remote\-search\-binaries \- Search published binaries by name. Substring matches by default; `\-\-exact` keeps only exact\-name matches
+.SH SYNOPSIS
+\fBgeectl remote search\-binaries\fR [\fB\-\-exact\fR] [\fB\-\-base\-project\fR] [\fB\-\-version\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fITERM\fR> 
+.SH DESCRIPTION
+Search published binaries by name. Substring matches by default; `\-\-exact` keeps only exact\-name matches
+.SH OPTIONS
+.TP
+\fB\-\-exact\fR
+Only show binaries whose name is exactly the term
+.TP
+\fB\-\-base\-project\fR \fI<BASE_PROJECT>\fR
+Only binaries built for this project
+.TP
+\fB\-\-version\fR \fI<VERSION>\fR
+Only binaries with this version, or version\-release when the value carries a `\-<release>` suffix
+.TP
+\fB\-\-repository\fR \fI<REPOSITORY>\fR
+Only binaries published in this repository
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+Only binaries published for this architecture
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fITERM\fR>
+The search term
+.SH VERSION
+v0.4.4

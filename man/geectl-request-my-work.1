@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-my-work 1  "geectl-request-my-work 0.4.4" 
+.SH NAME
+geectl\-request\-my\-work \- Show the waiting work involving the authenticated user: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them. With `\-\-submitted`, the requests they created instead
+.SH SYNOPSIS
+\fBgeectl request my\-work\fR [\fB\-\-user\fR] [\fB\-\-exclude\-project\fR] [\fB\-\-submitted\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Show the waiting work involving the authenticated user: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them. With `\-\-submitted`, the requests they created instead
+.SH OPTIONS
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The login to list work for; the authenticated user when omitted
+.TP
+\fB\-\-exclude\-project\fR \fI<EXCLUDE_PROJECT>\fR
+Exclude requests targeting this project (repeatable)
+.TP
+\fB\-\-submitted\fR
+List the requests the user created, in every state
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

@@ -1680,6 +1680,12 @@ fn remote_help_lists_every_command() {
         "add-channels",
         "add-containers",
         "list-projects",
+        "search-binaries",
+        "list-distributions",
+        "repo-urls",
+        "show-linked",
+        "my-projects",
+        "my-packages",
     ] {
         assert!(
             stdout.contains(command),

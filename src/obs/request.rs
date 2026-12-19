@@ -717,6 +717,20 @@ pub enum RequestAction {
 impl RequestAction {
     /// The server's spelling of this action's type, as it appears in
     /// `<action type="…">`.
+    /// The project this action targets, when it names one.
+    pub fn target_project(&self) -> Option<&str> {
+        match self {
+            RequestAction::Submit { target_project, .. } => target_project.as_deref(),
+            RequestAction::Delete { target_project, .. }
+            | RequestAction::AddRole { target_project, .. }
+            | RequestAction::SetBugowner { target_project, .. }
+            | RequestAction::ChangeDevel { target_project, .. }
+            | RequestAction::MaintenanceIncident { target_project, .. }
+            | RequestAction::MaintenanceRelease { target_project, .. }
+            | RequestAction::Release { target_project, .. } => Some(target_project),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             RequestAction::Submit { .. } => "submit",
@@ -2674,6 +2688,22 @@ const KNOWN_ACTION_TYPES: &[&str] = &[
     "maintenance_release",
     "release",
 ];
+
+/// The waiting work involving one user, by section: the
+/// `my-work` read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyWork {
+    /// Requests in review state with an open review asked of the
+    /// user.
+    pub review: Vec<Request>,
+    /// New requests for packages the user maintains.
+    pub maintainer: Vec<Request>,
+    /// The user's own declined requests.
+    pub declined_own: Vec<Request>,
+    /// Patchinfos with open issues assigned to the user, as
+    /// project/package pairs.
+    pub patchinfos: Vec<(String, String)>,
+}
 
 /// A typed request search: the filters for `GET /search/request`,
 /// built into the `match=` expression the server evaluates. Every
@@ -6080,6 +6110,119 @@ impl<'a> ObsClient<'a> {
             )
         })?;
         Ok((requests, matches))
+    }
+
+    /// The waiting work involving `user` (`GET
+    /// /request?view=collection` three ways, plus the patchinfo
+    /// search): open reviews asked of the user, new requests for
+    /// packages the user maintains, the user's own declined
+    /// requests, and patchinfos with open issues assigned to the
+    /// user. Requests whose every action targets an excluded
+    /// project are dropped. Requires credentials; an unexpected
+    /// response in any section is an error, never an empty section.
+    pub fn my_work(&self, user: &str, exclude_projects: &[String]) -> Result<MyWork, GeectlError> {
+        let user = super::remote::validate_equality_search_term(user)?;
+        for project in exclude_projects {
+            super::remote::validate_equality_search_term(project)?;
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot read waiting work without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let review = self.request_collection(&[
+            ("view", "collection"),
+            ("states", "review"),
+            ("reviewstates", "new"),
+            ("roles", "reviewer"),
+            ("user", user),
+        ])?;
+        let maintainer = self.request_collection(&[
+            ("view", "collection"),
+            ("states", "new"),
+            ("roles", "maintainer"),
+            ("user", user),
+        ])?;
+        let declined_own = self.request_collection(&[
+            ("view", "collection"),
+            ("states", "declined"),
+            ("roles", "creator"),
+            ("user", user),
+        ])?;
+        let patchinfos = self.my_patchinfos(user)?;
+        let keep = |requests: Vec<Request>| {
+            requests
+                .into_iter()
+                .filter(|request| {
+                    exclude_projects.is_empty()
+                        || request.actions.iter().any(|action| {
+                            action
+                                .target_project()
+                                .is_none_or(|target| !exclude_projects.iter().any(|p| p == target))
+                        })
+                })
+                .collect()
+        };
+        Ok(MyWork {
+            review: keep(review),
+            maintainer: keep(maintainer),
+            declined_own: keep(declined_own),
+            patchinfos,
+        })
+    }
+
+    /// The requests `user` created (`GET
+    /// /request?view=collection&roles=creator`): every state, in
+    /// server order. Requires credentials.
+    pub fn my_submitted(&self, user: &str) -> Result<Vec<Request>, GeectlError> {
+        let user = super::remote::validate_equality_search_term(user)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot read submitted requests without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        self.request_collection(&[("view", "collection"), ("roles", "creator"), ("user", user)])
+    }
+
+    /// One request-collection read (`GET /request?...`): the
+    /// parsed requests, or an error on an unexpected response.
+    fn request_collection(&self, query: &[(&str, &str)]) -> Result<Vec<Request>, GeectlError> {
+        let url = build_url(&self.base, &["request"], query);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_request_collection(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS request collection response",
+            )
+        })
+    }
+
+    /// The patchinfos with open issues assigned to `user` (`GET
+    /// /search/package` on the patchinfo kind): project/name pairs
+    /// in server order.
+    fn my_patchinfos(&self, user: &str) -> Result<Vec<(String, String)>, GeectlError> {
+        let match_expr = format!(
+            "kind='patchinfo' and issue[@state='OPEN' and owner/@login={}]",
+            xpath_string_literal(user)
+        );
+        let url = build_url(
+            &self.base,
+            &["search", "package"],
+            &[("match", &match_expr)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let matches = super::remote::parse_package_search(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS patchinfo search response",
+            )
+        })?;
+        Ok(matches
+            .into_iter()
+            .map(|match_| (match_.project, match_.name))
+            .collect())
     }
 }
 
@@ -14308,6 +14451,111 @@ description</description>
         let err = obs.search_requests(&search).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn my_work_reads_the_three_collections_and_patchinfos() {
+        let one = format!("<collection matches=\"1\">\n{REQUEST1_XML}\n</collection>");
+        let empty = "<collection matches=\"0\"></collection>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request?view=collection&states=review&reviewstates=new&roles=reviewer&user=scarabeus_iv",
+                &one,
+            )
+            .with_get(
+                "https://api.opensuse.org/request?view=collection&states=new&roles=maintainer&user=scarabeus_iv",
+                empty,
+            )
+            .with_get(
+                "https://api.opensuse.org/request?view=collection&states=declined&roles=creator&user=scarabeus_iv",
+                empty,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=kind%3D%27patchinfo%27%20and%20issue%5B%40state%3D%27OPEN%27%20and%20owner%2F%40login%3D%27scarabeus_iv%27%5D",
+                "<collection matches=\"1\"><package name=\"patchinfo.1\" project=\"openSUSE:Leap:15.6:Update\"/></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let work = obs.my_work("scarabeus_iv", &[]).unwrap();
+        assert_eq!(work.review.len(), 1);
+        assert_eq!(work.review[0].id, 42);
+        assert!(work.maintainer.is_empty());
+        assert!(work.declined_own.is_empty());
+        assert_eq!(
+            work.patchinfos,
+            vec![(
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "patchinfo.1".to_string()
+            )]
+        );
+        assert_eq!(http.get_calls().len(), 4);
+        assert!(http.get_calls().iter().all(|(_, authed)| *authed));
+    }
+
+    #[test]
+    fn my_work_drops_a_request_whose_every_action_targets_an_excluded_project() {
+        // REQUEST1 targets foobar (submit) and deleteme (delete):
+        // excluding one target keeps it, excluding both drops it.
+        let one = format!("<collection matches=\"1\">\n{REQUEST1_XML}\n</collection>");
+        let empty = "<collection matches=\"0\"></collection>";
+        let patchinfos = "<collection matches=\"0\"></collection>";
+        let build = || {
+            FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/request?view=collection&states=review&reviewstates=new&roles=reviewer&user=scarabeus_iv",
+                    &one,
+                )
+                .with_get(
+                    "https://api.opensuse.org/request?view=collection&states=new&roles=maintainer&user=scarabeus_iv",
+                    empty,
+                )
+                .with_get(
+                    "https://api.opensuse.org/request?view=collection&states=declined&roles=creator&user=scarabeus_iv",
+                    empty,
+                )
+                .with_get(
+                    "https://api.opensuse.org/search/package?match=kind%3D%27patchinfo%27%20and%20issue%5B%40state%3D%27OPEN%27%20and%20owner%2F%40login%3D%27scarabeus_iv%27%5D",
+                    patchinfos,
+                )
+        };
+        let http = build();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let work = obs
+            .my_work("scarabeus_iv", &["foobar".to_string()])
+            .unwrap();
+        assert_eq!(work.review.len(), 1);
+        let http = build();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let work = obs
+            .my_work(
+                "scarabeus_iv",
+                &["foobar".to_string(), "deleteme".to_string()],
+            )
+            .unwrap();
+        assert!(work.review.is_empty());
+    }
+
+    #[test]
+    fn my_submitted_reads_the_creator_collection() {
+        let one = format!("<collection matches=\"1\">\n{REQUEST1_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request?view=collection&roles=creator&user=scarabeus_iv",
+            &one,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let requests = obs.my_submitted("scarabeus_iv").unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, 42);
+    }
+
+    #[test]
+    fn my_work_refuses_an_unexpected_collection() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request?view=collection&states=review&reviewstates=new&roles=reviewer&user=scarabeus_iv",
+            "<status code=\"ok\"/>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs.my_work("scarabeus_iv", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]

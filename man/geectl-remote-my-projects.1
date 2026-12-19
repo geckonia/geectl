@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-my-projects 1  "geectl-remote-my-projects 0.4.4" 
+.SH NAME
+geectl\-remote\-my\-projects \- List the projects the authenticated user is involved in, or another login with `\-\-user`
+.SH SYNOPSIS
+\fBgeectl remote my\-projects\fR [\fB\-\-user\fR] [\fB\-\-maintainer\fR] [\fB\-\-bugowner\fR] [\fB\-\-exclude\-project\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+List the projects the authenticated user is involved in, or another login with `\-\-user`
+.SH OPTIONS
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The login to list projects for; the authenticated user when omitted
+.TP
+\fB\-\-maintainer\fR
+Only projects where the login is maintainer
+.TP
+\fB\-\-bugowner\fR
+Only projects where the login is bugowner
+.TP
+\fB\-\-exclude\-project\fR \fI<EXCLUDE_PROJECT>\fR
+Exclude this project (repeatable)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

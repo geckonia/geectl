@@ -78,10 +78,11 @@ use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
-    MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
-    ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
-    RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
-    RequestStateInfo, ReviewState, ReviewTarget, SourceLinkStatus, SrFiling, SrPayload,
+    MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, MyWork,
+    NoRecordedDevel, ObsClient, ReleasePayload, Request, RequestAction, RequestComment,
+    RequestHistory, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
+    RequestState, RequestStateInfo, ReviewState, ReviewTarget, SourceLinkStatus, SrFiling,
+    SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
@@ -196,6 +197,23 @@ pub enum RequestCommand {
         /// Ask the server for at most this many matches.
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// Show the waiting work involving the authenticated user:
+    /// open reviews asked of them, new requests for packages
+    /// they maintain, their own declined requests, and
+    /// patchinfos with open issues assigned to them. With
+    /// `--submitted`, the requests they created instead.
+    MyWork {
+        /// The login to list work for; the authenticated user
+        /// when omitted.
+        #[arg(long)]
+        user: Option<String>,
+        /// Exclude requests targeting this project (repeatable).
+        #[arg(long = "exclude-project", conflicts_with = "submitted")]
+        exclude_project: Vec<String>,
+        /// List the requests the user created, in every state.
+        #[arg(long)]
+        submitted: bool,
     },
     /// Check whether a devel package's current sources are already
     /// on their way to openSUSE:Factory, and who may forward them:
@@ -882,6 +900,33 @@ pub fn run_with_reviewer_groups(
             );
             Ok(result)
         }
+        RequestCommand::MyWork {
+            user,
+            exclude_project,
+            submitted,
+        } => with_client(debug, instance, |client| {
+            let login = crate::cli_remote::resolve_my_login(
+                &user,
+                client.credentials(),
+                "request my-work",
+            )?;
+            if submitted {
+                let requests = client.my_submitted(&login)?;
+                let payload = json!({
+                    "login": login,
+                    "submitted": true,
+                    "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
+                    "count": requests.len(),
+                });
+                let text = render_request_list(
+                    &format!("login: {login} submitted ({} requests)", requests.len()),
+                    &requests,
+                )?;
+                return Ok((payload, text));
+            }
+            let work = client.my_work(&login, &exclude_project)?;
+            my_work_result(&login, &exclude_project, &work)
+        }),
         RequestCommand::ForwardCheck {
             packages,
             mine,
@@ -4045,6 +4090,55 @@ fn render_request_list(header: &str, requests: &[Request]) -> Result<String, Gee
     ))
 }
 
+/// The `my-work` result: one section per kind of waiting work,
+/// each a request table (patchinfos as project/package lines).
+fn my_work_result(
+    login: &str,
+    exclude_projects: &[String],
+    work: &MyWork,
+) -> Result<(Value, String), GeectlError> {
+    let section = |requests: &[Request]| {
+        json!({
+            "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
+            "count": requests.len(),
+        })
+    };
+    let payload = json!({
+        "login": login,
+        "exclude_projects": exclude_projects,
+        "review": section(&work.review),
+        "maintainer": section(&work.maintainer),
+        "declined_own": section(&work.declined_own),
+        "patchinfos": work.patchinfos.iter().map(|(project, package)| json!({
+            "project": project,
+            "package": package,
+        })).collect::<Vec<_>>(),
+    });
+    let mut sections = vec![format!("login: {login}")];
+    for (title, requests) in [
+        ("review", &work.review),
+        ("maintainer", &work.maintainer),
+        ("declined-own", &work.declined_own),
+    ] {
+        sections.push(render_request_list(
+            &format!("{title} ({} requests)", requests.len()),
+            requests,
+        )?);
+    }
+    if work.patchinfos.is_empty() {
+        sections.push("patchinfos (0)\nno patchinfos".to_string());
+    } else {
+        let lines = work
+            .patchinfos
+            .iter()
+            .map(|(project, package)| format!("{project}/{package}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("patchinfos ({})\n{lines}", work.patchinfos.len()));
+    }
+    Ok((payload, sections.join("\n")))
+}
+
 /// The SIGTERM cut-off flag for a forward-check run, shared with
 /// the signal handler: `signal-hook` owns an `Arc` of it, so it
 /// lives behind a `OnceLock` rather than as a plain `static`.
@@ -4943,6 +5037,82 @@ mod tests {
         assert_eq!(
             render_search_text(" project=home:foo", &[]).expect("table renders"),
             "search project=home:foo (0 requests)\nno requests"
+        );
+    }
+
+    #[test]
+    fn clap_parses_my_work() {
+        let cli = TestCli::try_parse_from(["geectl", "my-work"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            RequestCommand::MyWork {
+                user: None,
+                submitted: false,
+                ..
+            }
+        ));
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "my-work",
+            "--user",
+            "alice",
+            "--exclude-project",
+            "openSUSE:Factory",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            RequestCommand::MyWork {
+                submitted: false,
+                ..
+            }
+        ));
+        let cli = TestCli::try_parse_from(["geectl", "my-work", "--submitted"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            RequestCommand::MyWork {
+                submitted: true,
+                ..
+            }
+        ));
+        // Exclusions do not apply to the submitted list.
+        assert!(
+            TestCli::try_parse_from([
+                "geectl",
+                "my-work",
+                "--submitted",
+                "--exclude-project",
+                "openSUSE:Factory"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn my_work_result_renders_every_section() {
+        let work = MyWork {
+            review: vec![fixture_request()],
+            maintainer: vec![],
+            declined_own: vec![],
+            patchinfos: vec![(
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "patchinfo.1".to_string(),
+            )],
+        };
+        let (payload, text) = my_work_result("alice", &[], &work).unwrap();
+        assert_eq!(payload["login"], json!("alice"));
+        assert_eq!(payload["review"]["count"], json!(1));
+        assert_eq!(payload["maintainer"]["count"], json!(0));
+        assert_eq!(payload["patchinfos"][0]["package"], json!("patchinfo.1"));
+        assert!(text.starts_with("login: alice\n"), "{text}");
+        assert!(text.contains("review (1 requests)"), "{text}");
+        assert!(
+            text.contains("maintainer (0 requests)\nno requests"),
+            "{text}"
+        );
+        assert!(
+            text.contains("patchinfos (1)\nopenSUSE:Leap:15.6:Update/patchinfo.1"),
+            "{text}"
         );
     }
 

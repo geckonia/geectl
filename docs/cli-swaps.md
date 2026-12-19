@@ -58,6 +58,13 @@ the per-group sections list only what is specific to that group.
 | `osc ls /` | `geectl remote list-projects` | Same listing, named as a leaf under `geectl remote` |
 | — | `geectl remote list-staging-projects PROJECT` | New surface: the library reads `/staging/<workflow>/staging_projects` |
 | — | `geectl remote staging-project PROJECT NAME` | Same; the one-project read |
+| `osc search --binary TERM` (alias `bse`, `-B PROJECT`, `--binaryversion VERSION`) | `geectl remote search-binaries TERM [--exact] [--base-project PROJECT] [--version VERSION]` | One leaf per operation; substring by default like the other searches, `--exact` for osc's default; the shim keeps osc's exact default |
+| `osc distributions` | `geectl remote list-distributions` | Same read, named as a leaf under `geectl remote` |
+| `osc repourls [PROJECT]` | `geectl remote repo-urls PROJECT` | The `.repo` URL per repository; the base URL is in the JSON payload for composing debian/arch lines, which osc picks by an external repotype probe geectl does not run |
+| `osc showlinked [PROJECT PACKAGE]` | `geectl remote show-linked PROJECT PACKAGE` | Same read; coordinates are explicit in geectl, the shim resolves them from the checkout |
+| `osc my prj` / `osc my pkg` (`-m`/`-b`/`-a`, `-U USER`, `--exclude-project`, `--maintained`) | `geectl remote my-projects` / `geectl remote my-packages` | The role binds to the same person element in the match; the login defaults to the authenticated user |
+| `osc my work` / `osc my rq` | `geectl request my-work` | The three request collections plus patchinfos in one read (osc lists patchinfos only for `work`); `--exclude-project` drops a request only when every action targets an excluded project |
+| `osc my sr` | `geectl request my-work --submitted` | The creator collection, every state |
 | `osc search -i LOGIN --project` | `geectl remote search-projects-by-person LOGIN` | Same search: the projects a person is involved in, by login |
 | `osc whois [USER ...]` (aliases `who`, `user`) | `geectl remote whois [LOGIN]` | Same read; the bare form defaults to the authenticated user, like osc's configured-user default |
 | `osc maintainer` (owner search, `osc/core.py` `owner()`) | `geectl remote owners PROJECT PACKAGE`, `geectl remote project-maintainers PROJECT`, `geectl remote owners-for-binary BINARY`, `geectl remote owners-for-package PACKAGE` | One leaf per owner-search form: project/package, project-only, binary, and package-only; the project-only form is the project tier: the project and its ancestors, no package entry; the package-only form searches the owner root projects, so a package in none of them returns no owners |

@@ -262,6 +262,12 @@ directory's `.env` only.
 - `geectl remote search-projects <TERM>` — Search projects by name; key flags: --exact
 - `geectl remote search-projects-by-person <USERID>` — Search projects by a person's login: every project whose meta names the login in a role.
 - `geectl remote search-packages-by-person <USERID>` — Search packages by a person's login: every package whose meta names the login in a role.
+- `geectl remote search-binaries <TERM>` — Search published binaries by name; key flags: --exact, --base-project <BASE_PROJECT>, --version <VERSION>, --repository <REPOSITORY>, --arch <ARCH>; substring matches by default, `--version` takes a version or a version-release
+- `geectl remote list-distributions` — List the distributions the instance offers, with the project/repository each builds against
+- `geectl remote repo-urls <PROJECT>` — Show the download URLs of a project's repositories: one `.repo` URL per repository in text, the base URLs in the JSON payload for composing debian/arch lines
+- `geectl remote show-linked <PROJECT> <PACKAGE>` — Show the packages linking to a package, one `project/package` per line
+- `geectl remote my-projects` — List the projects the authenticated user is involved in; key flags: --user <USER>, --maintainer, --bugowner, --exclude-project <EXCLUDE_PROJECT>
+- `geectl remote my-packages` — List the packages the authenticated user is involved in; key flags: --user <USER>, --maintainer, --bugowner, --exclude-project <EXCLUDE_PROJECT>, --maintained
 - `geectl remote count-scmsync-projects <URL_PREFIX>` — Count the projects syncing from a git URL prefix.
 - `geectl remote list-scmsync-projects <URL_PREFIX>` — List the projects syncing from a git URL prefix; key flags: --limit <LIMIT>, --offset <OFFSET>
 - `geectl remote owners <PROJECT> <PACKAGE>` — Show the owners of a package (project/package scope); key flags: --verbose (the verbose form omits the role)
@@ -309,6 +315,7 @@ directory's `.env` only.
 - `geectl request log <ID>` — Show one submit request's history: creation, then each state change.
 - `geectl request search` — List the submit requests matching the filters: a typed search; key flags: --creator <CREATOR>, --reviewer <REVIEWER>, --reviewer-group <REVIEWER-GROUP>, --state <STATE>, --project <PROJECT>, --package <PACKAGE>, --type <TYPES>, --since <SINCE>, --limit <LIMIT>
 - `geectl request list` — Deprecated: use `request search`. List submit requests: the same search, with the states still awaiting action (new, review) as the default; key flags: --project <PROJECT>, --package <PACKAGE>, --state <STATE>, --since <SINCE>, --limit <LIMIT>
+- `geectl request my-work` — Show the waiting work involving the authenticated user: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them; key flags: --user <USER>, --exclude-project <EXCLUDE_PROJECT>, --submitted (the requests the user created, in every state)
 - `geectl request forward-check [PACKAGES]` — Check whether a devel package's current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed. With --mine, an action without a target package counts under its source package; key flags: --mine, --batch <BATCH>, --since <SINCE>, --user <USER>, --deadline-secs <DEADLINE_SECS>. The process exits 48 when any result is UNKNOWN or the run was cut off, 49 when the run is complete but something needs action, 0 otherwise.
 - `geectl request open-submissions --project <PROJECT> --package <PACKAGE>` — Show what is open to and from a package: the open submit requests targeting it or sourced from it, plus, for a git package, the open pull requests on its repo (scmsync on the package meta, else the project's); each entry names its author and whether the caller filed it; a backend that cannot be read fails the answer instead of reading as none; when the package names a repo and the Gitea client failed to build, the read fails naming the build error.
 - `geectl request diff <ID>` — Show the diff of a submit request: the unified diff, or the request XML with the diff injected with `--xml` (the OBS-only escape hatch); key flags: --xml
@@ -654,7 +661,8 @@ osc rbl openSUSE:Factory vim standard x86_64 --last
 The translated verbs: `co`, `up`, `st`, `diff`, `log`, `add`,
 `commit` (`ci`, `checkin`), `submit-request` (`sr`, `submitreq`),
 `lbl`, `rbl` (plus `rbuildlog`, `remotebuildlog`), `mbranch`,
-`maintained`, `sm`, `mr`. The mapping is mechanical
+`maintained`, `sm`, `mr`, `search` (`se`), `bse`,
+`distributions`, `repourls`, `showlinked`, `my`. The mapping is mechanical
 (group + kebab-case leaf, positionals first): `osc rbl P Q R A -o
 -100 -s` reads the same log as `geectl build build-log P Q R A
 --start -100 --strip-time`. `-A/--apiurl` resolves a configured
@@ -691,7 +699,13 @@ plan never shows it (the login is only known live).
 (`mbranch PACKAGE [TARGET]`; `--target-project` is the same
 target by flag — pass one or the other, not both).
 `mbranch --version` prints the version of the maintained package
-(read-only; never branches).
+(read-only; never branches). `osc search` is exact by default
+like osc (`-s` is substring) and runs the project and package
+searches in turn; `--binary`/`bse` reads published binaries;
+`-i`/`-b`/`-m`/`-M` list the login's projects/packages. `osc
+my work`/`rq` reads the waiting-work sections (patchinfos
+included for both), `my sr` the submitted list, `my prj`/`pkg`
+the involvement lists.
 Unmapped flags and unknown verbs fail naming what exists;
 `sr -r/-s`, `commit -n/-f`, and `mr --enforce-branching` name
 the geectl leaf that covers the intent instead.

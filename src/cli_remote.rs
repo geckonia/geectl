@@ -47,6 +47,7 @@
 //! (`name:` + `project:`) and `whois` (`login:`). `list-projects`
 //! carries no header either: the query names no project, package,
 //! or term to echo, so the table is the whole rendering.
+//! `list-distributions` is the same shape.
 //! `list-staging-projects` echoes the workflow project (`project:`);
 //! `staging-project` echoes the workflow project and the staging
 //! name (`project:` + `staging:`). `search-projects-by-person`
@@ -108,17 +109,17 @@ use crate::obs::remote::{
     add_channels_option_suffix, aggregate_option_suffix, assert_obs_revision, release_option_suffix,
 };
 use crate::obs::{
-    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
-    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
-    DeleteProjectOptions, DevelGuardBypass, DevelRecord, DownloadMaster, DryRun, ExpandedLink,
-    FACTORY_PROJECT, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
-    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, PublishedVersion, ReleaseOptions, ReleaseTarget, Repository,
-    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    parse_package_meta, parse_project_meta, validate_meta_devel_package,
-    validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
-    validate_meta_url, validate_role,
+    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BinaryMatch,
+    BinarySearchOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions, CreatedToken,
+    DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DevelRecord, Distribution,
+    DownloadMaster, DryRun, ExpandedLink, FACTORY_PROJECT, FilePatch, FilePatchStatus,
+    HistoryEntry, InvolvementRole, NamedRole, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, PublishedVersion,
+    ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RepositoryUrl, RevisionPatch,
+    RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest,
+    StagingProject, StagingReadOptions, TokenEntry, TokenOperation, parse_package_meta,
+    parse_project_meta, validate_meta_devel_package, validate_meta_devel_project,
+    validate_meta_file_grantees, validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::plan::{
@@ -575,6 +576,80 @@ pub enum RemoteCommand {
     SearchPackagesByPerson {
         /// The login to search packages for.
         userid: String,
+    },
+    /// Search published binaries by name. Substring matches by
+    /// default; `--exact` keeps only exact-name matches.
+    SearchBinaries {
+        /// The search term.
+        term: String,
+        /// Only show binaries whose name is exactly the term.
+        #[arg(long)]
+        exact: bool,
+        /// Only binaries built for this project.
+        #[arg(long)]
+        base_project: Option<String>,
+        /// Only binaries with this version, or version-release
+        /// when the value carries a `-<release>` suffix.
+        #[arg(long)]
+        version: Option<String>,
+        /// Only binaries published in this repository.
+        #[arg(long)]
+        repository: Option<String>,
+        /// Only binaries published for this architecture.
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    /// List the distributions the instance offers.
+    ListDistributions,
+    /// Show the download URLs of a project's repositories.
+    RepoUrls {
+        /// The project whose repository URLs to show.
+        project: String,
+    },
+    /// Show the packages linking to a package.
+    ShowLinked {
+        /// The project the package lives in.
+        project: String,
+        /// The package to show links to.
+        package: String,
+    },
+    /// List the projects the authenticated user is involved in,
+    /// or another login with `--user`.
+    MyProjects {
+        /// The login to list projects for; the authenticated
+        /// user when omitted.
+        #[arg(long)]
+        user: Option<String>,
+        /// Only projects where the login is maintainer.
+        #[arg(long, conflicts_with = "bugowner")]
+        maintainer: bool,
+        /// Only projects where the login is bugowner.
+        #[arg(long)]
+        bugowner: bool,
+        /// Exclude this project (repeatable).
+        #[arg(long = "exclude-project")]
+        exclude_project: Vec<String>,
+    },
+    /// List the packages the authenticated user is involved in,
+    /// or another login with `--user`.
+    MyPackages {
+        /// The login to list packages for; the authenticated
+        /// user when omitted.
+        #[arg(long)]
+        user: Option<String>,
+        /// Only packages where the login is maintainer.
+        #[arg(long, conflicts_with = "bugowner")]
+        maintainer: bool,
+        /// Only packages where the login is bugowner.
+        #[arg(long)]
+        bugowner: bool,
+        /// Exclude packages in this project (repeatable).
+        #[arg(long = "exclude-project")]
+        exclude_project: Vec<String>,
+        /// Only packages carrying the `OBS:Maintained`
+        /// attribute.
+        #[arg(long)]
+        maintained: bool,
     },
     /// Count the projects syncing from a git URL prefix.
     CountScmsyncProjects {
@@ -1865,6 +1940,103 @@ pub fn run_remote(
                 "packages": matches.iter().map(package_match_json).collect::<Vec<_>>(),
             });
             Ok((payload, text))
+        }
+        RemoteCommand::SearchBinaries {
+            term,
+            exact,
+            base_project,
+            version,
+            repository,
+            arch,
+        } => {
+            let options = BinarySearchOptions {
+                base_project: base_project.clone(),
+                version: version.clone(),
+                repository: repository.clone(),
+                arch: arch.clone(),
+            };
+            let matches = apply_exact(
+                client.search_binaries(&term, &options)?,
+                &term,
+                exact,
+                |match_| match_.name.as_str(),
+            );
+            let payload = json!({
+                "term": term,
+                "exact": exact,
+                "base_project": base_project,
+                "version": version,
+                "repository": repository,
+                "arch": arch,
+                "binaries": matches.iter().map(binary_match_json).collect::<Vec<_>>(),
+            });
+            Ok((
+                payload,
+                with_header(
+                    &format!("term: {term}"),
+                    render_binary_matches(&term, &matches)?,
+                ),
+            ))
+        }
+        RemoteCommand::ListDistributions => {
+            let distributions = client.distributions()?;
+            distributions_result(&distributions)
+        }
+        RemoteCommand::RepoUrls { project } => {
+            let urls = client.repository_urls(&project)?;
+            Ok(repo_urls_result(&project, &urls))
+        }
+        RemoteCommand::ShowLinked { project, package } => {
+            let linked = client.linked_packages(&project, &package)?;
+            Ok(show_linked_result(&project, &package, &linked))
+        }
+        RemoteCommand::MyProjects {
+            user,
+            maintainer,
+            bugowner,
+            exclude_project,
+        } => {
+            let login = resolve_my_login(&user, client.credentials(), "remote my-projects")?;
+            let role = involvement_role(maintainer, bugowner);
+            let matches = client.my_projects(&login, role, &exclude_project)?;
+            let payload = json!({
+                "login": login,
+                "role": role.as_str(),
+                "exclude_projects": exclude_project,
+                "projects": matches.iter().map(project_match_json).collect::<Vec<_>>(),
+            });
+            Ok((
+                payload,
+                with_header(
+                    &format!("login: {login}"),
+                    render_project_matches(&login, &matches)?,
+                ),
+            ))
+        }
+        RemoteCommand::MyPackages {
+            user,
+            maintainer,
+            bugowner,
+            exclude_project,
+            maintained,
+        } => {
+            let login = resolve_my_login(&user, client.credentials(), "remote my-packages")?;
+            let role = involvement_role(maintainer, bugowner);
+            let matches = client.my_packages(&login, role, &exclude_project, maintained)?;
+            let payload = json!({
+                "login": login,
+                "role": role.as_str(),
+                "exclude_projects": exclude_project,
+                "maintained": maintained,
+                "packages": matches.iter().map(package_match_json).collect::<Vec<_>>(),
+            });
+            Ok((
+                payload,
+                with_header(
+                    &format!("login: {login}"),
+                    render_package_matches(&login, &matches)?,
+                ),
+            ))
         }
         RemoteCommand::CountScmsyncProjects { url_prefix } => {
             let count = client.count_scmsync_projects(&url_prefix)?;
@@ -8415,6 +8587,183 @@ fn package_scmsync_payload(
     Ok((payload, text))
 }
 
+fn binary_match_json(match_: &BinaryMatch) -> Value {
+    json!({
+        "name": match_.name,
+        "project": match_.project,
+        "package": match_.package,
+        "repository": match_.repository,
+        "arch": match_.arch,
+        "version": match_.version,
+        "release": match_.release,
+        "filepath": match_.filepath,
+    })
+}
+
+/// The `list-distributions` result: the distributions as a table
+/// (name, project, repository, suggested repository name); the
+/// vendor, id, and link stay in the JSON payload.
+fn distributions_result(distributions: &[Distribution]) -> Result<(Value, String), GeectlError> {
+    let payload = json!({
+        "distributions": distributions.iter().map(|distribution| json!({
+            "name": distribution.name,
+            "project": distribution.project,
+            "repository": distribution.repository,
+            "reponame": distribution.reponame,
+            "vendor": distribution.vendor,
+            "id": distribution.id,
+            "link": distribution.link,
+        })).collect::<Vec<_>>(),
+    });
+    let text = if distributions.is_empty() {
+        "no distributions".to_string()
+    } else {
+        let rows: Vec<Vec<String>> = distributions
+            .iter()
+            .map(|distribution| {
+                vec![
+                    strip_terminal_controls_marked(&distribution.name),
+                    distribution.project.clone(),
+                    distribution.repository.clone(),
+                    distribution
+                        .reponame
+                        .as_deref()
+                        .map(strip_terminal_controls_marked)
+                        .unwrap_or_else(|| "-".to_string()),
+                ]
+            })
+            .collect();
+        render_table(&["NAME", "PROJECT", "REPOSITORY", "REPONAME"], &rows)?
+    };
+    Ok((payload, text))
+}
+
+/// The `repo-urls` result: one `.repo` URL per repository, the
+/// osc `repourls` line shape; the base URLs stay in the payload.
+fn repo_urls_result(project: &str, urls: &[RepositoryUrl]) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "repositories": urls.iter().map(|url| json!({
+            "repository": url.repository,
+            "base_url": url.base_url,
+            "repo_url": url.repo_url,
+        })).collect::<Vec<_>>(),
+    });
+    let body = if urls.is_empty() {
+        "no repositories".to_string()
+    } else {
+        urls.iter()
+            .map(|url| url.repo_url.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    (payload, with_header(&format!("project: {project}"), body))
+}
+
+/// The `show-linked` result: one `project/package` per line.
+fn show_linked_result(
+    project: &str,
+    package: &str,
+    linked: &[(String, String)],
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "linked": linked.iter().map(|(project, name)| json!({
+            "project": project,
+            "package": name,
+        })).collect::<Vec<_>>(),
+    });
+    let body = if linked.is_empty() {
+        "no linked packages".to_string()
+    } else {
+        linked
+            .iter()
+            .map(|(project, name)| format!("{project}/{name}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    (
+        payload,
+        with_header(&format!("project: {project} package: {package}"), body),
+    )
+}
+
+/// The role a `my-*` leaf filters on, from its two flags (clap
+/// refuses both together).
+fn involvement_role(maintainer: bool, bugowner: bool) -> InvolvementRole {
+    if maintainer {
+        InvolvementRole::Maintainer
+    } else if bugowner {
+        InvolvementRole::Bugowner
+    } else {
+        InvolvementRole::Any
+    }
+}
+
+/// The login a `my-*` leaf lists for: `--user`, or the
+/// authenticated user's login. A Bearer token names no user, so
+/// the missing input is the login (`ConfigError`, like `whois`);
+/// no usable credential at all is `MissingCredentials`.
+pub(crate) fn resolve_my_login(
+    user: &Option<String>,
+    credentials: &Credentials,
+    leaf: &str,
+) -> Result<String, GeectlError> {
+    match user {
+        Some(user) => Ok(user.clone()),
+        None => match credentials.username() {
+            Some(username) => Ok(username.to_string()),
+            None => match credentials {
+                Credentials::Bearer { .. } => Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{leaf} with no --user and a Bearer token names no user - pass --user LOGIN, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)"
+                    ),
+                )),
+                _ => Err(GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    format!(
+                        "{leaf} with no --user needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair, or configure a Bearer token and pass --user LOGIN"
+                    ),
+                )),
+            },
+        },
+    }
+}
+
+fn render_binary_matches(term: &str, matches: &[BinaryMatch]) -> Result<String, GeectlError> {
+    if matches.is_empty() {
+        return Ok(format!("no binaries matching '{term}'"));
+    }
+    let rows: Vec<Vec<String>> = matches
+        .iter()
+        .map(|match_| {
+            vec![
+                match_.name.clone(),
+                match_.project.clone(),
+                match_.package.clone().unwrap_or_else(|| "-".to_string()),
+                match_.repository.clone(),
+                match_.arch.clone(),
+                match_.version.clone().unwrap_or_else(|| "-".to_string()),
+                match_.release.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    render_table(
+        &[
+            "NAME",
+            "PROJECT",
+            "PACKAGE",
+            "REPOSITORY",
+            "ARCH",
+            "VERSION",
+            "RELEASE",
+        ],
+        &rows,
+    )
+}
+
 fn render_package_matches(term: &str, matches: &[PackageMatch]) -> Result<String, GeectlError> {
     if matches.is_empty() {
         return Ok(format!("no packages matching '{term}'"));
@@ -9033,6 +9382,86 @@ mod tests {
             RemoteCommand::SearchProjects { exact: true, .. }
         ));
         assert!(matches!(
+            parse(&["geectl", "remote", "search-binaries", "vim"]),
+            RemoteCommand::SearchBinaries { exact: false, .. }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "remote",
+                "search-binaries",
+                "vim",
+                "--exact",
+                "--base-project",
+                "openSUSE:Factory",
+                "--version",
+                "9.1-2",
+                "--repository",
+                "standard",
+                "--arch",
+                "x86_64"
+            ]),
+            RemoteCommand::SearchBinaries {
+                exact: true,
+                base_project: Some(_),
+                version: Some(_),
+                repository: Some(_),
+                arch: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "list-distributions"]),
+            RemoteCommand::ListDistributions
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "repo-urls", "devel:tools"]),
+            RemoteCommand::RepoUrls { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "show-linked", "P", "K"]),
+            RemoteCommand::ShowLinked { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "my-projects"]),
+            RemoteCommand::MyProjects {
+                user: None,
+                maintainer: false,
+                bugowner: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "remote",
+                "my-packages",
+                "--user",
+                "alice",
+                "--maintainer",
+                "--maintained",
+                "--exclude-project",
+                "openSUSE:Factory"
+            ]),
+            RemoteCommand::MyPackages {
+                user: Some(_),
+                maintainer: true,
+                maintained: true,
+                ..
+            }
+        ));
+        // The role flags conflict.
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "my-projects",
+                "--maintainer",
+                "--bugowner"
+            ])
+            .is_err()
+        );
+        assert!(matches!(
             parse(&["geectl", "remote", "owners", "P", "K"]),
             RemoteCommand::Owners { .. }
         ));
@@ -9184,6 +9613,126 @@ mod tests {
         let (payload, text) = group_members_result("reviewers", &[]);
         assert_eq!(payload["members"], json!([]));
         assert_eq!(text, "group: reviewers\nno members");
+    }
+
+    #[test]
+    fn resolve_my_login_defaults_to_the_authenticated_user() {
+        let resolved = resolve_my_login(
+            &None,
+            &Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+            "remote my-projects",
+        )
+        .unwrap();
+        assert_eq!(resolved, "bob");
+        let resolved = resolve_my_login(
+            &Some("alice".to_string()),
+            &Credentials::None,
+            "remote my-projects",
+        )
+        .unwrap();
+        assert_eq!(resolved, "alice");
+    }
+
+    #[test]
+    fn resolve_my_login_bearer_without_a_user_names_the_override() {
+        let err = resolve_my_login(
+            &None,
+            &Credentials::Bearer {
+                token: "x".to_string(),
+            },
+            "remote my-packages",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("--user LOGIN"), "{err}");
+        let err = resolve_my_login(&None, &Credentials::None, "remote my-packages").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+    }
+
+    #[test]
+    fn distributions_result_renders_the_table_and_payload() {
+        let distributions = vec![Distribution {
+            name: "openSUSE Tumbleweed".to_string(),
+            project: "openSUSE:Tumbleweed".to_string(),
+            repository: "snapshot".to_string(),
+            reponame: Some("openSUSE_Tumbleweed".to_string()),
+            vendor: Some("openSUSE".to_string()),
+            id: Some("1030".to_string()),
+            link: None,
+        }];
+        let (payload, text) = distributions_result(&distributions).unwrap();
+        assert_eq!(
+            payload["distributions"][0]["project"],
+            json!("openSUSE:Tumbleweed")
+        );
+        assert_eq!(payload["distributions"][0]["link"], Value::Null);
+        assert!(text.contains("openSUSE Tumbleweed"), "{text}");
+        assert!(text.contains("snapshot"), "{text}");
+        let (payload, text) = distributions_result(&[]).unwrap();
+        assert_eq!(payload["distributions"], json!([]));
+        assert_eq!(text, "no distributions");
+    }
+
+    #[test]
+    fn repo_urls_result_renders_one_repo_url_per_line() {
+        let urls = vec![RepositoryUrl {
+            repository: "standard".to_string(),
+            base_url: "https://example.org/repos/devel:/tools/standard".to_string(),
+            repo_url: "https://example.org/repos/devel:/tools/standard/devel:tools.repo"
+                .to_string(),
+        }];
+        let (payload, text) = repo_urls_result("devel:tools", &urls);
+        assert_eq!(payload["project"], json!("devel:tools"));
+        assert_eq!(
+            payload["repositories"][0]["base_url"],
+            json!("https://example.org/repos/devel:/tools/standard")
+        );
+        assert_eq!(
+            text,
+            "project: devel:tools\nhttps://example.org/repos/devel:/tools/standard/devel:tools.repo"
+        );
+        let (_, text) = repo_urls_result("devel:tools", &[]);
+        assert_eq!(text, "project: devel:tools\nno repositories");
+    }
+
+    #[test]
+    fn show_linked_result_renders_project_package_lines() {
+        let linked = vec![("devel:tools".to_string(), "foo".to_string())];
+        let (payload, text) = show_linked_result("openSUSE:Factory", "foo", &linked);
+        assert_eq!(payload["linked"][0]["project"], json!("devel:tools"));
+        assert_eq!(
+            text,
+            "project: openSUSE:Factory package: foo\ndevel:tools/foo"
+        );
+        let (_, text) = show_linked_result("openSUSE:Factory", "foo", &[]);
+        assert_eq!(
+            text,
+            "project: openSUSE:Factory package: foo\nno linked packages"
+        );
+    }
+
+    #[test]
+    fn render_binary_matches_empty_and_rows() {
+        assert_eq!(
+            render_binary_matches("foo", &[]).unwrap(),
+            "no binaries matching 'foo'"
+        );
+        let matches = vec![BinaryMatch {
+            name: "foo".to_string(),
+            project: "openSUSE:Factory".to_string(),
+            package: None,
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            version: Some("1.2".to_string()),
+            release: None,
+            filepath: None,
+        }];
+        let text = render_binary_matches("foo", &matches).unwrap();
+        assert!(text.contains("foo"), "{text}");
+        assert!(text.contains("openSUSE:Factory"), "{text}");
     }
 
     #[test]

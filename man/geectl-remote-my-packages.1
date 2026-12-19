@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-my-packages 1  "geectl-remote-my-packages 0.4.4" 
+.SH NAME
+geectl\-remote\-my\-packages \- List the packages the authenticated user is involved in, or another login with `\-\-user`
+.SH SYNOPSIS
+\fBgeectl remote my\-packages\fR [\fB\-\-user\fR] [\fB\-\-maintainer\fR] [\fB\-\-bugowner\fR] [\fB\-\-exclude\-project\fR] [\fB\-\-maintained\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+List the packages the authenticated user is involved in, or another login with `\-\-user`
+.SH OPTIONS
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The login to list packages for; the authenticated user when omitted
+.TP
+\fB\-\-maintainer\fR
+Only packages where the login is maintainer
+.TP
+\fB\-\-bugowner\fR
+Only packages where the login is bugowner
+.TP
+\fB\-\-exclude\-project\fR \fI<EXCLUDE_PROJECT>\fR
+Exclude packages in this project (repeatable)
+.TP
+\fB\-\-maintained\fR
+Only packages carrying the `OBS:Maintained` attribute
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.4.4

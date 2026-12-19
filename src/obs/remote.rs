@@ -1,6 +1,8 @@
 use super::AddChannelsOptions;
 use super::AddContainersOptions;
 use super::AggregateOptions;
+use super::BinaryMatch;
+use super::BinarySearchOptions;
 use super::BuildFlag;
 use super::CommitFileEntry;
 use super::CommitFilelistOptions;
@@ -14,6 +16,7 @@ use super::DevelGuardBypass;
 use super::DevelRecord;
 use super::DevelSource;
 use super::DirectoryListing;
+use super::Distribution;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ExpandedLink;
@@ -21,6 +24,7 @@ use super::ExpandedLinkLevel;
 use super::FilePatch;
 use super::FilePatchStatus;
 use super::HistoryEntry;
+use super::InvolvementRole;
 use super::NamedRole;
 use super::ObsClient;
 use super::Owner;
@@ -39,6 +43,7 @@ use super::ReleaseOptions;
 use super::ReleaseTarget;
 use super::Repository;
 use super::RepositoryDownload;
+use super::RepositoryUrl;
 use super::RevisionPatch;
 use super::RevisionRange;
 use super::RevisionSpec;
@@ -2588,6 +2593,117 @@ fn archfilter_allows(filter: Option<&str>, arch: &str) -> bool {
         || arch == "noarch"
 }
 
+/// Parse a binary search response (`<collection matches="N">` of
+/// `<binary name project package repository arch version release
+/// filepath>` elements). None on the same fail-closed terms as
+/// [`parse_published_binary_search`]: no collection, no `matches`
+/// count, or matches advertised with no row parsed. A row without
+/// `name`, `project`, `repository`, or `arch` is skipped; the
+/// remaining attributes are optional provenance.
+pub(crate) fn parse_binary_search(body: &str) -> Option<Vec<BinaryMatch>> {
+    if !is_search_collection(body) {
+        return None;
+    }
+    let matches_count = parse_search_matches(body)?;
+    let mut matches = Vec::new();
+    for (element, _) in elements(body, "binary").ok()? {
+        let (Some(name), Some(project), Some(repository), Some(arch)) = (
+            tag_attr(&element, "name"),
+            tag_attr(&element, "project"),
+            tag_attr(&element, "repository"),
+            tag_attr(&element, "arch"),
+        ) else {
+            continue;
+        };
+        let optional = |attr: &str| tag_attr(&element, attr).map(|value| xml_unescape(&value));
+        matches.push(BinaryMatch {
+            name: xml_unescape(&name),
+            project: xml_unescape(&project),
+            package: optional("package"),
+            repository: xml_unescape(&repository),
+            arch: xml_unescape(&arch),
+            version: optional("version"),
+            release: optional("release"),
+            filepath: optional("filepath"),
+        });
+    }
+    if matches_count > 0 && matches.is_empty() {
+        return None;
+    }
+    Some(matches)
+}
+
+/// Parse a distributions response (`<distributions>` of
+/// `<distribution vendor id>` elements with `name`, `project`,
+/// `repository`, `reponame`, and `link` children). None when the
+/// root is not a distributions document. A row without a name,
+/// project, or repository is skipped: it names no target a caller
+/// could build against.
+pub(crate) fn parse_distributions(body: &str) -> Option<Vec<Distribution>> {
+    if !body.contains("<distributions") {
+        return None;
+    }
+    let mut distributions = Vec::new();
+    for (element, inner) in elements(body, "distribution").ok()? {
+        let child = |tag: &str| {
+            single_element_text(&inner, tag, "distribution", "OBS distributions response")
+                .ok()
+                .flatten()
+                .map(|text| strip_terminal_controls(&text))
+        };
+        let (Some(name), Some(project), Some(repository)) =
+            (child("name"), child("project"), child("repository"))
+        else {
+            continue;
+        };
+        distributions.push(Distribution {
+            name,
+            project,
+            repository,
+            reponame: child("reponame"),
+            vendor: tag_attr(&element, "vendor").map(|value| xml_unescape(&value)),
+            id: tag_attr(&element, "id").map(|value| xml_unescape(&value)),
+            link: child("link"),
+        });
+    }
+    Some(distributions)
+}
+
+/// Parse a showlinked response (`<collection>` of `<package
+/// project name/>` elements): the packages linking to the queried
+/// one. None when the response is not a collection. A row without
+/// a project or name is skipped.
+pub(crate) fn parse_linked_packages(body: &str) -> Option<Vec<(String, String)>> {
+    if !body.contains("<collection") {
+        return None;
+    }
+    let mut linked = Vec::new();
+    for (element, _) in elements(body, "package").ok()? {
+        let (Some(project), Some(name)) =
+            (tag_attr(&element, "project"), tag_attr(&element, "name"))
+        else {
+            continue;
+        };
+        linked.push((xml_unescape(&project), xml_unescape(&name)));
+    }
+    Some(linked)
+}
+
+/// Parse one value from a configuration response
+/// (`<configuration><download_url>...</download_url>...`): the
+/// element text, trimmed. None when the root or the element is
+/// absent or empty.
+pub(crate) fn parse_configuration_value(body: &str, option: &str) -> Option<String> {
+    if !body.contains("<configuration") {
+        return None;
+    }
+    let value = single_element_text(body, option, "configuration", "OBS configuration response")
+        .ok()
+        .flatten()?;
+    let value = value.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
 /// An epoch as the published-version rows report it: a zero epoch
 /// (in any spelling) is no epoch.
 fn normalize_epoch(epoch: String) -> Option<String> {
@@ -2854,6 +2970,36 @@ fn resolve_repodata_href(base: &str, href: &str) -> Option<String> {
     }
     let resolved = resolved.to_string();
     crate::http::valid_mirror_url(&resolved).then_some(resolved)
+}
+
+/// The match for a role-filtered involvement search: the login,
+/// and the role when one is named, bound to the same `<person>`
+/// element, plus one exclusion per excluded project.
+/// `exclude_attr` is the attribute the exclusion reads (`@name`
+/// for projects, `@project` for packages).
+fn involvement_match(
+    userid: &str,
+    role: InvolvementRole,
+    exclude_projects: &[String],
+    exclude_attr: &str,
+) -> Result<String, GeectlError> {
+    let userid = validate_equality_search_term(userid)?;
+    let mut match_expr = match role {
+        InvolvementRole::Any => format!("person/@userid={}", xpath_string_literal(userid)),
+        InvolvementRole::Maintainer | InvolvementRole::Bugowner => format!(
+            "person[@userid={} and @role='{}']",
+            xpath_string_literal(userid),
+            role.as_str()
+        ),
+    };
+    for project in exclude_projects {
+        let project = validate_equality_search_term(project)?;
+        match_expr.push_str(&format!(
+            " and not({exclude_attr}={})",
+            xpath_string_literal(project)
+        ));
+    }
+    Ok(match_expr)
 }
 
 /// Verify a downloaded metadata file against its `repomd.xml`
@@ -6315,6 +6461,231 @@ impl<'a> ObsClient<'a> {
                 format!("unexpected OBS package search response for person {userid:?}"),
             )
         })
+    }
+
+    /// Search published binaries by name substring (`GET
+    /// /search/published/binary/id?match=...`): the same substring
+    /// default as [`ObsClient::search_packages`], over binary
+    /// names. The options narrow by base project (the repository
+    /// path project), version or version-release, repository, and
+    /// architecture. Requires credentials; an unexpected response
+    /// is an error, never an empty list.
+    pub fn search_binaries(
+        &self,
+        term: &str,
+        options: &BinarySearchOptions,
+    ) -> Result<Vec<BinaryMatch>, GeectlError> {
+        let term = validate_search_term(term)?;
+        let mut clauses = vec![format!("contains(@name,'{term}')")];
+        if let Some(base_project) = &options.base_project {
+            let base_project = validate_equality_search_term(base_project)?;
+            clauses.push(format!(
+                "path/@project={}",
+                xpath_string_literal(base_project)
+            ));
+        }
+        if let Some(version) = &options.version {
+            let version = validate_equality_search_term(version)?;
+            // A value with a non-empty release part after the last
+            // `-` is a version-release; anything else is a version
+            // (a trailing `-` with an empty release names the
+            // version before it).
+            let (attr, value) = match version.rsplit_once('-') {
+                Some((_, release)) if !release.is_empty() => ("@versrel", version),
+                Some((base, _)) if !base.is_empty() => ("@version", base),
+                _ => ("@version", version),
+            };
+            clauses.push(format!("{attr}={}", xpath_string_literal(value)));
+        }
+        if let Some(repository) = &options.repository {
+            let repository = validate_equality_search_term(repository)?;
+            clauses.push(format!("@repository={}", xpath_string_literal(repository)));
+        }
+        if let Some(arch) = &options.arch {
+            let arch = validate_equality_search_term(arch)?;
+            clauses.push(format!("@arch={}", xpath_string_literal(arch)));
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("searching binaries requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let match_expr = clauses.join(" and ");
+        let url = build_url(
+            &self.base,
+            &["search", "published", "binary", "id"],
+            &[("match", &match_expr)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_binary_search(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS binary search response for {:?}",
+                    crate::url::sanitize_url_for_error(term)
+                ),
+            )
+        })
+    }
+
+    /// The distributions the instance offers (`GET
+    /// /distributions`): display name plus the project/repository
+    /// pair each one targets. Requires credentials; an unexpected
+    /// response is an error, never an empty list.
+    pub fn distributions(&self) -> Result<Vec<Distribution>, GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("listing distributions requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["distributions"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_distributions(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS distributions response",
+            )
+        })
+    }
+
+    /// The download URLs of a project's repositories: the
+    /// instance's `download_url` configuration value joined with
+    /// the project path (`:` becomes `:/`, the download host's
+    /// layout) and each repository name from the project meta,
+    /// deduplicated in meta order. The `.repo` URL is the rpm-md
+    /// form; the base URL is what a debian or arch repository
+    /// line is composed from. Requires credentials.
+    pub fn repository_urls(&self, project: &str) -> Result<Vec<RepositoryUrl>, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("reading repository URLs requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["configuration"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let download_url = parse_configuration_value(&body, "download_url").ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS configuration response: no download_url",
+            )
+        })?;
+        let download_url = download_url.trim_end_matches('/');
+        if crate::url::url_text_has_userinfo(download_url)
+            || !(download_url.starts_with("https://") || download_url.starts_with("http://"))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS configuration response: download_url is not a plain http(s) URL",
+            ));
+        }
+        let repositories = self.list_repositories(project)?;
+        let project_path = project.replace(':', ":/");
+        let mut seen = BTreeSet::new();
+        let mut urls = Vec::new();
+        for repository in repositories {
+            if !seen.insert(repository.name.clone()) {
+                continue;
+            }
+            let base_url = format!("{download_url}/{project_path}/{}", repository.name);
+            urls.push(RepositoryUrl {
+                repo_url: format!("{base_url}/{project}.repo"),
+                base_url,
+                repository: repository.name,
+            });
+        }
+        Ok(urls)
+    }
+
+    /// The packages linking to `project`/`package` (`POST
+    /// /source/<project>/<package>?cmd=showlinked`): project/name
+    /// pairs in server order. The POST is the server's read shape
+    /// for this query; nothing is mutated. Requires credentials;
+    /// an unexpected response is an error, never an empty list.
+    pub fn linked_packages(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<(String, String)>, GeectlError> {
+        validate_project_package(project, package)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("reading linked packages requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["source", project, package],
+            &[("cmd", "showlinked")],
+        );
+        let body = self.http.post(&url, "", &self.credentials)?;
+        parse_linked_packages(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS showlinked response for {project}/{package}"),
+            )
+        })
+    }
+
+    /// The projects a login is involved in, filtered by role and
+    /// excluding the named projects (`GET /search/project`): the
+    /// `my-projects` read. The role predicate binds the login and
+    /// the role to the same `<person>` element. Paginated like the
+    /// person-or-groups search. Requires credentials.
+    pub fn my_projects(
+        &self,
+        userid: &str,
+        role: InvolvementRole,
+        exclude_projects: &[String],
+    ) -> Result<Vec<ProjectMatch>, GeectlError> {
+        let match_expr = involvement_match(userid, role, exclude_projects, "@name")?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        self.search_projects_paged(&match_expr, userid)
+    }
+
+    /// The packages a login is involved in, filtered by role and
+    /// excluding the named projects (`GET /search/package`): the
+    /// `my-packages` read. With `maintained`, only packages
+    /// carrying the `OBS:Maintained` attribute on the package or
+    /// its project. Paginated; requires credentials.
+    pub fn my_packages(
+        &self,
+        userid: &str,
+        role: InvolvementRole,
+        exclude_projects: &[String],
+        maintained: bool,
+    ) -> Result<Vec<PackageMatch>, GeectlError> {
+        let mut match_expr = involvement_match(userid, role, exclude_projects, "@project")?;
+        if maintained {
+            match_expr.push_str(
+                " and (project/attribute/@name='OBS:Maintained' or attribute/@name='OBS:Maintained')",
+            );
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        self.search_packages_paged(&match_expr, userid)
     }
 
     /// Search projects naming a person directly or through one of
@@ -20362,6 +20733,221 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn search_binaries_sends_the_substring_match_with_filters_authed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=contains%28%40name%2C%27foo%27%29%20and%20path%2F%40project%3D%27openSUSE%3AFactory%27%20and%20%40versrel%3D%271.2-3%27%20and%20%40repository%3D%27standard%27%20and%20%40arch%3D%27x86_64%27",
+            "<collection matches=\"1\"><binary name=\"foo\" project=\"openSUSE:Factory\" package=\"foo\" repository=\"standard\" arch=\"x86_64\" version=\"1.2\" release=\"3\" filepath=\"openSUSE:Factory/standard/x86_64/foo-1.2-3.x86_64.rpm\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BinarySearchOptions {
+            base_project: Some("openSUSE:Factory".to_string()),
+            version: Some("1.2-3".to_string()),
+            repository: Some("standard".to_string()),
+            arch: Some("x86_64".to_string()),
+        };
+        let matches = client.search_binaries("foo", &options).unwrap();
+        assert_eq!(
+            matches,
+            vec![BinaryMatch {
+                name: "foo".to_string(),
+                project: "openSUSE:Factory".to_string(),
+                package: Some("foo".to_string()),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+                version: Some("1.2".to_string()),
+                release: Some("3".to_string()),
+                filepath: Some("openSUSE:Factory/standard/x86_64/foo-1.2-3.x86_64.rpm".to_string()),
+            }]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.get_calls()[0].1);
+    }
+
+    #[test]
+    fn search_binaries_version_without_release_matches_the_version() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=contains%28%40name%2C%27foo%27%29%20and%20%40version%3D%271.2%27",
+            "<collection matches=\"0\"></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BinarySearchOptions {
+            version: Some("1.2".to_string()),
+            ..BinarySearchOptions::default()
+        };
+        assert!(client.search_binaries("foo", &options).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_binary_search_refuses_a_truncated_collection() {
+        assert_eq!(parse_binary_search(""), None);
+        assert_eq!(
+            parse_binary_search("<collection matches=\"2\"></collection>"),
+            None
+        );
+        // A row without its arch is skipped, not an error.
+        assert_eq!(
+            parse_binary_search(
+                "<collection matches=\"2\"><binary name=\"a\" project=\"p\" repository=\"r\"/><binary name=\"b\" project=\"p\" repository=\"r\" arch=\"x86_64\"/></collection>"
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn distributions_reads_the_distribution_list_authed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/distributions",
+            "<distributions><distribution vendor=\"openSUSE\" id=\"1030\"><name>openSUSE Tumbleweed</name><project>openSUSE:Tumbleweed</project><reponame>openSUSE_Tumbleweed</reponame><repository>snapshot</repository><link>https://www.opensuse.org</link></distribution><distribution><name>Broken</name></distribution></distributions>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.distributions().unwrap(),
+            vec![Distribution {
+                name: "openSUSE Tumbleweed".to_string(),
+                project: "openSUSE:Tumbleweed".to_string(),
+                repository: "snapshot".to_string(),
+                reponame: Some("openSUSE_Tumbleweed".to_string()),
+                vendor: Some("openSUSE".to_string()),
+                id: Some("1030".to_string()),
+                link: Some("https://www.opensuse.org".to_string()),
+            }]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![("https://api.opensuse.org/distributions".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn parse_distributions_refuses_a_foreign_root() {
+        assert_eq!(parse_distributions(""), None);
+        assert_eq!(parse_distributions("<collection matches=\"0\"/>"), None);
+        assert_eq!(
+            parse_distributions("<distributions></distributions>"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn repository_urls_composes_the_download_layout() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/configuration",
+                "<configuration><download_url>https://download.opensuse.org/repositories/</download_url></configuration>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/_meta",
+                "<project name=\"devel:tools\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch></repository><repository name=\"openSUSE_Tumbleweed\"><arch>aarch64</arch></repository><repository name=\"15.6\"><arch>x86_64</arch></repository></project>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.repository_urls("devel:tools").unwrap(),
+            vec![
+                RepositoryUrl {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    base_url: "https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed"
+                        .to_string(),
+                    repo_url: "https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed/devel:tools.repo"
+                        .to_string(),
+                },
+                RepositoryUrl {
+                    repository: "15.6".to_string(),
+                    base_url: "https://download.opensuse.org/repositories/devel:/tools/15.6"
+                        .to_string(),
+                    repo_url: "https://download.opensuse.org/repositories/devel:/tools/15.6/devel:tools.repo"
+                        .to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn repository_urls_refuses_a_missing_or_unsafe_download_url() {
+        for body in [
+            "<configuration></configuration>",
+            "<configuration><download_url>ftp://example.org/repos</download_url></configuration>",
+            "<configuration><download_url>https://user:secret@example.org/repos</download_url></configuration>",
+        ] {
+            let http = FakeHttp::new().with_get("https://api.opensuse.org/configuration", body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client.repository_urls("devel:tools").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}");
+            assert!(!err.to_string().contains("secret"), "{body}");
+        }
+    }
+
+    #[test]
+    fn linked_packages_posts_showlinked_authed() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=showlinked",
+            "<collection><package project=\"devel:tools\" name=\"foo\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.linked_packages("openSUSE:Factory", "foo").unwrap(),
+            vec![("devel:tools".to_string(), "foo".to_string())]
+        );
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=showlinked".to_string(),
+                String::new(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn parse_linked_packages_refuses_a_foreign_root() {
+        assert_eq!(parse_linked_packages(""), None);
+        assert_eq!(
+            parse_linked_packages("<collection></collection>"),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_linked_packages("<collection><package project=\"p\"/></collection>"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn my_projects_binds_the_role_to_the_same_person() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project?match=person%5B%40userid%3D%27scarabeus_iv%27%20and%20%40role%3D%27maintainer%27%5D%20and%20not%28%40name%3D%27home%3Ascarabeus_iv%27%29&limit=1000&offset=0",
+            PROJECT_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .my_projects(
+                "scarabeus_iv",
+                InvolvementRole::Maintainer,
+                &["home:scarabeus_iv".to_string()],
+            )
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn my_packages_maintained_and_excluded_project_clauses() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27scarabeus_iv%27%20and%20not%28%40project%3D%27openSUSE%3AFactory%27%29%20and%20%28project%2Fattribute%2F%40name%3D%27OBS%3AMaintained%27%20or%20attribute%2F%40name%3D%27OBS%3AMaintained%27%29&limit=1000&offset=0",
+            PACKAGE_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .my_packages(
+                "scarabeus_iv",
+                InvolvementRole::Any,
+                &["openSUSE:Factory".to_string()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(matches.len(), 2);
     }
 
     #[test]

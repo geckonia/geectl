@@ -465,6 +465,90 @@ _arguments "${_arguments_options[@]}" : \
 ':userid -- The login to search packages for:_default' \
 && ret=0
 ;;
+(search-binaries)
+_arguments "${_arguments_options[@]}" : \
+'--base-project=[Only binaries built for this project]:BASE_PROJECT:_default' \
+'--version=[Only binaries with this version, or version-release when the value carries a \`-<release>\` suffix]:VERSION:_default' \
+'--repository=[Only binaries published in this repository]:REPOSITORY:_default' \
+'--arch=[Only binaries published for this architecture]:ARCH:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--exact[Only show binaries whose name is exactly the term]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':term -- The search term:_default' \
+&& ret=0
+;;
+(list-distributions)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(repo-urls)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project whose repository URLs to show:_default' \
+&& ret=0
+;;
+(show-linked)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to show links to:_default' \
+&& ret=0
+;;
+(my-projects)
+_arguments "${_arguments_options[@]}" : \
+'--user=[The login to list projects for; the authenticated user when omitted]:USER:_default' \
+'*--exclude-project=[Exclude this project (repeatable)]:EXCLUDE_PROJECT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'(--bugowner)--maintainer[Only projects where the login is maintainer]' \
+'--bugowner[Only projects where the login is bugowner]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(my-packages)
+_arguments "${_arguments_options[@]}" : \
+'--user=[The login to list packages for; the authenticated user when omitted]:USER:_default' \
+'*--exclude-project=[Exclude packages in this project (repeatable)]:EXCLUDE_PROJECT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'(--bugowner)--maintainer[Only packages where the login is maintainer]' \
+'--bugowner[Only packages where the login is bugowner]' \
+'--maintained[Only packages carrying the \`OBS\:Maintained\` attribute]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (count-scmsync-projects)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1147,6 +1231,30 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(search-binaries)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list-distributions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo-urls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show-linked)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-projects)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-packages)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (count-scmsync-projects)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1400,6 +1508,20 @@ _arguments "${_arguments_options[@]}" : \
 '--limit=[Ask the server for at most this many matches]:LIMIT:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(my-work)
+_arguments "${_arguments_options[@]}" : \
+'--user=[The login to list work for; the authenticated user when omitted]:USER:_default' \
+'(--submitted)*--exclude-project=[Exclude requests targeting this project (repeatable)]:EXCLUDE_PROJECT:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--submitted[List the requests the user created, in every state]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
@@ -1780,6 +1902,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-work)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4907,6 +5033,30 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(search-binaries)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list-distributions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo-urls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show-linked)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-projects)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-packages)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (count-scmsync-projects)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5096,6 +5246,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(my-work)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -7732,6 +7886,12 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \
+'search-binaries:Search published binaries by name. Substring matches by default; \`--exact\` keeps only exact-name matches' \
+'list-distributions:List the distributions the instance offers' \
+'repo-urls:Show the download URLs of a project'\''s repositories' \
+'show-linked:Show the packages linking to a package' \
+'my-projects:List the projects the authenticated user is involved in, or another login with \`--user\`' \
+'my-packages:List the packages the authenticated user is involved in, or another login with \`--user\`' \
 'count-scmsync-projects:Count the projects syncing from a git URL prefix' \
 'list-scmsync-projects:List the projects syncing from a git URL prefix' \
 'owners:Show the owners of a package (project/package scope)' \
@@ -7880,6 +8040,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote link-target commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__list-distributions_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__list-distributions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote list-distributions commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__list-files_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__list-files_commands() {
     local commands; commands=()
@@ -7924,6 +8089,16 @@ _geectl__subcmd__help__subcmd__remote__subcmd__maintainers_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote maintainers-union commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__my-packages_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__my-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote my-packages commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__my-projects_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__my-projects_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote my-projects commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__owners_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__owners_commands() {
@@ -8005,10 +8180,20 @@ _geectl__subcmd__help__subcmd__remote__subcmd__repo-remove_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote repo-remove commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__repo-urls_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__repo-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote repo-urls commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__revision-patch_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__revision-patch_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote revision-patch commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__search-binaries_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__search-binaries_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote search-binaries commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__search-packages_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__search-packages_commands() {
@@ -8039,6 +8224,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__set-package-meta_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote set-project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__show-linked_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__show-linked_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote show-linked commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__staging-project_commands() {
@@ -8087,6 +8277,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'my-work:Show the waiting work involving the authenticated user\: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them. With \`--submitted\`, the requests they created instead' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
@@ -8201,6 +8392,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__list-comments_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request log commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__my-work_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__my-work_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request my-work commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__open-submissions_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__open-submissions_commands() {
@@ -8986,6 +9182,12 @@ _geectl__subcmd__remote_commands() {
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \
+'search-binaries:Search published binaries by name. Substring matches by default; \`--exact\` keeps only exact-name matches' \
+'list-distributions:List the distributions the instance offers' \
+'repo-urls:Show the download URLs of a project'\''s repositories' \
+'show-linked:Show the packages linking to a package' \
+'my-projects:List the projects the authenticated user is involved in, or another login with \`--user\`' \
+'my-packages:List the packages the authenticated user is involved in, or another login with \`--user\`' \
 'count-scmsync-projects:Count the projects syncing from a git URL prefix' \
 'list-scmsync-projects:List the projects syncing from a git URL prefix' \
 'owners:Show the owners of a package (project/package scope)' \
@@ -9155,6 +9357,12 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \
+'search-binaries:Search published binaries by name. Substring matches by default; \`--exact\` keeps only exact-name matches' \
+'list-distributions:List the distributions the instance offers' \
+'repo-urls:Show the download URLs of a project'\''s repositories' \
+'show-linked:Show the packages linking to a package' \
+'my-projects:List the projects the authenticated user is involved in, or another login with \`--user\`' \
+'my-packages:List the packages the authenticated user is involved in, or another login with \`--user\`' \
 'count-scmsync-projects:Count the projects syncing from a git URL prefix' \
 'list-scmsync-projects:List the projects syncing from a git URL prefix' \
 'owners:Show the owners of a package (project/package scope)' \
@@ -9309,6 +9517,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help link-target commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__list-distributions_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__list-distributions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help list-distributions commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__list-files_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__list-files_commands() {
     local commands; commands=()
@@ -9353,6 +9566,16 @@ _geectl__subcmd__remote__subcmd__help__subcmd__maintainers_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help maintainers-union commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__my-packages_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__my-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help my-packages commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__my-projects_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__my-projects_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help my-projects commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__owners_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__owners_commands() {
@@ -9434,10 +9657,20 @@ _geectl__subcmd__remote__subcmd__help__subcmd__repo-remove_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help repo-remove commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__repo-urls_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__repo-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help repo-urls commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__revision-patch_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__revision-patch_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help revision-patch commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__search-binaries_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__search-binaries_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help search-binaries commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__search-packages_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__search-packages_commands() {
@@ -9468,6 +9701,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__set-package-meta_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help set-project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__show-linked_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__show-linked_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help show-linked commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__staging-project_commands() {
@@ -9514,6 +9752,11 @@ _geectl__subcmd__remote__subcmd__link-target_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote link-target commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__list-distributions_commands] )) ||
+_geectl__subcmd__remote__subcmd__list-distributions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote list-distributions commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__list-files_commands] )) ||
 _geectl__subcmd__remote__subcmd__list-files_commands() {
     local commands; commands=()
@@ -9558,6 +9801,16 @@ _geectl__subcmd__remote__subcmd__maintainers_commands() {
 _geectl__subcmd__remote__subcmd__maintainers-union_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote maintainers-union commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__my-packages_commands] )) ||
+_geectl__subcmd__remote__subcmd__my-packages_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote my-packages commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__my-projects_commands] )) ||
+_geectl__subcmd__remote__subcmd__my-projects_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote my-projects commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__owners_commands] )) ||
 _geectl__subcmd__remote__subcmd__owners_commands() {
@@ -9639,10 +9892,20 @@ _geectl__subcmd__remote__subcmd__repo-remove_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote repo-remove commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__repo-urls_commands] )) ||
+_geectl__subcmd__remote__subcmd__repo-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote repo-urls commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__revision-patch_commands] )) ||
 _geectl__subcmd__remote__subcmd__revision-patch_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote revision-patch commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__search-binaries_commands] )) ||
+_geectl__subcmd__remote__subcmd__search-binaries_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote search-binaries commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__search-packages_commands] )) ||
 _geectl__subcmd__remote__subcmd__search-packages_commands() {
@@ -9673,6 +9936,11 @@ _geectl__subcmd__remote__subcmd__set-package-meta_commands() {
 _geectl__subcmd__remote__subcmd__set-project-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote set-project-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__show-linked_commands] )) ||
+_geectl__subcmd__remote__subcmd__show-linked_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote show-linked commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__staging-project_commands] )) ||
 _geectl__subcmd__remote__subcmd__staging-project_commands() {
@@ -9721,6 +9989,7 @@ _geectl__subcmd__request_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'my-work:Show the waiting work involving the authenticated user\: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them. With \`--submitted\`, the requests they created instead' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
@@ -9829,6 +10098,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'my-work:Show the waiting work involving the authenticated user\: open reviews asked of them, new requests for packages they maintain, their own declined requests, and patchinfos with open issues assigned to them. With \`--submitted\`, the requests they created instead' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
@@ -9950,6 +10220,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help log commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__my-work_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__my-work_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help my-work commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__open-submissions_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__open-submissions_commands() {
     local commands; commands=()
@@ -10004,6 +10279,11 @@ _geectl__subcmd__request__subcmd__list-comments_commands() {
 _geectl__subcmd__request__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request log commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__my-work_commands] )) ||
+_geectl__subcmd__request__subcmd__my-work_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request my-work commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__open-submissions_commands] )) ||
 _geectl__subcmd__request__subcmd__open-submissions_commands() {

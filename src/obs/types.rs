@@ -912,6 +912,98 @@ impl PublishedBinary {
     }
 }
 
+/// A binary match from a binary search: the published-binary row
+/// with the source package and version the search carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryMatch {
+    /// Binary name.
+    pub name: String,
+    /// The project the binary is published in.
+    pub project: String,
+    /// The source package that built it, when the row names one.
+    pub package: Option<String>,
+    /// The repository the binary is published in.
+    pub repository: String,
+    /// The architecture the binary is published for.
+    pub arch: String,
+    /// The binary version, when the row carries one.
+    pub version: Option<String>,
+    /// The binary release, when the row carries one.
+    pub release: Option<String>,
+    /// The published file path, when the row carries one.
+    pub filepath: Option<String>,
+}
+
+/// The filters a binary search carries beside the term.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinarySearchOptions {
+    /// Only binaries built for this project (the repository path
+    /// project).
+    pub base_project: Option<String>,
+    /// Only binaries with this version, or version-release when
+    /// the value carries a `-<release>` suffix.
+    pub version: Option<String>,
+    /// Only binaries published in this repository.
+    pub repository: Option<String>,
+    /// Only binaries published for this architecture.
+    pub arch: Option<String>,
+}
+
+/// One distribution the instance offers: the display name and the
+/// project/repository pair a branch or repository path targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Distribution {
+    /// Display name.
+    pub name: String,
+    /// The project holding the distribution.
+    pub project: String,
+    /// The repository in that project.
+    pub repository: String,
+    /// The suggested repository name for a project building
+    /// against it, when the row carries one.
+    pub reponame: Option<String>,
+    /// The vendor, when the row carries one.
+    pub vendor: Option<String>,
+    /// The distribution id, when the row carries one.
+    pub id: Option<String>,
+    /// The distribution link, when the row carries one.
+    pub link: Option<String>,
+}
+
+/// One repository's download URLs: the repository directory and
+/// the `.repo` file in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryUrl {
+    /// Repository name.
+    pub repository: String,
+    /// The repository directory URL on the download host.
+    pub base_url: String,
+    /// The `.repo` file URL in that directory.
+    pub repo_url: String,
+}
+
+/// The role a `my-projects` / `my-packages` search filters on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvolvementRole {
+    /// Any role the meta names the login in.
+    Any,
+    /// The `maintainer` role only.
+    Maintainer,
+    /// The `bugowner` role only.
+    Bugowner,
+}
+
+impl InvolvementRole {
+    /// The role as the CLI reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InvolvementRole::Any => "any",
+            InvolvementRole::Maintainer => "maintainer",
+            InvolvementRole::Bugowner => "bugowner",
+        }
+    }
+}
+
 /// A package's recorded devel project and package, with the index
 /// that answered: the OBS package meta, or the Factory
 /// devel-packages file when the meta records no devel.

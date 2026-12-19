@@ -20,7 +20,9 @@
 //! working-copy and filing leaves; `lbl` reads a local build log;
 //! `rbl` reads a remote build log; `mbranch` branches a maintained
 //! package (with `-c` composing the checkout); `maintained`/`sm`
-//! list maintained instances; `mr` files a maintenance incident.
+//! list maintained instances; `mr` files a maintenance incident;
+//! `search`/`bse`, `distributions`, `repourls`, `showlinked`, and
+//! `my` read the remote long tail.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -701,6 +703,118 @@ pub enum OscCommand {
         #[arg(short, long, hide = true)]
         attribute: Option<String>,
     },
+    /// Search projects, packages, or binaries (alias: se).
+    /// Exact matches by default, like osc; `-s` is substring.
+    #[command(alias = "se")]
+    Search {
+        #[command(flatten)]
+        args: SearchArgs,
+    },
+    /// Search published binaries (osc's `bse`).
+    #[command(name = "bse")]
+    BinarySearch {
+        #[command(flatten)]
+        args: SearchArgs,
+    },
+    /// List the distributions the instance offers.
+    Distributions,
+    /// Show the download URLs of a project's repositories.
+    #[command(name = "repourls")]
+    RepoUrls {
+        /// The project (default: the working copy's).
+        project: Option<String>,
+    },
+    /// Show the packages linking to a package.
+    #[command(name = "showlinked")]
+    ShowLinked {
+        /// The project (default: the working copy's).
+        project: Option<String>,
+        /// The package (default: the working copy's).
+        package: Option<String>,
+    },
+    /// Show waiting work, projects, packages, or requests
+    /// involving the user.
+    My {
+        /// The kind: work, rq, sr, prj, or pkg (default work).
+        #[arg(value_name = "TYPE")]
+        kind: Option<String>,
+        /// Only items where the user is bugowner.
+        #[arg(short = 'b', long)]
+        bugowner: bool,
+        /// Only items where the user is maintainer.
+        #[arg(short = 'm', long)]
+        maintainer: bool,
+        /// All involvements (the default; conflicts with
+        /// `-b`/`-m`, like osc).
+        #[arg(short = 'a', long)]
+        all: bool,
+        /// Search for this user instead of the authenticated one.
+        #[arg(short = 'U', long)]
+        user: Option<String>,
+        /// Exclude this project (repeatable, comma-separated
+        /// values split, like osc).
+        #[arg(long = "exclude-project")]
+        exclude_project: Vec<String>,
+        /// Only packages with the maintained attribute.
+        #[arg(long)]
+        maintained: bool,
+    },
+}
+
+/// The `osc search` / `osc bse` arguments. Only mapped flags
+/// exist as real fields; the rest are hidden refusals.
+#[derive(Debug, clap::Args)]
+pub struct SearchArgs {
+    /// The search term. With `-i`/`-b`/`-m`/`-M` it is the
+    /// login (the authenticated user when omitted).
+    pub term: Option<String>,
+    /// Search published binaries.
+    #[arg(long)]
+    pub binary: bool,
+    /// Only binaries built for this project (implies `--binary`).
+    #[arg(short = 'B', long)]
+    pub baseproject: Option<String>,
+    /// Only binaries with this version or version-release
+    /// (implies `--binary`).
+    #[arg(long)]
+    pub binaryversion: Option<String>,
+    /// Exact matches only (the default).
+    #[arg(short = 'e', long, conflicts_with = "substring")]
+    pub exact: bool,
+    /// Substring matches.
+    #[arg(short = 's', long)]
+    pub substring: bool,
+    /// Search packages only.
+    #[arg(long)]
+    pub package: bool,
+    /// Search projects only.
+    #[arg(long)]
+    pub project: bool,
+    /// Projects/packages the login is involved in.
+    #[arg(short = 'i', long)]
+    pub involved: bool,
+    /// As `-i`, only bugowner.
+    #[arg(short = 'b', long)]
+    pub bugowner: bool,
+    /// As `-i`, only maintainer.
+    #[arg(short = 'm', long)]
+    pub maintainer: bool,
+    /// Shorthand for `--bugowner --package`.
+    #[arg(short = 'M', long)]
+    pub mine: bool,
+    /// Hidden unmapped flags.
+    #[arg(long, hide = true)]
+    pub title: bool,
+    #[arg(long, hide = true)]
+    pub description: bool,
+    #[arg(short = 'a', long = "limit-to-attribute", hide = true)]
+    pub limit_to_attribute: Option<String>,
+    #[arg(short = 'V', long = "version", hide = true)]
+    pub version: bool,
+    #[arg(long, hide = true)]
+    pub csv: bool,
+    #[arg(long = "repos-baseurl", hide = true)]
+    pub repos_baseurl: bool,
 }
 
 /// Translate parsed osc args into geectl steps. Pure except for the
@@ -1320,12 +1434,310 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             }
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
         }
+        OscCommand::Search { args } => {
+            for argv in search_argvs(args, false)? {
+                steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            }
+        }
+        OscCommand::BinarySearch { args } => {
+            for argv in search_argvs(args, true)? {
+                steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+            }
+        }
+        OscCommand::Distributions => {
+            steps.push(OscStep::Run(geectl_argv(
+                vec!["remote".to_string(), "list-distributions".to_string()],
+                live,
+                instance.clone(),
+            )));
+        }
+        OscCommand::RepoUrls { project } => {
+            let project = match project {
+                Some(project) => project.clone(),
+                None => match wc_identity(ctx)? {
+                    Some(wc) => wc.project,
+                    None => {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "osc repourls needs PROJECT outside a working copy (run inside a geectl checkout or pass the project)",
+                        ));
+                    }
+                },
+            };
+            steps.push(OscStep::Run(geectl_argv(
+                vec!["remote".to_string(), "repo-urls".to_string(), project],
+                live,
+                instance.clone(),
+            )));
+        }
+        OscCommand::ShowLinked { project, package } => {
+            let (project, package) = wc_or_explicit(project, package, ctx, "showlinked")?;
+            steps.push(OscStep::Run(geectl_argv(
+                vec![
+                    "remote".to_string(),
+                    "show-linked".to_string(),
+                    project,
+                    package,
+                ],
+                live,
+                instance.clone(),
+            )));
+        }
+        OscCommand::My {
+            kind,
+            bugowner,
+            maintainer,
+            all,
+            user,
+            exclude_project,
+            maintained,
+        } => {
+            let argv = my_argv(
+                kind.as_deref(),
+                *bugowner,
+                *maintainer,
+                *all,
+                user.as_deref(),
+                exclude_project,
+                *maintained,
+            )?;
+            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+        }
     }
     Ok(OscPlan {
         steps,
         live,
         instance,
     })
+}
+
+/// The geectl argvs one `osc search`/`osc bse` invocation runs:
+/// binary search, package/project search (both, in osc's order,
+/// when neither is named), or the involvement lists. Exact is
+/// osc's default; geectl's search leaves are substring by
+/// default, so exact adds `--exact` and `-s` drops it.
+fn search_argvs(args: &SearchArgs, bse: bool) -> Result<Vec<Vec<String>>, GeectlError> {
+    refuse_if(
+        args.title || args.description,
+        "title/description-only search is not shimmed; `geectl remote search-packages TERM` matches name, title, and description",
+    )?;
+    refuse_if(
+        args.limit_to_attribute.is_some(),
+        "attribute-limited search is not shimmed",
+    )?;
+    refuse_if(
+        args.version,
+        "the slow per-package version listing is not shimmed; `geectl remote package-meta PROJECT PACKAGE` reads one package",
+    )?;
+    refuse_if(
+        args.csv,
+        "CSV output is not shimmed; geectl renders text (JSON comes from the `remote search-*` leaves)",
+    )?;
+    refuse_if(
+        args.repos_baseurl,
+        "--repos-baseurl is not shimmed; `osc repourls PROJECT` shows a project's repository URLs",
+    )?;
+    let binary = bse || args.binary || args.baseproject.is_some() || args.binaryversion.is_some();
+    let involved = args.involved || args.bugowner || args.maintainer || args.mine;
+    if binary && (involved || args.project || args.package) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--binary and --project/--package/-i/-b/-m/-M are mutually exclusive",
+        ));
+    }
+    if args.bugowner && args.maintainer {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--bugowner and --maintainer are mutually exclusive",
+        ));
+    }
+    let exact = !args.substring;
+    if binary {
+        let term = args.term.clone().ok_or_else(|| {
+            GeectlError::new(ErrorKind::InvalidInput, "osc search needs a search term")
+        })?;
+        let mut argv = vec!["remote".to_string(), "search-binaries".to_string(), term];
+        if exact {
+            argv.push("--exact".to_string());
+        }
+        if let Some(baseproject) = &args.baseproject {
+            argv.push("--base-project".to_string());
+            argv.push(baseproject.clone());
+        }
+        if let Some(binaryversion) = &args.binaryversion {
+            argv.push("--version".to_string());
+            argv.push(binaryversion.clone());
+        }
+        return Ok(vec![argv]);
+    }
+    if involved {
+        // The term is the login; omitted, the geectl leaves
+        // default to the authenticated user, like osc.
+        if let Some(term) = &args.term {
+            refuse_if(
+                term.starts_with("group:"),
+                "group involvement search is not shimmed; `geectl remote search-projects-by-person LOGIN` covers logins",
+            )?;
+        }
+        let role = if args.bugowner || args.mine {
+            Some("--bugowner")
+        } else if args.maintainer {
+            Some("--maintainer")
+        } else {
+            None
+        };
+        let mut argvs = Vec::new();
+        let leaves: &[&str] = if args.mine || (args.package && !args.project) {
+            &["my-packages"]
+        } else if args.project && !args.package {
+            &["my-projects"]
+        } else {
+            &["my-projects", "my-packages"]
+        };
+        for leaf in leaves {
+            let mut argv = vec!["remote".to_string(), leaf.to_string()];
+            if let Some(term) = &args.term {
+                let login = term.strip_prefix("person:").unwrap_or(term);
+                argv.push("--user".to_string());
+                argv.push(login.to_string());
+            }
+            if let Some(role) = role {
+                argv.push(role.to_string());
+            }
+            argvs.push(argv);
+        }
+        return Ok(argvs);
+    }
+    let term = args.term.clone().ok_or_else(|| {
+        GeectlError::new(ErrorKind::InvalidInput, "osc search needs a search term")
+    })?;
+    let mut argvs = Vec::new();
+    if !args.package {
+        let mut argv = vec![
+            "remote".to_string(),
+            "search-projects".to_string(),
+            term.clone(),
+        ];
+        if exact {
+            argv.push("--exact".to_string());
+        }
+        argvs.push(argv);
+    }
+    if !args.project {
+        let mut argv = vec!["remote".to_string(), "search-packages".to_string(), term];
+        if exact {
+            argv.push("--exact".to_string());
+        }
+        argvs.push(argv);
+    }
+    Ok(argvs)
+}
+
+/// The geectl argv one `osc my` invocation runs.
+fn my_argv(
+    kind: Option<&str>,
+    bugowner: bool,
+    maintainer: bool,
+    all: bool,
+    user: Option<&str>,
+    exclude_project: &[String],
+    maintained: bool,
+) -> Result<Vec<String>, GeectlError> {
+    if bugowner && maintainer {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--bugowner and --maintainer are mutually exclusive",
+        ));
+    }
+    if all && (bugowner || maintainer) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--all and --bugowner/--maintainer are mutually exclusive",
+        ));
+    }
+    // osc splits comma-separated exclusions.
+    let excludes: Vec<String> = exclude_project
+        .iter()
+        .flat_map(|value| value.split(',').map(str::to_string).collect::<Vec<_>>())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let role_flags = |argv: &mut Vec<String>| {
+        if maintainer {
+            argv.push("--maintainer".to_string());
+        }
+        if bugowner {
+            argv.push("--bugowner".to_string());
+        }
+    };
+    let user_flag = |argv: &mut Vec<String>| {
+        if let Some(user) = user {
+            argv.push("--user".to_string());
+            argv.push(user.to_string());
+        }
+    };
+    match kind.unwrap_or("work") {
+        "work" | "rq" | "requests" | "request" | "req" | "patchinfos" => {
+            refuse_if(
+                bugowner || maintainer || all || maintained,
+                "role and maintained filters do not apply to `osc my work`; they filter `osc my prj`/`osc my pkg`",
+            )?;
+            let mut argv = vec!["request".to_string(), "my-work".to_string()];
+            user_flag(&mut argv);
+            for project in &excludes {
+                argv.push("--exclude-project".to_string());
+                argv.push(project.clone());
+            }
+            Ok(argv)
+        }
+        "sr" | "submitrequests" | "submitrequest" | "submitreq" | "submit" => {
+            refuse_if(
+                bugowner || maintainer || all || maintained,
+                "role and maintained filters do not apply to `osc my sr`",
+            )?;
+            refuse_if(
+                !excludes.is_empty(),
+                "--exclude-project does not apply to `osc my sr` (the submitted list is unfiltered)",
+            )?;
+            let mut argv = vec![
+                "request".to_string(),
+                "my-work".to_string(),
+                "--submitted".to_string(),
+            ];
+            user_flag(&mut argv);
+            Ok(argv)
+        }
+        "prj" | "projects" | "project" | "projs" | "proj" => {
+            refuse_if(
+                maintained,
+                "--maintained filters packages, not projects; use `osc my pkg --maintained`",
+            )?;
+            let mut argv = vec!["remote".to_string(), "my-projects".to_string()];
+            user_flag(&mut argv);
+            role_flags(&mut argv);
+            for project in &excludes {
+                argv.push("--exclude-project".to_string());
+                argv.push(project.clone());
+            }
+            Ok(argv)
+        }
+        "pkg" | "packages" | "package" | "pack" | "pkgs" => {
+            let mut argv = vec!["remote".to_string(), "my-packages".to_string()];
+            user_flag(&mut argv);
+            role_flags(&mut argv);
+            for project in &excludes {
+                argv.push("--exclude-project".to_string());
+                argv.push(project.clone());
+            }
+            if maintained {
+                argv.push("--maintained".to_string());
+            }
+            Ok(argv)
+        }
+        other => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid type {other:?}; osc my takes work, rq, sr, prj, or pkg"),
+        )),
+    }
 }
 
 /// The `-m`/`-F` flags of a filing verb, if it is one: the single
@@ -1699,7 +2111,7 @@ fn maintained_argv(
 fn shim_commands_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::InvalidInput,
-        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr); everything else runs as geectl itself",
+        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr), search (se), bse, distributions, repourls, showlinked, my; everything else runs as geectl itself",
     )
 }
 
@@ -1844,6 +2256,192 @@ mod tests {
         argv.iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn search_binary_translates_exact_by_default() {
+        let cli = parse(&["osc", "search", "--binary", "vim"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "remote",
+                "search-binaries",
+                "vim",
+                "--exact",
+                "--live"
+            ]
+        );
+        let cli = parse(&[
+            "osc",
+            "bse",
+            "-s",
+            "-B",
+            "openSUSE:Factory",
+            "--binaryversion",
+            "9.1-2",
+            "vim",
+        ]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "remote",
+                "search-binaries",
+                "vim",
+                "--base-project",
+                "openSUSE:Factory",
+                "--version",
+                "9.1-2",
+                "--live"
+            ]
+        );
+    }
+
+    #[test]
+    fn search_plain_runs_both_searches() {
+        let cli = parse(&["osc", "search", "vim"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        let OscStep::Run(first) = &plan.steps[0] else {
+            panic!("expected Run steps");
+        };
+        assert_eq!(
+            to_std(first),
+            [
+                "geectl",
+                "remote",
+                "search-projects",
+                "vim",
+                "--exact",
+                "--live"
+            ]
+        );
+        let cli = parse(&["osc", "se", "--package", "-s", "vim"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "search-packages", "vim", "--live"]
+        );
+    }
+
+    #[test]
+    fn search_involved_translates_to_my_lists() {
+        let cli = parse(&["osc", "search", "-m", "alice"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        let cli = parse(&["osc", "search", "-M"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "my-packages", "--bugowner", "--live"]
+        );
+        let cli = parse(&["osc", "search", "-i", "group:editors"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "search", "--csv", "vim"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "search", "--binary", "--package", "vim"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+    }
+
+    #[test]
+    fn distributions_repourls_showlinked_translate() {
+        let cli = parse(&["osc", "distributions"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "list-distributions", "--live"]
+        );
+        let cli = parse(&["osc", "repourls", "devel:tools"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "repo-urls", "devel:tools", "--live"]
+        );
+        let cli = parse(&["osc", "repourls"]);
+        let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "repo-urls", "WP", "--live"]
+        );
+        let cli = parse(&["osc", "repourls"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "showlinked"]);
+        let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "show-linked", "WP", "WQ", "--live"]
+        );
+        let cli = parse(&["osc", "showlinked", "P"]);
+        assert!(translate(&cli, &ctx(&[], &some_wc)).is_err());
+    }
+
+    #[test]
+    fn my_translates_each_kind() {
+        let cli = parse(&["osc", "my"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "request", "my-work", "--live"]
+        );
+        let cli = parse(&[
+            "osc",
+            "my",
+            "rq",
+            "--exclude-project",
+            "foo,bar",
+            "-U",
+            "alice",
+        ]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "request",
+                "my-work",
+                "--user",
+                "alice",
+                "--exclude-project",
+                "foo",
+                "--exclude-project",
+                "bar",
+                "--live"
+            ]
+        );
+        let cli = parse(&["osc", "my", "sr"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "request", "my-work", "--submitted", "--live"]
+        );
+        let cli = parse(&["osc", "my", "prj", "-m"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "remote", "my-projects", "--maintainer", "--live"]
+        );
+        let cli = parse(&["osc", "my", "pkg", "-b", "--maintained"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            [
+                "geectl",
+                "remote",
+                "my-packages",
+                "--bugowner",
+                "--maintained",
+                "--live"
+            ]
+        );
+        let cli = parse(&["osc", "my", "bogus"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "my", "pkg", "-a", "-m"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
+        let cli = parse(&["osc", "my", "work", "-m"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_err());
     }
 
     #[test]
