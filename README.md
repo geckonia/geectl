@@ -105,6 +105,20 @@ login within one process, and dropped with one Basic retry on a
 under `$XDG_STATE_HOME/geectl/session-cookies/`); the password
 itself is never stored.
 
+A credential the server rejects with 401 is not presented
+again: the first 401 trips a per-credential, per-origin
+circuit breaker, persisted for one hour in a 0600 file under
+`$XDG_STATE_HOME/geectl/auth-breaker/` (default
+`~/.local/state/geectl/auth-breaker/`), and later requests
+carrying that credential are refused locally without reaching
+the server — repeated failed logins lock the account. No
+credential value is stored: the file is named by a salted
+fingerprint of the credential. Fixing the credential probes
+at once (a changed credential is a different fingerprint), the
+cooldown expiring probes once, and a successful request
+clears the trip. A 403 (permission denied with accepted
+credentials) and a proxy 407 never trip the breaker.
+
 A `.env` file in the working directory supplies the same variables, when the run opts in with `GEECTL_DOTENV=1` in the real process environment:
 geectl loads it at startup and merges it into the environment, with a
 real environment variable winning over the same key in the file. Only

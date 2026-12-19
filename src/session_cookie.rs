@@ -65,24 +65,35 @@ impl SessionKey {
     /// request keeps plain Basic auth and the transport layer
     /// reports the URL problem as it did before.
     pub(crate) fn for_request(url: &url::Url, username: &str) -> Option<SessionKey> {
-        if url.scheme() != "http" && url.scheme() != "https" {
-            return None;
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return None;
-        }
-        let host = url.host_str()?;
-        let port = url.port_or_known_default()?;
-        let host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_string()
-        };
         Some(SessionKey {
-            origin: format!("{}://{host}:{port}", url.scheme()),
+            origin: origin_of(url)?,
             username: username.to_string(),
         })
     }
+}
+
+/// The origin of a URL — `scheme://host:port` with the
+/// effective port always explicit, so `https://host` and
+/// `https://host:443` name the same origin and `http://host`
+/// never shares one with `https://host` — or `None` when the
+/// URL cannot name one (not http/https, no host, or carrying
+/// userinfo). Shared with the auth breaker, which keys its
+/// trips by the same origin.
+pub(crate) fn origin_of(url: &url::Url) -> Option<String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!("{}://{host}:{port}", url.scheme()))
 }
 
 /// The session-cookie store: one RFC 6265 cookie store per

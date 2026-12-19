@@ -18,7 +18,10 @@
 //!   from environment variables or mounted secret files. No
 //!   credentials are stored anywhere here; the one stored
 //!   session token is the OBS session cookie, persisted only
-//!   on opt-in (see `session_cookie`).
+//!   on opt-in (see `session_cookie`). A credential rejected
+//!   with 401 trips a persisted circuit breaker keyed by a
+//!   salted fingerprint, never the secret (see
+//!   `auth_breaker`).
 //! - [`config`]: the XDG config file (endpoint URLs only, never
 //!   credentials) and the secure-write primitive.
 //! - [`cli`]: the clap CLI definition for every command group — the shipped
@@ -75,6 +78,7 @@
 //!   (Task Scheduler).
 
 pub mod auth;
+pub(crate) mod auth_breaker;
 pub mod backend;
 pub mod branch_marker;
 pub mod changelog;
