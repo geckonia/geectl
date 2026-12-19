@@ -2125,9 +2125,13 @@ mod tests {
     fn request_checkout_preflight_refuses_a_differing_git_pin_before_writing() {
         // The second source is git-backed with a URL pin its
         // source_rev disagrees with: preflight refuses and the
-        // first target stays absent.
+        // first target stays absent. The pin's first `a` is
+        // percent-encoded (`%61`): the fragment decodes to the
+        // same SHA the live checkout pins, so preflight must
+        // read it as a pin, not a branch.
         let dir = TestTempDir::new("request-checkout-pin");
         let url_sha = "a".repeat(40);
+        let encoded_url_sha = format!("%61{}", "a".repeat(39));
         let rev_sha = "b".repeat(40);
         let http = FakeHttp::new()
             .with_get(
@@ -2137,7 +2141,7 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:bob/bar/_meta",
                 &format!(
-                    "<package name=\"bar\" project=\"home:bob\"><scmsync>https://example.invalid/bar.git#{url_sha}</scmsync></package>"
+                    "<package name=\"bar\" project=\"home:bob\"><scmsync>https://example.invalid/bar.git#{encoded_url_sha}</scmsync></package>"
                 ),
             )
             .with_get(
