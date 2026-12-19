@@ -1020,11 +1020,39 @@ fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
 /// or fragment segment that percent-decodes to a credentialed URL
 /// redacts wholesale too, the same way encoded credential query
 /// values do.
+/// The index of the fragment `#` in `url`: a `#` inside an
+/// entity reference (`pass&#119;ord`) is name spelling, not
+/// the fragment delimiter.
+fn fragment_start(url: &str) -> usize {
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'#' | b'.' | b'-' | b'_'))
+            {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
+                i = j + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'#' {
+            return i;
+        }
+        i += 1;
+    }
+    url.len()
+}
+
 fn sanitize_nested_path_urls(url: &str) -> String {
     // The query runs from the first `?` before any `#` to the `#`
     // (or the end); nested spans are sanitized in the head and
     // fragment only.
-    let frag_at = url.find('#').unwrap_or(url.len());
+    let frag_at = fragment_start(url);
     let query_at = url[..frag_at].find('?').unwrap_or(frag_at);
     let mut out = String::with_capacity(url.len());
     out.push_str(&sanitize_nested_path(&url[..query_at]));
@@ -1285,7 +1313,7 @@ fn strip_passwords_from_segments_at(path: &str, depth: usize) -> String {
 /// stripped. The query is not scanned here — credential query values
 /// are redacted separately.
 fn sanitize_display_nested_urls(url: &str) -> String {
-    let frag_at = url.find('#').unwrap_or(url.len());
+    let frag_at = fragment_start(url);
     let query_at = url[..frag_at].find('?').unwrap_or(frag_at);
     let mut out = String::with_capacity(url.len());
     out.push_str(&sanitize_display_nested_path(&url[..query_at]));
@@ -1441,22 +1469,58 @@ fn sanitize_nested_spans_in(segment: &str, sanitize: fn(&str) -> String) -> Stri
     out
 }
 
-/// Redact the values of credential-named query parameters: the query
-/// is part of the URL the debug channel and error messages print, so
-/// a secret carried as a query value (the create-token `scm_token`)
-/// must read `[redacted]` there, never the value. Non-credential
-/// parameters pass through unchanged.
+/// `section` split into pairs with their separators kept:
+/// `&`, `;`, and the HTML-escaped `&amp;` separate pairs,
+/// while an entity reference spelling a name
+/// (`pass&#119;ord`) does not.
+fn split_pairs(section: &str) -> Vec<(&str, &str)> {
+    let bytes = section.as_bytes();
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    let mut separator = "";
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'#' | b'.' | b'-' | b'_'))
+            {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
+                if &section[i + 1..j] == "amp" {
+                    pairs.push((separator, &section[start..i]));
+                    separator = &section[i..=j];
+                    start = j + 1;
+                }
+                i = j + 1;
+                continue;
+            }
+            pairs.push((separator, &section[start..i]));
+            separator = "&";
+            start = i + 1;
+        } else if bytes[i] == b';' {
+            pairs.push((separator, &section[start..i]));
+            separator = ";";
+            start = i + 1;
+        }
+        i += 1;
+    }
+    pairs.push((separator, &section[start..]));
+    pairs
+}
+
 /// Redact credential-carrying `name=value` pairs in a
-/// `&`-separated section — a query or a fragment: a credential-named
-/// value, or a value that percent-decodes to a credentialed URL,
-/// redacts wholesale. Shared by the query redactor and the fragment
-/// sanitizers, so both agree on what counts as a credential.
+/// separated section — a query or a fragment: a
+/// credential-named value, or a value that percent-decodes
+/// to a credentialed URL, redacts wholesale. Shared by the
+/// query redactor and the fragment sanitizers, so both agree
+/// on what counts as a credential.
 fn redact_credential_pairs(section: &str) -> String {
     let mut out = String::with_capacity(section.len());
-    for (index, pair) in section.split('&').enumerate() {
-        if index > 0 {
-            out.push('&');
-        }
+    for (separator, pair) in split_pairs(section) {
+        out.push_str(separator);
         match pair.split_once('=') {
             Some((name, _)) if is_encoded_credential_name(name) => {
                 out.push_str(name);
@@ -1478,12 +1542,17 @@ fn redact_credential_pairs(section: &str) -> String {
     out
 }
 
+/// Redact the values of credential-named query parameters: the query
+/// is part of the URL the debug channel and error messages print, so
+/// a secret carried as a query value (the create-token `scm_token`)
+/// must read `[redacted]` there, never the value. Non-credential
+/// parameters pass through unchanged.
 fn redact_credential_query_values(url: &str) -> String {
     let Some(query_start) = url.find('?') else {
         return url.to_string();
     };
     let (head, query) = url.split_at(query_start + 1);
-    let query_end = query.find('#').unwrap_or(query.len());
+    let query_end = fragment_start(query);
     let (query, tail) = query.split_at(query_end);
     let mut out = String::with_capacity(url.len());
     out.push_str(head);
@@ -1500,13 +1569,15 @@ fn redact_credential_query_values(url: &str) -> String {
 /// decoded-URL predicate uses, so the section splitting cannot
 /// drift between the two.
 fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
-    let frag_at = url.find('#').unwrap_or(url.len());
+    let frag_at = fragment_start(url);
     let query_at = url[..frag_at].find('?');
     let has_pair = |section: &str| {
-        section.split('&').any(|pair| match pair.split_once('=') {
-            Some((name, value)) => is_credential(name, value),
-            None => false,
-        })
+        split_pairs(section)
+            .into_iter()
+            .any(|(_, pair)| match pair.split_once('=') {
+                Some((name, value)) => is_credential(name, value),
+                None => false,
+            })
     };
     if let Some(at) = query_at
         && has_pair(&url[at + 1..frag_at])
@@ -1786,75 +1857,240 @@ pub fn url_path(url: &str) -> String {
     }
 }
 
-/// The name with case, separators, and quoting dropped, so
-/// `api_key`, `api.key`, `api key`, and `auth-token` all compare the same.
-pub(crate) fn normalize_name(name: &str) -> String {
-    name.to_ascii_lowercase()
-        .chars()
-        .filter(|c| *c != '-' && *c != '_' && *c != ' ' && *c != '"' && *c != '\\' && *c != '.')
-        .collect()
+/// The shared credential-name stems every redaction surface
+/// judges by: argv flags, JSON keys, XML element and attribute
+/// names, `name` attribute values, form and URL pair names, and
+/// bare assignments all read this one table, so a stem cannot
+/// exist on one surface and leak on another. The auth scheme
+/// names are stems too: a value under a bare `bearer`/`basic`
+/// name is the scheme's credential with the scheme word as its
+/// name. Bare `auth` is deliberately not a stem: it would
+/// redact every `<author>` name.
+const CREDENTIAL_NAME_STEMS: &[&str] = &[
+    "user",
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "token",
+    "secret",
+    "credential",
+    "signature",
+    "sessionid",
+    "cookie",
+    "apikey",
+    "authorization",
+    "accesskey",
+    "privatekey",
+    "bearer",
+    "basic",
+    "digest",
+    "negotiate",
+    "response",
+];
+
+/// The placeholder an unknown entity reference leaves in a
+/// canonical name: the reference stands for whatever its
+/// declaration held, so the name is unresolvable and
+/// [`is_credential_name`] fails closed on it.
+const UNRESOLVABLE_NAME: char = '\u{E000}';
+
+/// One spelling layer peeled from a name: percent-decoding,
+/// XML entity references (the five predefined and character
+/// references decode; an unknown reference becomes
+/// [`UNRESOLVABLE_NAME`]), and backslash escapes (`\uXXXX`,
+/// `\u{...}`, `\xXX`, any other escaped character literal).
+fn decode_name_layer(name: &str) -> String {
+    let percent = percent_decode(name);
+    let mut out = String::with_capacity(percent.len());
+    let mut chars = percent.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => {
+                let mut reference = String::new();
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == ';' {
+                        closed = true;
+                        break;
+                    }
+                    if !(next.is_ascii_alphanumeric() || matches!(next, '#' | '.' | '-' | '_')) {
+                        reference.push(next);
+                        break;
+                    }
+                    reference.push(next);
+                }
+                if !closed || reference.is_empty() {
+                    out.push('&');
+                    out.push_str(&reference);
+                    continue;
+                }
+                match reference.as_str() {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "apos" => out.push('\''),
+                    "quot" => out.push('"'),
+                    _ => {
+                        let decoded = reference.strip_prefix('#').and_then(|digits| {
+                            let value = match digits.strip_prefix(['x', 'X']) {
+                                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                                None => digits.parse::<u32>().ok(),
+                            };
+                            value.and_then(char::from_u32)
+                        });
+                        out.push(decoded.unwrap_or(UNRESOLVABLE_NAME));
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('u') => {
+                    let mut digits = String::new();
+                    if chars.peek() == Some(&'{') {
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if next == '}' {
+                                break;
+                            }
+                            digits.push(next);
+                        }
+                    } else {
+                        for _ in 0..4 {
+                            match chars.next() {
+                                Some(next) => digits.push(next),
+                                None => break,
+                            }
+                        }
+                    }
+                    match u32::from_str_radix(&digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        Some(decoded) => out.push(decoded),
+                        None => out.push(UNRESOLVABLE_NAME),
+                    }
+                }
+                Some('x') => {
+                    let digits: String = chars.by_ref().take(2).collect();
+                    match u32::from_str_radix(&digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        Some(decoded) => out.push(decoded),
+                        None => out.push(UNRESOLVABLE_NAME),
+                    }
+                }
+                Some(other) => out.push(other),
+                None => {}
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
-/// True when `name` (an attribute, JSON key, element, or bare
-/// `name: value` name, case-insensitive) looks credential-bearing:
-/// it contains `user`, `password`, `passwd`, `pwd`, `token`,
-/// `secret`, `sessionid`, `cookie`, `apikey`, `authorization`, `accesskey`,
-/// or `privatekey` (with `-`, `_`, `.`, and spaces ignored, so
-/// `api_key`, `api.key`, `api key`, and `auth-token` all match). The match is
-/// `contains`, not equality: `secret_key`, `password_hash`, and
-/// `token_value` are credentials too. Over-matching only redacts
-/// more, which is the safe direction. Bare `auth` is deliberately
-/// not a stem: it would redact every `<author>` name. The match is
-/// on the name only; the value is never inspected.
-pub(crate) fn is_credential_name(name: &str) -> bool {
-    let normalized = normalize_name(name);
-    [
-        "user",
-        "password",
-        "passwd",
-        "pwd",
-        "token",
-        "secret",
-        "sessionid",
-        "cookie",
-        "apikey",
-        "authorization",
-        "accesskey",
-        "privatekey",
-    ]
-    .iter()
-    .any(|candidate| normalized.contains(candidate))
-}
-
-/// True when `name` is credential-bearing after percent-decoding
-/// every layer: a query/fragment pair name may itself be
-/// percent-encoded (`%74oken`, doubly `%2574oken`), and the literal
-/// comparison misses it, so the secret under it leaks verbatim
-/// through both sanitizers (OCR GO verdict geectl-1255-a7c9576.json,
-/// MEDIUM). Decoding peels one layer at a time up to the cap; a
-/// name still peelable past the cap counts as credential-bearing.
-/// A name that decodes to no
-/// credential stem (`%63ontent` -> `content`) still passes
-/// through unchanged. Used at every URL pair-name check, so the
-/// query redactor, the fragment sanitizers, the free-text `//`
-/// gate, and the decoded-nested-URL predicate all agree; the
-/// structured-name checks in `debug.rs` keep the literal
-/// `is_credential_name` - their names carry no percent-encoding
-/// layer to peel.
-fn is_encoded_credential_name(name: &str) -> bool {
+/// `name` with its spelling layers peeled to a fixed point
+/// (capped), punctuation kept: the form scheme words and
+/// token prefixes are judged by, so an entity- or
+/// escape-spelled `Bearer`/`ghp_` reads as itself.
+pub(crate) fn decode_name_spelling(name: &str) -> String {
     let mut current = name.to_string();
     for _ in 0..MAX_ENCODED_LAYERS {
-        if is_credential_name(&current) {
-            return true;
-        }
-        let decoded = percent_decode(&current);
+        let decoded = decode_name_layer(&current);
         if decoded == current {
-            return false;
+            break;
         }
         current = decoded;
     }
-    // Still peelable past the cap: fail closed.
-    is_credential_name(&current) || percent_decode(&current) != current
+    current
+}
+
+/// True when `c` is invisible formatting a name can be split
+/// with without changing how it reads: zero-width and bidi
+/// marks, word joiner, BOM, soft hyphen, combining marks, and
+/// the Unicode Tags block.
+pub(crate) fn is_name_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0300}'..='\u{036f}'
+        | '\u{061c}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// The canonical form a name is judged by, shared by every
+/// surface: spelling layers peeled to a fixed point (capped;
+/// a name still peelable past the cap carries
+/// [`UNRESOLVABLE_NAME`] and fails closed), case folded,
+/// fullwidth ASCII folded, and separators, quoting, and
+/// invisible format characters dropped, so `api_key`,
+/// `api.key`, `pass&#119;ord`, `pass\u{200b}word`, and
+/// `tok\u0065n` all compare as the name they spell.
+pub(crate) fn normalize_name(name: &str) -> String {
+    let mut current = name.to_string();
+    for _ in 0..MAX_ENCODED_LAYERS {
+        let decoded = decode_name_layer(&current);
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    if decode_name_layer(&current) != current {
+        current.push(UNRESOLVABLE_NAME);
+    }
+    current
+        .chars()
+        .filter_map(|c| {
+            let c = match c {
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                other => other,
+            };
+            if is_name_format_char(c) || matches!(c, '-' | '_' | ' ' | '"' | '\'' | '.' | ':' | '/')
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// True when `name` (an argv flag, attribute, JSON key,
+/// element, pair name, or bare `name: value` name) is
+/// credential-bearing under the shared stem table, judged by
+/// its canonical form ([`normalize_name`]). The match is
+/// `contains`, not equality: `secret_key`, `password_hash`,
+/// and `token_value` are credentials too. A name an unknown
+/// entity or an unpeelable encoding layer makes unresolvable
+/// fails closed. Over-matching only redacts more, which is
+/// the safe direction. The match is on the name only; the
+/// value is never inspected.
+pub(crate) fn is_credential_name(name: &str) -> bool {
+    let normalized = normalize_name(name);
+    normalized.contains(UNRESOLVABLE_NAME)
+        || CREDENTIAL_NAME_STEMS
+            .iter()
+            .any(|candidate| normalized.contains(candidate))
+}
+
+/// True when `name` is credential-bearing under the shared
+/// judge. Kept as the URL pair-name entry point; the judge
+/// itself peels percent-encoding layers, so pair names and
+/// structured names cannot drift.
+fn is_encoded_credential_name(name: &str) -> bool {
+    is_credential_name(name)
 }
 
 /// Build a request URL from a base, path segments, and query pairs,
