@@ -78,7 +78,7 @@ unicode-ident = "1"
 # The env seam scan in test_scan parses each library file with
 # syn and walks the syntax tree; proc-macro2 is its token type.
 # span-locations gives the scan real line numbers.
-syn = { version = "2", features = ["full", "parsing", "visit"] }
+syn = { version = "3", features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints.rust]
