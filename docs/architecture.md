@@ -163,7 +163,8 @@ fingerprint of the credential — no credential value is
 stored — and later requests carrying it are refused locally.
 A changed credential probes at once, cooldown expiry probes
 once, and a 2xx clears the trip; a 403, a proxy 407, and a
-cookie-authenticated 401 never trip it, and a credential
+cookie-authenticated 401 never trip it, a cookie-authenticated
+2xx proves the session for that login, and a credential
 that already proved itself in the process does not persist a
 trip on a resource-specific 401 (consecutive 401s are still
 bounded in-process).

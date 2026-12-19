@@ -1668,17 +1668,24 @@ impl UreqClient {
     }
 
     /// Record a response outcome with the auth breaker. A
-    /// session-cookie response records nothing: the password
-    /// was not presented, so its 401 is the cookie's failure
-    /// and its 2xx proves the session, not the credential —
-    /// the Basic retry's outcome decides.
+    /// session-cookie 401 records nothing: the password was
+    /// not presented, so the refusal is the cookie's failure
+    /// and the Basic retry decides. A session-cookie 2xx
+    /// proves the session for this login, so it marks the
+    /// credential proven: a binary that then refuses both
+    /// the cookie and the Basic retry must not trip the
+    /// breaker before the warm listing can run.
     fn breaker_record(&self, key: Option<&BreakerKey>, applied: &AppliedAuth, status: u16) {
+        let Some(key) = key else {
+            return;
+        };
         if applied.used_cookie() {
+            if (200..300).contains(&status) {
+                self.auth_breaker.record_session_success(key);
+            }
             return;
         }
-        if let Some(key) = key {
-            self.auth_breaker.record(key, status);
-        }
+        self.auth_breaker.record(key, status);
     }
 
     /// The retry executor, counted: one `http_errors` increment
@@ -8411,6 +8418,7 @@ pub(crate) mod tests {
         let mut stored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&breaker_file).unwrap()).unwrap();
         stored["tripped_at_unix"] = serde_json::json!(1);
+        stored["tripped_at_nanos"] = serde_json::json!(1_000_000_000u64);
         stored["tripped_until_unix"] = serde_json::json!(3601);
         std::fs::write(&breaker_file, stored.to_string()).unwrap();
         let second = UreqClient::new(Timeout::default()).unwrap();
@@ -8484,6 +8492,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auth_breaker_cookie_success_lets_the_warm_listing_run_after_a_binary_401() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-cookie-warm");
+        let _opt_in = RestoreVar::set("GEECTL_OBS_SESSION_COOKIE", "1");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        // The first client proves the credential and persists
+        // the session cookie. In the second process the cookie
+        // buildinfo read succeeds, the unfetched binary is
+        // refused on both the cookie and the Basic retry, and
+        // the warm listing that follows must still run: the
+        // cookie success proved the session, so the binary's
+        // Basic 401 is resource-specific and must not trip
+        // the breaker before the warm. The download after the
+        // warm then succeeds.
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=live; Path=/; HttpOnly")),
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        first.get_with(&url, &basic("alice")).unwrap();
+        drop(first);
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        // Cookie buildinfo read.
+        second.get_with(&url, &basic("alice")).unwrap();
+        // Binary: cookie 401, Basic retry 401.
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        // Warm listing, then the download.
+        second.get_with(&url, &basic("alice")).unwrap();
+        second.get_with(&url, &basic("alice")).unwrap();
+        drop(second);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert!(
+            request_header(&requests[1], "cookie").is_some(),
+            "the buildinfo read presented the persisted cookie"
+        );
+        assert!(
+            request_header(&requests[2], "cookie").is_some(),
+            "the binary first presented the cookie"
+        );
+        assert!(
+            request_header(&requests[3], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the binary retry presented the password"
+        );
+    }
+
+    #[test]
     fn auth_breaker_does_not_trip_on_407() {
         let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
         let _xdg = RestoreVar::remove("XDG_STATE_HOME");
@@ -8539,6 +8599,7 @@ pub(crate) mod tests {
         let mut stored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&breaker_file).unwrap()).unwrap();
         stored["tripped_at_unix"] = serde_json::json!(1);
+        stored["tripped_at_nanos"] = serde_json::json!(1_000_000_000u64);
         stored["tripped_until_unix"] = serde_json::json!(3601);
         std::fs::write(&breaker_file, stored.to_string()).unwrap();
         // The expired trip probes once; the fresh 401 re-trips
