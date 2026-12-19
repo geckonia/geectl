@@ -116,9 +116,9 @@ use crate::obs::{
     ProjectMatch, ProjectMeta, PublishedVersion, ReleaseOptions, ReleaseTarget, Repository,
     RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
     SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    parse_package_meta, parse_project_meta, validate_meta_devel_package,
-    validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
-    validate_meta_url, validate_role,
+    parse_package_meta, parse_project_meta, validate_maintainer_change,
+    validate_meta_devel_package, validate_meta_devel_project, validate_meta_file_grantees,
+    validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
 use crate::plan::{
@@ -655,6 +655,101 @@ pub enum RemoteCommand {
         project: String,
         /// The package to show the maintainers of.
         package: String,
+    },
+    /// Grant a role directly on a project, or on a package when
+    /// one is named: the direct counterpart of
+    /// `request file-add-role`, which asks for the grant instead.
+    /// A mutation: dry-run is the default (only the plan is
+    /// printed, from the live meta); `--live` performs the
+    /// grant. Granting a role already held writes nothing.
+    /// Roles: maintainer (the default), bugowner, reviewer,
+    /// reader, downloader.
+    MaintainerAdd {
+        /// The project the role is granted on.
+        project: String,
+        /// The package the role is granted on; omit for a
+        /// project-level grant.
+        package: Option<String>,
+        /// The person granted the role.
+        #[arg(long, conflicts_with = "group", required_unless_present = "group")]
+        person: Option<String>,
+        /// The group granted the role.
+        #[arg(long, conflicts_with = "person", required_unless_present = "person")]
+        group: Option<String>,
+        /// The role granted.
+        #[arg(long, default_value = "maintainer")]
+        role: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a package grant.
+        /// Without it, an opted-in guard refuses a devel-project
+        /// target.
+        #[arg(long)]
+        bypass_devel_guard: bool,
+    },
+    /// Remove a role directly from a project, or from a package
+    /// when one is named. A mutation: dry-run is the default
+    /// (only the plan is printed, from the live meta); `--live`
+    /// performs the removal and also needs `--force`: removing
+    /// access is destructive. A role not held is an error, never
+    /// a silent no-op, and removing the last project maintainer
+    /// is refused even with `--force`.
+    MaintainerDelete {
+        /// The project the role is removed from.
+        project: String,
+        /// The package the role is removed from; omit for a
+        /// project-level removal.
+        package: Option<String>,
+        /// The person the role is removed from.
+        #[arg(long, conflicts_with = "group", required_unless_present = "group")]
+        person: Option<String>,
+        /// The group the role is removed from.
+        #[arg(long, conflicts_with = "person", required_unless_present = "person")]
+        group: Option<String>,
+        /// The role removed.
+        #[arg(long, default_value = "maintainer")]
+        role: String,
+        /// Confirm the removal: removing access is destructive.
+        #[arg(long)]
+        force: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a package removal.
+        /// Without it, an opted-in guard refuses a devel-project
+        /// target. Separate from `--force`, which confirms the
+        /// removal itself.
+        #[arg(long)]
+        bypass_devel_guard: bool,
+    },
+    /// Set the bugowner of a project, or of a package when one
+    /// is named, replacing every bugowner entry with the one
+    /// person or group named. A mutation: dry-run is the
+    /// default (only the plan is printed, from the live meta);
+    /// `--live` performs the write. Replacing bugowners other
+    /// than the one named also needs `--force`; setting the
+    /// bugowner already held, or one where none is held, needs
+    /// no force.
+    SetBugowner {
+        /// The project whose bugowner is set.
+        project: String,
+        /// The package whose bugowner is set; omit for the
+        /// project bugowner.
+        package: Option<String>,
+        /// The person set as bugowner.
+        #[arg(long, conflicts_with = "group", required_unless_present = "group")]
+        person: Option<String>,
+        /// The group set as bugowner.
+        #[arg(long, conflicts_with = "person", required_unless_present = "person")]
+        group: Option<String>,
+        /// Confirm replacing the other bugowners: removing
+        /// access is destructive.
+        #[arg(long)]
+        force: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a package
+        /// bugowner. Without it, an opted-in guard refuses a
+        /// devel-project target. Separate from `--force`, which
+        /// confirms the replacement itself.
+        #[arg(long)]
+        bypass_devel_guard: bool,
     },
     /// Show a user's full name, email, and account state.
     /// Without a login, the authenticated user; any login is
@@ -1957,6 +2052,67 @@ pub fn run_remote(
         }
         RemoteCommand::MaintainersUnion { project, package } => maintainers_union(
             &http, &client, debug, instance, &instances, &project, &package,
+        ),
+        RemoteCommand::MaintainerAdd {
+            project,
+            package,
+            person,
+            group,
+            role,
+            bypass_devel_guard,
+        } => maintainer_command(
+            &client,
+            debug,
+            live,
+            "add",
+            &project,
+            package.as_deref(),
+            person.as_deref(),
+            group.as_deref(),
+            &role,
+            None,
+            bypass_devel_guard,
+        ),
+        RemoteCommand::MaintainerDelete {
+            project,
+            package,
+            person,
+            group,
+            role,
+            force,
+            bypass_devel_guard,
+        } => maintainer_command(
+            &client,
+            debug,
+            live,
+            "delete",
+            &project,
+            package.as_deref(),
+            person.as_deref(),
+            group.as_deref(),
+            &role,
+            Some(force),
+            bypass_devel_guard,
+        ),
+        RemoteCommand::SetBugowner {
+            project,
+            package,
+            person,
+            group,
+            force,
+            bypass_devel_guard,
+        } => maintainer_command(
+            &client,
+            debug,
+            live,
+            "set-bugowner",
+            &project,
+            package.as_deref(),
+            person.as_deref(),
+            group.as_deref(),
+            "bugowner",
+            Some(force),
+            bypass_devel_guard,
         ),
         RemoteCommand::Whois { login } => {
             let login = resolve_whois_login(&login, client.credentials())?;
@@ -5458,7 +5614,7 @@ fn apply_project_person_changes(
                 })
         });
     for grant in pre_grants {
-        client.role_add_project(project, grant, &[], dry_run)?;
+        let _ = client.role_add_project(project, grant, &[], dry_run)?;
     }
     if dry_run.enabled() {
         for (login, roles) in removals {
@@ -5471,7 +5627,7 @@ fn apply_project_person_changes(
     } else {
         for (login, roles) in removals {
             for role in roles {
-                client.role_remove_project(
+                let _ = client.role_remove_project(
                     project,
                     &RoleGrant::person(login, role),
                     true,
@@ -5481,7 +5637,7 @@ fn apply_project_person_changes(
         }
     }
     for grant in post_grants {
-        client.role_add_project(project, grant, removals, dry_run)?;
+        let _ = client.role_add_project(project, grant, removals, dry_run)?;
     }
     Ok(())
 }
@@ -5519,7 +5675,7 @@ fn apply_package_person_changes(
     } else {
         for (login, roles) in removals {
             for role in roles {
-                client.role_remove_package(
+                let _ = client.role_remove_package(
                     project,
                     package,
                     &RoleGrant::person(login, role),
@@ -5530,9 +5686,173 @@ fn apply_package_person_changes(
         }
     }
     for grant in &flags.add_person {
-        client.role_add_package(project, package, grant, removals, dry_run)?;
+        let _ = client.role_add_package(project, package, grant, removals, dry_run)?;
     }
     Ok(())
+}
+
+/// One direct maintainer change (`maintainer-add`,
+/// `maintainer-delete`, `set-bugowner`): the devel-project guard
+/// runs first for a package target, like the person flags of
+/// `set-package-meta`, then the library role call plans or
+/// writes from the live meta.
+#[allow(clippy::too_many_arguments)]
+fn maintainer_command(
+    client: &ObsClient<'_>,
+    debug: &Debug,
+    live: bool,
+    action: &str,
+    project: &str,
+    package: Option<&str>,
+    person: Option<&str>,
+    group: Option<&str>,
+    role: &str,
+    force: Option<bool>,
+    bypass_devel_guard: bool,
+) -> Result<(Value, String), GeectlError> {
+    let grant = RoleGrant::new(person, group, role);
+    validate_maintainer_change(action, project, package, &grant)?;
+    if let Some(package) = package {
+        refuse_devel_project_target(
+            client,
+            project,
+            package,
+            match action {
+                "add" => "maintainer-add",
+                "delete" => "maintainer-delete",
+                _ => "set-bugowner",
+            },
+            DevelGuardBypass::from_flag(bypass_devel_guard),
+        )?;
+    }
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let changed = match (action, package) {
+        ("add", Some(package)) => {
+            client.role_add_package(project, package, &grant, &[], &dry_run)?
+        }
+        ("add", None) => client.role_add_project(project, &grant, &[], &dry_run)?,
+        ("delete", Some(package)) => client.role_remove_package(
+            project,
+            package,
+            &grant,
+            force.unwrap_or(false),
+            &dry_run,
+        )?,
+        ("delete", None) => {
+            client.role_remove_project(project, &grant, force.unwrap_or(false), &dry_run)?
+        }
+        (_, Some(package)) => client.set_bugowner_package(
+            project,
+            package,
+            &grant,
+            force.unwrap_or(false),
+            &dry_run,
+        )?,
+        (_, None) => {
+            client.set_bugowner_project(project, &grant, force.unwrap_or(false), &dry_run)?
+        }
+    };
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    Ok(maintainer_result(
+        action,
+        project,
+        package,
+        person,
+        group,
+        role,
+        force,
+        bypass_devel_guard,
+        changed,
+        dry_run.enabled(),
+        plan,
+    ))
+}
+
+/// The maintainer-change result: the payload carries the target,
+/// the grantee, the role, the confirmations, and whether the
+/// meta changed (or would change in dry-run); the text carries
+/// the confirmations too, and a no-op reads as one.
+#[allow(clippy::too_many_arguments)]
+fn maintainer_result(
+    action: &str,
+    project: &str,
+    package: Option<&str>,
+    person: Option<&str>,
+    group: Option<&str>,
+    role: &str,
+    force: Option<bool>,
+    bypass_devel_guard: bool,
+    changed: bool,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "person": person,
+        "group": group,
+        "role": role,
+        "force": force,
+        "bypass_devel_guard": bypass_devel_guard,
+        "changed": changed,
+    });
+    let grantee = match (person, group) {
+        (Some(person), _) => format!("person {person}"),
+        (_, Some(group)) => format!("group {group}"),
+        _ => "nobody".to_string(),
+    };
+    let target = match package {
+        Some(package) => format!("package {project}/{package}"),
+        None => format!("project {project}"),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    if force == Some(true) {
+        parts.push("force");
+    }
+    if bypass_devel_guard {
+        parts.push("bypass-devel-guard");
+    }
+    let suffix = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    };
+    let result_line = match dry_run_skip_result_line(&plan) {
+        Some(skip) => format!("{skip}{suffix}"),
+        None => match (action, dry_run, changed) {
+            ("add", true, _) => {
+                format!("dry-run: would add {role} role for {grantee} on {target}{suffix}")
+            }
+            ("add", false, true) => {
+                format!("added {role} role for {grantee} on {target}{suffix}")
+            }
+            ("add", false, false) => {
+                format!("{role} role for {grantee} already present on {target}{suffix}")
+            }
+            ("delete", true, _) => {
+                format!("dry-run: would remove {role} role for {grantee} from {target}{suffix}")
+            }
+            ("delete", false, _) => {
+                format!("removed {role} role for {grantee} from {target}{suffix}")
+            }
+            (_, true, _) => {
+                format!("dry-run: would set bugowner for {grantee} on {target}{suffix}")
+            }
+            (_, false, true) => format!("set bugowner for {grantee} on {target}{suffix}"),
+            (_, false, false) => {
+                format!("bugowner for {grantee} already set on {target}{suffix}")
+            }
+        },
+    };
+    let header = match package {
+        Some(package) => format!("project: {project} package: {package}"),
+        None => format!("project: {project}"),
+    };
+    mutation_result(payload, header, result_line, dry_run, plan)
 }
 
 fn maintainers_result(
@@ -9642,6 +9962,179 @@ mod tests {
         assert!(matches!(parsed, RemoteCommand::DeleteToken { id: 42 }));
         assert!(Cli::try_parse_from(["geectl", "remote", "delete-token"]).is_err());
         assert!(Cli::try_parse_from(["geectl", "remote", "delete-token", "nope"]).is_err());
+    }
+
+    #[test]
+    fn maintainer_leaves_parse_project_package_and_grantee() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "maintainer-add",
+            "test:factory",
+            "test-pkgA",
+            "--person",
+            "alice",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::MaintainerAdd {
+                project,
+                package: Some(package),
+                person: Some(person),
+                group: None,
+                role,
+                bypass_devel_guard: false,
+            } if project == "test:factory"
+                && package == "test-pkgA"
+                && person == "alice"
+                && role == "maintainer"
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "maintainer-delete",
+            "test:factory",
+            "--group",
+            "editors",
+            "--role",
+            "reviewer",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::MaintainerDelete {
+                package: None,
+                person: None,
+                group: Some(group),
+                role,
+                force: true,
+                ..
+            } if group == "editors" && role == "reviewer"
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "set-bugowner",
+            "test:factory",
+            "test-pkgA",
+            "--person",
+            "bob",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::SetBugowner {
+                person: Some(person),
+                group: None,
+                force: false,
+                ..
+            } if person == "bob"
+        ));
+        // Exactly one grantee: neither and both are parse errors.
+        assert!(
+            Cli::try_parse_from(["geectl", "remote", "maintainer-add", "test:factory"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "geectl",
+                "remote",
+                "maintainer-add",
+                "test:factory",
+                "--person",
+                "alice",
+                "--group",
+                "editors",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn maintainer_result_names_confirmations_and_no_ops() {
+        let (payload, text) = maintainer_result(
+            "delete",
+            "test:factory",
+            Some("test-pkgA"),
+            Some("alice"),
+            None,
+            "maintainer",
+            Some(true),
+            true,
+            true,
+            false,
+            None,
+        );
+        assert_eq!(payload["changed"], true);
+        assert!(
+            text.contains(
+                "removed maintainer role for person alice from package test:factory/test-pkgA (force, bypass-devel-guard)"
+            ),
+            "{text}"
+        );
+
+        let (payload, text) = maintainer_result(
+            "add",
+            "test:factory",
+            Some("test-pkgA"),
+            None,
+            Some("editors"),
+            "reviewer",
+            None,
+            true,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(payload["changed"], false);
+        assert!(
+            text.contains(
+                "reviewer role for group editors already present on package test:factory/test-pkgA (bypass-devel-guard)"
+            ),
+            "{text}"
+        );
+
+        let (payload, text) = maintainer_result(
+            "set-bugowner",
+            "test:factory",
+            None,
+            Some("bob"),
+            None,
+            "bugowner",
+            Some(false),
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(payload["changed"], false);
+        assert!(
+            text.contains("bugowner for person bob already set on project test:factory"),
+            "{text}"
+        );
+
+        let plan = Some(vec![
+            "[dry-run] would skip: bugowner for person bob already set on project test:factory"
+                .to_string(),
+        ]);
+        let (payload, text) = maintainer_result(
+            "set-bugowner",
+            "test:factory",
+            Some("test-pkgA"),
+            Some("bob"),
+            None,
+            "bugowner",
+            Some(true),
+            true,
+            false,
+            true,
+            plan,
+        );
+        assert_eq!(payload["changed"], false);
+        assert!(
+            text.contains(
+                "dry-run: would skip: bugowner for person bob already set on project test:factory (force, bypass-devel-guard)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

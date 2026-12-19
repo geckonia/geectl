@@ -569,6 +569,58 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to show the maintainers of:_default' \
 && ret=0
 ;;
+(maintainer-add)
+_arguments "${_arguments_options[@]}" : \
+'(--group)--person=[The person granted the role]:PERSON:_default' \
+'(--person)--group=[The group granted the role]:GROUP:_default' \
+'--role=[The role granted]:ROLE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package grant. Without it, an opted-in guard refuses a devel-project target]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the role is granted on:_default' \
+'::package -- The package the role is granted on; omit for a project-level grant:_default' \
+&& ret=0
+;;
+(maintainer-delete)
+_arguments "${_arguments_options[@]}" : \
+'(--group)--person=[The person the role is removed from]:PERSON:_default' \
+'(--person)--group=[The group the role is removed from]:GROUP:_default' \
+'--role=[The role removed]:ROLE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--force[Confirm the removal\: removing access is destructive]' \
+'--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package removal. Without it, an opted-in guard refuses a devel-project target. Separate from \`--force\`, which confirms the removal itself]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the role is removed from:_default' \
+'::package -- The package the role is removed from; omit for a project-level removal:_default' \
+&& ret=0
+;;
+(set-bugowner)
+_arguments "${_arguments_options[@]}" : \
+'(--group)--person=[The person set as bugowner]:PERSON:_default' \
+'(--person)--group=[The group set as bugowner]:GROUP:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--force[Confirm replacing the other bugowners\: removing access is destructive]' \
+'--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a package bugowner. Without it, an opted-in guard refuses a devel-project target. Separate from \`--force\`, which confirms the replacement itself]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project whose bugowner is set:_default' \
+'::package -- The package whose bugowner is set; omit for the project bugowner:_default' \
+&& ret=0
+;;
 (whois)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1176,6 +1228,18 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintainers-union)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(maintainer-add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(maintainer-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-bugowner)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4978,6 +5042,18 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(maintainer-add)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(maintainer-delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-bugowner)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (whois)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7787,6 +7863,9 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'maintainers:Show the maintainers of a package' \
 'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
+'maintainer-add:Grant a role directly on a project, or on a package when one is named\: the direct counterpart of \`request file-add-role\`, which asks for the grant instead. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the grant. Granting a role already held writes nothing. Roles\: maintainer (the default), bugowner, reviewer, reader, downloader' \
+'maintainer-delete:Remove a role directly from a project, or from a package when one is named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the removal and also needs \`--force\`\: removing access is destructive. A role not held is an error, never a silent no-op, and removing the last project maintainer is refused even with \`--force\`' \
+'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
@@ -7962,6 +8041,16 @@ _geectl__subcmd__help__subcmd__remote__subcmd__lock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote lock commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__maintainer-add_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__maintainer-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote maintainer-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__maintainer-delete_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__maintainer-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote maintainer-delete commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__maintainers_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__maintainers_commands() {
     local commands; commands=()
@@ -8076,6 +8165,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__search-projects_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__search-projects-by-person_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote search-projects-by-person commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__set-bugowner_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote set-bugowner commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__set-package-meta_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__set-package-meta_commands() {
@@ -9053,6 +9147,9 @@ _geectl__subcmd__remote_commands() {
 'maintainers:Show the maintainers of a package' \
 'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
+'maintainer-add:Grant a role directly on a project, or on a package when one is named\: the direct counterpart of \`request file-add-role\`, which asks for the grant instead. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the grant. Granting a role already held writes nothing. Roles\: maintainer (the default), bugowner, reviewer, reader, downloader' \
+'maintainer-delete:Remove a role directly from a project, or from a package when one is named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the removal and also needs \`--force\`\: removing access is destructive. A role not held is an error, never a silent no-op, and removing the last project maintainer is refused even with \`--force\`' \
+'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'whoami:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
@@ -9222,6 +9319,9 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'maintainers:Show the maintainers of a package' \
 'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
+'maintainer-add:Grant a role directly on a project, or on a package when one is named\: the direct counterpart of \`request file-add-role\`, which asks for the grant instead. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the grant. Granting a role already held writes nothing. Roles\: maintainer (the default), bugowner, reviewer, reader, downloader' \
+'maintainer-delete:Remove a role directly from a project, or from a package when one is named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the removal and also needs \`--force\`\: removing access is destructive. A role not held is an error, never a silent no-op, and removing the last project maintainer is refused even with \`--force\`' \
+'set-bugowner:Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation\: dry-run is the default (only the plan is printed, from the live meta); \`--live\` performs the write. Replacing bugowners other than the one named also needs \`--force\`; setting the bugowner already held, or one where none is held, needs no force' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
@@ -9403,6 +9503,16 @@ _geectl__subcmd__remote__subcmd__help__subcmd__lock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help lock commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__maintainer-add_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__maintainer-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help maintainer-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__maintainer-delete_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__maintainer-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help maintainer-delete commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__maintainers_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__maintainers_commands() {
     local commands; commands=()
@@ -9518,6 +9628,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__search-projects-by-person_command
     local commands; commands=()
     _describe -t commands 'geectl remote help search-projects-by-person commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__set-bugowner_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help set-bugowner commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__set-package-meta_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__set-package-meta_commands() {
     local commands; commands=()
@@ -9607,6 +9722,16 @@ _geectl__subcmd__remote__subcmd__list-tokens_commands() {
 _geectl__subcmd__remote__subcmd__lock_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote lock commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__maintainer-add_commands] )) ||
+_geectl__subcmd__remote__subcmd__maintainer-add_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote maintainer-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__maintainer-delete_commands] )) ||
+_geectl__subcmd__remote__subcmd__maintainer-delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote maintainer-delete commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__maintainers_commands] )) ||
 _geectl__subcmd__remote__subcmd__maintainers_commands() {
@@ -9722,6 +9847,11 @@ _geectl__subcmd__remote__subcmd__search-projects_commands() {
 _geectl__subcmd__remote__subcmd__search-projects-by-person_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote search-projects-by-person commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__set-bugowner_commands] )) ||
+_geectl__subcmd__remote__subcmd__set-bugowner_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote set-bugowner commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__set-package-meta_commands] )) ||
 _geectl__subcmd__remote__subcmd__set-package-meta_commands() {

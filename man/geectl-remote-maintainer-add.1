@@ -1,0 +1,33 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-maintainer-add 1  "geectl-remote-maintainer-add 0.4.4" 
+.SH NAME
+geectl\-remote\-maintainer\-add \- Grant a role directly on a project, or on a package when one is named: the direct counterpart of `request file\-add\-role`, which asks for the grant instead. A mutation: dry\-run is the default (only the plan is printed, from the live meta); `\-\-live` performs the grant. Granting a role already held writes nothing. Roles: maintainer (the default), bugowner, reviewer, reader, downloader
+.SH SYNOPSIS
+\fBgeectl remote maintainer\-add\fR [\fB\-\-person\fR] [\fB\-\-group\fR] [\fB\-\-role\fR] [\fB\-\-bypass\-devel\-guard\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> [\fIPACKAGE\fR] 
+.SH DESCRIPTION
+Grant a role directly on a project, or on a package when one is named: the direct counterpart of `request file\-add\-role`, which asks for the grant instead. A mutation: dry\-run is the default (only the plan is printed, from the live meta); `\-\-live` performs the grant. Granting a role already held writes nothing. Roles: maintainer (the default), bugowner, reviewer, reader, downloader
+.SH OPTIONS
+.TP
+\fB\-\-person\fR \fI<PERSON>\fR
+The person granted the role
+.TP
+\fB\-\-group\fR \fI<GROUP>\fR
+The group granted the role
+.TP
+\fB\-\-role\fR \fI<ROLE>\fR [default: maintainer]
+The role granted
+.TP
+\fB\-\-bypass\-devel\-guard\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for a package grant. Without it, an opted\-in guard refuses a devel\-project target
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the role is granted on
+.TP
+[\fIPACKAGE\fR]
+The package the role is granted on; omit for a project\-level grant
+.SH VERSION
+v0.4.4

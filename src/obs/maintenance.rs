@@ -198,7 +198,9 @@ fn patchinfo_matches(packages: &[String]) -> Vec<String> {
 /// `set-package-meta`, `update-package-meta-from-spec`,
 /// `undelete-package`, `set-devel-project`, `link-package`,
 /// `branch-package` (explicit target only), `repair-link`,
-/// `set-link-rev`, `aggregate-package`, and `link-to-branch`.
+/// `set-link-rev`, `aggregate-package`, `link-to-branch`, and
+/// `maintainer-add`, `maintainer-delete` and `set-bugowner`
+/// (package target only).
 /// Project-scoped writes carry no package to resolve a devel
 /// mapping from, so `set-project-meta` and `undelete-project`
 /// are not covered.
@@ -233,8 +235,9 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// protect, so it is allowed; a failed lookup is an error, never
 /// a silent allow. `bypass` is the guard-bypass flag
 /// ([`DevelGuardBypass::Bypass`]) — `--force` on most operations,
-/// `--bypass-devel-guard` on delete-package, branch-package and
-/// link-package. The refusal runs before the
+/// `--bypass-devel-guard` on delete-package, branch-package,
+/// link-package, maintainer-add, maintainer-delete and
+/// set-bugowner. The refusal runs before the
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
 /// the refused leaf (`commit`, `upload-file`, `copy-package`,
@@ -242,7 +245,8 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// `set-package-meta`, `update-package-meta-from-spec`,
 /// `undelete-package`, `detach-branch`, `set-devel-project`,
 /// `link-package`, `branch-package`, `repair-link`,
-/// `set-link-rev`, `aggregate-package`, `link-to-branch`).
+/// `set-link-rev`, `aggregate-package`, `link-to-branch`,
+/// `maintainer-add`, `maintainer-delete`, `set-bugowner`).
 ///
 /// The cheap checks run first: a bypassed write, and a target
 /// that cannot be a devel project, never read the environment
@@ -267,14 +271,18 @@ pub(crate) fn refuse_devel_project_target(
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
         Some(record) if record.project.as_str() == project => {
-            // The bypass flag differs per operation:
-            // delete-package, branch-package and link-package
-            // split server force from the guard bypass, so their
-            // bypass is --bypass-devel-guard; every other operation
-            // still bypasses with --force.
+            // The bypass flag differs per operation: the leaves
+            // that split server force from the guard bypass take
+            // --bypass-devel-guard; every other operation still
+            // bypasses with --force.
             let bypass_flag = if matches!(
                 operation,
-                "delete-package" | "branch-package" | "link-package"
+                "delete-package"
+                    | "branch-package"
+                    | "link-package"
+                    | "maintainer-add"
+                    | "maintainer-delete"
+                    | "set-bugowner"
             ) {
                 "--bypass-devel-guard"
             } else {
@@ -2531,6 +2539,9 @@ mod tests {
             "set-link-rev",
             "aggregate-package",
             "link-to-branch",
+            "maintainer-add",
+            "maintainer-delete",
+            "set-bugowner",
         ] {
             let http = FakeHttp::new().with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -2547,6 +2558,26 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
             assert!(err.to_string().contains(operation));
+            // The refusal names the bypass flag the leaf takes:
+            // --bypass-devel-guard where force means something
+            // else, --force everywhere else.
+            let flag = if matches!(
+                operation,
+                "delete-package"
+                    | "branch-package"
+                    | "link-package"
+                    | "maintainer-add"
+                    | "maintainer-delete"
+                    | "set-bugowner"
+            ) {
+                "--bypass-devel-guard"
+            } else {
+                "--force"
+            };
+            assert!(
+                err.to_string().contains(&format!("pass {flag}")),
+                "{operation} refusal must name {flag}: {err}"
+            );
         }
     }
 

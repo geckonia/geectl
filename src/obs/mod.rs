@@ -217,6 +217,7 @@ pub use self::common::valid_obs_filename_for_delete;
 pub(crate) use self::common::validate_base;
 pub use self::forward_check::ForwardCheckResult;
 pub use self::forward_check::ForwardCheckVerdict;
+pub(crate) use self::meta::validate_maintainer_change;
 pub(crate) use self::meta::validate_meta_devel_package;
 pub(crate) use self::meta::validate_meta_devel_project;
 pub use self::meta::validate_meta_file_grantees;
