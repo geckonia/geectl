@@ -721,6 +721,138 @@ pub fn checkout(
     }
 }
 
+/// Validate every request-checkout source before any checkout
+/// writes: each pinned revision parses, each target is a valid
+/// checkout path and does not already exist, and each source's
+/// discovery, revision-kind match, clone URL, git pin
+/// agreement, and file plan pass. Returns the parsed revision and target per source, in
+/// source order.
+fn preflight_request_checkouts(
+    dir: &Path,
+    client: &ObsClient,
+    sources: &[crate::obs::RequestCheckoutSource],
+) -> Result<Vec<(Option<RevisionSpec>, PathBuf)>, GeectlError> {
+    // Cheap local checks for every source first, then the
+    // server-side discovery each checkout would refuse on.
+    let mut planned = Vec::with_capacity(sources.len());
+    for source in sources {
+        let rev = source
+            .source_rev
+            .as_deref()
+            .map(RevisionSpec::parse)
+            .transpose()?;
+        let target =
+            working_copy::checkout_target(dir, &source.source_project, &source.source_package)?;
+        working_copy::refuse_existing_checkout_target(&client.base, &target)?;
+        planned.push((rev, target));
+    }
+    // Two sources whose targets differ only in case collide
+    // mid-run on a case-insensitive filesystem.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, target) in &planned {
+        if !seen.insert(target.to_string_lossy().to_lowercase()) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "request checkout sources collide at {} on a case-insensitive filesystem",
+                    target.display()
+                ),
+            ));
+        }
+    }
+    for (source, (rev, _)) in sources.iter().zip(&planned) {
+        working_copy::preflight_checkout(
+            client,
+            &source.source_project,
+            &source.source_package,
+            rev.as_ref(),
+            dir,
+        )?;
+    }
+    Ok(planned)
+}
+
+/// Check out submit request `id`'s source packages into
+/// `<source-project>/<source-package>/` under the current
+/// directory, at the revision each action pins. The request is
+/// read first, in both modes, so a dry-run plans exactly the
+/// checkouts a live run writes; a request with no checkoutable
+/// action refuses before anything is written.
+pub fn checkout_request(
+    id: &str,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    // The clients resolve before any validation runs: auth
+    // precedes validation, in both modes, like `checkout`.
+    let client = obs_client(&http, &endpoints, debug)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
+    let request = client.show_request(id)?;
+    let sources = crate::obs::request_checkout_sources(&request)?;
+    let dir = current_dir()?;
+    // Every revision and target validates before the first
+    // checkout writes: a later refusal must not leave an
+    // earlier checkout behind blocking the retry.
+    let planned = preflight_request_checkouts(&dir, &client, &sources)?;
+    let mut checkouts = Vec::new();
+    let mut detail = Vec::new();
+    for (source, (rev, target)) in sources.iter().zip(&planned) {
+        let wc = working_copy::checkout(
+            &client,
+            &source.source_project,
+            &source.source_package,
+            rev.as_ref(),
+            &dir,
+            auth.as_ref(),
+            &dry_run,
+        )?;
+        let mut entry = json!({
+            "source_project": source.source_project,
+            "source_package": source.source_package,
+            "source_rev": source.source_rev,
+            "dir": target.to_string_lossy(),
+        });
+        if let Some(wc) = &wc {
+            entry["backend"] = json!(backend_name(wc.backend));
+            entry["base"] = wc.base.to_json();
+            detail.push(format!(
+                "checked out {}/{} into {} ({} base {})",
+                source.source_project,
+                source.source_package,
+                wc.root.display(),
+                backend_name(wc.backend),
+                wc.base.display()
+            ));
+        } else {
+            detail.push(format!(
+                "dry-run: would check out {}/{} into {}",
+                source.source_project,
+                source.source_package,
+                target.display()
+            ));
+        }
+        checkouts.push(entry);
+    }
+    let payload = json!({
+        "id": request.id,
+        "checkouts": checkouts,
+    });
+    let header = format!("id: {}", request.id);
+    let result_line = detail.join("\n");
+    Ok(mutation_result(
+        payload,
+        header,
+        result_line,
+        dry_run.enabled(),
+        plan_of(&dry_run),
+    ))
+}
+
 /// The `checkout` result: the checkout record when live, the target
 /// path when dry-run.
 fn checkout_result(
@@ -1897,7 +2029,7 @@ fn push_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{FakeHttp, RestoreVar, TestTempDir};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, TestTempDir, basic_credentials};
     use crate::working_copy::StatusEntry;
 
     fn wc() -> WorkingCopy {
@@ -1957,6 +2089,143 @@ mod tests {
                 Some(working_copy::OriginUrlKind::Fetch)
             ));
         }
+    }
+
+    #[test]
+    fn request_checkout_preflight_refuses_before_any_target_is_written() {
+        // Two sources, only the second target present: preflight
+        // refuses and the first target stays absent, so a retry
+        // is not blocked by a half-finished first checkout.
+        let dir = TestTempDir::new("request-checkout-preflight");
+        let second = dir.0.join("home%3Abob").join("bar");
+        std::fs::create_dir_all(&second).unwrap();
+        let sources = vec![
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                source_rev: Some("3".to_string()),
+            },
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:bob".to_string(),
+                source_package: "bar".to_string(),
+                source_rev: None,
+            },
+        ];
+        let err = {
+            let http = FakeHttp::new();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            preflight_request_checkouts(&dir.0, &client, &sources).unwrap_err()
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("already exists"), "got {err}");
+        assert!(!dir.0.join("home%3Aalice").join("foo").exists());
+    }
+
+    #[test]
+    fn request_checkout_preflight_refuses_a_differing_git_pin_before_writing() {
+        // The second source is git-backed with a URL pin its
+        // source_rev disagrees with: preflight refuses and the
+        // first target stays absent.
+        let dir = TestTempDir::new("request-checkout-pin");
+        let url_sha = "a".repeat(40);
+        let rev_sha = "b".repeat(40);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>https://example.invalid/foo.git#main</scmsync></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bob/bar/_meta",
+                &format!(
+                    "<package name=\"bar\" project=\"home:bob\"><scmsync>https://example.invalid/bar.git#{url_sha}</scmsync></package>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bob/bar/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {url_sha}\nurl: https://example.invalid/bar.git\nrevision: {url_sha}\n"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let sources = vec![
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                source_rev: None,
+            },
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:bob".to_string(),
+                source_package: "bar".to_string(),
+                source_rev: Some(rev_sha),
+            },
+        ];
+        let err = preflight_request_checkouts(&dir.0, &client, &sources).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("disagrees with the scmsync"),
+            "got {err}"
+        );
+        assert!(!dir.0.join("home%3Aalice").join("foo").exists());
+    }
+
+    #[test]
+    fn request_checkout_preflight_refuses_a_case_colliding_second_package() {
+        // The second source's listing holds both `Foo.spec` and
+        // `foo.spec`: preflight refuses on the filename
+        // collision and the first target stays absent, so no
+        // checkout is written before the refusal.
+        let dir = TestTempDir::new("request-checkout-case-collision");
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                </directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bob/bar/_meta",
+                "<package name=\"bar\" project=\"home:bob\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:bob/bar/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bob/bar",
+                "<directory name=\"bar\" rev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" vrev=\"1\">\
+                <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"Foo.spec\" size=\"10\" />\
+                <entry md5=\"d41d8cd98f00b204e9800998ecf8427e\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                </directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let sources = vec![
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                source_rev: None,
+            },
+            crate::obs::RequestCheckoutSource {
+                source_project: "home:bob".to_string(),
+                source_package: "bar".to_string(),
+                source_rev: None,
+            },
+        ];
+        let err = preflight_request_checkouts(&dir.0, &client, &sources).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("collide case-insensitively"),
+            "got {err}"
+        );
+        assert!(!dir.0.join("home%3Aalice").join("foo").exists());
+        assert!(!dir.0.join("home%3Abob").join("bar").exists());
     }
 
     #[test]

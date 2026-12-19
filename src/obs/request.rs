@@ -14,6 +14,7 @@ use super::SrFiling;
 use super::SrPayload;
 use super::collection_has_duplicate_attr;
 use super::common::map_maintenance_permission_denied;
+use super::common::status_data;
 use super::parse_created_request;
 use super::parse_request_ids;
 use super::parse_request_ids_for_action;
@@ -131,7 +132,8 @@ pub(crate) fn validate_supersede_ids(
 /// superseding needs a replacement id, and
 /// [`ObsClient::supersede_request`] is the path that carries it.
 /// `deleted` is refused as well: deleting a request is an admin-only
-/// server operation, and revoking is the agent's way to withdraw one.
+/// server operation, and [`ObsClient::wipe_request`] is the guarded
+/// path that carries it.
 /// One source of truth for [`ObsClient::change_state`] and
 /// [`ObsClient::try_change_state`], so both refuse an unusable target
 /// before any read or POST.
@@ -148,7 +150,7 @@ fn change_state_target_name(state: RequestState) -> Result<&'static str, GeectlE
         )),
         RequestState::Deleted => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "deleting a submit request is an admin-only server operation; revoke it instead",
+            "deleting a submit request needs the guarded wipe path; use wipe_request with explicit confirmation, or revoke it instead",
         )),
     }
 }
@@ -504,6 +506,98 @@ fn refile_unavailable_reason(source_project: &str, target_project: Option<&str>)
         // target always has a refile command.
         unreachable!("home: source with a non-Factory target has a refile path")
     }
+}
+
+/// One request an [`ObsClient::approve_new_requests`] run
+/// matched: whether its accept landed, and the refusal when it
+/// did not. In dry-run `accepted` is false and `error` is `None`:
+/// the request would be accepted, and nothing was posted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproveNewOutcome {
+    /// The request id.
+    pub id: u64,
+    /// Whether the accept landed. False in dry-run and on a
+    /// refused accept.
+    pub accepted: bool,
+    /// The refusal, when the accept was attempted and refused.
+    pub error: Option<String>,
+}
+
+/// One source package a request checkout writes: the source
+/// project and package of a submit or maintenance-release action,
+/// at the revision the action pins when it pins one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestCheckoutSource {
+    /// The project the change comes from.
+    pub source_project: String,
+    /// The package in the source project.
+    pub source_package: String,
+    /// The source revision the action pins, when it pins one.
+    pub source_rev: Option<String>,
+}
+
+/// The source packages checking out `request` writes: one per
+/// submit action, and one per maintenance-release action naming a
+/// package, in action order. The same source named twice at the
+/// same revision checks out once; the same source at two
+/// revisions refuses, since one directory cannot hold both. A
+/// request with no checkoutable action refuses: there is no
+/// source package to write.
+pub fn request_checkout_sources(
+    request: &Request,
+) -> Result<Vec<RequestCheckoutSource>, GeectlError> {
+    let mut sources: Vec<RequestCheckoutSource> = Vec::new();
+    for action in &request.actions {
+        let source = match action {
+            RequestAction::Submit {
+                source_project,
+                source_package,
+                source_rev,
+                ..
+            } => Some(RequestCheckoutSource {
+                source_project: source_project.clone(),
+                source_package: source_package.clone(),
+                source_rev: source_rev.clone(),
+            }),
+            RequestAction::MaintenanceRelease {
+                source_project,
+                source_package: Some(source_package),
+                ..
+            } => Some(RequestCheckoutSource {
+                source_project: source_project.clone(),
+                source_package: source_package.clone(),
+                source_rev: None,
+            }),
+            _ => None,
+        };
+        let Some(source) = source else { continue };
+        if let Some(existing) = sources.iter().find(|held| {
+            held.source_project == source.source_project
+                && held.source_package == source.source_package
+        }) {
+            if existing.source_rev != source.source_rev {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "submit request {} names {}/{} at two revisions; one checkout cannot hold both",
+                        request.id, source.source_project, source.source_package
+                    ),
+                ));
+            }
+            continue;
+        }
+        sources.push(source);
+    }
+    if sources.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "submit request {} has no submit or maintenance-release action naming a source package; nothing to check out",
+                request.id
+            ),
+        ));
+    }
+    Ok(sources)
 }
 
 /// A request's priority. The values are exactly the server's
@@ -5047,7 +5141,9 @@ impl<'a> ObsClient<'a> {
     /// refused client-side. A well-formed id that does not exist is
     /// different: it 404s, which is in the retry set, so it takes
     /// up to 60 s to fail, the same tradeoff as `create_package`'s
-    /// genuinely-missing project. A failed state read is just
+    /// genuinely-missing project — except a wipe (`deleted`
+    /// target), whose missing read-back stops the loop instead of
+    /// replaying against a gone request. A failed state read is just
     /// "state unknown" —
     /// the same backend that 500s the POST can 500 the follow-up
     /// GET — and the retry keeps going until the deadline, which
@@ -5115,15 +5211,32 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(), GeectlError> {
         let deadline = self.retry_clock.now() + budget;
         let mut probe = 0;
+        // Whether any POST in this loop failed ambiguously (its
+        // response may have been lost after applying). Every later
+        // error return preserves that uncertainty.
+        let mut ambiguous_post = false;
+        // Every error leaving the loop carries an earlier ambiguous
+        // POST's uncertainty: a later definitive refusal does not
+        // prove the lost response never applied.
+        let flag_uncertain = |err: GeectlError, ambiguous: bool| {
+            if ambiguous {
+                err.with_may_have_applied()
+            } else {
+                err
+            }
+        };
         loop {
             match self.http.post_text(url, comment, &self.credentials) {
                 Ok(body) => {
                     if parse_status_ok(&body) {
                         return Ok(());
                     }
-                    return Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!("unexpected OBS changestate response for submit request {id}"),
+                    return Err(flag_uncertain(
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!("unexpected OBS changestate response for submit request {id}"),
+                        ),
+                        ambiguous_post,
                     ));
                 }
                 // A 429 is the server throttling: never re-issue
@@ -5149,9 +5262,12 @@ impl<'a> ObsClient<'a> {
                             let signal = err
                                 .retry_after_signal()
                                 .combine(read_err.retry_after_signal());
-                            return Err(err.with_retry_after_signal(signal));
+                            return Err(flag_uncertain(
+                                err.with_retry_after_signal(signal),
+                                ambiguous_post,
+                            ));
                         }
-                        Ok(_) => return Err(err),
+                        Ok(_) => return Err(flag_uncertain(err, ambiguous_post)),
                     }
                 }
                 Err(err)
@@ -5163,6 +5279,9 @@ impl<'a> ObsClient<'a> {
                             | ErrorKind::NotFound
                     ) =>
                 {
+                    if err.kind() != ErrorKind::NotFound {
+                        ambiguous_post = true;
+                    }
                     // The 500 can come after the request reached
                     // the target state, so check before re-issuing: a
                     // request already in the target state is already
@@ -5211,27 +5330,59 @@ impl<'a> ObsClient<'a> {
                             // Any other read failure keeps the retry:
                             // a 500 or a timeout means the backend is
                             // up but struggling (the request may already be
-                            // in the target state), and a 404 means the request
+                            // in the target state), and a 404 on a
+                            // non-deleted target means the request
                             // is not registered yet (the just-filed race
-                            // the budget exists for). The narrow pair
+                            // the budget exists for); a wipe's 404
+                            // read-back stops below instead. The narrow pair
                             // matters: a POST that 500s with an
                             // unreachable read-back still retries,
                             // because the request may already be in the
                             // target state while the network broke.
-                            // A throttled read-back means the
-                            // server is rate-limiting us now:
-                            // re-issuing the POST on the retry
-                            // cadence hammers the throttle, so
-                            // the POST error returns instead.
-                            if read_err.kind() == ErrorKind::RateLimited {
+                            // A throttled or credential-failing
+                            // read-back is the current state:
+                            // re-issuing the POST hammers the
+                            // throttle or the identity provider,
+                            // so that error returns instead.
+                            // A wipe whose read-back is missing
+                            // stops here: absence cannot confirm
+                            // this POST deleted the request (it may
+                            // never have existed), and replaying
+                            // changestate=deleted against a gone
+                            // request for the whole budget is the
+                            // failure this guards. Non-deleted
+                            // targets keep the just-filed race
+                            // below: their 404 read-back retries.
+                            if state == RequestState::Deleted
+                                && read_err.kind() == ErrorKind::NotFound
+                            {
                                 self.debug.emit(&format!(
-                                    "decision: request {id} read-back rate-limited, not re-issuing {}",
+                                    "decision: request {id} missing on read-back after wipe, not re-issuing deleted"
+                                ));
+                                let signal = err
+                                    .retry_after_signal()
+                                    .combine(read_err.retry_after_signal());
+                                let err = err.with_retry_after_signal(signal);
+                                return Err(flag_uncertain(err, ambiguous_post));
+                            }
+                            if read_err.kind() == ErrorKind::RateLimited
+                                || (read_err.kind() == ErrorKind::AuthFailed
+                                    && matches!(read_err.status(), None | Some(401 | 407)))
+                            {
+                                self.debug.emit(&format!(
+                                    "decision: request {id} read-back stopped the retry, not re-issuing {}",
                                     state.as_str()
                                 ));
                                 let signal = err
                                     .retry_after_signal()
                                     .combine(read_err.retry_after_signal());
-                                return Err(err.with_retry_after_signal(signal));
+                                // Return its kind so callers
+                                // stop instead of recording a
+                                // per-request refusal.
+                                return Err(flag_uncertain(
+                                    read_err.with_retry_after_signal(signal),
+                                    ambiguous_post,
+                                ));
                             }
                             if matches!(err.kind(), ErrorKind::NetworkError)
                                 && matches!(read_err.kind(), ErrorKind::NetworkError)
@@ -5243,7 +5394,10 @@ impl<'a> ObsClient<'a> {
                                 let signal = err
                                     .retry_after_signal()
                                     .combine(read_err.retry_after_signal());
-                                return Err(err.with_retry_after_signal(signal));
+                                return Err(flag_uncertain(
+                                    err.with_retry_after_signal(signal),
+                                    ambiguous_post,
+                                ));
                             }
                             // The combined signal decides
                             // admission: an unusable header or
@@ -5261,7 +5415,10 @@ impl<'a> ObsClient<'a> {
                             )
                             .is_none()
                             {
-                                return Err(err.with_retry_after_signal(signal));
+                                return Err(flag_uncertain(
+                                    err.with_retry_after_signal(signal),
+                                    ambiguous_post,
+                                ));
                             }
                             probe += 1;
                             self.debug.emit(&format!(
@@ -5287,7 +5444,7 @@ impl<'a> ObsClient<'a> {
                         err.kind(),
                         std::time::Duration::from_millis(500),
                     ) else {
-                        return Err(err);
+                        return Err(flag_uncertain(err, ambiguous_post));
                     };
                     let delay = delay.max(read_back_signal.wait().unwrap_or_default());
                     if !crate::obs::client::admit_retry_delay(
@@ -5300,11 +5457,14 @@ impl<'a> ObsClient<'a> {
                         // the combined signal, so the caller
                         // schedules around the longer leg.
                         let signal = err.retry_after_signal().combine(read_back_signal);
-                        return Err(err.with_retry_after_signal(signal));
+                        return Err(flag_uncertain(
+                            err.with_retry_after_signal(signal),
+                            ambiguous_post,
+                        ));
                     }
                     self.debug.emit(&decision);
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(flag_uncertain(err, ambiguous_post)),
             }
         }
     }
@@ -5342,7 +5502,8 @@ impl<'a> ObsClient<'a> {
     ///   replacement id, and [`ObsClient::supersede_request`] is the
     ///   path that carries it. `deleted` is refused here as well:
     ///   deleting a request is an admin-only server operation, and
-    ///   revoking is the agent's way to withdraw one.
+    ///   [`ObsClient::wipe_request`] is the guarded path that
+    ///   carries it.
     /// - Re-opening a request to `new` or `review` resets its
     ///   non-accepted reviews to `new` and forces the state to
     ///   `review` when reviews are still open; that is the server's
@@ -5379,6 +5540,9 @@ impl<'a> ObsClient<'a> {
     ///   well-formed id that does not exist, which 404s and retries
     ///   for up to 60 s (the same tradeoff as a genuinely-missing
     ///   project for `create_package`).
+    ///   The wipe path is the exception: a missing read-back after
+    ///   a delete POST stops instead of replaying, preserving the
+    ///   uncertain outcome (see [`ObsClient::wipe_request`]).
     pub fn change_state(
         &self,
         id: &str,
@@ -5483,6 +5647,311 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         self.change_state(id, RequestState::Revoked, comment, false, dry_run)
+    }
+
+    /// Set submit request `id`'s priority (`POST
+    /// /request/:id?cmd=setpriority&priority=<priority>`), with
+    /// `comment` as the message left with the change. The priority
+    /// values are the server's closed set ([`RequestPriority`]).
+    /// Requires credentials; dry-run records the plan and posts
+    /// nothing. Success is the `<status code="ok"/>` body: any other
+    /// body is a server error, never success.
+    pub fn set_request_priority(
+        &self,
+        id: &str,
+        priority: RequestPriority,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        let id = validate_request_id(id)?;
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (comment {})", truncate_plan_text(comment))
+        };
+        if !dry_run.allow(&format!(
+            "set the priority of submit request {id} to {}{comment_part}",
+            priority.as_str()
+        )) {
+            return Ok(());
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot set a submit request's priority without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["request", &id.to_string()],
+            &[("cmd", "setpriority"), ("priority", priority.as_str())],
+        );
+        let body = self.http.post_text(&url, comment, &self.credentials)?;
+        if parse_status_ok(&body) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS setpriority response for submit request {id}"),
+            ))
+        }
+    }
+
+    /// Direct maintenance submit request `id` into incident
+    /// `incident` (`POST /request/:id?cmd=setincident&incident=<n>`),
+    /// with `comment` as the message left with the change. The
+    /// incident is the positive incident number; the server stays
+    /// the authority on whether it names an incident the request
+    /// may join. Requires credentials; dry-run records the plan
+    /// and posts nothing. Success is the `<status code="ok"/>`
+    /// body: any other body is a server error, never success.
+    pub fn set_request_incident(
+        &self,
+        id: &str,
+        incident: u64,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        let id = validate_request_id(id)?;
+        if incident == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "invalid OBS incident number: 0",
+            ));
+        }
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (comment {})", truncate_plan_text(comment))
+        };
+        if !dry_run.allow(&format!(
+            "set the incident of submit request {id} to {incident}{comment_part}"
+        )) {
+            return Ok(());
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot set a submit request's incident without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["request", &id.to_string()],
+            &[("cmd", "setincident"), ("incident", &incident.to_string())],
+        );
+        let body = self.http.post_text(&url, comment, &self.credentials)?;
+        if parse_status_ok(&body) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS setincident response for submit request {id}"),
+            ))
+        }
+    }
+
+    /// Wipe submit request `id`: change its state to `deleted`
+    /// (`POST /request/:id?cmd=changestate&newstate=deleted`), with
+    /// `comment` as the message left with the deletion. Deleting a
+    /// request is an admin-only server operation and destroys the
+    /// request record, so this is the one guarded path to it:
+    /// `confirmed` must be true in both modes, or the call refuses
+    /// before any plan or POST — naming the deletion is the
+    /// confirmation, and revoking is the unguarded way to withdraw
+    /// a request. The generic [`ObsClient::change_state`] and
+    /// [`ObsClient::try_change_state`] keep refusing `deleted`.
+    /// Requires credentials; dry-run records the plan and posts
+    /// nothing.
+    pub fn wipe_request(
+        &self,
+        id: &str,
+        comment: &str,
+        confirmed: bool,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        let id = validate_request_id(id)?;
+        if !confirmed {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "wiping submit request {id} deletes it; pass the explicit wipe confirmation, or revoke it instead"
+                ),
+            ));
+        }
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (comment {})", truncate_plan_text(comment))
+        };
+        if !dry_run.allow(&format!(
+            "wipe submit request {id}: change its state to deleted{comment_part} (unverified: dry-run does not read the request back)"
+        )) {
+            return Ok(());
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot wipe a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["request", &id.to_string()],
+            &[("cmd", "changestate"), ("newstate", "deleted")],
+        );
+        self.post_changestate_with_retry(
+            &url,
+            comment,
+            id,
+            RequestState::Deleted,
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    /// Clone submit request `id`'s packages into a new branch
+    /// project (`POST /source?cmd=branch&request=<id>`), with
+    /// `comment` as the branch message, and return the project the
+    /// clones landed in. The server branches every package the
+    /// request names into the caller's branch project. Requires
+    /// credentials; dry-run records the plan, posts nothing, and
+    /// returns `None` — the target project is the server's answer,
+    /// known only live. A response without a target project is a
+    /// server error, never an empty name.
+    pub fn clone_request(
+        &self,
+        id: &str,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        let id = validate_request_id(id)?;
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (comment {})", truncate_plan_text(comment))
+        };
+        if !dry_run.allow(&format!(
+            "clone the packages of submit request {id} into a branch project{comment_part}"
+        )) {
+            return Ok(None);
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot clone a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["source"],
+            &[("cmd", "branch"), ("request", &id.to_string())],
+        );
+        let body = self.http.post_text(&url, comment, &self.credentials)?;
+        let target = if parse_status_ok(&body) {
+            status_data(&body, "target_project").or_else(|| status_data(&body, "targetproject"))
+        } else {
+            None
+        };
+        match target {
+            Some(project) if valid_obs_name(&project) => Ok(Some(project)),
+            _ => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS clone response for submit request {id}"),
+            )),
+        }
+    }
+
+    /// Whether an accept error stops an approve-new run: a
+    /// credential failure (401/407, or no status recorded), a
+    /// missing credential, or a server-wide rate limit. A 403
+    /// permission denial is per-request — that request is
+    /// recorded refused and the rest still run.
+    fn approve_new_stops(err: &GeectlError) -> bool {
+        match err.kind() {
+            ErrorKind::MissingCredentials | ErrorKind::RateLimited => true,
+            ErrorKind::AuthFailed => matches!(err.status(), None | Some(401 | 407)),
+            _ => false,
+        }
+    }
+
+    /// Accept every request in `new` state targeting `project`
+    /// (and `package`, when given), with `comment` as the message
+    /// left with each accept: the bulk approve of a project's new
+    /// requests. The matching requests are searched first, in both
+    /// modes, so a dry-run lists exactly what a live run would
+    /// accept and records one plan line per request. Live, each
+    /// accept is attempted in search order; a refused accept is
+    /// recorded in its outcome and the rest still run, except an
+    /// credential failure or a rate limit, which stop the run
+    /// and return that error — retrying the remaining accepts
+    /// against failing credentials only spams the identity
+    /// provider, and the limit is server-wide, so its retry
+    /// information must survive. Accepts that already landed
+    /// stand and are named on the error. Requires credentials.
+    pub fn approve_new_requests(
+        &self,
+        project: &str,
+        package: Option<&str>,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<Vec<ApproveNewOutcome>, GeectlError> {
+        for (label, value) in [("project", Some(project)), ("package", package)] {
+            if let Some(value) = value
+                && !valid_obs_name(value)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        let mut search = RequestSearch::new()
+            .target_projects(vec![project.to_string()])
+            .states(vec![RequestState::New]);
+        if let Some(package) = package {
+            search = search.target_packages(vec![package.to_string()]);
+        }
+        let requests = self.search_requests(&search)?;
+        let mut outcomes = Vec::new();
+        for request in &requests {
+            let id = request.id.to_string();
+            match self.accept_request(&id, comment, false, dry_run) {
+                Ok(()) => outcomes.push(ApproveNewOutcome {
+                    id: request.id,
+                    accepted: !dry_run.enabled(),
+                    error: None,
+                }),
+                Err(err) if Self::approve_new_stops(&err) => {
+                    // Accepts that already landed stand; name
+                    // them on the error so the caller can tell
+                    // which requests were accepted.
+                    let landed: Vec<String> = outcomes
+                        .iter()
+                        .filter(|outcome| outcome.accepted)
+                        .map(|outcome| outcome.id.to_string())
+                        .collect();
+                    if landed.is_empty() {
+                        return Err(err);
+                    }
+                    return Err(GeectlError::new(
+                        err.kind(),
+                        format!(
+                            "{} (approve-new stopped; already accepted: {})",
+                            err.context,
+                            landed.join(", ")
+                        ),
+                    )
+                    .with_status_opt(err.status())
+                    .with_retry_after_signal(err.retry_after_signal()));
+                }
+                Err(err) => outcomes.push(ApproveNewOutcome {
+                    id: request.id,
+                    accepted: false,
+                    error: Some(err.to_string()),
+                }),
+            }
+        }
+        Ok(outcomes)
     }
 
     /// Best-effort [`ObsClient::change_state`]: try the state change,
@@ -12436,7 +12905,7 @@ description</description>
     fn change_state_rate_limited_read_back_does_not_reissue() {
         // POST 500, read-back 429: the server is throttling
         // now, so the POST is not re-issued on the retry
-        // cadence; the original POST error returns.
+        // cadence; the RateLimited error returns.
         let http = FakeHttp::new()
             .with_post_error_sequence(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
@@ -12455,7 +12924,7 @@ description</description>
         let err = obs
             .change_state("42", RequestState::Accepted, "looks good", false, &dry)
             .expect_err("a throttled read-back stops the retry");
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13235,6 +13704,564 @@ description</description>
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.post_calls().is_empty());
         assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn set_request_priority_posts_setpriority_with_the_comment() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=setpriority&priority=critical",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.set_request_priority("42", RequestPriority::Critical, "urgent", &dry)
+            .expect("priority posts");
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "urgent");
+        assert!(calls[0].2, "the change is credentialed");
+    }
+
+    #[test]
+    fn set_request_priority_dry_run_records_the_plan_and_posts_nothing() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        obs.set_request_priority("42", RequestPriority::Low, "", &dry)
+            .expect("dry-run priority records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: set the priority of submit request 42 to low".to_string()]
+        );
+    }
+
+    #[test]
+    fn set_request_priority_unexpected_response_is_error() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=setpriority&priority=low",
+            "<status code=\"not_found\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .set_request_priority("42", RequestPriority::Low, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn set_request_incident_posts_setincident_with_the_comment() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=setincident&incident=7",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.set_request_incident("42", 7, "into incident 7", &dry)
+            .expect("incident posts");
+        assert_eq!(http.post_calls()[0].1, "into incident 7");
+    }
+
+    #[test]
+    fn set_request_incident_refuses_zero_and_dry_run_posts_nothing() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let err = obs.set_request_incident("42", 0, "", &dry).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        obs.set_request_incident("42", 7, "", &dry)
+            .expect("dry-run incident records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: set the incident of submit request 42 to 7".to_string()]
+        );
+    }
+
+    #[test]
+    fn wipe_request_without_confirmation_refuses_in_both_modes() {
+        for live in [true, false] {
+            let http = FakeHttp::new();
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(!live);
+            let err = obs.wipe_request("42", "", false, &dry).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("explicit wipe confirmation"));
+            assert!(http.post_calls().is_empty());
+            assert!(dry.plan().is_empty());
+        }
+    }
+
+    #[test]
+    fn wipe_request_confirmed_posts_changestate_deleted() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=changestate&newstate=deleted",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.wipe_request("42", "spam", true, &dry)
+            .expect("wipe posts");
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "spam");
+    }
+
+    #[test]
+    fn wipe_lost_response_with_missing_read_back_stops_after_one_post() {
+        // The delete POST may have applied before its response was
+        // lost; a 404 read-back cannot distinguish "deleted by this
+        // POST" from "never existed", so it neither confirms success
+        // nor replays the wipe against a gone request. The uncertain
+        // outcome is preserved on the returned error.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=deleted",
+                &[ErrorKind::Timeout],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=deleted",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .wipe_request("42", "spam", true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn wipe_ambiguous_post_uncertainty_survives_later_rate_limit() {
+        // Timeout, read-back still new, re-issued POST throttled,
+        // read-back now missing: the 429 returns, but the earlier
+        // lost response's uncertainty survives on it.
+        let new_xml = REQUEST1_XML.replace("name=\"accepted\"", "name=\"new\"");
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=deleted",
+                &[ErrorKind::Timeout, ErrorKind::RateLimited],
+            )
+            .with_get_result_sequence(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                &[Ok(new_xml.as_str()), Err(ErrorKind::NotFound)],
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .wipe_request("42", "spam", true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(err.may_have_applied());
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn change_state_missing_read_back_still_retries_for_newly_filed_request() {
+        // Non-deleted targets keep the just-filed race: a 404
+        // read-back means not registered yet, so the POST re-issues.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        obs.change_state("42", RequestState::Accepted, "", false, &DryRun::new(false))
+            .expect("missing read-back retries for a newly filed request");
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn wipe_request_confirmed_dry_run_records_the_plan_and_posts_nothing() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        obs.wipe_request("42", "", true, &dry)
+            .expect("dry-run wipe records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: wipe submit request 42: change its state to deleted (unverified: dry-run does not read the request back)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn change_state_still_refuses_deleted_without_the_wipe_guard() {
+        // The generic paths keep refusing `deleted`: only the
+        // confirmed wipe reaches it.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .change_state("42", RequestState::Deleted, "", false, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("wipe_request"));
+        let err = obs
+            .try_change_state("42", RequestState::Deleted, "", false, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn clone_request_posts_branch_and_returns_the_target_project() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source?cmd=branch&request=42",
+            "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">home:alice:branches:devel:example</data></status>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let target = obs
+            .clone_request("42", "clone it", &dry)
+            .expect("clone posts");
+        assert_eq!(target.as_deref(), Some("home:alice:branches:devel:example"));
+        assert_eq!(http.post_calls()[0].1, "clone it");
+    }
+
+    #[test]
+    fn clone_request_dry_run_returns_none_and_posts_nothing() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let target = obs.clone_request("42", "", &dry).expect("dry-run clone");
+        assert_eq!(target, None);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: clone the packages of submit request 42 into a branch project"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn clone_request_without_a_target_project_is_error() {
+        for body in [
+            "<status code=\"ok\" />",
+            "<status code=\"not_found\" />",
+            "<status code=\"ok\"><data name=\"targetproject\">not a project!</data></status>",
+        ] {
+            let http = FakeHttp::new().with_post(
+                "https://api.opensuse.org/source?cmd=branch&request=42",
+                body,
+            );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let err = obs.clone_request("42", "", &dry).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "body: {body}");
+        }
+    }
+
+    fn approve_new_search_url(project: &str, package: Option<&str>) -> String {
+        let mut search = RequestSearch::new()
+            .target_projects(vec![project.to_string()])
+            .states(vec![RequestState::New]);
+        if let Some(package) = package {
+            search = search.target_packages(vec![package.to_string()]);
+        }
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", &search.match_expr().unwrap())],
+        )
+    }
+
+    const APPROVE_NEW_COLLECTION: &str = "<collection matches=\"2\"><request id=\"41\" creator=\"alice\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:example\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\" /></request><request id=\"42\" creator=\"bob\"><action type=\"submit\"><source project=\"home:bob\" package=\"bar\" /><target project=\"devel:example\" package=\"bar\" /></action><state name=\"new\" who=\"alice\" when=\"2026-12-19T00:00:00\" /></request></collection>";
+
+    #[test]
+    fn approve_new_requests_accepts_every_new_request() {
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let outcomes = obs
+            .approve_new_requests("devel:example", None, "approve all", &dry)
+            .expect("approve-new runs");
+        assert_eq!(
+            outcomes,
+            vec![
+                ApproveNewOutcome {
+                    id: 41,
+                    accepted: true,
+                    error: None
+                },
+                ApproveNewOutcome {
+                    id: 42,
+                    accepted: true,
+                    error: None
+                },
+            ]
+        );
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.post_calls()[0].1, "approve all");
+    }
+
+    #[test]
+    fn approve_new_requests_dry_run_lists_without_accepting() {
+        let http = FakeHttp::new().with_get(
+            &approve_new_search_url("devel:example", Some("foo")),
+            APPROVE_NEW_COLLECTION,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let outcomes = obs
+            .approve_new_requests("devel:example", Some("foo"), "", &dry)
+            .expect("dry-run approve-new lists");
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| !outcome.accepted));
+        assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+        assert!(http.post_calls().is_empty());
+        assert_eq!(dry.plan().len(), 2);
+    }
+
+    #[test]
+    fn approve_new_requests_records_a_refusal_and_continues() {
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::ServerError,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let outcomes = obs
+            .approve_new_requests("devel:example", None, "", &dry)
+            .expect("approve-new continues past a refusal");
+        assert!(!outcomes[0].accepted);
+        assert!(outcomes[0].error.is_some());
+        assert!(outcomes[1].accepted);
+    }
+
+    #[test]
+    fn approve_new_requests_stops_on_an_auth_failure() {
+        // The second accept must never be attempted against
+        // failing credentials.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::AuthFailed,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .approve_new_requests("devel:example", None, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn approve_new_requests_stops_on_a_rate_limit() {
+        // The limit is server-wide: the second accept must never
+        // be attempted, and the error propagates whole so its
+        // retry information survives.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::RateLimited,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .approve_new_requests("devel:example", None, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn approve_new_requests_records_a_403_and_continues() {
+        // A 403 is a per-request permission denial, not a
+        // credential failure: record it and accept the rest.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error_status(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::AuthFailed,
+                403,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let outcomes = obs
+            .approve_new_requests("devel:example", None, "", &dry)
+            .expect("approve-new continues past a 403");
+        assert!(!outcomes[0].accepted);
+        assert!(outcomes[0].error.is_some());
+        assert!(outcomes[1].accepted);
+    }
+
+    #[test]
+    fn approve_new_requests_stops_on_a_read_back_rate_limit() {
+        // POST 500, read-back 429: the throttle stops the run;
+        // the second accept is never attempted.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::ServerError,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/41?withhistory=1",
+                ErrorKind::RateLimited,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .approve_new_requests("devel:example", None, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn approve_new_requests_refuses_a_bad_project_name() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs
+            .approve_new_requests("not a project!", None, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    fn checkout_request(actions: Vec<RequestAction>) -> Request {
+        Request {
+            id: 42,
+            creator: "alice".to_string(),
+            title: None,
+            description: String::new(),
+            actions,
+            priority: None,
+            state: RequestStateInfo {
+                name: RequestState::New,
+                who: "alice".to_string(),
+                when: "2026-12-19T00:00:00".to_string(),
+                created: None,
+                superseded_by: None,
+                approver: None,
+                comment: String::new(),
+            },
+            reviews: Vec::new(),
+            history: Vec::new(),
+            accept_at: None,
+        }
+    }
+
+    fn checkout_submit_action(project: &str, package: &str, rev: Option<&str>) -> RequestAction {
+        RequestAction::Submit {
+            source_project: project.to_string(),
+            source_package: package.to_string(),
+            source_rev: rev.map(str::to_string),
+            target_project: Some("devel:example".to_string()),
+            target_package: Some(package.to_string()),
+            sourceupdate: None,
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        }
+    }
+
+    #[test]
+    fn request_checkout_sources_collects_submit_and_release_sources() {
+        let request = checkout_request(vec![
+            checkout_submit_action("home:alice", "foo", Some("3")),
+            RequestAction::MaintenanceRelease {
+                source_project: "home:alice:incident".to_string(),
+                source_package: Some("bar".to_string()),
+                target_project: "devel:example".to_string(),
+                target_package: Some("bar".to_string()),
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            },
+            // The same source at the same revision checks out once.
+            checkout_submit_action("home:alice", "foo", Some("3")),
+        ]);
+        let sources = request_checkout_sources(&request).expect("sources collect");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_rev.as_deref(), Some("3"));
+        assert_eq!(sources[1].source_package, "bar");
+        assert_eq!(sources[1].source_rev, None);
+    }
+
+    #[test]
+    fn request_checkout_sources_refuses_two_revisions_of_one_source() {
+        let request = checkout_request(vec![
+            checkout_submit_action("home:alice", "foo", Some("3")),
+            checkout_submit_action("home:alice", "foo", Some("4")),
+        ]);
+        let err = request_checkout_sources(&request).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("two revisions"));
+    }
+
+    #[test]
+    fn request_checkout_sources_refuses_a_request_without_a_source() {
+        let request = checkout_request(vec![RequestAction::Delete {
+            target_project: "devel:example".to_string(),
+            target_package: Some("foo".to_string()),
+            target_repository: None,
+        }]);
+        let err = request_checkout_sources(&request).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("nothing to check out"));
     }
 
     #[test]
