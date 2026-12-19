@@ -11,6 +11,10 @@ fo = "fo"
 # `searchd` is the Sphinx search daemon's binary name, not a typo.
 searchd = "searchd"
 
+# `priorize` is the alias spelling osc itself accepts for
+# `request prioritize`; the shim accepts it verbatim.
+priorize = "priorize"
+
 # Verbatim upstream files are excluded: their text is not ours to fix.
 [files]
 extend-exclude = ["tests/local_build_e2e/tumbleweed.conf"]

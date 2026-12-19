@@ -20,7 +20,10 @@
 //! working-copy and filing leaves; `lbl` reads a local build log;
 //! `rbl` reads a remote build log; `mbranch` branches a maintained
 //! package (with `-c` composing the checkout); `maintained`/`sm`
-//! list maintained instances; `mr` files a maintenance incident.
+//! list maintained instances; `mr` files a maintenance incident;
+//! `request`/`rq` maps the prioritize, wipe, setincident, clone,
+//! checkout, and approvenew actions onto the matching
+//! `geectl request` leaves.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -656,6 +659,153 @@ pub enum OscCommand {
         #[arg(short, long, hide = true)]
         attribute: Option<String>,
     },
+    /// Act on a submit request (alias: rq). Only the actions the
+    /// matching `geectl request` leaves cover are shimmed; the
+    /// rest fail naming that leaf.
+    #[command(alias = "rq")]
+    Request {
+        /// The message left with the action (the leaf's
+        /// `--comment`). Optional: no editor opens without it.
+        /// Values starting with `-` are taken literally. Global
+        /// within `request`, so it parses before the action
+        /// (`osc rq -m TEXT wipe ID`) and after it
+        /// (`osc rq wipe ID -m TEXT`), like osc.
+        #[arg(
+            short,
+            long,
+            alias = "comment",
+            global = true,
+            allow_hyphen_values = true
+        )]
+        message: Option<String>,
+        /// Hidden unmapped flag: osc's `--force` enforces a wipe
+        /// or an approvenew accept past the server checks; the
+        /// geectl leaves have no equivalent, so those actions
+        /// refuse it instead of dropping it. Actions osc ignores
+        /// it on keep ignoring it.
+        #[arg(short, long, hide = true, global = true)]
+        force: bool,
+        #[command(subcommand)]
+        action: Option<OscRequestCommand>,
+    },
+}
+
+/// The shimmed `osc request` actions. Positional shapes and
+/// spellings mirror osc; the kebab-case geectl spellings
+/// (`set-incident`, `approve-new`) parse as aliases too.
+#[derive(Debug, Subcommand)]
+pub enum OscRequestCommand {
+    /// Set a request's priority (alias: priorize, osc's spelling).
+    #[command(alias = "priorize")]
+    Prioritize {
+        /// The request id.
+        id: String,
+        /// The priority to set.
+        #[arg(value_parser = ["critical", "important", "moderate", "low"])]
+        priority: String,
+    },
+    /// Wipe a request: change its state to deleted.
+    Wipe {
+        /// The request id.
+        id: String,
+        /// Hidden unmapped flag: revoking a declined request
+        /// instead of wiping it has no geectl equivalent.
+        #[arg(long = "or-revoke", hide = true)]
+        or_revoke: bool,
+    },
+    /// Direct a maintenance request into an incident (alias:
+    /// set-incident).
+    #[command(name = "setincident", alias = "set-incident")]
+    SetIncident {
+        /// The request id.
+        id: String,
+        /// The incident number to direct the request into.
+        incident: u64,
+    },
+    /// Clone a request's packages into a branch project.
+    Clone {
+        /// The request id.
+        id: String,
+    },
+    /// Check out a request's source packages (alias: co).
+    #[command(alias = "co")]
+    Checkout {
+        /// The request id.
+        id: String,
+    },
+    /// Accept every request in `new` state targeting a project
+    /// (alias: approve-new). No confirmation prompt: the
+    /// invocation is the confirmation, `--dry-run` previews.
+    #[command(name = "approvenew", alias = "approve-new")]
+    ApproveNew {
+        /// The project the new requests target (or `-P`).
+        project: Option<String>,
+        /// The project the new requests target, by flag.
+        #[arg(short = 'P', long = "project")]
+        project_flag: Option<String>,
+        /// Only requests targeting this package in the project.
+        #[arg(short, long)]
+        package: Option<String>,
+    },
+    /// Hidden unshimmed actions: each fails naming the geectl
+    /// leaf that covers it instead of a bare parse error. The
+    /// trailing words are swallowed so flags osc accepts there
+    /// still reach the pointer.
+    #[command(name = "list", alias = "ls", hide = true)]
+    List {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Log {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Show {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Accept {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Decline {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Revoke {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Reopen {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Supersede {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Approve {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    Cancelapproval {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Hidden catch-all: a bare numeric id (osc shows the
+    /// request) and any other word reach the pointer error
+    /// instead of a bare parse error.
+    #[command(external_subcommand, hide = true)]
+    Other(Vec<String>),
 }
 
 /// Translate parsed osc args into geectl steps. Pure except for the
@@ -1275,12 +1425,180 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
             }
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
         }
+        OscCommand::Request {
+            message,
+            force,
+            action,
+        } => {
+            let argv = request_argv(message, *force, action)?;
+            steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
+        }
     }
     Ok(OscPlan {
         steps,
         live,
         instance,
     })
+}
+
+/// Translate one `osc request` action into its `geectl request`
+/// argv (without `--live`/`--instance`, which the caller adds).
+/// The `-m` message is the leaf's `--comment`, optional on every
+/// action: osc opens an editor or a confirmation prompt where
+/// geectl is non-interactive, so no message means an empty
+/// comment and no prompt ever runs. A wipe supplies
+/// `--confirm-wipe`: naming the action is the confirmation, in
+/// dry-run as in live, where the leaf requires the flag.
+fn request_argv(
+    message: &Option<String>,
+    force: bool,
+    action: &Option<OscRequestCommand>,
+) -> Result<Vec<String>, GeectlError> {
+    let Some(action) = action else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "osc request needs an action; shimmed actions: prioritize (priorize), wipe, setincident (set-incident), clone, checkout (co), approvenew (approve-new); the rest run as `geectl request` itself (search, show, log, accept, decline, revoke, supersede)",
+        ));
+    };
+    // The comment every action but checkout leaves; checkout
+    // ignores `-m`, like osc, empty or not.
+    let comment = |argv: &mut Vec<String>| -> Result<(), GeectlError> {
+        if let Some(text) = message {
+            if text.trim().is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the -m message is empty; pass a non-empty message or none",
+                ));
+            }
+            // `=` form: a comment may open with `- `.
+            argv.push(format!("--comment={text}"));
+        }
+        Ok(())
+    };
+    let force_refusal = |action: &str| -> Result<(), GeectlError> {
+        refuse_if(
+            force,
+            &format!(
+                "osc request {action} --force enforces the change past the server checks; the geectl leaf has no equivalent — run it without --force and answer the refusal it reports"
+            ),
+        )
+    };
+    let unshimmed = |action: &str, leaf: &str| -> GeectlError {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("osc request {action} is not shimmed; run `geectl request {leaf}` instead"),
+        )
+    };
+    let mut argv = vec!["request".to_string()];
+    match action {
+        OscRequestCommand::Prioritize { id, priority } => {
+            argv.push("prioritize".to_string());
+            argv.push(id.clone());
+            argv.push(priority.clone());
+            comment(&mut argv)?;
+        }
+        OscRequestCommand::Wipe { id, or_revoke } => {
+            refuse_if(
+                *or_revoke,
+                "osc request wipe --or-revoke revokes a declined request instead of wiping it; no geectl equivalent — check the state with `geectl request show` and run `geectl request revoke` or `geectl request wipe` explicitly",
+            )?;
+            force_refusal("wipe")?;
+            argv.push("wipe".to_string());
+            argv.push(id.clone());
+            argv.push("--confirm-wipe".to_string());
+            comment(&mut argv)?;
+        }
+        OscRequestCommand::SetIncident { id, incident } => {
+            argv.push("set-incident".to_string());
+            argv.push(id.clone());
+            argv.push(incident.to_string());
+            comment(&mut argv)?;
+        }
+        OscRequestCommand::Clone { id } => {
+            argv.push("clone".to_string());
+            argv.push(id.clone());
+            comment(&mut argv)?;
+        }
+        OscRequestCommand::Checkout { id } => {
+            argv.push("checkout".to_string());
+            argv.push(id.clone());
+        }
+        OscRequestCommand::ApproveNew {
+            project,
+            project_flag,
+            package,
+        } => {
+            force_refusal("approvenew")?;
+            let project = match (project, project_flag) {
+                (Some(positional), Some(flagged)) if positional != flagged => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "osc request approvenew names two projects ({positional} and -P {flagged}); pass one"
+                        ),
+                    ));
+                }
+                (Some(positional), _) => positional.clone(),
+                (None, Some(flagged)) => flagged.clone(),
+                (None, None) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "osc request approvenew needs PROJECT (or -P PROJECT)",
+                    ));
+                }
+            };
+            argv.push("approve-new".to_string());
+            argv.push(project);
+            if let Some(package) = package {
+                argv.push("--package".to_string());
+                argv.push(package.clone());
+            }
+            comment(&mut argv)?;
+        }
+        OscRequestCommand::List { .. } => return Err(unshimmed("list", "search")),
+        OscRequestCommand::Log { .. } => return Err(unshimmed("log", "log ID")),
+        OscRequestCommand::Show { .. } => return Err(unshimmed("show", "show ID")),
+        OscRequestCommand::Accept { .. } => {
+            return Err(unshimmed("accept", "accept ID --comment TEXT"));
+        }
+        OscRequestCommand::Decline { .. } => {
+            return Err(unshimmed("decline", "decline ID --comment TEXT"));
+        }
+        OscRequestCommand::Revoke { .. } => {
+            return Err(unshimmed("revoke", "revoke ID --comment TEXT"));
+        }
+        OscRequestCommand::Reopen { .. } => {
+            return Err(unshimmed("reopen", "change-state ID new --comment TEXT"));
+        }
+        OscRequestCommand::Supersede { .. } => {
+            return Err(unshimmed("supersede", "supersede OLD_ID NEW_ID"));
+        }
+        OscRequestCommand::Approve { .. } => {
+            return Err(unshimmed(
+                "approve",
+                "change-review-state ID accepted --user/--group/--project/--package",
+            ));
+        }
+        OscRequestCommand::Cancelapproval { .. } => {
+            return Err(unshimmed(
+                "cancelapproval",
+                "change-review-state ID new --user/--group/--project/--package",
+            ));
+        }
+        OscRequestCommand::Other(words) => {
+            let first = words.first().cloned().unwrap_or_default();
+            if !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(unshimmed(&first, &format!("show {first}")));
+            }
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "osc request {first} is not a shimmed action; shimmed actions: prioritize (priorize), wipe, setincident (set-incident), clone, checkout (co), approvenew (approve-new); the rest run as `geectl request` itself (search, show, log, accept, decline, revoke, supersede)"
+                ),
+            ));
+        }
+    }
+    Ok(argv)
 }
 
 /// The `-m`/`-F` flags of a filing verb, if it is one: the single
@@ -1654,7 +1972,7 @@ fn maintained_argv(
 fn shim_commands_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::InvalidInput,
-        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr); everything else runs as geectl itself",
+        "no osc command given; shimmed verbs: checkout (co), update (up), status (st), diff, log, add, commit (ci, checkin), submit-request (sr, submitreq), local-build-log (lbl), remote-build-log (rbl, rbuildlog, remotebuildlog), mbranch, maintained, sm, maintenance-request (mr), request (rq); everything else runs as geectl itself",
     )
 }
 
@@ -1817,6 +2135,7 @@ mod tests {
         let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
         assert!(err.context.contains("checkout (co)"));
         assert!(err.context.contains("maintenance-request (mr)"));
+        assert!(err.context.contains("request (rq)"));
     }
 
     #[test]
@@ -2737,6 +3056,9 @@ mod tests {
             vec!["osc", "sr", "SP", "SQ", "TP", "TQ"],
             vec!["osc", "rbl", "P", "Q", "R", "A"],
             vec!["osc", "log", "P", "Q"],
+            vec!["osc", "rq", "prioritize", "42", "low"],
+            vec!["osc", "rq", "wipe", "42"],
+            vec!["osc", "rq", "approvenew", "P"],
         ] {
             let cli = parse(&args);
             assert!(translate(&cli, &ctx).is_ok(), "{args:?}");
@@ -2995,6 +3317,254 @@ mod tests {
         assert_eq!(
             to_std(run_step(&plan)),
             ["geectl", "status", "--live", "--instance", "factory"]
+        );
+    }
+
+    #[test]
+    fn request_actions_map_to_the_request_leaves() {
+        // (argv, translated argv). Live by default, like every
+        // shim mutation; `-m` is the leaf's `--comment`.
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "osc",
+                    "request",
+                    "prioritize",
+                    "42",
+                    "critical",
+                    "-m",
+                    "now",
+                ],
+                &[
+                    "geectl",
+                    "request",
+                    "prioritize",
+                    "42",
+                    "critical",
+                    "--comment=now",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "priorize", "42", "low"],
+                &["geectl", "request", "prioritize", "42", "low", "--live"],
+            ),
+            (
+                &["osc", "rq", "wipe", "42", "-m", "gone"],
+                &[
+                    "geectl",
+                    "request",
+                    "wipe",
+                    "42",
+                    "--confirm-wipe",
+                    "--comment=gone",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "setincident", "42", "7"],
+                &["geectl", "request", "set-incident", "42", "7", "--live"],
+            ),
+            (
+                &["osc", "rq", "set-incident", "42", "7", "--comment", "in"],
+                &[
+                    "geectl",
+                    "request",
+                    "set-incident",
+                    "42",
+                    "7",
+                    "--comment=in",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "clone", "42", "-m", "branch it"],
+                &[
+                    "geectl",
+                    "request",
+                    "clone",
+                    "42",
+                    "--comment=branch it",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "checkout", "42"],
+                &["geectl", "request", "checkout", "42", "--live"],
+            ),
+            (
+                &["osc", "rq", "co", "42"],
+                &["geectl", "request", "checkout", "42", "--live"],
+            ),
+            (
+                &["osc", "rq", "approvenew", "P", "-m", "ok"],
+                &[
+                    "geectl",
+                    "request",
+                    "approve-new",
+                    "P",
+                    "--comment=ok",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "approve-new", "P", "-p", "Q"],
+                &[
+                    "geectl",
+                    "request",
+                    "approve-new",
+                    "P",
+                    "--package",
+                    "Q",
+                    "--live",
+                ],
+            ),
+            (
+                &["osc", "rq", "approvenew", "-P", "P", "--package", "Q"],
+                &[
+                    "geectl",
+                    "request",
+                    "approve-new",
+                    "P",
+                    "--package",
+                    "Q",
+                    "--live",
+                ],
+            ),
+        ];
+        for (argv, want) in cases {
+            let cli = parse(argv);
+            let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+            assert!(plan.live, "{argv:?}");
+            assert_eq!(to_std(run_step(&plan)), *want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn request_message_parses_before_and_after_the_action() {
+        // osc's `-m` is a request-level option: both placements
+        // parse, and a hyphen-leading message survives verbatim.
+        for argv in [
+            &["osc", "rq", "-m", "- bullet", "wipe", "42"][..],
+            &["osc", "rq", "wipe", "-m", "- bullet", "42"][..],
+            &["osc", "rq", "wipe", "42", "--message=- bullet"][..],
+        ] {
+            let cli = parse(argv);
+            let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+            assert!(
+                to_std(run_step(&plan)).contains(&"--comment=- bullet".to_string()),
+                "{argv:?}"
+            );
+        }
+        // Checkout ignores `-m`, like osc, even an empty one.
+        let cli = parse(&["osc", "rq", "checkout", "42", "-m", ""]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "request", "checkout", "42", "--live"]
+        );
+        // An explicit empty message elsewhere is a usage error,
+        // never an empty comment filed silently.
+        let cli = parse(&["osc", "rq", "wipe", "42", "-m", "  "]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(err.context.contains("-m message is empty"));
+    }
+
+    #[test]
+    fn request_wipe_dry_run_still_confirms() {
+        // The leaf requires `--confirm-wipe` in both modes; the
+        // dry-run plan carries it and drops `--live`.
+        let cli = parse(&["osc", "--dry-run", "rq", "wipe", "42"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert!(!plan.live);
+        assert_eq!(
+            to_std(run_step(&plan)),
+            ["geectl", "request", "wipe", "42", "--confirm-wipe"]
+        );
+    }
+
+    #[test]
+    fn request_approvenew_project_forms() {
+        // Positional and `-P` naming the same project agree.
+        let cli = parse(&["osc", "rq", "approvenew", "P", "-P", "P"]);
+        let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
+        assert!(to_std(run_step(&plan)).contains(&"P".to_string()));
+        // Two different projects refuse instead of picking one.
+        let cli = parse(&["osc", "rq", "approvenew", "P", "-P", "Q"]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(err.context.contains("two projects"));
+        // No project at all names what is missing.
+        let cli = parse(&["osc", "rq", "approvenew"]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(err.context.contains("needs PROJECT"));
+    }
+
+    #[test]
+    fn request_unmapped_flags_and_actions_name_the_leaf() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["osc", "rq", "wipe", "42", "--force"], "no equivalent"),
+            (&["osc", "rq", "wipe", "42", "-f"], "no equivalent"),
+            (&["osc", "rq", "-f", "approvenew", "P"], "no equivalent"),
+            (
+                &["osc", "rq", "wipe", "42", "--or-revoke"],
+                "no geectl equivalent",
+            ),
+            (&["osc", "rq"], "shimmed actions"),
+            (&["osc", "request"], "shimmed actions"),
+            (&["osc", "rq", "list"], "geectl request search"),
+            (&["osc", "rq", "ls", "-M"], "geectl request search"),
+            (&["osc", "rq", "log", "42"], "geectl request log"),
+            (&["osc", "rq", "show", "42"], "geectl request show"),
+            (&["osc", "rq", "accept", "42"], "geectl request accept"),
+            (&["osc", "rq", "decline", "42"], "geectl request decline"),
+            (&["osc", "rq", "revoke", "42"], "geectl request revoke"),
+            (&["osc", "rq", "reopen", "42"], "change-state"),
+            (
+                &["osc", "rq", "supersede", "1", "2"],
+                "geectl request supersede",
+            ),
+            (&["osc", "rq", "approve", "42"], "change-review-state"),
+            (
+                &["osc", "rq", "cancelapproval", "42"],
+                "change-review-state",
+            ),
+        ];
+        for (argv, want) in cases {
+            let cli = parse(argv);
+            let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+            assert!(
+                err.context.contains(want),
+                "{argv:?} should name {want:?}, got: {}",
+                err.context
+            );
+        }
+        // `--force` on an action osc ignores it on stays ignored.
+        let cli = parse(&["osc", "rq", "prioritize", "42", "low", "-f"]);
+        assert!(translate(&cli, &ctx(&[], &no_wc)).is_ok());
+    }
+
+    #[test]
+    fn request_bad_values_fail_at_parse() {
+        // The priority set and the incident number are typed at
+        // parse, like the leaves type them.
+        assert!(OscCli::try_parse_from(["osc", "rq", "prioritize", "42", "urgent"]).is_err());
+        assert!(OscCli::try_parse_from(["osc", "rq", "setincident", "42", "x"]).is_err());
+        assert!(OscCli::try_parse_from(["osc", "rq", "wipe"]).is_err());
+        // Unknown words and a bare numeric id parse into the
+        // catch-all and fail in translate with the pointer.
+        let cli = parse(&["osc", "rq", "frobnicate", "42"]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(
+            err.context.contains("not a shimmed action"),
+            "{}",
+            err.context
+        );
+        let cli = parse(&["osc", "rq", "42"]);
+        let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
+        assert!(
+            err.context.contains("geectl request show 42"),
+            "{}",
+            err.context
         );
     }
 
