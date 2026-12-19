@@ -381,23 +381,175 @@ fn value_shape(name: &str) -> ValueShape {
 /// changes.
 const REDACTED: &str = "[redacted]";
 
-/// Read a run of name characters (`[A-Za-z0-9_-]`) starting at
-/// `start`. Returns the index just past the run and the name, or
-/// `None` when there is no name character at `start`.
-fn read_name(body: &str, start: usize) -> Option<(usize, &str)> {
+/// The length of the entity reference opening `text`
+/// (`&foo;`, `&#119;`) and whether it is unknown, or `None`
+/// when `text` does not open with one. The five predefined
+/// entities and decodable character references are
+/// resolvable; anything else is unresolvable.
+fn entity_ref_len(text: &str) -> Option<(usize, bool)> {
+    let after = text.strip_prefix('&')?;
+    let reference_len = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_'))
+        .map(|c| c.len_utf8())
+        .sum::<usize>();
+    let reference = &after[..reference_len];
+    if reference.is_empty() || !after[reference_len..].starts_with(';') {
+        return None;
+    }
+    let resolvable = match reference {
+        "amp" | "lt" | "gt" | "apos" | "quot" => true,
+        _ => reference
+            .strip_prefix('#')
+            .and_then(|digits| {
+                let value = match digits.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => digits.parse::<u32>().ok(),
+                };
+                value.and_then(char::from_u32)
+            })
+            .is_some(),
+    };
+    Some((1 + reference_len + 1, !resolvable))
+}
+
+/// The length of the backslash escape opening `text`
+/// (`\uXXXX`, `\u{...}`, `\xXX`), or `None`.
+fn escape_len(text: &str) -> Option<usize> {
+    let after = text.strip_prefix('\\')?;
+    if let Some(rest) = after.strip_prefix('u') {
+        if let Some(braced) = rest.strip_prefix('{') {
+            let close = braced.find('}')?;
+            return Some(3 + close + 1);
+        }
+        let digits = rest
+            .chars()
+            .take(4)
+            .filter(|c| c.is_ascii_hexdigit())
+            .count();
+        return (digits == 4).then_some(2 + 4);
+    }
+    if let Some(rest) = after.strip_prefix('x') {
+        let digits = rest
+            .chars()
+            .take(2)
+            .filter(|c| c.is_ascii_hexdigit())
+            .count();
+        return (digits == 2).then_some(2 + 2);
+    }
+    None
+}
+
+/// Read one name candidate starting at `start`: name
+/// characters (`[A-Za-z0-9_.-]`, plus `:` when `allow_colon`
+/// for XML qualified names) interleaved with the spellings a
+/// name can hide in — entity references, percent-encoding,
+/// backslash escapes, and invisible format characters — so
+/// the whole spelled name reaches the shared judge
+/// (`crate::url::is_credential_name`) instead of the first
+/// plain fragment. Returns the index just past the candidate
+/// and whether an unknown entity makes it unresolvable.
+/// `None` when no name spelling sits at `start`.
+fn read_name_candidate(body: &str, start: usize, allow_colon: bool) -> Option<(usize, bool)> {
+    read_name_candidate_inner(body, start, allow_colon, false)
+}
+
+fn read_name_candidate_inner(
+    body: &str,
+    start: usize,
+    allow_colon: bool,
+    join_words: bool,
+) -> Option<(usize, bool)> {
     let bytes = body.as_bytes();
     let mut end = start;
-    while end < bytes.len()
-        && (bytes[end].is_ascii_alphanumeric()
-            || bytes[end] == b'_'
-            || bytes[end] == b'-'
-            || bytes[end] == b'.')
-    {
-        end += 1;
+    let mut unresolvable = false;
+    let mut saw_name_char = false;
+    loop {
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'_' | b'-' | b'.')
+                || (allow_colon && bytes[end] == b':'))
+        {
+            saw_name_char = true;
+            end += 1;
+        }
+        // Fullwidth ASCII reads as the letter it spells.
+        if end < bytes.len() {
+            let c = body[end..].chars().next().unwrap();
+            if ('\u{ff10}'..='\u{ff19}').contains(&c)
+                || ('\u{ff21}'..='\u{ff3a}').contains(&c)
+                || ('\u{ff41}'..='\u{ff5a}').contains(&c)
+            {
+                saw_name_char = true;
+                end += c.len_utf8();
+                continue;
+            }
+            // A name split by one space or `+` (`pass word`,
+            // `pass+word`) is one spelled name in prose.
+            if join_words
+                && !unresolvable
+                && saw_name_char
+                && matches!(c, ' ' | '+')
+                && body[end + c.len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_alphanumeric())
+                && crate::url::is_credential_name(&format!(
+                    "{}{}",
+                    &body[start..end],
+                    body[end + c.len_utf8()..]
+                        .chars()
+                        .take_while(|next| next.is_ascii_alphanumeric())
+                        .collect::<String>()
+                ))
+            {
+                end += c.len_utf8();
+                continue;
+            }
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let rest = &body[end..];
+        if bytes[end] == b'&'
+            && let Some((len, unknown)) = entity_ref_len(rest)
+        {
+            unresolvable |= unknown;
+            end += len;
+            continue;
+        }
+        if bytes[end] == b'%'
+            && rest.len() >= 3
+            && rest.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit())
+        {
+            end += 3;
+            continue;
+        }
+        if bytes[end] == b'\\'
+            && let Some(len) = escape_len(rest)
+        {
+            end += len;
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        if crate::url::is_name_format_char(c) {
+            end += c.len_utf8();
+            continue;
+        }
+        break;
     }
+    let _ = saw_name_char;
     if end == start {
         return None;
     }
+    Some((end, unresolvable))
+}
+
+/// Read a name candidate starting at `start`. Returns the
+/// index just past it and the spelled name, or `None` when
+/// there is no name spelling at `start`.
+fn read_name(body: &str, start: usize) -> Option<(usize, &str)> {
+    let (end, _) = read_name_candidate(body, start, false)?;
     Some((end, &body[start..end]))
 }
 
@@ -694,7 +846,7 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
                 tag_is_credential || named_credential,
             );
         };
-        if attr_name.eq_ignore_ascii_case("name")
+        if crate::url::normalize_name(attr_name) == "name"
             && decoded_name_is_credential(&body[pos + 1..close])
         {
             named_credential = true;
@@ -751,7 +903,7 @@ fn raw_name_attr_is_credential(body: &str, from: usize) -> bool {
             continue;
         };
         pos = name_end;
-        if !attr_name.eq_ignore_ascii_case("name") {
+        if crate::url::normalize_name(attr_name) != "name" {
             continue;
         }
         let mut value_pos = pos;
@@ -924,8 +1076,21 @@ fn redact_credential_shapes_inner(text: &str, scheme: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic()
-            && (i == 0 || !is_shape_word_byte(bytes[i - 1]))
+        // A spelled token is judged at its first character
+        // only: a start inside it (after a letter, a format
+        // character, or an entity tail) is the same token,
+        // and re-judging every interior start is quadratic
+        // on a long spelled word.
+        let at_token_start = text[..i].chars().next_back().is_none_or(|prev| {
+            !(prev.is_ascii_alphanumeric()
+                || matches!(prev, '_' | '-' | ';')
+                || crate::url::is_name_format_char(prev))
+        });
+        if at_token_start
+            && (bytes[i].is_ascii_alphabetic()
+                || matches!(bytes[i], b'&' | b'%' | b'\\')
+                || ('\u{ff21}'..='\u{ff5a}').contains(&text[i..].chars().next().unwrap())
+                || crate::url::is_name_format_char(text[i..].chars().next().unwrap()))
             && let Some(end) = credential_shape_end(&text, i)
         {
             out.push_str(REDACTED);
@@ -934,8 +1099,11 @@ fn redact_credential_shapes_inner(text: &str, scheme: bool) -> String {
         }
         // An auth scheme keeps its name; only the credential goes.
         if scheme
-            && bytes[i].is_ascii_alphabetic()
-            && (i == 0 || !is_shape_word_byte(bytes[i - 1]))
+            && at_token_start
+            && (bytes[i].is_ascii_alphabetic()
+                || matches!(bytes[i], b'&' | b'%' | b'\\')
+                || ('\u{ff21}'..='\u{ff5a}').contains(&text[i..].chars().next().unwrap())
+                || crate::url::is_name_format_char(text[i..].chars().next().unwrap()))
             && let Some((scheme_end, value_end)) = auth_scheme_value(&text, i)
         {
             out.push_str(&text[i..scheme_end]);
@@ -951,18 +1119,77 @@ fn redact_credential_shapes_inner(text: &str, scheme: bool) -> String {
     out
 }
 
-fn is_shape_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-}
-
 fn is_credential_value_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
 }
 
-/// The end of a known-prefix credential starting at `start`, when
-/// the tail is long enough to be a credential.
+/// The end of the spelled token at `start`: credential
+/// bytes interleaved with entity references, percent
+/// encoding, escapes, and invisible format characters, so a
+/// prefix or value spelled through them is one token.
+fn spelled_token_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    loop {
+        while end < bytes.len() && is_credential_value_byte(bytes[end]) {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let rest = &text[end..];
+        if bytes[end] == b'&'
+            && let Some((len, _)) = entity_ref_len(rest)
+        {
+            end += len;
+            continue;
+        }
+        if bytes[end] == b'%'
+            && rest.len() >= 3
+            && rest.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit())
+        {
+            end += 3;
+            continue;
+        }
+        if bytes[end] == b'\\'
+            && let Some(len) = escape_len(rest)
+        {
+            end += len;
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        if crate::url::is_name_format_char(c) || ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+            end += c.len_utf8();
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+/// A spelled token read as itself: spelling layers peeled
+/// and invisible format characters dropped.
+fn spelled_token(text: &str) -> String {
+    crate::url::decode_name_spelling(text)
+        .chars()
+        .filter(|c| !crate::url::is_name_format_char(*c))
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            other => other,
+        })
+        .collect()
+}
+
+/// The end of a known-prefix credential starting at `start`,
+/// when the tail is long enough to be a credential. The
+/// prefix is judged spelled (`gh&#112;_...`,
+/// `gh\u{200b}p_...` read as `ghp_...`).
 fn credential_shape_end(text: &str, start: usize) -> Option<usize> {
-    let rest = &text[start..];
+    let end = spelled_token_end(text, start);
+    if end == start {
+        return None;
+    }
+    let token = spelled_token(&text[start..end]);
     // (prefix, minimum tail length after the prefix)
     const PREFIXES: &[(&str, usize)] = &[
         ("github_pat_", 20),
@@ -981,63 +1208,102 @@ fn credential_shape_end(text: &str, start: usize) -> Option<usize> {
         ("sk-", 20),
     ];
     for (prefix, min_tail) in PREFIXES {
-        if let Some(tail) = rest.strip_prefix(prefix) {
+        if let Some(tail) = token.strip_prefix(prefix) {
             let tail_len = tail
                 .bytes()
                 .take_while(|b| is_credential_value_byte(*b))
                 .count();
             if tail_len >= *min_tail {
-                return Some(start + prefix.len() + tail_len);
+                return Some(end);
             }
             return None;
         }
     }
     // An AWS access key id: `AKIA` plus sixteen upper-case/digit
     // characters, exactly.
-    if let Some(tail) = rest.strip_prefix("AKIA") {
+    if let Some(tail) = token.strip_prefix("AKIA") {
         let tail_len = tail
             .bytes()
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             .count();
         if tail_len >= 16 {
-            return Some(start + 4 + tail_len);
+            return Some(end);
         }
     }
     None
 }
 
-/// An auth scheme at `start` (`Bearer`, `Basic`, `Token`, any
-/// case) followed by its credential: returns the scheme's end and
-/// the credential's end. The credential is at least eight
-/// credential characters, so prose (`bearer token expired`) is
-/// not a shape.
+/// An auth scheme at `start` (`Bearer`, `Basic`, `Token`,
+/// any case or spelling — entity, escape, percent, or
+/// zero-width split) followed by its credential: returns
+/// the scheme's end and the credential's end. The separator
+/// is whitespace (any Unicode space), `:` or `=`, with an
+/// optional closing quote on a quoted scheme word; the
+/// credential is at least eight credential characters, so
+/// prose (`bearer <redacted> expired`) is not a shape.
 fn auth_scheme_value(text: &str, start: usize) -> Option<(usize, usize)> {
-    let rest = &text[start..];
-    for scheme in ["bearer", "basic", "token"] {
-        let Some(after) = rest.get(..scheme.len()) else {
-            continue;
-        };
-        if !after.eq_ignore_ascii_case(scheme) {
-            continue;
-        }
-        let bytes = rest.as_bytes();
-        let mut i = scheme.len();
-        if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
-            return None;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let value_start = i;
-        while i < bytes.len() && is_credential_value_byte(bytes[i]) {
-            i += 1;
-        }
-        if i - value_start >= 8 {
-            return Some((start + scheme.len(), start + i));
-        }
+    let (candidate_end, _) = read_name_candidate(text, start, false)?;
+    // A format character or compound separator glued to the
+    // value (`Bearer\u{200b}value`, `Bearer-value`) is part
+    // of the candidate run; the scheme word ends there.
+    let scheme_end = text[start..candidate_end]
+        .char_indices()
+        .find(|(_, c)| {
+            crate::url::is_name_format_char(*c)
+                || matches!(c, '-' | '_' | '.' | '/' | ',' | ';' | '|')
+        })
+        .map_or(candidate_end, |(offset, _)| {
+            // Only split when the head alone is a scheme word;
+            // a spelled scheme (`bear-er`) stays whole.
+            let head = &text[start..start + offset];
+            if matches!(
+                crate::url::normalize_name(head).as_str(),
+                "bearer" | "basic" | "token" | "digest" | "negotiate" | "apikey"
+            ) {
+                start + offset
+            } else {
+                candidate_end
+            }
+        });
+    let scheme = crate::url::normalize_name(&text[start..scheme_end]);
+    if !matches!(
+        scheme.as_str(),
+        "bearer" | "basic" | "token" | "digest" | "negotiate" | "apikey"
+    ) {
         return None;
     }
-    None
+    let bytes = text.as_bytes();
+    let mut i = scheme_end;
+    // A quoted scheme word keeps its closing quote as syntax.
+    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+        i += 1;
+    }
+    let mut saw_separator = false;
+    while i < bytes.len() {
+        let c = text[i..].chars().next().unwrap();
+        if c.is_whitespace() || crate::url::is_name_format_char(c) {
+            saw_separator = true;
+            i += c.len_utf8();
+        } else if matches!(c, ':' | '=' | '-' | '_' | '.' | '/' | ',' | ';' | '|') {
+            saw_separator = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_separator {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+        i += 1;
+    }
+    let value_end = spelled_token_end(text, i);
+    let value = spelled_token(&text[i..value_end]);
+    let value_len = value
+        .bytes()
+        .take_while(|b| is_credential_value_byte(*b))
+        .count();
+    (value_len >= 8).then_some((scheme_end, value_end))
 }
 
 /// A PEM private-key block keeps its BEGIN/END markers; the key
@@ -1211,71 +1477,10 @@ fn sanitize_sentinel(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// The length of the unknown entity reference opening `text`
-/// (`&foo;`, or a character reference that decodes to nothing),
-/// or `None` when `text` does not open with one. The five
-/// predefined entities and decodable character references are
-/// resolvable and do not count.
-fn unknown_entity_ref_len(text: &str) -> Option<usize> {
-    let after = text.strip_prefix('&')?;
-    let reference_len = after
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_'))
-        .map(|c| c.len_utf8())
-        .sum::<usize>();
-    let reference = &after[..reference_len];
-    if reference.is_empty() || !after[reference_len..].starts_with(';') {
-        return None;
-    }
-    let resolvable = match reference {
-        "amp" | "lt" | "gt" | "apos" | "quot" => true,
-        _ => reference
-            .strip_prefix('#')
-            .and_then(|digits| {
-                let value = match digits.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                    None => digits.parse::<u32>().ok(),
-                };
-                value.and_then(char::from_u32)
-            })
-            .is_some(),
-    };
-    (!resolvable).then_some(1 + reference_len + 1)
-}
-
-/// Read a name run starting at `start`: name characters
-/// (`[A-Za-z0-9_.-]`, plus `:` when `allow_colon` for XML
-/// qualified names) interleaved with unknown entity references.
-/// Returns the index just past the run and whether an unknown
-/// reference sits inside or against the name characters, making
-/// the name unresolvable. `None` when no name character or
-/// unknown reference sits at `start`.
+/// Read a name candidate starting at `start` (see
+/// [`read_name_candidate`]).
 fn read_unresolvable_name(body: &str, start: usize, allow_colon: bool) -> Option<(usize, bool)> {
-    let bytes = body.as_bytes();
-    let mut end = start;
-    let mut unresolvable = false;
-    loop {
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric()
-                || matches!(bytes[end], b'_' | b'-' | b'.')
-                || (allow_colon && bytes[end] == b':'))
-        {
-            end += 1;
-        }
-        if end < bytes.len()
-            && bytes[end] == b'&'
-            && let Some(len) = unknown_entity_ref_len(&body[end..])
-        {
-            unresolvable = true;
-            end += len;
-            continue;
-        }
-        break;
-    }
-    if end == start {
-        return None;
-    }
-    Some((end, unresolvable))
+    read_name_candidate(body, start, allow_colon)
 }
 
 /// `text` with unknown entity references normalized to
@@ -1602,10 +1807,10 @@ fn reverse_scheme_split(segments: &[Segment]) -> bool {
                 .next()
                 .unwrap_or("")
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if !["bearer", "basic", "token"]
-                .iter()
-                .any(|scheme| last_word.eq_ignore_ascii_case(scheme))
-            {
+            if !matches!(
+                crate::url::normalize_name(last_word).as_str(),
+                "bearer" | "basic" | "token" | "digest" | "negotiate" | "apikey"
+            ) {
                 continue;
             }
             // The value token ending the segments before the
@@ -2381,7 +2586,9 @@ fn xml_tag_credential(
         let attr = attr.ok()?;
         let key = attr.key.as_ref().to_string();
         let key_local = key.rsplit(':').next().unwrap_or(&key).to_string();
-        if key_local.eq_ignore_ascii_case("name") && decoded_name_is_credential(&attr.value) {
+        if crate::url::normalize_name(&key_local) == "name"
+            && decoded_name_is_credential(&attr.value)
+        {
             credential = true;
         }
         if attr.value.is_empty() {
@@ -2407,7 +2614,7 @@ fn xml_tag_credential(
         // the credential, the `name` attribute that names it
         // aside; a credential-named or unresolvable attribute
         // name redacts its value on any element.
-        if (credential && !key_local.eq_ignore_ascii_case("name"))
+        if (credential && crate::url::normalize_name(&key_local) != "name")
             || crate::url::is_credential_name(&key_local)
             || name_is_unresolvable(&key_local)
         {
@@ -2682,8 +2889,12 @@ fn redact_body_scan_plain(body: &str) -> String {
             i += len;
             continue;
         }
-        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'&')
-            && let Some((after_name, unresolvable)) = read_unresolvable_name(body, i, false)
+        if (bytes[i].is_ascii_alphabetic()
+            || matches!(bytes[i], b'&' | b'%' | b'\\')
+            || ('\u{ff21}'..='\u{ff5a}').contains(&body[i..].chars().next().unwrap())
+            || crate::url::is_name_format_char(body[i..].chars().next().unwrap()))
+            && let Some((after_name, unresolvable)) =
+                read_name_candidate_inner(body, i, false, true)
         {
             let name = &body[i..after_name];
             if unresolvable {
@@ -3718,6 +3929,105 @@ Host: api.opensuse.org";
             let redacted = redact_body(body);
             assert!(
                 redacted.contains("chips") || redacted.contains("keep"),
+                "{body} -> {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_names_judge_canonically_on_every_surface() {
+        // One shared stem table and canonical name judge:
+        // credential/passphrase/signature and the bare scheme
+        // names are stems, and a name spelled through an
+        // entity, an escape, percent-encoding, or a zero-width
+        // split reads as the name it spells, on every
+        // surface.
+        for body in [
+            "credential=MARKERvalue123",
+            "passphrase=MARKERvalue123",
+            "signature=MARKERvalue123",
+            "bearer=MARKERvalue123",
+            "basic=MARKERvalue123",
+            r#"{"credential":"MARKERvalue123"}"#,
+            r#"{"passphrase":"MARKERvalue123"}"#,
+            r#"{"signature":"MARKERvalue123"}"#,
+            "<credential>MARKERvalue123</credential>",
+            r#"<x credential="MARKERvalue123"/>"#,
+            r#"<data name="credential">MARKERvalue123</data>"#,
+            "credential=MARKERvalue123&x=1",
+            "https://example.org/?credential=MARKERvalue123",
+            "pass&#119;ord=MARKERvalue123",
+            r#""pass&#119;ord": "MARKERvalue123""#,
+            r#"{"pass&#119;ord":"MARKERvalue123"}"#,
+            "<pass&#119;ord>MARKERvalue123</pass&#119;ord>",
+            r#"<x pass&#119;ord="MARKERvalue123"/>"#,
+            r#"<data name="pass&#119;ord">MARKERvalue123</data>"#,
+            r#"<data na&#109;e="token">MARKERvalue123</data>"#,
+            "https://example.org/?pass&#119;ord=MARKERvalue123",
+            "pass&#119;ord=MARKERvalue123&x=1",
+            "pass\u{200b}word=MARKERvalue123",
+            "\"pass\u{200b}word\": \"MARKERvalue123\"",
+            "{\"pass\u{200b}word\":\"MARKERvalue123\"}",
+            "<pass\u{200b}word>MARKERvalue123</pass\u{200b}word>",
+            "<x pass\u{200b}word=\"MARKERvalue123\"/>",
+            "<data name=\"pass\u{200b}word\">MARKERvalue123</data>",
+            "https://example.org/?pass\u{200b}word=MARKERvalue123",
+            r"tok\u0065n=MARKERvalue123",
+            r#""tok\u0065n": "MARKERvalue123""#,
+            "pass%77ord=MARKERvalue123",
+            "Bear&#101;r MARKERvalue123",
+            "Bear\u{200b}er MARKERvalue123",
+            "Bearer:MARKERvalue123",
+            "Bearer=MARKERvalue123",
+            "Bearer\u{a0}MARKERvalue123",
+            "\"Bearer\" MARKERvalue123",
+            "key gh&#112;_MARKERvalue1234567890abcd leaked",
+            "key gh\u{200b}p_MARKERvalue1234567890abcd leaked",
+            "%a\u{e9} hello",
+            "pass%a\u{e9}word=keep",
+            r"\u0070\u0061\u0073\u0073\u0077\u006f\u0072\u0064=MARKERvalue123",
+            r"\x70\x61\x73\x73\x77\x6f\x72\x64=MARKERvalue123",
+            "&#66;&#101;&#97;&#114;&#101;&#114; MARKERvalue123",
+            "%42%65%61%72%65%72 MARKERvalue123",
+            r"\u0042\u0065\u0061\u0072\u0065\u0072 MARKERvalue123",
+            "https://h.example/?x=1&amp;token=MARKERvalue123",
+            "https://h.example/?x=1;token=MARKERvalue123",
+            "https://h.example/#x=1;token=MARKERvalue123",
+            "pass\u{e0100}word=MARKERvalue123",
+            "{\"pass\u{e0100}word\":\"MARKERvalue123\"}",
+            "\u{ff22}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52} MARKERvalue123",
+            "pass word=MARKERvalue123",
+            "pass+word=MARKERvalue123",
+            "Bearer\u{200b}MARKERvalue123",
+            "Bearer-MARKERvalue123",
+            "Digest MARKERvalue123",
+            "Authorization: Digest username=x, response=MARKERvalue123",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        for args in [
+            vec!["--credential", "MARKERvalue123"],
+            vec!["--passphrase=MARKERvalue123"],
+            vec!["--signature", "MARKERvalue123"],
+            vec!["--pass&#119;ord=MARKERvalue123"],
+            vec!["--pass\u{200b}word", "MARKERvalue123"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+        }
+        assert!(redact_body("%a\u{e9} hello").contains("hello"));
+        // Benign names and prose keep their shape.
+        for body in [
+            r#"{"name":"keep","title":"hello world"}"#,
+            "<p>fish &amp; chips</p>",
+            "the bearer token expired and the basic auth failed",
+        ] {
+            let redacted = redact_body(body);
+            assert!(
+                redacted.contains("keep")
+                    || redacted.contains("chips")
+                    || redacted.contains("expired"),
                 "{body} -> {redacted}"
             );
         }
