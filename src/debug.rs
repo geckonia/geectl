@@ -28,8 +28,10 @@
 //! Request and response bodies are never printed by default. Behind
 //! `--debug-body` only, a body is printed size-capped
 //! ([`DEBUG_BODY_CAP`] bytes, with a truncation marker) and
-//! credential-redacted ([`redact_body`], credential values only —
-//! everything else passes through); headers are never printed, and a body that
+//! credential-redacted parse-or-suppress ([`redact_body`]: only a
+//! body a dedicated parser claims whole prints, with credential
+//! values masked in the parsed structure; anything else suppresses
+//! to a byte count); headers are never printed, and a body that
 //! looks binary is shown as `<binary body, N bytes>` and never
 //! dumped.
 
@@ -230,47 +232,119 @@ pub fn url_host_normalized(url: &str) -> String {
     host
 }
 
-/// True when the value looks like a URL carrying userinfo
-/// (`scheme://user...@host...`): a debug line must never print
-/// those bytes, whatever flag smuggled them in. An encoded
-/// separator (`%40`) counts: the authority is decoded before the
-/// check, so an encoded userinfo cannot smuggle its password into
-/// the line.
-fn has_userinfo(value: &str) -> bool {
-    crate::url::url_text_has_userinfo(value)
-}
+/// The marker a credential value is replaced with.
+const REDACTED: &str = "[redacted]";
 
 /// One argv value with its credentials masked: a userinfo-bearing
 /// URL collapses to `<url>` (the authority itself is the secret
-/// carrier), a value whose encoded layers carry a credential
-/// masks whole, anything else keeps its shape with credential
-/// query values redacted.
+/// carrier), anything else goes through the leaf redaction
+/// ([`redact_text_leaf`]), which masks the whole value when it
+/// carries a credential shape or assignment.
 fn mask_arg_value(value: &str) -> String {
-    if has_userinfo(value) {
+    if crate::url::url_text_has_userinfo(value) {
         "<url>".to_string()
     } else {
-        redact_text(value)
+        redact_text_leaf(value)
     }
 }
 
-/// Argv (without argv[0]) with every secret-valued argument masked,
-/// for the debug startup line. A long flag whose name is
-/// credential-bearing (`--scm-token`, `--api-key`, `--password`,
-/// any future one — the name check is the shared
-/// `crate::url::is_credential_name`, not a list of today's flags)
-/// masks its value in both the separate and `=` forms; `-A` /
-/// `--apiurl` mask whole (a URL can carry userinfo); every other
-/// value still passes through [`mask_arg_value`], so a credentialed
-/// URL or credential query pair never prints its secret whatever
-/// flag or positional carried it. A credential-flag-shaped
-/// argument masks its neighbour even after `--`: over-redacting a
-/// positional that spells a secret flag is the safe direction.
-pub fn mask_argv(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut mask_next: Option<&'static str> = None;
+/// The flags the CLI itself defines, collected from the clap
+/// command tree: long/short name to whether it takes a value.
+/// The argv masker is an allowlist over this set — a flag the
+/// CLI does not define masks its value, so a future
+/// secret-valued flag is masked by construction until the CLI
+/// defines it, and a defined credential-named flag masks by
+/// name regardless.
+pub struct KnownFlags {
+    long: std::collections::HashMap<String, bool>,
+    short: std::collections::HashMap<char, bool>,
+}
+
+impl KnownFlags {
+    /// Collect every flag a clap command tree defines, long
+    /// and short, with whether it takes a value. The CLI
+    /// layer builds this from its own command definition and
+    /// hands it to [`mask_argv`]; the debug channel itself
+    /// never names the CLI layer.
+    pub fn collect(command: &clap::Command) -> Self {
+        fn walk(command: &clap::Command, flags: &mut KnownFlags) {
+            for arg in command.get_arguments() {
+                let takes_value = !matches!(
+                    arg.get_action(),
+                    clap::ArgAction::SetTrue
+                        | clap::ArgAction::SetFalse
+                        | clap::ArgAction::Count
+                        | clap::ArgAction::Help
+                        | clap::ArgAction::HelpShort
+                        | clap::ArgAction::HelpLong
+                        | clap::ArgAction::Version
+                );
+                if let Some(long) = arg.get_long() {
+                    let entry = flags.long.entry(long.to_string()).or_insert(false);
+                    *entry |= takes_value;
+                }
+                if let Some(aliases) = arg.get_all_aliases() {
+                    for alias in aliases {
+                        let entry = flags.long.entry(alias.to_string()).or_insert(false);
+                        *entry |= takes_value;
+                    }
+                }
+                if let Some(short) = arg.get_short() {
+                    let entry = flags.short.entry(short).or_insert(false);
+                    *entry |= takes_value;
+                }
+            }
+            for sub in command.get_subcommands() {
+                walk(sub, flags);
+            }
+        }
+        let mut flags = KnownFlags {
+            long: std::collections::HashMap::new(),
+            short: std::collections::HashMap::new(),
+        };
+        walk(command, &mut flags);
+        flags.long.insert("help".to_string(), false);
+        flags.long.insert("version".to_string(), false);
+        flags.short.insert('h', false);
+        flags.short.insert('V', false);
+        flags
+    }
+}
+
+/// Argv (without argv[0]) with every secret-valued argument
+/// masked, for the debug startup line. Allowlist, not
+/// spelling-chasing: a long flag the CLI defines
+/// ([`KnownFlags`]) keeps its value through
+/// [`mask_arg_value`]; a credential-named flag
+/// (`--scm-token`, `--api-key`, any future one — the shared
+/// `crate::url::is_credential_name` judge) and a flag the CLI
+/// does not define at all mask their value in both the
+/// separate and `=` forms; `-A` / `--apiurl` mask whole (a URL
+/// can carry userinfo); an unknown short flag masks its
+/// cluster and neighbour. Every other word still passes
+/// through [`mask_arg_value`], so a credentialed URL or
+/// credential assignment never prints its secret whatever
+/// carried it, and the joined words are judged together, so a
+/// credential split across words (`Bearer` in one, its value
+/// in the next) masks the line. Over-redacting a positional
+/// that spells a flag is the safe direction, including after
+/// `--`.
+pub fn mask_argv(args: &[String], known: &KnownFlags) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    // How the next word is treated: masked whole, or kept
+    // through the leaf redaction as a known flag's value.
+    #[derive(Clone, Copy)]
+    enum Next {
+        Mask(&'static str),
+        Value,
+    }
+    let mut next: Option<Next> = None;
     for arg in args {
-        if let Some(marker) = mask_next.take() {
-            out.push(marker.to_string());
+        if let Some(action) = next.take() {
+            out.push(match action {
+                Next::Mask(marker) => marker.to_string(),
+                Next::Value => mask_arg_value(arg),
+            });
             continue;
         }
         if arg == "--" {
@@ -279,7 +353,7 @@ pub fn mask_argv(args: &[String]) -> Vec<String> {
         }
         if arg == "-A" || arg == "--apiurl" {
             out.push(arg.clone());
-            mask_next = Some("<apiurl>");
+            next = Some(Next::Mask("<apiurl>"));
             continue;
         }
         if let Some(rest) = arg.strip_prefix("-A")
@@ -292,94 +366,181 @@ pub fn mask_argv(args: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, value) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (long, None),
+            // The flag name ends at the first character that
+            // cannot be in one; anything attached after a
+            // separator that is not `=` (`--token:value`) is
+            // a value spelling, masked like the `=` form.
+            let name_end = long
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .unwrap_or(long.len());
+            let (name, attached) = long.split_at(name_end);
+            let (value, attached_separator) = match attached.strip_prefix('=') {
+                Some(value) => (Some(value), false),
+                None if attached.is_empty() => (None, false),
+                None => (
+                    Some(
+                        &attached[attached
+                            .char_indices()
+                            .nth(1)
+                            .map_or(attached.len(), |(index, _)| index)..],
+                    ),
+                    true,
+                ),
             };
             if name == "apiurl" {
                 out.push("--apiurl=<apiurl>".to_string());
                 continue;
             }
-            if crate::url::is_credential_name(name) || name_is_unresolvable(name) {
+            if crate::url::is_credential_name(name) {
                 match value {
-                    Some(_) => out.push(format!("--{name}=[redacted]")),
+                    Some(_) => {
+                        out.push(format!("--{name}=[redacted]"));
+                        if attached_separator {
+                            next = Some(Next::Mask(REDACTED));
+                        }
+                    }
                     None => {
                         out.push(arg.clone());
-                        mask_next = Some("[redacted]");
+                        next = Some(Next::Mask(REDACTED));
                     }
                 }
                 continue;
             }
-            if let Some(value) = value {
-                out.push(format!("--{name}={}", mask_arg_value(value)));
-                continue;
+            match known.long.get(name) {
+                Some(&takes_value) => match value {
+                    Some(value) if !attached_separator => {
+                        out.push(format!("--{name}={}", mask_arg_value(value)))
+                    }
+                    Some(_) => out.push(format!("--{name}=[redacted]")),
+                    None => {
+                        out.push(arg.clone());
+                        if takes_value {
+                            next = Some(Next::Value);
+                        }
+                    }
+                },
+                None => match value {
+                    Some(_) => {
+                        out.push(format!("--{name}=[redacted]"));
+                        if attached_separator {
+                            next = Some(Next::Mask(REDACTED));
+                        }
+                    }
+                    None => {
+                        out.push(arg.clone());
+                        next = Some(Next::Mask(REDACTED));
+                    }
+                },
             }
-            out.push(arg.clone());
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-')
+            && cluster
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            // A short-flag cluster: known boolean shorts pass,
+            // a known value short takes the rest of the cluster
+            // or the next word as its value, an unknown short
+            // masks the cluster and the next word.
+            let mut rendered = String::from("-");
+            let chars = cluster.char_indices();
+            let mut consumed_next: Option<Next> = None;
+            let mut masked_cluster = false;
+            for (index, short) in chars {
+                match known.short.get(&short) {
+                    Some(false) => rendered.push(short),
+                    Some(true) => {
+                        rendered.push(short);
+                        let rest = &cluster[index + short.len_utf8()..];
+                        let rest = rest.strip_prefix('=').unwrap_or(rest);
+                        if rest.is_empty() {
+                            consumed_next = Some(Next::Value);
+                        } else {
+                            rendered.push(' ');
+                            rendered.push_str(&mask_arg_value(rest));
+                        }
+                        break;
+                    }
+                    None => {
+                        rendered.push(short);
+                        rendered.push_str(REDACTED);
+                        masked_cluster = true;
+                        // The unknown short may take the next
+                        // word as its value wherever it sits
+                        // in the cluster.
+                        consumed_next = Some(Next::Mask(REDACTED));
+                        break;
+                    }
+                }
+            }
+            let _ = masked_cluster;
+            out.push(rendered);
+            next = consumed_next;
             continue;
         }
         out.push(mask_arg_value(arg));
     }
-    if let Some(marker) = mask_next {
-        // A trailing secret flag with no value still masks, so the
-        // line never ends on a dangling flag a reader could mistake
-        // for a value that printed.
-        out.push(marker.to_string());
+    if let Some(action) = next {
+        // A trailing flag with no value still masks, so the
+        // line never ends on a dangling flag a reader could
+        // mistake for a value that printed.
+        out.push(match action {
+            Next::Mask(marker) => marker.to_string(),
+            Next::Value => REDACTED.to_string(),
+        });
     }
-    // The startup line joins the words with spaces, so a credential
-    // split across words (`Bearer` in one, its value in the next)
-    // is judged joined, not only word by word.
-    let segments: Segments = out
+    // A bare credential fragment word next to a value-shaped
+    // word is a split credential, whichever order they came
+    // in; the fragment's own masking must not barrier it.
+    let fragment_split = args.windows(2).any(|pair| {
+        let value_shaped = |word: &str| {
+            word.chars()
+                .filter(|c| is_credential_value_byte(*c as u8) && c.is_ascii())
+                .count()
+                >= 8
+        };
+        // A value word immediately before a credential flag
+        // naming it (`MARKER --token=...`) is the same split
+        // reversed; the value must be one bare token, so a
+        // subcommand name before the flag does not count.
+        let flag_names_credential = |word: &str| {
+            let name = word.trim_start_matches('-');
+            let name = name.split('=').next().unwrap_or(name);
+            word.starts_with('-') && crate::url::is_credential_name(name)
+        };
+        let bare_value = |word: &str| {
+            word.len() >= 8
+                && word.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=')
+                })
+        };
+        (is_credential_fragment(&pair[0]) && value_shaped(&pair[1]))
+            || (is_credential_fragment(&pair[1]) && value_shaped(&pair[0]))
+            || (bare_value(&pair[0]) && flag_names_credential(&pair[1]))
+    });
+    // The startup line joins the words with spaces, so a
+    // credential split across words is judged joined, in
+    // either order, not only word by word.
+    // A word carrying a masked value (`--scm-token=[redacted]`)
+    // is a barrier for joined judging: shell words are
+    // delimited, so no value continues into the next word.
+    let join_words: Vec<String> = out
         .iter()
-        .map(|arg| residual_segment(&sanitize_sentinel(arg), false))
-        .filter(|segment| !segment.text.is_empty())
+        .map(|word| {
+            if word.contains(REDACTED) {
+                REDACTED.to_string()
+            } else {
+                word.clone()
+            }
+        })
         .collect();
-    let mut budget = segment_budget(out.iter().map(|arg| arg.len()).sum());
-    if judge_segments(&segments, &mut budget) {
+    if fragment_split || joined_leaves_carry_credential(&join_words, &join_words) {
         return vec![REDACTED.to_string()];
     }
     out
 }
-
-/// True when `name` is the `Authorization` header (any case or
-/// separator spelling): its value is `scheme credentials`, so the
-/// whole rest of the line is the credential, not just the first
-/// whitespace-separated token.
-fn is_authorization_name(name: &str) -> bool {
-    crate::url::normalize_name(name).contains("authorization")
-}
-
-/// True when `name` is a cookie header (`Cookie`, `Set-Cookie`,
-/// any case or separator spelling): its value is
-/// `name=value; name=value`, so every `;`-separated pair on the
-/// line is credential-bearing, not just the first.
-fn is_cookie_name(name: &str) -> bool {
-    crate::url::normalize_name(name).contains("cookie")
-}
-
-/// How an unquoted credential value is scanned: one token, the
-/// whole line (`Authorization`), or `;`-separated pairs to the
-/// end of the line (`Cookie` / `Set-Cookie`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueShape {
-    Token,
-    Line,
-    CookiePairs,
-}
-
-fn value_shape(name: &str) -> ValueShape {
-    if is_authorization_name(name) {
-        ValueShape::Line
-    } else if is_cookie_name(name) {
-        ValueShape::CookiePairs
-    } else {
-        ValueShape::Token
-    }
-}
-
-/// The marker a credential value is replaced with. The name, the
-/// quote style, and the surrounding syntax are kept; only the value
-/// changes.
-const REDACTED: &str = "[redacted]";
 
 /// The length of the entity reference opening `text`
 /// (`&foo;`, `&#119;`) and whether it is unknown, or `None`
@@ -545,522 +706,15 @@ fn read_name_candidate_inner(
     Some((end, unresolvable))
 }
 
-/// Read a name candidate starting at `start`. Returns the
-/// index just past it and the spelled name, or `None` when
-/// there is no name spelling at `start`.
-fn read_name(body: &str, start: usize) -> Option<(usize, &str)> {
-    let (end, _) = read_name_candidate(body, start, false)?;
-    Some((end, &body[start..end]))
-}
-
-/// The index of the closing `quote` for the quoted string opening
-/// at `start`, skipping `\`-escaped characters. `None` when the
-/// quote never closes.
-fn scan_quoted(body: &str, start: usize, quote: u8) -> Option<usize> {
-    let bytes = body.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The value following a credential name at `pos` (just past the
-/// name, or just past its closing quote): skip whitespace, expect
-/// `=` or `:`, skip whitespace again, then take the value. A
-/// quoted value runs to its closing quote (escapes skipped); an
-/// unquoted value runs by `shape`: one token, the whole line
-/// (`Authorization`), or `;`-separated pairs to the end of the
-/// line (`Cookie`). Returns the value's
-/// byte range, with the end at the closing quote for a quoted
-/// value. `None` when there is no assignment here, when the value
-/// is a structured `[`/`{` value, or when it is empty — those copy
-/// through unchanged.
-fn assignment_value(body: &str, pos: usize, shape: ValueShape) -> Option<(usize, usize)> {
-    let bytes = body.as_bytes();
-    // Skip whitespace, reporting whether a newline was crossed
-    // and whether the value line is indented after it. A line
-    // or cookie-pairs value split across lines (a JSON pair, a
-    // folded header) still redacts, but an empty value must
-    // not take the whole next line as its own: after a crossed
-    // newline only a quoted value or an indented continuation
-    // counts as this assignment's value.
-    let skip_ws = |mut i: usize| {
-        let mut crossed_newline = false;
-        let mut indented = false;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            if bytes[i] == b'\n' || bytes[i] == b'\r' {
-                crossed_newline = true;
-                indented = false;
-            } else if crossed_newline {
-                indented = true;
-            }
-            i += 1;
-        }
-        (i, crossed_newline, indented)
-    };
-    let (mut i, _, _) = skip_ws(pos);
-    if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
-        return None;
-    }
-    let (next, crossed_newline, indented) = skip_ws(i + 1);
-    i = next;
-    if i >= bytes.len() {
-        return None;
-    }
-    if shape != ValueShape::Token
-        && crossed_newline
-        && !indented
-        && bytes[i] != b'"'
-        && bytes[i] != b'\''
-    {
-        return None;
-    }
-    if bytes[i] == b'"' || bytes[i] == b'\'' {
-        let close = scan_quoted(body, i, bytes[i])?;
-        if shape == ValueShape::CookiePairs {
-            // Pairs can follow a quoted first value
-            // (`Cookie: "a=1"; id=...`): they are part of the
-            // same header value, to the end of the line.
-            let mut end = close + 1;
-            while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
-                end += 1;
-            }
-            while end > close + 1
-                && (bytes[end - 1].is_ascii_whitespace() || bytes[end - 1] == b';')
-            {
-                end -= 1;
-            }
-            if end > close + 1 {
-                return Some((i, end));
-            }
-        }
-        if close == i + 1 {
-            return None;
-        }
-        return Some((i + 1, close));
-    }
-    if bytes[i] == b'[' || bytes[i] == b'{' {
-        return None;
-    }
-    let start = i;
-    // A token value ends at whitespace, `;`, or a structural
-    // delimiter; a line value (`Authorization`) runs to the
-    // line end but stops at structural delimiters. Cookie
-    // pairs run to the line end with no structural stop:
-    // quotes, `&`, `,`, and friends are valid cookie-octets
-    // inside a pair value, and stopping at one would leave
-    // the pairs after it in the preview. Same-line content
-    // after the pairs is over-redacted, the safe direction.
-    while i < bytes.len()
-        && !(match shape {
-            ValueShape::Token => {
-                bytes[i].is_ascii_whitespace()
-                    || matches!(
-                        bytes[i],
-                        b';' | b',' | b'<' | b'>' | b'}' | b']' | b'"' | b'\'' | b'&'
-                    )
-            }
-            ValueShape::Line => {
-                matches!(
-                    bytes[i],
-                    b'\n' | b'\r' | b',' | b'<' | b'>' | b'}' | b']' | b'"' | b'\'' | b'&'
-                )
-            }
-            ValueShape::CookiePairs => bytes[i] == b'\n' || bytes[i] == b'\r',
-        })
-    {
-        i += 1;
-    }
-    // Trailing whitespace or a trailing `;` is syntax after the
-    // value, not part of it.
-    while i > start && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';') {
-        i -= 1;
-    }
-    if i == start {
-        return None;
-    }
-    Some((start, i))
-}
-
-/// The end of the structured value opening at `body[start]`
-/// (`[` or `{`): just past its matching close, with quoted
-/// strings skipped whole, or the end of the body when it never
-/// closes. Bracket kinds are not matched against each other —
-/// a mismatched close still ends the value.
-fn structured_value_end(body: &str, start: usize) -> usize {
-    let bytes = body.as_bytes();
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                i = scan_quoted(body, i, bytes[i]).map_or(bytes.len(), |close| close + 1);
-                continue;
-            }
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-/// The masked range of the credential element opening at
-/// `body[i]` (`<name>text</name>`, with an optional namespace
-/// prefix and any attributes, or `<tag name="credential">`
-/// where the `name` attribute carries the credential name —
-/// the shape OBS token responses use:
-/// `<data name="token">SECRET</data>`): from just past the tag
-/// name, so attribute values mask with the content, to the
-/// matching close tag (nested markup included) or the end of
-/// the body. An element or attribute name an unknown entity
-/// makes unresolvable, and a malformed tag on a credential
-/// element — an unquoted or valueless attribute, an
-/// unterminated quote — mask the same range. `None` when the
-/// tag at `i` is not a credential element: a non-credential
-/// name with no credential `name` attribute, a closing tag,
-/// or a self-closing tag carrying no attributes.
-fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
-    let bytes = body.as_bytes();
-    let (mut pos, unresolvable) = read_unresolvable_name(body, i + 1, true)?;
-    let full_name = &body[i + 1..pos];
-    let name = full_name.rsplit(':').next().unwrap_or(full_name);
-    if unresolvable {
-        // An element name an unknown entity makes unresolvable
-        // fails closed: the tag remainder and content mask,
-        // unless the tag is self-closing and carries nothing.
-        let mut probe = pos;
-        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
-            probe += 1;
-        }
-        if probe + 1 < bytes.len() && bytes[probe] == b'/' && bytes[probe + 1] == b'>' {
-            return None;
-        }
-        return malformed_credential_range(body, pos, full_name, true);
-    }
-    let tag_name_end = pos;
-    let tag_is_credential = crate::url::is_credential_name(name);
-    let mut named_credential = false;
-    let mut saw_attribute = false;
-    loop {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        }
-        if bytes[pos] == b'>' {
-            if !tag_is_credential && !named_credential {
-                return None;
-            }
-            // The attributes on a credential element are part
-            // of it: a value carried there masks with the
-            // content, from just past the tag name.
-            let content_end = element_content_end(body, pos + 1, full_name);
-            return Some((tag_name_end, content_end));
-        }
-        if bytes[pos] == b'/' {
-            // A self-closing tag has no content, but a
-            // credential element's attributes still mask; a
-            // stray `/` is a malformed tag.
-            if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
-                if (tag_is_credential || named_credential) && saw_attribute {
-                    return Some((tag_name_end, pos + 2));
-                }
-                return None;
-            }
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        }
-        let Some((attr_end, attr_unresolvable)) = read_unresolvable_name(body, pos, true) else {
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        };
-        if attr_unresolvable {
-            // An attribute name an unknown entity makes
-            // unresolvable fails closed the same way: its value
-            // sits in the tag remainder the range masks.
-            return malformed_credential_range(body, tag_name_end, full_name, true);
-        }
-        let attr_name = body[pos..attr_end]
-            .rsplit(':')
-            .next()
-            .unwrap_or(&body[pos..attr_end]);
-        saw_attribute = true;
-        pos = attr_end;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() || bytes[pos] != b'=' {
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        }
-        pos += 1;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() || (bytes[pos] != b'"' && bytes[pos] != b'\'') {
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        }
-        let Some(close) = scan_quoted(body, pos, bytes[pos]) else {
-            return malformed_credential_range(
-                body,
-                tag_name_end,
-                full_name,
-                tag_is_credential || named_credential,
-            );
-        };
-        if crate::url::normalize_name(attr_name) == "name"
-            && decoded_name_is_credential(&body[pos + 1..close])
-        {
-            named_credential = true;
-        }
-        pos = close + 1;
-    }
-}
-
-/// Whether a `name` attribute value names a credential, with
-/// entity spellings decoded. A value carrying an unknown
-/// reference is unresolvable — the reference stands for
-/// whatever its (redacted) declaration held, a middle letter
-/// of `token` included — so it fails closed as a credential
-/// name instead of being read as nothing or a space.
-fn decoded_name_is_credential(value: &str) -> bool {
-    let decoded = decode_entities(value);
-    decoded.contains(UNKNOWN_ENTITY) || crate::url::is_credential_name(&decoded)
-}
-
-/// The masked range for a malformed tag on a credential
-/// element: from just past the tag name to the matching close
-/// or EOF. The raw tag remainder is also checked for a
-/// credential `name` attribute the attribute walk never
-/// reached. `None` when the element is not credential-bearing.
-fn malformed_credential_range(
-    body: &str,
-    tag_name_end: usize,
-    full_name: &str,
-    credential_known: bool,
-) -> Option<(usize, usize)> {
-    if credential_known || raw_name_attr_is_credential(body, tag_name_end) {
-        let content_end = element_content_end(body, tag_name_end, full_name);
-        if content_end > tag_name_end {
-            return Some((tag_name_end, content_end));
-        }
-    }
-    None
-}
-
-/// Whether the raw tag remainder at `from` (up to the next `>`
-/// or the end of the body) carries a `name` attribute whose
-/// value is a credential name, in quoted (entity spellings
-/// decoded) or unquoted form. Used when the attribute walk
-/// stops at a malformation before reaching it.
-fn raw_name_attr_is_credential(body: &str, from: usize) -> bool {
-    let bytes = body.as_bytes();
-    let tag_end = body[from..]
-        .find('>')
-        .map_or(bytes.len(), |offset| from + offset);
-    let mut pos = from;
-    while pos < tag_end {
-        let Some((name_end, attr_name)) = read_name(body, pos) else {
-            pos += 1;
-            continue;
-        };
-        pos = name_end;
-        if crate::url::normalize_name(attr_name) != "name" {
-            continue;
-        }
-        let mut value_pos = pos;
-        while value_pos < tag_end && bytes[value_pos].is_ascii_whitespace() {
-            value_pos += 1;
-        }
-        if value_pos >= tag_end || bytes[value_pos] != b'=' {
-            continue;
-        }
-        value_pos += 1;
-        while value_pos < tag_end && bytes[value_pos].is_ascii_whitespace() {
-            value_pos += 1;
-        }
-        if value_pos >= tag_end {
-            return false;
-        }
-        if bytes[value_pos] == b'"' || bytes[value_pos] == b'\'' {
-            let Some(close) = scan_quoted(body, value_pos, bytes[value_pos]) else {
-                return false;
-            };
-            if decoded_name_is_credential(&body[value_pos + 1..close.min(tag_end)]) {
-                return true;
-            }
-            pos = close + 1;
-        } else if let Some((value_end, unresolvable)) =
-            read_unresolvable_name(body, value_pos, false)
-        {
-            if unresolvable || crate::url::is_credential_name(&body[value_pos..value_end]) {
-                return true;
-            }
-            pos = value_end;
-        }
-    }
-    false
-}
-
-/// The end of an element's content starting at `from`: the
-/// matching `</full_name>` close, counting nested elements of
-/// the same name and skipping CDATA sections and comments, or
-/// the end of the body when the element never closes — open
-/// credential content masks through EOF.
-fn element_content_end(body: &str, from: usize, full_name: &str) -> usize {
-    let bytes = body.as_bytes();
-    let mut depth = 1usize;
-    let mut pos = from;
-    while pos < bytes.len() {
-        let Some(offset) = body[pos..].find('<') else {
-            return bytes.len();
-        };
-        let lt = pos + offset;
-        let rest = &body[lt..];
-        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
-            pos = cdata
-                .find("]]>")
-                .map_or(bytes.len(), |close| lt + "<![CDATA[".len() + close + 3);
-            continue;
-        }
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            pos = comment
-                .find("-->")
-                .map_or(bytes.len(), |close| lt + "<!--".len() + close + 3);
-            continue;
-        }
-        let (closing, name_start) = if rest.starts_with("</") {
-            (true, lt + 2)
-        } else {
-            (false, lt + 1)
-        };
-        if body[name_start..].starts_with(full_name) {
-            let after = name_start + full_name.len();
-            let boundary = after >= bytes.len()
-                || bytes[after].is_ascii_whitespace()
-                || matches!(bytes[after], b'>' | b'/');
-            if boundary {
-                if closing {
-                    depth -= 1;
-                    if depth == 0 {
-                        return lt;
-                    }
-                } else if !(after + 1 < bytes.len()
-                    && bytes[after] == b'/'
-                    && bytes[after + 1] == b'>')
-                {
-                    depth += 1;
-                }
-            }
-        }
-        pos = lt + 1;
-    }
-    bytes.len()
-}
-
-/// The value of a credential assignment whose value is
-/// structured (`[`/`{`, to its matching close) or a quoted
-/// string that never closes (to the end of the body): a
-/// truncated credential value in a body no parser claims is
-/// still a credential, so it masks whole instead of copying
-/// through. `pos` is just past the credential name.
-fn truncated_assignment_value(body: &str, pos: usize) -> Option<(usize, usize)> {
-    let bytes = body.as_bytes();
-    let mut i = pos;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    if bytes[i] == b'[' || bytes[i] == b'{' {
-        return Some((i, structured_value_end(body, i)));
-    }
-    if (bytes[i] == b'"' || bytes[i] == b'\'')
-        && scan_quoted(body, i, bytes[i]).is_none()
-        && i + 1 < bytes.len()
-    {
-        return Some((i + 1, bytes.len()));
-    }
-    None
-}
-
-/// Try to redact a quoted credential name starting at `body[i]`
-/// (the opening quote): when the quoted text is a credential name
-/// followed by an assignment, return the value's byte range, with
-/// the end at the closing quote for a quoted value. `None` when this
-/// is not a credential assignment.
-fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usize)> {
-    let close = scan_quoted(body, i, quote)?;
-    let name = &body[i + 1..close];
-    let unresolvable = name_is_unresolvable(name);
-    if !unresolvable && !crate::url::is_credential_name(name) {
-        return None;
-    }
-    // An unresolvable name's value shape is unknown too, so
-    // the whole line masks rather than one token of it.
-    let shape = if unresolvable {
-        ValueShape::Line
-    } else {
-        value_shape(name)
-    };
-    assignment_value(body, close + 1, shape).or_else(|| truncated_assignment_value(body, close + 1))
-}
-
-/// Redact credential shapes that carry no name next to them: an
-/// auth scheme's credential (`Bearer <value>`, `Basic <value>`,
+/// Redact bare credential shapes in `text`: an auth
+/// scheme's credential (`Bearer <value>`, `Basic <value>`,
 /// `Token <value>`), a known token prefix (`ghp_`, `github_pat_`,
 /// `glpat-`, `xox*-`, `AKIA`, `AIza`, `sk-`) with a value long
 /// enough to be a credential rather than a word, and a PEM private
 /// key block's body. Prose naming the concepts (`the bearer token
 /// expired`) passes through: the scheme form needs a value of at
 /// least eight credential characters, the prefixes a long tail.
-pub(crate) fn redact_credential_shapes(text: &str) -> String {
+fn redact_credential_shapes(text: &str) -> String {
     redact_credential_shapes_inner(text, true)
 }
 
@@ -1303,7 +957,13 @@ fn auth_scheme_value(text: &str, start: usize) -> Option<(usize, usize)> {
         .bytes()
         .take_while(|b| is_credential_value_byte(*b))
         .count();
-    (value_len >= 8).then_some((scheme_end, value_end))
+    // A compound name ending in credential vocabulary
+    // (`create-token`) is a name, not a scheme value.
+    let compound_name = value
+        .rsplit(['-', '_'])
+        .next()
+        .is_some_and(is_credential_vocabulary_word);
+    (value_len >= 8 && !compound_name).then_some((scheme_end, value_end))
 }
 
 /// A PEM private-key block keeps its BEGIN/END markers; the key
@@ -1336,808 +996,494 @@ fn redact_pem_blocks(text: &str) -> String {
     }
 }
 
-/// One encoding layer peeled: form `+` spacing, percent-decoding,
-/// then XML entity decoding. Callers peel at most
-/// `crate::url::MAX_ENCODED_LAYERS` layers and fail closed past
-/// the cap, so a nested encoding costs bounded scans.
-fn decode_layer(text: &str) -> String {
-    let percent = crate::url::percent_decode(&text.replace('+', " "));
-    match quick_xml::escape::unescape(&percent) {
-        Ok(unescaped) => unescaped.into_owned(),
-        Err(_) => percent,
-    }
-}
-
-/// The name scan, URL redaction, and credential-shape redaction
-/// together: the full check a decoded value gets, so an encoded
-/// credential is judged by the same rules as a literal one.
-fn redact_plain_text(text: &str, scheme: bool) -> String {
-    redact_credential_shapes_inner(
-        &crate::url::redact_credentials_in_text(&redact_body_scan_plain(text)),
-        scheme,
+/// True when one encoding layer of `text` carries a credential
+/// shape: an auth scheme or known token prefix or PEM block
+/// ([`redact_credential_shapes`]), a credentialed URL
+/// (`crate::url::redact_credentials_in_text`), or a credential
+/// assignment (`crate::url::text_has_credential_assignment`).
+/// A detector only: the caller masks or suppresses the whole
+/// leaf, so over-matching is the safe direction and no span
+/// arithmetic decides what survives.
+/// True when `word` is exactly credential-name vocabulary
+/// (`password`, `token`, `auth`), not a value that merely
+/// contains a stem (`password123` is a value).
+fn is_credential_vocabulary_word(word: &str) -> bool {
+    matches!(
+        crate::url::normalize_name(word).as_str(),
+        "user"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "pwd"
+            | "token"
+            | "secret"
+            | "credential"
+            | "signature"
+            | "sessionid"
+            | "session"
+            | "cookie"
+            | "apikey"
+            | "authorization"
+            | "auth"
+            | "accesskey"
+            | "privatekey"
+            | "private"
+            | "bearer"
+            | "basic"
+            | "digest"
+            | "negotiate"
+            | "response"
+            | "key"
+            | "jwt"
+            | "otp"
+            | "sid"
+            | "refresh"
     )
 }
 
-/// The same checks over the full scan, encoded tokens included:
-/// the candidate form of a character-data span.
-fn redact_text(text: &str) -> String {
-    redact_credential_shapes(&crate::url::redact_credentials_in_text(&redact_body_scan(
-        text,
-    )))
+fn layer_carries_credential_with(text: &str, word_pair: bool) -> bool {
+    crate::url::text_has_credential_assignment(text)
+        || redact_credential_shapes(text) != text
+        || crate::url::redact_credentials_in_text(text) != text
+        || (word_pair && text_has_credential_word_pair(text))
+        || text_has_credential_element(text)
 }
 
-/// True when an encoded layer of `value` carries a credential the
-/// plain checks redact: a percent- or entity-encoded URL, auth
-/// scheme, token prefix, or assignment is recoverable from the
-/// encoded spelling, so the encoded form is a credential too.
-/// Layers peel up to the cap, so a doubly encoded value counts
-/// the same as a singly encoded one; a value still peelable past
-/// the cap is not proven benign and counts as a credential.
-fn encoded_layers_carry_credential(value: &str) -> bool {
-    encoded_layers_carry_credential_inner(value, true)
-}
-
-fn encoded_layers_carry_credential_inner(value: &str, scheme: bool) -> bool {
-    if !value.contains(['%', '&', '+']) {
+/// True when `text` names a credential as a bare word and
+/// carries a value-shaped word beside it (`password value`,
+/// `token is value`): prose spelling of the assignment, no
+/// separator needed. A detector only; over-matching masks
+/// the whole leaf.
+fn text_has_credential_word_pair(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let named = words
+        .iter()
+        .position(|word| crate::url::is_credential_name(word));
+    let Some(named) = named else {
         return false;
-    }
-    let mut current = value.to_string();
-    for _ in 0..crate::url::MAX_ENCODED_LAYERS {
-        if unresolvable_name_carries_credential(&current) {
+    };
+    words.iter().enumerate().any(|(index, word)| {
+        index != named
+            && *word != "redacted"
+            && !is_credential_vocabulary_word(word)
+            && word
+                .bytes()
+                .filter(|byte| is_credential_value_byte(*byte))
+                .count()
+                >= 8
+    })
+}
+
+/// True when `text` spells a credential element
+/// (`<password>value</password>` inside a leaf): the leaf is
+/// not XML the parser judged, so the element name alone
+/// condemns the whole leaf.
+fn text_has_credential_element(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let name_source = rest.strip_prefix('/').unwrap_or(rest);
+        let name_end = name_source
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
+            .unwrap_or(name_source.len());
+        let name = &name_source[..name_end];
+        if !name.is_empty() && crate::url::is_credential_name(name) {
             return true;
         }
-        let decoded = decode_layer(&current);
-        if decoded == current {
-            return false;
-        }
-        if redact_plain_text(&decoded, scheme) != decoded
-            || unresolvable_name_carries_credential(&decoded)
-        {
-            return true;
-        }
-        current = decoded;
+        rest = name_source;
     }
-    decode_layer(&current) != current
+    false
 }
 
-/// True when `value` itself, or any encoded layer of it, carries
-/// a credential.
-fn value_carries_credential(value: &str) -> bool {
-    value_carries_credential_inner(value, true)
+/// True when `text` itself, or any encoding layer of it
+/// (percent, entity, escape, form `+` spacing — peeled by the
+/// shared [`crate::url::decode_name_spelling`], capped), carries
+/// a credential. A value still peelable past the cap is not
+/// proven benign and counts as carrying one; an unknown entity
+/// fails closed through the unresolvable sentinel the peeling
+/// leaves behind.
+fn text_carries_credential(text: &str) -> bool {
+    text_carries_credential_with(text, true)
 }
 
-fn value_carries_credential_inner(value: &str, scheme: bool) -> bool {
-    redact_plain_text(value, scheme) != value
-        || unresolvable_name_carries_credential(value)
-        || encoded_layers_carry_credential_inner(value, scheme)
+/// Glued joined leaves are judged without the word-pair
+/// detector: gluing benign neighbours invents one long
+/// word beside a credential name no leaf carried.
+fn text_carries_credential_glued(text: &str) -> bool {
+    text_carries_credential_with(text, false)
 }
 
-/// True when `name` is credential-bearing after peeling its
-/// encoding layers, so a doubly encoded form name counts the same
-/// as a singly encoded one. A name still peelable past the layer
-/// cap counts as credential-bearing.
-fn encoded_name_is_credential(name: &str) -> bool {
-    let mut current = name.to_string();
-    for _ in 0..crate::url::MAX_ENCODED_LAYERS {
-        if crate::url::is_credential_name(&current) || name_is_unresolvable(&current) {
-            return true;
-        }
-        let decoded = decode_layer(&current);
-        if decoded == current {
-            return false;
-        }
-        current = decoded;
+fn text_carries_credential_with(text: &str, word_pair: bool) -> bool {
+    if layer_carries_credential_with(text, word_pair) {
+        return true;
     }
-    crate::url::is_credential_name(&current)
-        || name_is_unresolvable(&current)
-        || decode_layer(&current) != current
+    let decoded = crate::url::decode_name_spelling(&text.replace('+', " "));
+    if decoded != text && layer_carries_credential_with(&decoded, word_pair) {
+        return true;
+    }
+    crate::url::decode_name_spelling(&decoded) != decoded
 }
 
-/// The text segments of one structured value — an XML element's
-/// character data, attribute values, and child elements; a JSON
-/// object's keys and values; argv words — after each segment's own
-/// redaction. A credential split across segments is one value to a
-/// reader, so the segments are also judged joined
-/// ([`judge_segments`]).
-type Segments = Vec<Segment>;
-
-/// One residual segment: its text, and whether it is direct
-/// character data of the frame being judged (a continuation of a
-/// partial value can only follow direct text; a child element's
-/// text is a separate field).
-#[derive(Clone)]
-struct Segment {
-    text: std::rc::Rc<str>,
-    direct: bool,
-    /// A name-position segment (a JSON key, a tag name): its
-    /// text names a field rather than carrying a value, which
-    /// reversed scheme judging must not read as the value.
-    name: bool,
-}
-
-/// The placeholder for an unknown XML entity reference in decoded
-/// text: its DOCTYPE is redacted, so the reference stands for
-/// whatever the declaration held. The nothing and space readings
-/// are judged, and a name or prefix the reference makes
-/// unresolvable fails closed
-/// ([`unresolvable_name_carries_credential`]). Literal text
-/// carrying the character is mapped away from it
-/// ([`sanitize_sentinel`]) before decoding, so only a real
-/// reference produces it.
-const UNKNOWN_ENTITY: char = '\u{E000}';
-
-fn sanitize_sentinel(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains([UNKNOWN_ENTITY, REDACTED_BARRIER]) {
-        std::borrow::Cow::Owned(
-            text.replace(UNKNOWN_ENTITY, "\u{E001}")
-                .replace(REDACTED_BARRIER, "\u{E003}"),
-        )
+/// One leaf value (a JSON string, an XML text node or attribute
+/// value, a form value, an error-summary diagnosis, an argv
+/// word) with its credentials masked: credentialed URLs and
+/// auth-scheme/token-prefix/PEM shapes redact in place, and a
+/// leaf that still carries a credential after that — an
+/// assignment, an encoded layer, an unresolvable spelling —
+/// masks whole. The leaf is the unit a parser already
+/// delimited, so nothing here scans for where a value ends.
+pub(crate) fn redact_text_leaf(text: &str) -> String {
+    let redacted = redact_credential_shapes(&crate::url::redact_credentials_in_text(text));
+    if text_carries_credential(&redacted) {
+        REDACTED.to_string()
     } else {
-        std::borrow::Cow::Borrowed(text)
+        redacted
     }
 }
 
-/// Read a name candidate starting at `start` (see
-/// [`read_name_candidate`]).
-fn read_unresolvable_name(body: &str, start: usize, allow_colon: bool) -> Option<(usize, bool)> {
-    read_name_candidate(body, start, allow_colon)
+/// True when `text` is a bare credential name or scheme
+/// fragment with no value attached (`token=`, `Bearer`): the
+/// leaf itself carries no secret, so joined judging keeps the
+/// fragment instead of treating its masking as a barrier a
+/// neighbouring value could hide behind.
+fn is_credential_fragment(text: &str) -> bool {
+    let folded: String = crate::url::decode_name_spelling(text.trim())
+        .chars()
+        .filter(|c| !crate::url::is_name_format_char(*c))
+        .collect::<String>()
+        .to_lowercase();
+    let name = folded.trim_end_matches(['=', ':']);
+    // The unresolvable sentinel (an unknown entity in the
+    // spelling) counts as a name character: `Bear&foo;r` is a
+    // fragment whatever the entity stood for.
+    // A compound fragment is name vocabulary only
+    // (`api-key`, `session-id`, `x-auth`): a value that
+    // merely starts with a credential word (`key-fake`)
+    // is a value, not a fragment.
+    let compound = name.split(['-', '_']).all(|part| {
+        crate::url::is_credential_name(part)
+            || matches!(part, "api" | "x" | "id" | "access" | "private" | "refresh")
+    });
+    crate::url::is_credential_name(name)
+        && compound
+        && folded.len() - name.len() <= 1
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_') || c == '\u{e000}')
 }
 
-/// `text` with unknown entity references normalized to
-/// [`UNKNOWN_ENTITY`]: decoded segment text already carries the
-/// placeholder and stands as it is, raw text decodes through
-/// [`decode_entities`] so a known reference resolves and only
-/// an unknown one becomes the placeholder.
-fn normalize_unknown_entities(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(UNKNOWN_ENTITY) || !text.contains('&') {
-        std::borrow::Cow::Borrowed(text)
+/// True when `text` ends in a bare credential fragment — a
+/// scheme or name with its value in the next leaf
+/// (`Authorization: Bearer `, `see token=`): the leaf carries
+/// no secret itself, so joined judging keeps it whole.
+fn ends_with_credential_fragment(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let last = trimmed
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | '['))
+        .next()
+        .unwrap_or("");
+    is_credential_fragment(last)
+}
+
+/// The leaf form joined judging sees: a masked fragment leaf
+/// keeps its fragment, any other masked leaf is a barrier.
+fn leaf_for_join(original: &str, rendered: &str) -> String {
+    if rendered == REDACTED
+        && (is_credential_fragment(original) || ends_with_credential_fragment(original))
+    {
+        original.to_string()
     } else {
-        std::borrow::Cow::Owned(decode_entities(text))
+        rendered.to_string()
     }
 }
 
-/// True when `name`, in a name position (a `name` attribute
-/// value, a JSON key, a flag, an element or attribute name),
-/// carries an unknown entity reference: the name is
-/// unresolvable — the reference could stand for a middle
-/// letter of `token` or for the whole name — so the position
-/// fails closed as credential-bearing.
-fn name_is_unresolvable(name: &str) -> bool {
-    normalize_unknown_entities(name).contains(UNKNOWN_ENTITY)
+/// The join form for a stream/delimited-string leaf (JSON
+/// string, XML character data): a leaf with a masked part
+/// joins by its original, so a value continuing into the
+/// next leaf (`token=[redacted]` then the tail across a
+/// comment) is judged whole and suppresses, instead of the
+/// masking acting as a barrier. Form pairs and attribute
+/// values are delimited by their syntax and keep the
+/// barrier rule ([`leaf_for_join`]).
+fn leaf_for_join_masked(original: &str, rendered: &str) -> String {
+    if rendered.contains(REDACTED) {
+        original.to_string()
+    } else {
+        rendered.to_string()
+    }
 }
 
-/// True when `text` carries a credential under a name or prefix
-/// an unknown entity makes unresolvable, in any position the
-/// resolvable spellings are judged: an assignment
-/// (`tok&foo;n=value`), a scheme word before its value
-/// (`Bear&foo;r value`), or a long token whose prefix cannot
-/// be resolved (`gh&foo;_value...`, at the shortest known
-/// prefix-plus-tail length). The reference is never expanded;
-/// the unresolvable spelling itself fails closed.
-fn unresolvable_name_carries_credential(text: &str) -> bool {
-    let normalized = normalize_unknown_entities(text);
-    if !normalized.contains(UNKNOWN_ENTITY) {
-        return false;
-    }
-    let bytes = normalized.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // One word run: name characters and unknown references.
-        let start = i;
-        let mut unresolvable = false;
-        let mut letters = 0usize;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphanumeric() {
-                letters += 1;
-                i += 1;
-            } else if matches!(bytes[i], b'_' | b'-' | b'.') {
-                i += 1;
-            } else if normalized[i..].starts_with(UNKNOWN_ENTITY) {
-                unresolvable = true;
-                i += UNKNOWN_ENTITY.len_utf8();
-            } else {
+/// True when the leaves of a parsed body, joined, carry a
+/// credential no single leaf carried: a scheme in one leaf and
+/// its value in the next is one credential to a reader, in
+/// either order. Both the full leaf sequence (names and
+/// values) and the value-only sequence are judged, glued and
+/// space-joined; a `[redacted]` leaf is a barrier the join
+/// does not cross. Only the preview window is judged — past
+/// it nothing prints — so a large body costs a bounded check.
+fn joined_leaves_carry_credential(all: &[String], values: &[String]) -> bool {
+    const WINDOW: usize = 8192;
+    for leaves in [all, values] {
+        let mut segment: Vec<&str> = Vec::new();
+        let mut segment_len = 0usize;
+        let mut segments: Vec<Vec<&str>> = Vec::new();
+        for leaf in leaves {
+            if leaf == REDACTED {
+                if !segment.is_empty() {
+                    segments.push(std::mem::take(&mut segment));
+                    segment_len = 0;
+                }
+                continue;
+            }
+            if segment_len > WINDOW {
                 break;
             }
+            segment_len += leaf.len();
+            segment.push(leaf);
         }
-        if i == start {
-            i += normalized[i..].chars().next().map_or(1, |c| c.len_utf8());
-            continue;
+        if !segment.is_empty() {
+            segments.push(segment);
         }
-        if !unresolvable {
-            continue;
-        }
-        // A long token with an unresolvable prefix.
-        let run_chars = normalized[start..i].chars().count();
-        if run_chars >= 15 && letters >= 3 {
-            return true;
-        }
-        // An assignment under the unresolvable name, with an
-        // optional closing quote between name and separator.
-        let mut pos = i;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
-            pos += 1;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-        }
-        if pos < bytes.len() && matches!(bytes[pos], b'=' | b':') {
-            let mut value = pos + 1;
-            while value < bytes.len() && bytes[value].is_ascii_whitespace() {
-                value += 1;
-            }
-            if value < bytes.len() && !matches!(bytes[value], b',' | b'}' | b']' | b'>' | b';') {
-                return true;
-            }
-        }
-        // A scheme word before its value: whitespace, then a
-        // value token long enough to be a credential.
-        let mut pos = i;
-        if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
-            pos += 1;
-        }
-        if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
-                pos += 1;
-            }
-            let value_start = pos;
-            while pos < bytes.len() && is_credential_value_byte(bytes[pos]) {
-                pos += 1;
-            }
-            if pos - value_start >= 8 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The placeholder for an already redacted value in a residual
-/// segment, judged both as a delimiter and as value characters:
-/// a partial value redacted in one segment (`Authorization:
-/// Bearer` before a comment) continues into the next segment, so
-/// the delimiter reading alone would miss the continuation.
-const REDACTED_BARRIER: char = '\u{E002}';
-
-/// One segment's residual text for joined judging: an already
-/// redacted value becomes a barrier placeholder, while a PEM
-/// block keeps its markers so a key body split into the next
-/// segment still reads as one block. Literal text is sanitized by
-/// the caller; decoded XML text carries [`UNKNOWN_ENTITY`] for a
-/// real reference and keeps it.
-fn residual_segment(text: &str, direct: bool) -> Segment {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some(begin) = rest.find("-----BEGIN ") else {
-            out.push_str(&rest.replace(REDACTED, &REDACTED_BARRIER.to_string()));
-            break;
-        };
-        let after_begin = &rest[begin..];
-        let Some(marker_end) = after_begin.find("PRIVATE KEY-----") else {
-            out.push_str(&rest.replace(REDACTED, &REDACTED_BARRIER.to_string()));
-            break;
-        };
-        out.push_str(&rest[..begin].replace(REDACTED, &REDACTED_BARRIER.to_string()));
-        let body_start = begin + marker_end + "PRIVATE KEY-----".len();
-        let pem_end = rest[body_start..]
-            .find("-----END ")
-            .and_then(|end_rel| {
-                let end_start = body_start + end_rel;
-                rest[end_start + "-----END ".len()..]
-                    .find("-----")
-                    .map(|close_rel| end_start + "-----END ".len() + close_rel + "-----".len())
-            })
-            .unwrap_or(rest.len());
-        out.push_str(&rest[begin..pem_end]);
-        rest = &rest[pem_end..];
-    }
-    Segment {
-        text: std::rc::Rc::from(out.as_str()),
-        direct,
-        name: false,
-    }
-}
-
-/// The joined-judging work budget for a body of `len` bytes:
-/// judging every nesting level's segments costs a multiple of the
-/// body length, and past the budget the value fails closed
-/// instead of costing quadratic scans on crafted nesting.
-fn segment_budget(len: usize) -> usize {
-    len.saturating_mul(32).saturating_add(4096)
-}
-
-/// True when the segments joined carry a credential no segment
-/// carried alone, in document order or reversed: a value
-/// segment preceding its scheme or name segment leaks piece by
-/// piece the same way, and the preview shows both pieces
-/// either way. Both readings of a segment boundary are judged
-/// — glued (`tok` + `en=...`) and spaced (`Bearer` + value) —
-/// and both readings of an unknown entity, with an
-/// unresolvable name or prefix failing closed. A single
-/// segment was already judged alone, except one carrying an
-/// unknown entity, whose readings only the joined check sees.
-fn judge_segments(segments: &[Segment], budget: &mut usize) -> bool {
-    if segments.is_empty() {
-        return false;
-    }
-    let has_unknown_entity = segments
-        .iter()
-        .any(|segment| segment.text.contains(UNKNOWN_ENTITY));
-    if segments.len() < 2 && !has_unknown_entity {
-        return false;
-    }
-    let has_barrier = segments
-        .iter()
-        .any(|segment| segment.text.contains(REDACTED_BARRIER));
-    let total: usize = segments.iter().map(|segment| segment.text.len()).sum();
-    let readings = if segments.len() > 1 { 4 } else { 1 };
-    let variants = readings * if has_unknown_entity { 2 } else { 1 };
-    let charge = total.saturating_mul(variants);
-    if charge > *budget {
-        *budget = 0;
-        return true;
-    }
-    *budget -= charge;
-    if judge_segment_sequence(segments, has_unknown_entity, has_barrier, false) {
-        return true;
-    }
-    if segments.len() > 1 {
-        if reverse_scheme_split(segments) {
-            return true;
-        }
-        let reversed: Segments = segments.iter().rev().cloned().collect();
-        return judge_segment_sequence(&reversed, has_unknown_entity, has_barrier, true);
-    }
-    false
-}
-
-/// One segment sequence judged joined: the barrier-continuation
-/// pairs and the glued and spaced readings.
-fn judge_segment_sequence(
-    segments: &[Segment],
-    has_unknown_entity: bool,
-    has_barrier: bool,
-    reversed: bool,
-) -> bool {
-    // A partial value redacted at the end of a segment
-    // continues into the next segment when that segment opens
-    // with a bare value token: the continuation is part of the
-    // credential, whatever it spells. Direct text continuing
-    // into a child element's separate field is the exception.
-    for pair in segments.windows(2) {
-        let (head, next) = (&pair[0], &pair[1]);
-        let head_text = head.text.trim_end();
-        if (head.direct && !next.direct)
-            || !head_text.ends_with(REDACTED_BARRIER)
-            || head_text.trim() == REDACTED_BARRIER.to_string()
-        {
-            continue;
-        }
-        let token = next.text.split_whitespace().next().unwrap_or("");
-        // A non-direct head (an argv word, a JSON string, an
-        // attribute value) continues only into a value-shaped
-        // token: a plain lowercase word beside a secret flag
-        // is the next subcommand, not the value's continuation.
-        let value_shaped = head.direct
-            || token.bytes().any(|byte| {
-                byte.is_ascii_digit()
-                    || byte.is_ascii_uppercase()
-                    || matches!(byte, b'_' | b'+' | b'/' | b'.')
-            });
-        if value_shaped
-            && !token.is_empty()
-            && token
-                .bytes()
-                .all(|byte| is_credential_value_byte(byte) && byte != b'=')
-        {
-            return true;
-        }
-    }
-    let glued: String = segments.iter().map(|segment| &*segment.text).collect();
-    let mut readings = vec![glued];
-    if segments.len() > 1 {
-        readings.push(
-            segments
-                .iter()
-                .map(|segment| &*segment.text)
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-    }
-    for reading in readings {
-        let barrier_readings: Vec<String> = if has_barrier {
-            vec![reading.replace(REDACTED_BARRIER, ";")]
-        } else {
-            vec![reading]
-        };
-        // Reversed readings judge without the auth-scheme
-        // form: gluing or spacing reversed benign words after
-        // a scheme word (`token expired`, a `token` key before
-        // a `password` key) would invent a scheme value no
-        // segment carried. A genuine reverse scheme split --
-        // value segment before its scheme segment -- is judged
-        // by [`reverse_scheme_split`].
-        let scheme = !reversed;
-        for reading in barrier_readings {
-            if has_unknown_entity {
-                if unresolvable_name_carries_credential(&reading)
-                    || value_carries_credential_inner(&reading.replace(UNKNOWN_ENTITY, ""), scheme)
-                    || value_carries_credential_inner(&reading.replace(UNKNOWN_ENTITY, " "), scheme)
-                {
-                    return true;
-                }
-            } else if value_carries_credential_inner(&reading, scheme) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// True when a value segment precedes its auth-scheme segment:
-/// the last few segments spell or end with a scheme word
-/// (`Bearer`, `Basic`, `Token`) and the segment before them
-/// ends with a bare value token long enough to be a
-/// credential. The forward twin is the scheme form in the
-/// joined reading; reversed, the scheme word must sit at the
-/// end of the sequence so benign reversed prose naming a
-/// scheme (`token expired`, adjacent credential keys) does
-/// not invent a value.
-fn reverse_scheme_split(segments: &[Segment]) -> bool {
-    for suffix_len in 1..=4.min(segments.len().saturating_sub(1)) {
-        let split = segments.len() - suffix_len;
-        for joiner in ["", " "] {
-            let suffix = segments[split..]
-                .iter()
-                .map(|segment| &*segment.text)
-                .collect::<Vec<_>>()
-                .join(joiner);
-            if suffix.contains(REDACTED_BARRIER) {
+        for segment in segments {
+            if segment.len() < 2 {
                 continue;
             }
-            let suffix = suffix.trim().trim_end_matches([':', ';', ',']);
-            let last_word = suffix
-                .rsplit(|c: char| c.is_whitespace())
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if !matches!(
-                crate::url::normalize_name(last_word).as_str(),
-                "bearer" | "basic" | "token" | "digest" | "negotiate" | "apikey"
-            ) {
-                continue;
+            // A credential name as its own leaf beside a
+            // value-shaped leaf is the name/value pattern
+            // (`{"name":"password","value":...}`), whatever
+            // shape the joined text spells.
+            let named = segment.iter().position(|leaf| is_credential_fragment(leaf));
+            if let Some(named) = named
+                && segment.iter().enumerate().any(|(index, leaf)| {
+                    index != named
+                        && !is_credential_fragment(leaf)
+                        && !leaf.contains(char::is_whitespace)
+                        && leaf
+                            .bytes()
+                            .filter(|byte| is_credential_value_byte(*byte))
+                            .count()
+                            >= 8
+                })
+            {
+                return true;
             }
-            // The value token ending the segments before the
-            // scheme, glued across a split value.
-            for prefix_len in 1..=4.min(split) {
-                let prefix = segments[split - prefix_len..split]
-                    .iter()
-                    .map(|segment| &*segment.text)
-                    .collect::<Vec<_>>()
-                    .join("");
-                let token = prefix
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or("")
-                    .trim_matches(|c: char| !is_credential_value_byte(c as u8) || !c.is_ascii());
-                // A value glued across segments, or carried in
-                // a name segment, must carry a digit or
-                // credential punctuation: joined benign words
-                // (`keep` + `title`) and a long key name
-                // (`description` before a `Bearer` value) are
-                // not a value token.
-                let name_prefix = segments[split - prefix_len..split]
-                    .iter()
-                    .any(|segment| segment.name);
-                let glued_value = (prefix_len == 1 && !name_prefix)
-                    || token.bytes().any(|byte| {
-                        byte.is_ascii_digit()
-                            || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
-                    });
-                if glued_value && token.len() >= 8 && token.bytes().all(is_credential_value_byte) {
-                    return true;
-                }
+            if text_carries_credential_glued(&segment.join(""))
+                || text_carries_credential(&segment.join(" "))
+            {
+                return true;
+            }
+            // Reversed order is judged space-joined only: a
+            // glued reversal invents a scheme value out of
+            // benign neighbours (`expired` + `bearer`).
+            let reversed: Vec<&str> = segment.iter().rev().copied().collect();
+            if text_carries_credential(&reversed.join(" ")) {
+                return true;
             }
         }
     }
     false
 }
 
-/// True when either segment sequence carries a credential: all
-/// segments (attribute and comment content included, for a piece
-/// carried there) and the text-only sequence (transparent markup
-/// excluded, for a piece split across it).
-fn judge_segment_sequences(
-    segments: &[Segment],
-    text_segments: &[Segment],
-    budget: &mut usize,
-) -> bool {
-    if judge_segments(segments, budget) {
-        return true;
-    }
-    let identical = segments.len() == text_segments.len()
-        && segments
-            .iter()
-            .zip(text_segments)
-            .all(|(a, b)| std::rc::Rc::ptr_eq(&a.text, &b.text));
-    !identical && judge_segments(text_segments, budget)
+/// The outcome of offering a body to one shape's parser:
+/// redacted and re-serialized, claimed by the shape but
+/// suppressed whole (malformed, or a credential split across
+/// leaves), or not this shape at all.
+enum BodyPreview {
+    Redacted(String),
+    Suppressed,
+    NotClaimed,
 }
 
-/// XML entity decoding for character data and attribute values:
-/// the five predefined entities and character references decode,
-/// an unknown reference becomes [`UNKNOWN_ENTITY`], and a bare
-/// `&` stays literal.
-fn decode_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&sanitize_sentinel(&rest[..amp]));
-        let after = &rest[amp + 1..];
-        let reference_len = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_'))
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
-        let reference = &after[..reference_len];
-        if reference.is_empty() || !after[reference_len..].starts_with(';') {
-            out.push('&');
-            rest = after;
-            continue;
-        }
-        match reference {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "apos" => out.push('\''),
-            "quot" => out.push('"'),
-            _ => {
-                let decoded = reference.strip_prefix('#').and_then(|digits| {
-                    let value = match digits.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                        None => digits.parse::<u32>().ok(),
-                    };
-                    value.and_then(char::from_u32)
-                });
-                match decoded {
-                    Some(c) if c == UNKNOWN_ENTITY => out.push('\u{E001}'),
-                    Some(c) => out.push(c),
-                    None => out.push(UNKNOWN_ENTITY),
-                }
-            }
-        }
-        rest = &after[reference_len + 1..];
-    }
-    out.push_str(&sanitize_sentinel(rest));
-    out
-}
-
-/// Replace each whitespace- or quote-delimited token whose encoded
-/// layers carry a credential with the marker, keeping the rest of
-/// the text: an encoded credential inside prose, a JSON string, or
-/// XML character data has no pair or element to redact, so the
-/// token is the unit that goes.
-fn redact_encoded_tokens(text: &str) -> String {
-    if !text.contains(['%', '&', '+']) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut token_start = 0;
-    for (index, c) in text.char_indices() {
-        if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`') {
-            let token = &text[token_start..index];
-            if encoded_layers_carry_credential(token) {
-                out.push_str(REDACTED);
-            } else {
-                out.push_str(token);
-            }
-            out.push(c);
-            token_start = index + c.len_utf8();
-        }
-    }
-    let token = &text[token_start..];
-    if encoded_layers_carry_credential(token) {
-        out.push_str(REDACTED);
-    } else {
-        out.push_str(token);
-    }
-    out
-}
-
-/// Parser-based JSON redaction: a body that parses as a JSON
-/// object or array is walked as a value — every value under a
-/// credential key redacts whole, whatever its type (string,
-/// number, array, object), and the key check sees the decoded
-/// key, so an escaped spelling (`tok\u0065n`) cannot smuggle its
-/// value past. String values elsewhere still pass the URL and
-/// credential-shape redaction, and an object's or array's
-/// segments are judged joined, so a credential split across
-/// string values redacts the container whole. The result is
-/// re-serialized compactly: a preview, not a round-trip. `None`
-/// when the body is not JSON, so the caller falls through to the
-/// next shape.
-fn redact_json_body(body: &str) -> Option<String> {
+/// JSON body: parsed whole by serde_json, credential-keyed
+/// values masked in the tree, string leaves leaf-redacted,
+/// re-serialized canonically. A body that opens as JSON but
+/// does not parse whole suppresses.
+fn redact_json_body(body: &str) -> BodyPreview {
     let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
-    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
-        return None;
+    if !trimmed.starts_with(['{', '[', '"']) {
+        return BodyPreview::NotClaimed;
     }
-    let mut value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let mut budget = segment_budget(body.len());
-    redact_json_value(&mut value, &mut budget);
-    serde_json::to_string(&value).ok()
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return BodyPreview::Suppressed;
+    };
+    let mut all: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    redact_json_value(&mut value, &mut all, &mut values);
+    if joined_leaves_carry_credential(&all, &values) {
+        return BodyPreview::Suppressed;
+    }
+    match serde_json::to_string(&value) {
+        Ok(serialized) => BodyPreview::Redacted(serialized),
+        Err(_) => BodyPreview::Suppressed,
+    }
 }
 
-/// Redact one JSON value in place, returning its residual
-/// segments (keys interleaved, and values only) and whether they
-/// were already judged joined.
 fn redact_json_value(
     value: &mut serde_json::Value,
-    budget: &mut usize,
-) -> (Segments, Segments, bool) {
+    all: &mut Vec<String>,
+    values: &mut Vec<String>,
+) {
     match value {
         serde_json::Value::Object(map) => {
-            let mut segments: Segments = Vec::new();
-            let mut text_segments: Segments = Vec::new();
-            for (key, item) in map.iter_mut() {
-                let mut key_segment = residual_segment(&sanitize_sentinel(key), false);
-                key_segment.name = true;
-                segments.push(key_segment);
-                if crate::url::is_credential_name(key) || name_is_unresolvable(key) {
-                    let empty = match &*item {
+            let taken = std::mem::take(map);
+            for (key, mut item) in taken {
+                // A key is a leaf too: one spelling an
+                // assignment or a credentialed URL masks
+                // like any other leaf.
+                let rendered_key = redact_text_leaf(&key);
+                all.push(rendered_key.clone());
+                if crate::url::is_credential_name(&key) {
+                    let empty = match &item {
                         serde_json::Value::String(text) => text.is_empty(),
                         serde_json::Value::Array(items) => items.is_empty(),
                         serde_json::Value::Object(map) => map.is_empty(),
                         serde_json::Value::Null => true,
                         _ => false,
                     };
+                    // A masked value that is itself a
+                    // credential name joins by its original:
+                    // it names the value in a later leaf.
+                    let joined = match &item {
+                        serde_json::Value::String(text) if empty => String::new(),
+                        serde_json::Value::String(text) => leaf_for_join(text, REDACTED),
+                        _ => REDACTED.to_string(),
+                    };
                     if !empty {
-                        *item = serde_json::Value::String(REDACTED.to_string());
+                        item = serde_json::Value::String(REDACTED.to_string());
                     }
-                    segments.push(residual_segment(REDACTED, false));
-                    text_segments.push(residual_segment(REDACTED, false));
+                    all.push(joined.clone());
+                    values.push(joined);
                 } else {
-                    let (child, child_text, _) = redact_json_value(item, budget);
-                    segments.extend(child);
-                    text_segments.extend(child_text);
+                    redact_json_value(&mut item, all, values);
                 }
+                map.insert(rendered_key, item);
             }
-            segments.retain(|segment| !segment.text.is_empty());
-            text_segments.retain(|segment| !segment.text.is_empty());
-            if judge_segment_sequences(&segments, &text_segments, budget) {
-                *value = serde_json::Value::String(REDACTED.to_string());
-                let barrier = vec![residual_segment(REDACTED, false)];
-                return (barrier.clone(), barrier, true);
-            }
-            (segments, text_segments, true)
         }
         serde_json::Value::Array(items) => {
-            let mut segments: Segments = Vec::new();
-            let mut text_segments: Segments = Vec::new();
-            let mut judged = true;
             for item in items.iter_mut() {
-                let (child, child_text, child_judged) = redact_json_value(item, budget);
-                if segments.is_empty() && text_segments.is_empty() {
-                    judged = child_judged;
-                } else if !child.is_empty() || !child_text.is_empty() {
-                    judged = false;
-                }
-                segments.extend(child);
-                text_segments.extend(child_text);
+                redact_json_value(item, all, values);
             }
-            segments.retain(|segment| !segment.text.is_empty());
-            text_segments.retain(|segment| !segment.text.is_empty());
-            if !judged && judge_segment_sequences(&segments, &text_segments, budget) {
-                *value = serde_json::Value::String(REDACTED.to_string());
-                let barrier = vec![residual_segment(REDACTED, false)];
-                return (barrier.clone(), barrier, true);
-            }
-            (segments, text_segments, true)
         }
         serde_json::Value::String(text) => {
-            *text = redact_credential_shapes(&crate::url::redact_credentials_in_text(
-                &redact_body_scan(text),
-            ));
-            let segment = vec![residual_segment(&sanitize_sentinel(text), false)];
-            (segment.clone(), segment, true)
+            let rendered = redact_text_leaf(text);
+            let joined = leaf_for_join_masked(text, &rendered);
+            *text = rendered;
+            all.push(joined.clone());
+            values.push(joined);
         }
         other => {
-            let segment = vec![residual_segment(&other.to_string(), false)];
-            (segment.clone(), segment, true)
+            all.push(other.to_string());
+            values.push(other.to_string());
         }
     }
 }
 
-/// Parser-based XML redaction: the body is walked as quick-xml
-/// events with raw spans, so non-credential content passes through
-/// byte-identical while a credential element's whole content —
-/// text, CDATA, nested markup, attributes on the tag — redacts,
-/// as does a credential attribute's value and the content of an
-/// element whose `name` attribute names a credential (the OBS
-/// token shape, entity spellings decoded for the check). Each
-/// element frame also accumulates its residual segments —
-/// character data, attribute values, comment and processing
-/// instruction content, child elements — and judges them joined
-/// when the frame closes, so a credential split across
-/// transparent markup redacts the frame content instead of
-/// leaking piece by piece. Malformed markup fails closed —
-/// completed spans stand, open credential content masks through
-/// the end of the body, an unparsable tail redacts whole — rather
-/// than discarding the walk. `None` only when the body holds no
-/// element and nothing redacted, so the caller falls through to
-/// the name scan.
-fn redact_xml_body(body: &str) -> Option<String> {
+/// A valid XML name for the preview parser: name characters
+/// only, no entity or percent spelling — a spelled name is
+/// not well-formed XML and suppresses the body instead of
+/// being judged by readings.
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    name.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn escape_xml_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_attr(text: &str) -> String {
+    escape_xml_text(text).replace('"', "&quot;")
+}
+
+/// XML body: walked as quick-xml events under strict settings
+/// (end names checked, dangling `&` and unmatched ends are
+/// errors), one root, balanced, no DOCTYPE, unknown entities
+/// are errors, names must be plain XML names. Credential
+/// elements (by element name or a `name` attribute naming a
+/// credential) mask their whole content; credential
+/// attributes mask their value; other text and attribute
+/// values are leaf-redacted; comments, processing
+/// instructions, and the declaration are dropped, never
+/// printed. Re-serialized canonically from the events — raw
+/// spans never pass through, so a malformed tail cannot keep
+/// a completed span alive: any parse failure suppresses the
+/// whole preview.
+fn redact_xml_body(body: &str) -> BodyPreview {
     use quick_xml::events::Event;
 
-    let trimmed = body.trim_start_matches('\u{feff}');
-    let base = body.len() - trimmed.len();
-    if !trimmed.trim_start().starts_with('<') {
-        return None;
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with('<') {
+        return BodyPreview::NotClaimed;
     }
     let mut reader = quick_xml::Reader::from_str(trimmed);
     let config = reader.config_mut();
     config.trim_text(false);
-    config.check_end_names = false;
-    config.allow_dangling_amp = true;
-    config.allow_unmatched_ends = true;
+    config.check_end_names = true;
+    config.allow_dangling_amp = false;
+    config.allow_unmatched_ends = false;
 
-    let mut stack: Vec<XmlFrame> = Vec::new();
-    let mut top = SegmentAcc::new();
-    let mut spans: Vec<(usize, usize, Option<String>)> = Vec::new();
-    let mut saw_element = false;
-    let mut budget = segment_budget(body.len());
-    // Consecutive character-data events (text, entity references,
-    // CDATA) form one span: a credential split across them
-    // (`Bearer&#32;...`, `Bearer <![CDATA[...]]>`) is one value
-    // to an XML reader, so it is judged as one here.
-    let mut pending: Option<(usize, usize, String)> = None;
+    let mut out = String::with_capacity(trimmed.len());
+    let mut all: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut root_seen = false;
+    // Depth inside a credential element whose content masks:
+    // events still parse and validate, nothing emits.
+    let mut masking_depth = 0usize;
     loop {
-        let start = base + reader.buffer_position() as usize;
         let event = match reader.read_event() {
             Ok(event) => event,
-            Err(_) => {
-                // An unparsable tail (unterminated comment, CDATA,
-                // or tag) redacts whole; completed spans and open
-                // frames close at its start.
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                if !saw_element && spans.is_empty() {
-                    // Nothing markup-shaped was read (`<3
-                    // hearts`, one unterminated construct): the
-                    // name scan judges the whole body.
-                    return None;
-                }
-                if start < body.len() {
-                    spans.push((start, body.len(), None));
-                }
-                close_frames_to(
-                    &mut stack,
-                    &mut top,
-                    &mut spans,
-                    &mut budget,
-                    0,
-                    start,
-                    body.len(),
-                );
-                break;
-            }
+            Err(_) => return BodyPreview::Suppressed,
         };
-        let end = base + reader.buffer_position() as usize;
+        let empty_element = matches!(event, Event::Empty(_));
         match event {
+            Event::Eof => break,
+            Event::DocType(_) => return BodyPreview::Suppressed,
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
             Event::Text(text) => {
-                let decoded = decode_entities(&text);
-                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
+                let Ok(decoded) = quick_xml::escape::unescape(&text) else {
+                    return BodyPreview::Suppressed;
+                };
+                if stack.is_empty() {
+                    if !decoded.trim().is_empty() {
+                        return BodyPreview::Suppressed;
+                    }
+                    continue;
+                }
+                if masking_depth > 0 {
+                    continue;
+                }
+                let leaf = redact_text_leaf(&decoded);
+                let joined = leaf_for_join_masked(&decoded, &leaf);
+                all.push(joined.clone());
+                values.push(joined);
+                out.push_str(&escape_xml_text(&leaf));
             }
             Event::CData(text) => {
-                let decoded = sanitize_sentinel(&text).into_owned();
-                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
+                if stack.is_empty() {
+                    return BodyPreview::Suppressed;
+                }
+                if masking_depth > 0 {
+                    continue;
+                }
+                let leaf = redact_text_leaf(&text);
+                let joined = leaf_for_join_masked(&text, &leaf);
+                all.push(joined.clone());
+                values.push(joined);
+                out.push_str(&escape_xml_text(&leaf));
             }
             Event::GeneralRef(reference) => {
                 let decoded = match reference.resolve_char_ref() {
-                    Ok(Some(c)) if c == UNKNOWN_ENTITY => "\u{E001}".to_string(),
                     Ok(Some(c)) => c.to_string(),
                     Ok(None) => match &*reference {
                         "amp" => "&".to_string(),
@@ -2145,812 +1491,272 @@ fn redact_xml_body(body: &str) -> Option<String> {
                         "gt" => ">".to_string(),
                         "apos" => "'".to_string(),
                         "quot" => "\"".to_string(),
-                        _ => UNKNOWN_ENTITY.to_string(),
+                        _ => return BodyPreview::Suppressed,
                     },
-                    Err(_) => UNKNOWN_ENTITY.to_string(),
+                    Err(_) => return BodyPreview::Suppressed,
                 };
-                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
-            }
-            Event::Start(tag) => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                saw_element = true;
-                let (credential, attr_segments) = match xml_tag_credential(&tag, start, &mut spans)
-                {
-                    Some(parsed) => parsed,
-                    None => {
-                        // An unparsable attribute list fails
-                        // closed: the tag redacts and its
-                        // content counts as credential content.
-                        spans.push((start, end, None));
-                        (true, vec![residual_segment(REDACTED, false)])
-                    }
-                };
-                let mut acc = SegmentAcc::new();
-                if judge_segments(&attr_segments, &mut budget) {
-                    spans.push((start, end, None));
-                    acc.add(
-                        vec![residual_segment(REDACTED, false)],
-                        Vec::new(),
-                        true,
-                        None,
-                    );
-                } else {
-                    acc.add(attr_segments, Vec::new(), true, None);
+                if stack.is_empty() {
+                    return BodyPreview::Suppressed;
                 }
-                stack.push(XmlFrame {
-                    name: tag.name().as_ref().to_string(),
-                    credential,
-                    content_start: end,
-                    raw_start: start,
-                    acc,
-                });
+                if masking_depth > 0 {
+                    continue;
+                }
+                let leaf = redact_text_leaf(&decoded);
+                let joined = leaf_for_join_masked(&decoded, &leaf);
+                all.push(joined.clone());
+                values.push(joined);
+                out.push_str(&escape_xml_text(&leaf));
             }
-            Event::Empty(tag) => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                saw_element = true;
-                let attr_segments = match xml_tag_credential(&tag, start, &mut spans) {
-                    Some((_, attr_segments)) => attr_segments,
-                    None => {
-                        spans.push((start, end, None));
-                        vec![residual_segment(REDACTED, false)]
+            Event::Start(tag) | Event::Empty(tag) => {
+                let empty = empty_element;
+                let name = tag.name().as_ref().to_string();
+                if !is_xml_name(&name) {
+                    return BodyPreview::Suppressed;
+                }
+                if stack.is_empty() {
+                    if root_seen {
+                        return BodyPreview::Suppressed;
                     }
-                };
-                let segments = if judge_segments(&attr_segments, &mut budget) {
-                    spans.push((start, end, None));
-                    vec![residual_segment(REDACTED, false)]
+                    root_seen = true;
+                }
+                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
+                let mut credential = crate::url::is_credential_name(&local);
+                let mut attributes: Vec<(String, String)> = Vec::new();
+                let mut seen_attrs: Vec<String> = Vec::new();
+                for attr in tag.attributes() {
+                    let Ok(attr) = attr else {
+                        return BodyPreview::Suppressed;
+                    };
+                    let key = attr.key.as_ref().to_string();
+                    if !is_xml_name(&key) || seen_attrs.contains(&key) {
+                        return BodyPreview::Suppressed;
+                    }
+                    seen_attrs.push(key.clone());
+                    let Ok(value) = quick_xml::escape::unescape(&attr.value) else {
+                        return BodyPreview::Suppressed;
+                    };
+                    let value = value.into_owned();
+                    let key_local = key.rsplit(':').next().unwrap_or(&key);
+                    if crate::url::normalize_name(key_local) == "name"
+                        && crate::url::is_credential_name(&value)
+                    {
+                        credential = true;
+                    }
+                    attributes.push((key, value));
+                }
+                if masking_depth > 0 {
+                    if !empty {
+                        masking_depth += 1;
+                        stack.push(name);
+                    }
+                    continue;
+                }
+                all.push(name.clone());
+                out.push('<');
+                out.push_str(&name);
+                for (key, value) in &attributes {
+                    let key_local = key.rsplit(':').next().unwrap_or(key);
+                    all.push(key.clone());
+                    let rendered = if (credential
+                        && crate::url::normalize_name(key_local) != "name")
+                        || crate::url::is_credential_name(key_local)
+                    {
+                        REDACTED.to_string()
+                    } else {
+                        redact_text_leaf(value)
+                    };
+                    let joined = leaf_for_join(value, &rendered);
+                    all.push(joined.clone());
+                    values.push(joined);
+                    out.push(' ');
+                    out.push_str(key);
+                    out.push_str("=\"");
+                    out.push_str(&escape_xml_attr(&rendered));
+                    out.push('"');
+                }
+                if empty {
+                    out.push_str("/>");
                 } else {
-                    attr_segments
-                };
-                add_to_current(
-                    &mut stack,
-                    &mut top,
-                    segments,
-                    Vec::new(),
-                    true,
-                    Some((start, end)),
-                );
+                    out.push('>');
+                    if credential {
+                        out.push_str(REDACTED);
+                        all.push(REDACTED.to_string());
+                        values.push(REDACTED.to_string());
+                        masking_depth = 1;
+                    }
+                    stack.push(name);
+                }
             }
             Event::End(tag) => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 let name = tag.name().as_ref().to_string();
-                // An unmatched end tag is transparent markup: it
-                // must not discard the spans already collected.
-                if let Some(pos) = stack.iter().rposition(|frame| frame.name == name) {
-                    close_frames_to(
-                        &mut stack,
-                        &mut top,
-                        &mut spans,
-                        &mut budget,
-                        pos,
-                        start,
-                        end,
-                    );
+                match stack.pop() {
+                    Some(open) if open == name => {}
+                    _ => return BodyPreview::Suppressed,
                 }
-            }
-            Event::Eof => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                // Elements left open close at the end of the body:
-                // open credential content masks through it.
-                close_frames_to(
-                    &mut stack,
-                    &mut top,
-                    &mut spans,
-                    &mut budget,
-                    0,
-                    body.len(),
-                    body.len(),
-                );
-                break;
-            }
-            // Comments, processing instructions, and the XML
-            // declaration are not credential elements, but their
-            // content can carry a credential assignment or one
-            // piece of a split credential: scan the span and keep
-            // its content as a segment of the enclosing frame.
-            Event::Comment(_) | Event::PI(_) | Event::Decl(_) => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                let inner = &body[start..end];
-                let scanned = redact_body_scan(inner);
-                if scanned != inner {
-                    spans.push((start, end, Some(scanned)));
+                if masking_depth > 0 {
+                    masking_depth -= 1;
+                    if masking_depth == 0 {
+                        out.push_str("</");
+                        out.push_str(&name);
+                        out.push('>');
+                    }
+                    continue;
                 }
-                let content = markup_content(inner);
-                let segment =
-                    residual_segment(&sanitize_sentinel(&redact_body_scan(content)), false);
-                add_to_current(
-                    &mut stack,
-                    &mut top,
-                    vec![segment],
-                    Vec::new(),
-                    true,
-                    Some((start, end)),
-                );
-            }
-            // A DOCTYPE can declare entities carrying anything:
-            // it never rides the preview.
-            Event::DocType(_) => {
-                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
-                spans.push((start, end, None));
+                out.push_str("</");
+                out.push_str(&name);
+                out.push('>');
             }
         }
     }
-    if !saw_element && spans.is_empty() {
-        return None;
+    if !root_seen || !stack.is_empty() {
+        return BodyPreview::Suppressed;
     }
-    // Character data outside the root element is a frame of its
-    // own: a credential split across the root boundary redacts
-    // the span its segments cover.
-    if !top.judged
-        && judge_segment_sequences(&top.segments, &top.text_segments, &mut budget)
-        && let Some((span_start, span_end)) = top.span
-    {
-        spans.push((span_start, span_end, None));
+    if joined_leaves_carry_credential(&all, &values) {
+        return BodyPreview::Suppressed;
     }
-    // Outermost span wins: a credential element's content span
-    // contains any attribute spans inside it.
-    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut out = String::with_capacity(body.len());
-    let mut copied = 0;
-    for (span_start, span_end, replacement) in spans {
-        if span_start < copied {
-            continue;
-        }
-        out.push_str(&body[copied..span_start]);
-        out.push_str(replacement.as_deref().unwrap_or(REDACTED));
-        copied = span_end;
-    }
-    out.push_str(&body[copied..]);
-    Some(out)
+    BodyPreview::Redacted(out)
 }
 
-/// Close every frame above `pos`, innermost first, so residual
-/// segments reach the frame that contains them. A credential
-/// frame's content span runs to `content_end`; a frame whose
-/// joined segments carry a credential redacts the same span. A
-/// mismatched close (`<a><password>x</a>`) drains the credential
-/// frame it implicitly closes the same way.
-fn close_frames_to(
-    stack: &mut Vec<XmlFrame>,
-    top: &mut SegmentAcc,
-    spans: &mut Vec<(usize, usize, Option<String>)>,
-    budget: &mut usize,
-    pos: usize,
-    content_end: usize,
-    raw_end: usize,
-) {
-    while stack.len() > pos {
-        let Some(frame) = stack.pop() else { break };
-        let raw = (frame.raw_start, raw_end);
-        let (segments, text_segments) = if frame.credential {
-            if content_end > frame.content_start {
-                spans.push((frame.content_start, content_end, None));
-                let barrier = vec![residual_segment(REDACTED, false)];
-                (barrier.clone(), barrier)
-            } else {
-                (Vec::new(), Vec::new())
-            }
-        } else if !frame.acc.judged
-            && judge_segment_sequences(&frame.acc.segments, &frame.acc.text_segments, budget)
-        {
-            // The joined credential may carry a piece in an
-            // attribute value, so the span covers the tag as
-            // well as the content.
-            if content_end > frame.raw_start {
-                spans.push((frame.raw_start, content_end, None));
-            }
-            let barrier = vec![residual_segment(REDACTED, false)];
-            (barrier.clone(), barrier)
-        } else {
-            (frame.acc.segments, frame.acc.text_segments)
-        };
-        let segments: Segments = segments
-            .into_iter()
-            .map(|mut segment| {
-                segment.direct = false;
-                segment
-            })
-            .collect();
-        let text_segments: Segments = text_segments
-            .into_iter()
-            .map(|mut segment| {
-                segment.direct = false;
-                segment
-            })
-            .collect();
-        add_to_current(stack, top, segments, text_segments, true, Some(raw));
-    }
-}
-
-/// One open XML element frame.
-struct XmlFrame {
-    name: String,
-    credential: bool,
-    content_start: usize,
-    raw_start: usize,
-    acc: SegmentAcc,
-}
-
-/// The residual segments accumulated for one frame, whether they
-/// were already judged joined as they stand, and the raw span
-/// they cover at the top level.
-struct SegmentAcc {
-    segments: Segments,
-    text_segments: Segments,
-    judged: bool,
-    span: Option<(usize, usize)>,
-}
-
-impl SegmentAcc {
-    fn new() -> Self {
-        SegmentAcc {
-            segments: Vec::new(),
-            text_segments: Vec::new(),
-            judged: true,
-            span: None,
-        }
-    }
-
-    /// Add residual segments: an unchanged inheritance keeps the
-    /// judged flag, any addition beside existing segments needs a
-    /// fresh joined judging.
-    fn add(
-        &mut self,
-        segments: Segments,
-        text_segments: Segments,
-        judged: bool,
-        raw: Option<(usize, usize)>,
-    ) {
-        let segments: Segments = segments
-            .into_iter()
-            .filter(|segment| !segment.text.is_empty())
-            .collect();
-        let text_segments: Segments = text_segments
-            .into_iter()
-            .filter(|segment| !segment.text.is_empty())
-            .collect();
-        if self.segments.is_empty() && self.text_segments.is_empty() {
-            self.segments = segments;
-            self.text_segments = text_segments;
-            self.judged = judged;
-        } else if !segments.is_empty() || !text_segments.is_empty() {
-            self.segments.extend(segments);
-            self.text_segments.extend(text_segments);
-            self.judged = false;
-        }
-        if let Some((start, end)) = raw {
-            self.span = Some(match self.span {
-                Some((span_start, span_end)) => (span_start.min(start), span_end.max(end)),
-                None => (start, end),
-            });
-        }
-    }
-}
-
-/// Add residual segments to the innermost open frame, or to the
-/// top-level accumulator outside any element.
-fn add_to_current(
-    stack: &mut [XmlFrame],
-    top: &mut SegmentAcc,
-    segments: Segments,
-    text_segments: Segments,
-    judged: bool,
-    raw: Option<(usize, usize)>,
-) {
-    match stack.last_mut() {
-        Some(frame) => frame.acc.add(segments, text_segments, judged, raw),
-        None => top.add(segments, text_segments, judged, raw),
-    }
-}
-
-/// The content of a comment, processing instruction, or XML
-/// declaration span: between the delimiters, past the target
-/// name for an instruction.
-fn markup_content(inner: &str) -> &str {
-    if let Some(content) = inner
-        .strip_prefix("<!--")
-        .and_then(|rest| rest.strip_suffix("-->"))
-    {
-        return content;
-    }
-    if let Some(content) = inner
-        .strip_prefix("<?")
-        .and_then(|rest| rest.strip_suffix("?>"))
-    {
-        return match content.find(|c: char| c.is_whitespace()) {
-            Some(pos) => content[pos..].trim_start(),
-            None => "",
-        };
-    }
-    inner
-}
-
-/// Append one character-data event to the pending span, flushing
-/// the previous span first when the events are not contiguous.
-fn push_character_data(
-    body: &str,
-    spans: &mut Vec<(usize, usize, Option<String>)>,
-    pending: &mut Option<(usize, usize, String)>,
-    start: usize,
-    end: usize,
-    decoded: &str,
-) {
-    match pending {
-        Some((_, pending_end, pending_decoded)) if *pending_end == start => {
-            *pending_end = end;
-            pending_decoded.push_str(decoded);
-        }
-        _ => {
-            let _ = flush_character_data(body, spans, pending);
-            *pending = Some((start, end, decoded.to_string()));
-        }
-    }
-}
-
-/// Judge one coalesced character-data span: the raw span scans as
-/// text, and the decoded concatenation is checked whole, so a
-/// credential split across text, entity, and CDATA events redacts
-/// even when no single event carries it. The scanned form stands
-/// when it no longer carries the credential; otherwise the whole
-/// span redacts. Returns the span's residual segment.
-fn flush_character_data(
-    body: &str,
-    spans: &mut Vec<(usize, usize, Option<String>)>,
-    pending: &mut Option<(usize, usize, String)>,
-) -> Option<(Segment, usize, usize)> {
-    let (start, end, decoded) = pending.take()?;
-    let raw = &body[start..end];
-    let scanned = redact_text(raw);
-    let residual = decode_character_data(&scanned);
-    let carries = |text: &str| {
-        unresolvable_name_carries_credential(text)
-            || value_carries_credential(&text.replace(UNKNOWN_ENTITY, ""))
-            || value_carries_credential(&text.replace(UNKNOWN_ENTITY, " "))
-    };
-    if carries(&decoded) && carries(&residual) {
-        spans.push((start, end, None));
-        Some((residual_segment(REDACTED, false), start, end))
-    } else {
-        if scanned != raw {
-            spans.push((start, end, Some(scanned)));
-        }
-        let segment = residual_segment(&residual, true);
-        (!segment.text.is_empty()).then_some((segment, start, end))
-    }
-}
-
-/// Flush the pending character-data span into the enclosing
-/// frame's segments.
-fn flush_into(
-    body: &str,
-    spans: &mut Vec<(usize, usize, Option<String>)>,
-    pending: &mut Option<(usize, usize, String)>,
-    stack: &mut [XmlFrame],
-    top: &mut SegmentAcc,
-) {
-    if let Some((segment, start, end)) = flush_character_data(body, spans, pending) {
-        add_to_current(
-            stack,
-            top,
-            vec![segment.clone()],
-            vec![segment],
-            true,
-            Some((start, end)),
-        );
-    }
-}
-
-/// The character data a raw span reads as: CDATA wrappers drop,
-/// entity spellings decode, an unknown reference becomes
-/// [`UNKNOWN_ENTITY`]. Used to re-judge a scanned span.
-fn decode_character_data(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    loop {
-        let Some(open) = rest.find("<![CDATA[") else {
-            out.push_str(&decode_entities(rest));
-            return out;
-        };
-        out.push_str(&decode_entities(&rest[..open]));
-        let after = &rest[open + "<![CDATA[".len()..];
-        match after.find("]]>") {
-            Some(close) => {
-                out.push_str(&sanitize_sentinel(&after[..close]));
-                rest = &after[close + "]]>".len()..];
-            }
-            None => {
-                out.push_str(&sanitize_sentinel(after));
-                return out;
-            }
-        }
-    }
-}
-
-/// Whether an XML tag is a credential element — its local name is
-/// credential-bearing, or a `name` attribute's decoded value is —
-/// recording a redaction span for every credential attribute's
-/// value and returning every attribute's residual segment.
-/// `tag_start` is the `<` position in the body. `None` when an
-/// attribute does not parse; the caller fails closed on the tag.
-fn xml_tag_credential(
-    tag: &quick_xml::events::BytesStart<'_>,
-    tag_start: usize,
-    spans: &mut Vec<(usize, usize, Option<String>)>,
-) -> Option<(bool, Segments)> {
-    let local = tag.local_name().as_ref().to_string();
-    let mut credential = crate::url::is_credential_name(&local) || name_is_unresolvable(&local);
-    // Attribute values borrow from the tag buffer, whose start is
-    // the name's start, one byte past the `<` in the body.
-    let buffer_start = tag.name().as_ref().as_ptr() as usize;
-    let mut attributes: Vec<(String, usize, String)> = Vec::new();
-    for attr in tag.attributes().with_checks(false) {
-        let attr = attr.ok()?;
-        let key = attr.key.as_ref().to_string();
-        let key_local = key.rsplit(':').next().unwrap_or(&key).to_string();
-        if crate::url::normalize_name(&key_local) == "name"
-            && decoded_name_is_credential(&attr.value)
-        {
-            credential = true;
-        }
-        if attr.value.is_empty() {
-            continue;
-        }
-        // The value borrows from the tag buffer; a value that
-        // does not point inside it has no span to redact, so the
-        // whole body falls through to the name scan.
-        let value_offset = (attr.value.as_ptr() as usize).checked_sub(buffer_start)?;
-        if value_offset + attr.value.len() > tag.attributes_raw().len() + tag.name().as_ref().len()
-        {
-            return None;
-        }
-        attributes.push((
-            key_local,
-            tag_start + 1 + value_offset,
-            attr.value.as_ref().to_string(),
-        ));
-    }
-    let mut segments: Segments = Vec::new();
-    for (key_local, value_start, value) in attributes {
-        // A credential element's attribute values are part of
-        // the credential, the `name` attribute that names it
-        // aside; a credential-named or unresolvable attribute
-        // name redacts its value on any element.
-        if (credential && crate::url::normalize_name(&key_local) != "name")
-            || crate::url::is_credential_name(&key_local)
-            || name_is_unresolvable(&key_local)
-        {
-            spans.push((value_start, value_start + value.len(), None));
-            segments.push(residual_segment(REDACTED, false));
-        } else {
-            // A non-credential attribute can still carry a
-            // credential assignment in its value.
-            let scanned = redact_body_scan(&value);
-            if scanned != value {
-                spans.push((
-                    value_start,
-                    value_start + value.len(),
-                    Some(scanned.clone()),
-                ));
-            }
-            segments.push(residual_segment(&decode_entities(&scanned), false));
-        }
-    }
-    Some((credential, segments))
-}
-
-/// Parser-based form redaction: a body in
-/// `application/x-www-form-urlencoded` shape (`name=value` pairs
-/// joined by `&`, no whitespace or markup) has each pair name
-/// decoded layer by layer before the credential check, so an
-/// encoded spelling (`tok%65n=...`) cannot smuggle its value
-/// past, and each decoded value gets the full name-scan, URL, and
-/// credential-shape checks, so a neutral field carrying an
-/// encoded credentialed URL or auth scheme redacts whole.
-/// Non-credential pairs pass through verbatim. `None` when the
-/// body is not form-shaped.
-fn redact_form_body(body: &str) -> Option<String> {
+/// A body that is one URL: parsed whole by the `url` crate,
+/// sanitized by the shared URL sanitizer (userinfo stripped,
+/// credential query/fragment values redacted), and suppressed
+/// when the sanitized form still carries a credential — an
+/// entity-spelled pair separator (`&#38;token=...`) is not a
+/// pair the sanitizer splits, so the residual detector
+/// suppresses instead of judging readings.
+fn redact_url_body(body: &str) -> BodyPreview {
     let trimmed = body.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("://")
-        || trimmed.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '"' | '\'')
-        })
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) || !trimmed.contains("://")
     {
-        return None;
+        return BodyPreview::NotClaimed;
+    }
+    if url::Url::parse(trimmed).is_err() {
+        return BodyPreview::NotClaimed;
+    }
+    let sanitized = crate::url::sanitize_url_for_error(trimmed);
+    if text_carries_credential(&sanitized) {
+        return BodyPreview::Suppressed;
+    }
+    BodyPreview::Redacted(sanitized)
+}
+
+/// Form body: `name=value` pairs joined by `&`, strictly —
+/// form-charset only, every `%` a valid percent escape, every
+/// pair carrying `=`. Pair names decode before the credential
+/// check, decoded values go through the leaf detector, and a
+/// credential pair masks its value. Anything outside the
+/// grammar is not a form body and suppresses with the rest.
+fn redact_form_body(body: &str) -> BodyPreview {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || !trimmed.contains('=') {
+        return BodyPreview::NotClaimed;
+    }
+    let form_char = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '.'
+                    | '_'
+                    | '~'
+                    | '%'
+                    | '+'
+                    | '/'
+                    | ':'
+                    | '@'
+                    | '!'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '*'
+                    | ','
+                    | '='
+                    | '&'
+            )
+    };
+    if !trimmed.chars().all(form_char) {
+        return BodyPreview::NotClaimed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return BodyPreview::Suppressed;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
     }
     let mut out = String::with_capacity(trimmed.len());
+    let mut all: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
     for (index, pair) in trimmed.split('&').enumerate() {
-        let (name, value) = pair.split_once('=')?;
-        if name.is_empty() || name.contains(';') {
-            // A `;` in a pair name is the tail of an entity
-            // reference the `&` split cut in half
-            // (`tok&foo;n=...`): not a form body, so the name
-            // scan judges it and fails the unresolvable name
-            // closed.
-            return None;
+        let Some((name, value)) = pair.split_once('=') else {
+            return BodyPreview::Suppressed;
+        };
+        if name.is_empty() {
+            return BodyPreview::Suppressed;
         }
+        let decoded_name = crate::url::percent_decode(&name.replace('+', " "));
+        let decoded_value = crate::url::percent_decode(&value.replace('+', " "));
         if index > 0 {
             out.push('&');
         }
-        let decoded_value = crate::url::percent_decode(&value.replace('+', " "));
-        let nested = value_carries_credential(&decoded_value);
-        if (encoded_name_is_credential(name) || nested) && !value.is_empty() {
+        all.push(decoded_name.clone());
+        if (crate::url::is_credential_name(&decoded_name)
+            || text_carries_credential(&decoded_value))
+            && !value.is_empty()
+        {
             out.push_str(name);
             out.push('=');
             out.push_str(REDACTED);
+            let joined = leaf_for_join(&decoded_value, REDACTED);
+            all.push(joined.clone());
+            values.push(joined);
         } else {
             out.push_str(pair);
+            all.push(decoded_value.clone());
+            values.push(decoded_value);
         }
     }
-    Some(out)
+    if joined_leaves_carry_credential(&all, &values) {
+        return BodyPreview::Suppressed;
+    }
+    BodyPreview::Redacted(out)
 }
 
-/// Redact credential-looking values in `body`, replacing each value
-/// with `[redacted]`. The body is read by the parser for its shape
-/// first — JSON ([`redact_json_body`]), XML ([`redact_xml_body`]),
-/// form pairs ([`redact_form_body`]) — so a structured value, a
-/// CDATA section, a nested element, or an encoded name spelling
-/// cannot smuggle a credential past a name scan. A body in none of
-/// those shapes (prose, YAML-ish assignments, malformed markup)
-/// goes through the name scan ([`redact_body_scan`]). Every path
-/// ends with the URL and credential-shape redaction, so a
-/// credentialed URL or a bare `Bearer <value>` never rides the
-/// preview whatever carried it. The redaction never fails: an
-/// unparsable body still scans.
+/// Redact credential values in `body` for the `--debug-body`
+/// preview, parse-or-suppress: the body prints only when a
+/// dedicated parser claims it whole — JSON (serde_json), XML
+/// (quick-xml, strict, no DOCTYPE), one URL (the `url` crate),
+/// or form pairs — with credential values masked in the
+/// parsed structure and the result re-serialized. A body in
+/// no claimed shape, a malformed body, and a body whose
+/// leaves joined carry a credential all suppress whole:
+/// `<body suppressed, N bytes>`. There is no raw-text scan:
+/// prose, YAML, header blocks, and malformed markup are not
+/// proven safe by spelling checks, so they do not print.
 pub fn redact_body(body: &str) -> String {
-    if let Some(redacted) = redact_json_body(body)
-        .or_else(|| redact_xml_body(body))
-        .or_else(|| redact_form_body(body))
-    {
-        return redact_credential_shapes(&crate::url::redact_credentials_in_text(&redacted));
+    if body.trim().is_empty() {
+        return String::new();
     }
-    let scanned = redact_body_scan(body);
-    // Markup in a body no parser claimed is still transparent to
-    // a reader: a credential split across a comment or tag in
-    // prose redacts whole, judged over the scanned segments.
-    if scanned.contains('<') {
-        let (segments, text_segments) = markup_segments(&scanned);
-        let mut budget = segment_budget(body.len());
-        if judge_segment_sequences(&segments, &text_segments, &mut budget) {
-            return REDACTED.to_string();
+    for preview in [
+        redact_json_body(body),
+        redact_xml_body(body),
+        redact_url_body(body),
+        redact_form_body(body),
+    ] {
+        match preview {
+            BodyPreview::Redacted(redacted) => return redacted,
+            BodyPreview::Suppressed => break,
+            BodyPreview::NotClaimed => continue,
         }
     }
-    redact_credential_shapes(&crate::url::redact_credentials_in_text(&scanned))
-}
-
-/// The residual segments of scanned prose split at markup: text
-/// chunks, comment and instruction content, tag names, and
-/// attribute values, in order.
-fn markup_segments(scanned: &str) -> (Segments, Segments) {
-    let mut segments: Segments = Vec::new();
-    let mut rest = scanned;
-    while !rest.is_empty() {
-        if !rest.starts_with('<') {
-            let end = rest.find('<').unwrap_or(rest.len());
-            segments.push(residual_segment(&sanitize_sentinel(&rest[..end]), true));
-            rest = &rest[end..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("<!--") {
-            match after.find("-->") {
-                Some(close) => {
-                    segments.push(residual_segment(&sanitize_sentinel(&after[..close]), false));
-                    rest = &after[close + "-->".len()..];
-                }
-                None => {
-                    segments.push(residual_segment(&sanitize_sentinel(after), false));
-                    break;
-                }
-            }
-            continue;
-        }
-        if rest.starts_with("<?") {
-            match rest.find("?>") {
-                Some(close) => {
-                    let content = markup_content(&rest[..close + "?>".len()]);
-                    segments.push(residual_segment(&sanitize_sentinel(content), false));
-                    rest = &rest[close + "?>".len()..];
-                }
-                None => break,
-            }
-            continue;
-        }
-        // A tag: runs to the first `>` outside quotes.
-        let bytes = rest.as_bytes();
-        let mut quote = 0u8;
-        let mut close = None;
-        for (index, byte) in bytes.iter().enumerate().skip(1) {
-            match (quote, byte) {
-                (0, b'"' | b'\'') => quote = *byte,
-                (0, b'>') => {
-                    close = Some(index);
-                    break;
-                }
-                (q, b) if *b == q => quote = 0,
-                _ => {}
-            }
-        }
-        let Some(close) = close else {
-            segments.push(residual_segment(&sanitize_sentinel(rest), false));
-            break;
-        };
-        let inner = rest[1..close].trim_start_matches('/');
-        let (name_end, name) = read_name(inner, 0).unwrap_or((0, ""));
-        if !name.is_empty() {
-            let mut name_segment = residual_segment(&sanitize_sentinel(name), false);
-            name_segment.name = true;
-            segments.push(name_segment);
-        }
-        // Attribute values, quoted or bare.
-        let mut pos = name_end;
-        let inner_bytes = inner.as_bytes();
-        while pos < inner_bytes.len() {
-            while pos < inner_bytes.len()
-                && (inner_bytes[pos].is_ascii_whitespace() || inner_bytes[pos] == b'/')
-            {
-                pos += 1;
-            }
-            let Some((attr_end, _)) = read_name(inner, pos) else {
-                break;
-            };
-            pos = attr_end;
-            while pos < inner_bytes.len() && inner_bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= inner_bytes.len() || inner_bytes[pos] != b'=' {
-                continue;
-            }
-            pos += 1;
-            while pos < inner_bytes.len() && inner_bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos >= inner_bytes.len() {
-                break;
-            }
-            if inner_bytes[pos] == b'"' || inner_bytes[pos] == b'\'' {
-                match scan_quoted(inner, pos, inner_bytes[pos]) {
-                    Some(value_close) => {
-                        segments.push(residual_segment(
-                            &decode_entities(&inner[pos + 1..value_close]),
-                            false,
-                        ));
-                        pos = value_close + 1;
-                    }
-                    None => break,
-                }
-            } else {
-                let value_start = pos;
-                while pos < inner_bytes.len()
-                    && !inner_bytes[pos].is_ascii_whitespace()
-                    && inner_bytes[pos] != b'/'
-                {
-                    pos += 1;
-                }
-                segments.push(residual_segment(
-                    &decode_entities(&inner[value_start..pos]),
-                    false,
-                ));
-            }
-        }
-        rest = &rest[close + 1..];
-    }
-    segments.retain(|segment| !segment.text.is_empty());
-    let text_segments: Segments = segments
-        .iter()
-        .filter(|segment| segment.direct)
-        .cloned()
-        .collect();
-    (segments, text_segments)
-}
-
-/// The name scan plus the encoded-token pass: a token whose
-/// encoded layers carry a credential redacts even when no literal
-/// assignment is present.
-fn redact_body_scan(body: &str) -> String {
-    redact_encoded_tokens(&redact_body_scan_plain(body))
-}
-
-/// The name-scan fallback for bodies no parser claims: a credential
-/// name next to its value — an XML attribute (`name="value"`), a
-/// JSON pair (`"name": "value"`), a bare assignment (`name: value`,
-/// `name=value`, quoted or unquoted), element text
-/// (`<name>value</name>`, including a namespace prefix, or
-/// `<tag name="credential">value</tag>`) — redacts the value,
-/// keeping the name and quote style. A malformed credential
-/// element or an unterminated quoted or structured value masks
-/// through its close or the end of the body; an empty value
-/// copies through verbatim.
-fn redact_body_scan_plain(body: &str) -> String {
-    let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some((text_start, text_end)) = credential_element_text(body, i) {
-                out.push_str(&body[i..text_start]);
-                if text_end > text_start {
-                    out.push_str(REDACTED);
-                }
-                i = text_end;
-                continue;
-            }
-            out.push('<');
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            if let Some((value_start, value_end)) = try_redact_quoted_name(body, i, bytes[i]) {
-                out.push_str(&body[i..value_start]);
-                out.push_str(REDACTED);
-                i = value_end;
-                continue;
-            }
-            let len = body[i..].chars().next().unwrap().len_utf8();
-            out.push_str(&body[i..i + len]);
-            i += len;
-            continue;
-        }
-        if (bytes[i].is_ascii_alphabetic()
-            || matches!(bytes[i], b'&' | b'%' | b'\\')
-            || ('\u{ff21}'..='\u{ff5a}').contains(&body[i..].chars().next().unwrap())
-            || crate::url::is_name_format_char(body[i..].chars().next().unwrap()))
-            && let Some((after_name, unresolvable)) =
-                read_name_candidate_inner(body, i, false, true)
-        {
-            let name = &body[i..after_name];
-            if unresolvable {
-                // The name cannot be resolved, so its value
-                // shape is unknown too: an assignment masks the
-                // whole line, and a scheme-shaped value token
-                // after whitespace masks as a scheme's would.
-                if let Some((value_start, value_end)) =
-                    assignment_value(body, after_name, ValueShape::Line)
-                        .or_else(|| truncated_assignment_value(body, after_name))
-                {
-                    out.push_str(&body[i..value_start]);
-                    out.push_str(REDACTED);
-                    i = value_end;
-                    continue;
-                }
-                let mut pos = after_name;
-                if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                        pos += 1;
-                    }
-                    let value_start = pos;
-                    while pos < bytes.len() && is_credential_value_byte(bytes[pos]) {
-                        pos += 1;
-                    }
-                    if pos - value_start >= 8 {
-                        out.push_str(&body[i..value_start]);
-                        out.push_str(REDACTED);
-                        i = pos;
-                        continue;
-                    }
-                }
-                out.push_str(name);
-                i = after_name;
-                continue;
-            }
-            if crate::url::is_credential_name(name)
-                && let Some((value_start, value_end)) =
-                    assignment_value(body, after_name, value_shape(name))
-                        .or_else(|| truncated_assignment_value(body, after_name))
-            {
-                out.push_str(&body[i..value_start]);
-                out.push_str(REDACTED);
-                i = value_end;
-                continue;
-            }
-            // No later start inside an unredacted name can redact: copy it whole.
-            out.push_str(name);
-            i = after_name;
-            continue;
-        }
-        let len = body[i..].chars().next().unwrap().len_utf8();
-        out.push_str(&body[i..i + len]);
-        i += len;
-    }
-    out
+    format!("<body suppressed, {} bytes>", body.len())
 }
 
 fn is_binary_body(body: &str) -> bool {
@@ -2958,12 +1764,12 @@ fn is_binary_body(body: &str) -> bool {
         .any(|b| b == 0 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t'))
 }
 
-/// The body preview printed behind `--debug-body`: a binary body is
-/// never dumped (`<binary body, N bytes>`); a text body has its
-/// credential values redacted ([`redact_body`]) and is truncated
-/// at [`DEBUG_BODY_CAP`] bytes, at
-/// a character boundary, with a marker naming the original body's
-/// total length (the redacted form can be shorter, so the marker
+/// The body preview printed behind `--debug-body`: a binary
+/// body is never dumped (`<binary body, N bytes>`); a text
+/// body goes through [`redact_body`] (parse-or-suppress) and
+/// is truncated at [`DEBUG_BODY_CAP`] bytes, at a character
+/// boundary, with a marker naming the original body's total
+/// length (the redacted form can be shorter, so the marker
 /// never names the redacted length).
 pub fn format_body_preview(body: &str) -> String {
     if is_binary_body(body) {
@@ -2991,7 +1797,6 @@ pub fn format_body_preview(body: &str) -> String {
     )
 }
 
-/// True when `c` may reach the terminal: everything outside the classes [`strip_terminal_controls`] removes — tab and newline survive, and `prjconf` escapes (rather than strips) the same classes.
 pub(crate) fn is_terminal_safe(c: char) -> bool {
     !is_sanitize_stripped(c)
 }
@@ -3275,11 +2080,14 @@ mod tests {
         let body =
             r#"<request><auth password="hunter2-fake" token='tok-fake' other="keep"/></request>"#;
         let redacted = redact_body(body);
-        assert!(!redacted.contains("hunter2-fake"));
-        assert!(!redacted.contains("tok-fake"));
-        assert!(redacted.contains(r#"password="[redacted]""#));
-        assert!(redacted.contains(r#"token='[redacted]'"#));
-        assert!(redacted.contains(r#"other="keep""#));
+        assert!(!redacted.contains("hunter2-fake"), "{redacted}");
+        assert!(!redacted.contains("tok-fake"), "{redacted}");
+        // `auth` is a credential name: its whole content
+        // masks, attributes included.
+        assert_eq!(
+            redacted,
+            r#"<request><auth password="[redacted]" token="[redacted]" other="[redacted]"/></request>"#
+        );
     }
 
     #[test]
@@ -3294,8 +2102,13 @@ mod tests {
 
     #[test]
     fn redact_body_leaves_non_credential_attributes_alone() {
+        // Re-serialized canonically: attribute values untouched,
+        // the empty-element spelling normalized.
         let body = r#"<package name="geectl" project="openSUSE:Factory" />"#;
-        assert_eq!(redact_body(body), body);
+        assert_eq!(
+            redact_body(body),
+            r#"<package name="geectl" project="openSUSE:Factory"/>"#
+        );
     }
 
     #[test]
@@ -3341,8 +2154,7 @@ mod tests {
         let redacted = redact_body(body);
         assert!(!redacted.contains("hunter2-fake"));
         assert!(!redacted.contains(">tom<"));
-        assert!(redacted.contains("<password>[redacted]</password>"));
-        assert!(redacted.contains("<user>[redacted]</user>"));
+        assert_eq!(redacted, "<auth>[redacted]</auth>");
     }
 
     #[test]
@@ -3352,70 +2164,24 @@ mod tests {
     }
 
     #[test]
-    fn redact_body_redacts_yaml_and_unquoted_forms() {
-        let body = "password: hunter2-fake
-token=hunter2-fake2
-name: keep";
-        let redacted = redact_body(body);
-        assert!(!redacted.contains("hunter2-fake"));
-        assert!(redacted.contains("name: keep"));
-    }
-
-    #[test]
-    fn redact_body_redacts_authorization_values() {
-        let body = "Authorization: Basic dXNlcjpwYXNzZmFrZQ==
-Host: api.opensuse.org";
-        let redacted = redact_body(body);
-        assert!(!redacted.contains("dXNlcjpwYXNzZmFrZQ=="));
-        assert!(redacted.contains("Authorization: [redacted]"));
-        assert!(redacted.contains("Host: api.opensuse.org"));
-    }
-
-    #[test]
-    fn redact_body_redacts_every_cookie_pair() {
-        // A bare Cookie/Set-Cookie value is `;`-separated
-        // pairs: redacting only the first pair would leave a
-        // later session cookie in the preview.
-        let body = "Cookie: pref=dark; openSUSE_session=sess-fake\n\
-                    Set-Cookie: openSUSE_session=sess-fake2; Path=/; HttpOnly\n\
-                    Host: api.opensuse.org";
-        let redacted = redact_body(body);
+    fn redact_body_suppresses_yaml_and_header_forms() {
+        // Parse-or-suppress: YAML and header blocks are no
+        // claimed shape, so they suppress whole instead of
+        // being scanned for assignment spellings.
+        for body in [
+            "password: hunter2-fake\ntoken=tok-fake\nname: keep",
+            "Authorization: Basic dXNlcjpwYXNzZmFrZQ==\nHost: api.opensuse.org",
+            "Cookie: pref=dark; openSUSE_session=sess-fake\nHost: api.opensuse.org",
+        ] {
+            let redacted = redact_body(body);
+            assert!(redacted.contains("suppressed"), "{body} -> {redacted}");
+            assert!(!redacted.contains("fake"), "{body} -> {redacted}");
+        }
+        // The same values inside a claimed shape mask as leaves.
+        let redacted = redact_body(r#"{"cookie":"pref=dark; openSUSE_session=sess-fake"}"#);
         assert!(!redacted.contains("sess-fake"), "{redacted}");
-        assert!(redacted.contains("Cookie: [redacted]"), "{redacted}");
-        assert!(redacted.contains("Set-Cookie: [redacted]"), "{redacted}");
-        assert!(redacted.contains("Host: api.opensuse.org"), "{redacted}");
-        // The quoted-name shape with an unquoted value scans
-        // the pairs too.
-        let redacted = redact_body(r#""cookie": pref=dark; openSUSE_session=sess-fake3"#);
-        assert!(!redacted.contains("sess-fake3"), "{redacted}");
-        // Structural characters inside a pair value (a quoted
-        // cookie-value, `&`, a comma joining two Set-Cookie
-        // headers) do not end the scan: later pairs redact.
-        for body in [
-            "Cookie: id=\"quoted-fake\"; openSUSE_session=sess-fake4",
-            "Cookie: pref=a&b; openSUSE_session=sess-fake5",
-            "Set-Cookie: pref=dark; Path=/, openSUSE_session=sess-fake6; Path=/",
-            "Cookie: \"quoted-fake\"; openSUSE_session=sess-fake7",
-        ] {
-            let redacted = redact_body(body);
-            assert!(!redacted.contains("fake"), "{body} -> {redacted}");
-        }
-        // An empty cookie value does not take the next line.
-        let redacted = redact_body("Cookie: \nHost: api.opensuse.org");
-        assert!(redacted.contains("Host: api.opensuse.org"), "{redacted}");
-        // A value split onto the next line still redacts when
-        // it is quoted or an indented continuation, for cookie
-        // and authorization names alike.
-        for body in [
-            "\"cookie\":\n \"a=1; openSUSE_session=sess-fake8\"",
-            "Cookie:\n openSUSE_session=sess-fake9",
-            "Authorization:\n Bearer sess-fake10",
-            "\"authorization\":\n \"Bearer sess-fake11\"",
-            "Cookie: \"\"; openSUSE_session=sess-fake12",
-        ] {
-            let redacted = redact_body(body);
-            assert!(!redacted.contains("fake"), "{body} -> {redacted}");
-        }
+        let redacted = redact_body("<summary>Authorization: Bearer MARKERvalue123</summary>");
+        assert!(!redacted.contains("MARKER"), "{redacted}");
     }
 
     #[test]
@@ -3458,44 +2224,50 @@ Host: api.opensuse.org";
     }
 
     #[test]
-    fn redact_body_scans_a_long_word_in_linear_time() {
-        // Rescanning a word from each of its bytes made this take hours.
+    fn redact_body_suppresses_a_long_word_in_linear_time() {
+        // An unclaimed body suppresses without a scan: a
+        // million-byte word costs the shape checks only.
         let word = "a".repeat(1_000_000);
-        assert_eq!(redact_body(&word), word);
-        assert_eq!(
-            redact_body(&format!("{word} token=secret")),
-            format!("{word} token=[redacted]")
+        let start = std::time::Instant::now();
+        assert!(redact_body(&word).contains("suppressed"));
+        assert!(redact_body(&format!("{word} token=tok-fake")).contains("suppressed"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
         );
     }
 
     #[test]
-    fn redact_body_leaves_bare_prose_alone() {
+    fn redact_body_suppresses_bare_prose() {
+        // Prose is no claimed shape: it suppresses even when it
+        // only names the concepts.
         let body = "the password policy is strict and the token system is new";
-        assert_eq!(redact_body(body), body);
+        assert!(redact_body(body).contains("suppressed"));
     }
 
     #[test]
-    fn redact_body_redacts_credential_values_across_newlines() {
+    fn redact_body_suppresses_malformed_json() {
+        // A literal newline inside a JSON string is malformed
+        // JSON: the whole body suppresses.
         let body = "{\"password\": \"hunter2-\nfake\"}";
         let redacted = redact_body(body);
-        assert!(!redacted.contains("hunter2-"));
-        assert!(redacted.contains(r#""password": "[redacted]""#));
+        assert!(!redacted.contains("hunter2-"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
     }
 
     #[test]
-    fn redact_body_redacts_bare_value_split_at_angle_bracket() {
-        let body = "password=hunter2-fake<br/>next: keep";
-        let redacted = redact_body(body);
-        assert!(!redacted.contains("hunter2-fake"));
-        assert!(redacted.contains("next: keep"));
+    fn redact_body_suppresses_bare_value_split_at_angle_bracket() {
+        let redacted = redact_body("password=hunter2-fake<next>keep");
+        assert!(!redacted.contains("hunter2-fake"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
     }
 
     #[test]
-    fn redact_body_redacts_unquoted_json_scalars() {
-        let body = r#"{"token": tok-fake, "name": "keep"}"#;
-        let redacted = redact_body(body);
-        assert!(!redacted.contains("tok-fake"));
-        assert!(redacted.contains(r#""name": "keep""#));
+    fn redact_body_suppresses_unquoted_json_scalars() {
+        let redacted = redact_body(r#"{"token": tok-fake, "name": "keep"}"#);
+        assert!(!redacted.contains("tok-fake"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
     }
 
     #[test]
@@ -3512,18 +2284,17 @@ Host: api.opensuse.org";
     }
 
     #[test]
-    fn redact_body_redacts_single_quoted_keys() {
-        let body = "{'password': 'hunter2-fake', 'name': 'keep'}";
-        let redacted = redact_body(body);
-        assert!(!redacted.contains("hunter2-fake"));
-        assert!(redacted.contains("'name': 'keep'"));
+    fn redact_body_suppresses_single_quoted_keys() {
+        let redacted = redact_body("{'password': 'hunter2-fake', 'name': 'keep'}");
+        assert!(!redacted.contains("hunter2-fake"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
     }
 
     #[test]
     fn redact_body_redacts_element_text_with_space_before_close() {
         assert_eq!(
             redact_body("<password >hunter2-fake</password>"),
-            "<password >[redacted]</password>"
+            "<password>[redacted]</password>"
         );
     }
 
@@ -3540,8 +2311,12 @@ Host: api.opensuse.org";
 
     #[test]
     fn redact_body_leaves_element_text_with_non_credential_name_attribute_alone() {
-        let body = "<data name=\"id\">1</data><data name=\"project\">test:factory</data>";
+        let body =
+            r#"<status><data name="id">1</data><data name="project">test:factory</data></status>"#;
         assert_eq!(redact_body(body), body);
+        // A two-root fragment is not a document: it suppresses.
+        let fragment = r#"<data name="id">1</data><data name="project">test:factory</data>"#;
+        assert!(redact_body(fragment).contains("suppressed"));
     }
 
     #[test]
@@ -3638,24 +2413,24 @@ Host: api.opensuse.org";
             let redacted = redact_body(body);
             assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
         }
-        // Non-credential content around the malformation stays.
-        let redacted = redact_body(r#"<status>ok</status><password id="1">MARKERvalue123"#);
-        assert!(redacted.contains("ok"), "{redacted}");
-        let body = r#"<package name="geectl"><title>Keep</title>"#;
-        assert_eq!(redact_body(body), body);
-        let body = "<status>ok</status></stray>";
-        assert_eq!(redact_body(body), body);
-        let body = "<3 hearts and keep";
-        assert_eq!(redact_body(body), body);
+        // Malformed markup suppresses the whole preview: no
+        // completed span survives a malformed tail.
+        for body in [
+            r#"<status>ok</status><password id="1">MARKERvalue123"#,
+            r#"<package name="geectl"><title>Keep</title>"#,
+            "<status>ok</status></stray>",
+            "<3 hearts and keep",
+        ] {
+            let redacted = redact_body(body);
+            assert!(redacted.contains("suppressed"), "{body} -> {redacted}");
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
     }
 
     #[test]
     fn redact_body_redacts_credential_elements_in_prose() {
-        // A credential element embedded in prose goes through the
-        // name scan, which must judge it as the parser path does:
-        // attributes on the tag, a malformed tag, nested markup,
-        // and an entity-spelled `name` attribute all still mask
-        // the content.
+        // A credential element embedded in prose: prose is no
+        // claimed shape, so every spelling suppresses whole.
         for body in [
             r#"error <password id="1">MARKERvalue123</password> end"#,
             r#"error <password id="1">MARKERvalue123"#,
@@ -3672,19 +2447,24 @@ Host: api.opensuse.org";
             let redacted = redact_body(body);
             assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
         }
-        let redacted = redact_body(r#"error <password id="1">MARKERvalue123</password> end"#);
-        assert!(redacted.contains("end"), "{redacted}");
-        let body = r#"error <data name="id">1</data> end"#;
-        assert_eq!(redact_body(body), body);
-        let body = r#"error <package name="geectl">keep</package> end"#;
-        assert_eq!(redact_body(body), body);
+        // Prose around markup is no claimed shape, benign or
+        // not: the whole body suppresses.
+        for body in [
+            r#"error <password id="1">MARKERvalue123</password> end"#,
+            r#"error <data name="id">1</data> end"#,
+            r#"error <package name="geectl">keep</package> end"#,
+        ] {
+            let redacted = redact_body(body);
+            assert!(redacted.contains("suppressed"), "{body} -> {redacted}");
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
     }
 
     #[test]
     fn redact_body_redacts_malformed_structured_assignments() {
         // A structured credential value in a body no parser
-        // claims (truncated JSON, a flow sequence) redacts whole,
-        // as does an unterminated quoted value.
+        // claims whole (truncated JSON, a flow sequence)
+        // suppresses with the rest of the body.
         for body in [
             r#"{"token": ["MARKERvalue123"]"#,
             r#"{"token": {"value": "MARKERvalue123"}"#,
@@ -3696,7 +2476,7 @@ Host: api.opensuse.org";
             assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
         }
         let redacted = redact_body("token: [MARKERvalue123, other] and keep");
-        assert!(redacted.contains("keep"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
     }
 
     #[test]
@@ -3748,11 +2528,13 @@ Host: api.opensuse.org";
             let redacted = redact_body(body);
             assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
         }
-        // Character data with a literal assignment keeps its
-        // surrounding text; only the value goes.
+        // Character data carrying a literal assignment
+        // suppresses the preview whole: the masked leaf joins
+        // by its original, so a continuation cannot hide
+        // behind the masking.
         let redacted = redact_body("<summary>token=MARKERvalue123 and more</summary>");
         assert!(!redacted.contains("MARKER"), "{redacted}");
-        assert!(redacted.contains("and more"), "{redacted}");
+        assert!(redacted.contains("suppressed"), "{redacted}");
         let redacted = redact_body(r#"{"next":"https%3A%2F%2Fhost.example%2Fhome","name":"keep"}"#);
         assert!(redacted.contains("keep"), "{redacted}");
         assert!(redacted.contains("host.example"), "{redacted}");
@@ -3856,7 +2638,11 @@ Host: api.opensuse.org";
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert!(!mask_argv(&args).join(" ").contains("MARKER"));
+        assert!(
+            !mask_argv(&args, crate::cli::known_flags())
+                .join(" ")
+                .contains("MARKER")
+        );
         // Benign structured content keeps its shape.
         let body = r#"{"name":"keep","title":"Bearer token expired"}"#;
         assert!(redact_body(body).contains("keep"), "{}", redact_body(body));
@@ -3917,12 +2703,18 @@ Host: api.opensuse.org";
             vec!["Bear&foo;r", "MARKERvalue123"],
         ] {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+            assert!(
+                !mask_argv(&args, crate::cli::known_flags())
+                    .join(" ")
+                    .contains("MARKER"),
+                "{args:?}"
+            );
         }
-        // Benign content with no unresolvable name keeps its shape.
+        // Benign claimed content keeps its shape; prose with an
+        // unresolvable entity suppresses like all prose.
+        assert!(redact_body("hello &foo; chips").contains("suppressed"));
         for body in [
             "<p>fish &amp; chips</p>",
-            "hello &foo; chips",
             r#"<data name="content">keep</data>"#,
             r#"{"name":"keep","title":"hello world"}"#,
         ] {
@@ -4014,23 +2806,30 @@ Host: api.opensuse.org";
             vec!["--pass\u{200b}word", "MARKERvalue123"],
         ] {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+            assert!(
+                !mask_argv(&args, crate::cli::known_flags())
+                    .join(" ")
+                    .contains("MARKER"),
+                "{args:?}"
+            );
         }
-        assert!(redact_body("%a\u{e9} hello").contains("hello"));
-        // Benign names and prose keep their shape.
+        assert!(redact_body("%a\u{e9} hello").contains("suppressed"));
+        // Benign claimed shapes keep their content; benign
+        // prose suppresses like all prose.
         for body in [
             r#"{"name":"keep","title":"hello world"}"#,
             "<p>fish &amp; chips</p>",
-            "the bearer token expired and the basic auth failed",
         ] {
             let redacted = redact_body(body);
             assert!(
-                redacted.contains("keep")
-                    || redacted.contains("chips")
-                    || redacted.contains("expired"),
+                redacted.contains("keep") || redacted.contains("chips"),
                 "{body} -> {redacted}"
             );
         }
+        assert!(
+            redact_body("the bearer token expired and the basic auth failed")
+                .contains("suppressed")
+        );
     }
 
     #[test]
@@ -4060,7 +2859,12 @@ Host: api.opensuse.org";
             vec!["MARKERvalue123", "--token="],
         ] {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            assert!(!mask_argv(&args).join(" ").contains("MARKER"), "{args:?}");
+            assert!(
+                !mask_argv(&args, crate::cli::known_flags())
+                    .join(" ")
+                    .contains("MARKER"),
+                "{args:?}"
+            );
         }
         // Benign reversed prose keeps content.
         let body = r#"["expired","Bearer"]"#;
@@ -4073,7 +2877,11 @@ Host: api.opensuse.org";
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert!(mask_argv(&args).join(" ").contains("expired"));
+        assert!(
+            mask_argv(&args, crate::cli::known_flags())
+                .join(" ")
+                .contains("expired")
+        );
     }
 
     #[test]
@@ -4123,15 +2931,19 @@ Host: api.opensuse.org";
 
     #[test]
     fn mask_argv_masks_encoded_credential_values() {
+        // `--next` is no flag the CLI defines: the allowlist
+        // masks its value encoded or not. A defined flag keeps
+        // a benign encoded value and masks a credential one.
         let args: Vec<String> = [
             "--next=https%3A%2F%2Fuser%3AMARKERpw%40host.example/x",
             "Bearer%20MARKERvalue123",
-            "--next=https%3A%2F%2Fhost.example%2Fhome",
+            "--instance=https%3A%2F%2Fhost.example%2Fhome",
+            "--instance=https%3A%2F%2Fuser%3AMARKERpw%40host.example/x",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let masked = mask_argv(&args).join(" ");
+        let masked = mask_argv(&args, crate::cli::known_flags()).join(" ");
         assert!(!masked.contains("MARKER"), "{masked}");
         assert!(masked.contains("host.example%2Fhome"), "{masked}");
     }
@@ -4160,9 +2972,13 @@ Host: api.opensuse.org";
                 assert!(!redacted.contains(secret), "{body} -> {redacted}");
             }
         }
-        // Ordinary prose naming the concepts passes through.
+        // The same shapes inside a claimed body mask as leaves.
+        let redacted = redact_body(r#"{"next":"Bearer abcdef0123456789fake"}"#);
+        assert!(!redacted.contains("abcdef0123456789fake"), "{redacted}");
+        // Ordinary prose naming the concepts suppresses like
+        // all prose.
         let body = "the bearer token expired and the basic auth failed";
-        assert_eq!(redact_body(body), body);
+        assert!(redact_body(body).contains("suppressed"));
     }
 
     #[test]
@@ -4180,33 +2996,34 @@ Host: api.opensuse.org";
     }
 
     #[test]
-    fn body_preview_passes_short_bodies_through() {
-        assert_eq!(format_body_preview("hello"), "hello");
+    fn body_preview_passes_short_claimed_bodies_through() {
+        assert_eq!(
+            format_body_preview(r#"{"name":"keep"}"#),
+            r#"{"name":"keep"}"#
+        );
+        assert_eq!(format_body_preview("hello"), "<body suppressed, 5 bytes>");
     }
 
     #[test]
     fn body_preview_truncates_long_bodies_with_a_marker() {
-        let body = "x".repeat(DEBUG_BODY_CAP + 100);
+        let body = format!("<p>{}</p>", "x".repeat(DEBUG_BODY_CAP + 100));
         let preview = format_body_preview(&body);
-        assert!(preview.starts_with(&"x".repeat(DEBUG_BODY_CAP)));
-        assert!(preview.contains(&format!(
-            "[truncated, {} bytes total]",
-            DEBUG_BODY_CAP + 100
-        )));
+        assert!(preview.starts_with("<p>"));
+        assert!(preview.contains(&format!("[truncated, {} bytes total]", body.len())));
     }
 
     #[test]
     fn body_preview_truncates_at_a_character_boundary() {
         // A multi-byte character straddling the cap must not split:
         // the preview stays valid UTF-8 and the marker still names
-        // the total. The leading `a` puts the cap inside a
-        // two-byte character (a boundary at every odd byte).
-        let body = format!("a{}", "é".repeat(DEBUG_BODY_CAP));
+        // the total. The `<p>a` prefix puts the cap inside a
+        // two-byte character.
+        let body = format!("<p>a{}</p>", "é".repeat(DEBUG_BODY_CAP));
         let preview = format_body_preview(&body);
-        assert!(preview.contains("[truncated, 4097 bytes total]"));
-        // The cap (2048) falls inside a two-byte character, so the
-        // preview backs off to 2047 bytes: `a` plus 1023 whole `é`s.
-        assert_eq!(preview.matches('é').count(), 1023);
+        assert!(preview.contains(&format!("[truncated, {} bytes total]", body.len())));
+        // `<p>a` plus 1022 whole `é`s is exactly the cap; the
+        // next `é` would straddle it.
+        assert_eq!(preview.matches('é').count(), 1022);
     }
 
     #[test]
@@ -4299,10 +3116,10 @@ Host: api.opensuse.org";
         // CSI eats its final byte, so the `t` goes with it. The
         // preview is printed raw to the terminal, so each removed
         // run leaves a marker where characters were removed.
-        let preview = format_body_preview("ok\u{9b}te\u{202e}xt");
+        let preview = format_body_preview("<p>ok\u{9b}te\u{202e}xt</p>");
         assert!(!preview.chars().any(|c| c.is_control() && c != '\n'));
         assert!(!preview.contains('\u{202e}'));
-        assert_eq!(preview, "ok…e…xt");
+        assert_eq!(preview, "<p>ok…e…xt</p>");
     }
 
     #[test]
@@ -4310,7 +3127,7 @@ Host: api.opensuse.org";
         // The credential redacts shorter than the original, so the
         // marker must name the original body, not the redacted one.
         let body = format!(
-            r#"<auth password="hunter2-fake" />{}"#,
+            r#"<data password="hunter2-fake">{}</data>"#,
             "x".repeat(DEBUG_BODY_CAP)
         );
         let preview = format_body_preview(&body);
@@ -4426,5 +3243,126 @@ Host: api.opensuse.org";
         let redacted =
             redact_body("<scmsync>https://host/p#alice:s3cret-pw@evil.example/x</scmsync>");
         assert!(!redacted.contains("s3cret-pw"), "{redacted}");
+    }
+    #[test]
+    fn redact_body_suppresses_unparsable_bodies() {
+        // Parse-or-suppress: a body no dedicated parser claims
+        // whole is suppressed, never scanned for spellings.
+        for body in [
+            "<data name=\"token>MARKER123",
+            "<data name=\"tok&foo;n>MARKER123",
+            "https://h.example/?x=1&#38;token=MARKER123",
+            "https://h.example/?x=1&#x26;token=MARKER123",
+            "the token is MARKER123 and more prose",
+            "password: MARKER123\nname: keep",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+            assert!(redacted.contains("suppressed"), "{body} -> {redacted}");
+        }
+    }
+
+    #[test]
+    fn parse_or_suppress_pins() {
+        // Every malformed spelling suppresses whole,
+        // marker absent by construction.
+        for body in [
+            "<data name=\"token>MARKER123",
+            "<data name=\"tok&foo;n>MARKER123",
+            "https://h.example/?x=1&#38;token=MARKER123",
+            "https://h.example/?x=1&#x26;token=MARKER123",
+            "<password id=\"1\">MARKER123</password></stray>",
+            "<password id=\"1\">MARKER123",
+            "<!DOCTYPE data [<!ENTITY foo \"e\">]><data name=\"tok&foo;n\">MARKER123</data>",
+            "next=https%3A%2F%2Falice%3AMARKERpw%40host.example%2Fx&name=keep",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        // Well-formed bodies retain their preview.
+        assert_eq!(
+            redact_body(r#"<status code="ok"><summary>done</summary></status>"#),
+            r#"<status code="ok"><summary>done</summary></status>"#
+        );
+        assert_eq!(
+            redact_body(r#"{"name":"keep","id":1}"#),
+            r#"{"id":1,"name":"keep"}"#
+        );
+        assert_eq!(redact_body("name=keep&id=1"), "name=keep&id=1");
+        // Argv allowlist: an undefined flag masks its value, a
+        // defined flag keeps a benign one.
+        let args: Vec<String> = ["--frobnicate", "MARKER123", "--instance", "keep"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let masked = mask_argv(&args, crate::cli::known_flags()).join(" ");
+        assert!(!masked.contains("MARKER"), "{masked}");
+        assert!(masked.contains("--instance keep"), "{masked}");
+        // Error-summary leaf: assignment masks whole, ordinary
+        // diagnosis passes.
+        assert_eq!(
+            redact_text_leaf("token=MARKER123 refused"),
+            "token [redacted] refused"
+        );
+        assert_eq!(redact_text_leaf("bad input"), "bad input");
+    }
+    #[test]
+    fn credential_name_beside_value_never_prints() {
+        // Name/value pattern on every body surface, prose
+        // spellings, snippet spellings, short credential
+        // names, and credential spellings inside JSON keys.
+        for body in [
+            r#"{"name":"Authorization","value":"MARKER123"}"#,
+            r#"{"key":"password","value":"MARKER123"}"#,
+            r#"{"a":"secret","b":"MARKER123"}"#,
+            r#"["password","MARKER123"]"#,
+            r#"{"token":"","value":"MARKER123"}"#,
+            "name=Authorization&value=MARKER123",
+            "a=password&b=MARKER123",
+            "token=&value=MARKER123",
+            "<r><a>password</a><b>MARKER123</b></r>",
+            r#"<r><entry key="password" value="MARKER123"/></r>"#,
+            r#"{"note":"password MARKER123"}"#,
+            r#"{"note":"token is MARKER123"}"#,
+            r#"{"note":"<password>MARKER123</password>"}"#,
+            r#"{"note":"token>MARKER123"}"#,
+            r#"{"auth":"MARKER123"}"#,
+            r#"{"session":"MARKER123"}"#,
+            r#"{"key":"MARKER123"}"#,
+            r#"{"jwt":"MARKER123"}"#,
+            "<r><auth>MARKER123</auth></r>",
+            "auth=MARKER123&ok=1",
+            r#"<r auth="MARKER123"/>"#,
+            r#"{"token=MARKER123":"ok"}"#,
+            r#"{"Bearer MARKER123":"ok"}"#,
+            "https://example.org/password/MARKER123",
+            "https://example.org/p?jwt=MARKER123",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        // Argv: unknown short mid-cluster, attached
+        // separator spellings, short credential names.
+        for args in [
+            vec!["-token", "MARKER123"],
+            vec!["-Zx", "MARKER123"],
+            vec!["--token:MARKER123"],
+            vec!["--password.MARKER123"],
+            vec!["--foo:MARKER123"],
+            vec!["auth", "MARKER123"],
+            vec!["session", "MARKER123"],
+        ] {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let masked = mask_argv(&owned, crate::cli::known_flags()).join(" ");
+            assert!(!masked.contains("MARKER"), "{args:?} -> {masked}");
+        }
+        // Summary leaf prose spelling.
+        assert!(!redact_text_leaf("password MARKER123 refused").contains("MARKER"));
+        // Benign neighbours still print.
+        assert_eq!(
+            redact_body("<p>the <b>bearer</b> token expired</p>"),
+            "<p>the <b>bearer</b> token expired</p>"
+        );
+        assert_eq!(redact_text_leaf("user not found"), "user not found");
     }
 }

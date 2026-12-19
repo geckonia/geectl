@@ -319,7 +319,10 @@ fn lossy_argv(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
 /// a `--scm-token` value never reaches stderr.
 fn startup_line(argv: &[String]) -> String {
     let mut parts = vec!["geectl".to_string(), env!("CARGO_PKG_VERSION").to_string()];
-    parts.extend(geectl::debug::mask_argv(&argv[1.min(argv.len())..]));
+    parts.extend(geectl::debug::mask_argv(
+        &argv[1.min(argv.len())..],
+        geectl::cli::known_flags(),
+    ));
     parts.join(" ")
 }
 
@@ -1350,7 +1353,7 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         resolve_debug(osc.debug || osc.verbose, false, debug_env.as_deref());
     let debug = Debug::new(debug_enabled, debug_bodies);
     if debug.enabled() {
-        debug.emit(&osc_shim::startup_line_osc(&argv));
+        debug.emit(&osc_shim::startup_line_osc(&argv, osc_shim::known_flags()));
         if dotenv_loaded {
             debug.emit("loaded .env");
         }

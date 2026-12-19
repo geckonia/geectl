@@ -25,7 +25,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::auth::{EnvObsAuth, same_api_url, split_api_url};
 use crate::checkout_record;
@@ -81,14 +81,23 @@ pub fn branch_targets(text: &str) -> Result<(String, String), GeectlError> {
     }
 }
 
+/// Every flag the osc surface defines, for the startup
+/// line's argv allowlist: osc argv is judged by the osc
+/// flag tree, not the geectl one.
+pub fn known_flags() -> &'static crate::debug::KnownFlags {
+    static FLAGS: std::sync::OnceLock<crate::debug::KnownFlags> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&OscCli::command()))
+}
+
 /// The startup line for the debug channel in osc mode: the shim
 /// name and version plus the arguments as invoked (skipping
 /// argv[0]), secret-valued arguments masked
-/// ([`crate::debug::mask_argv`]): `-A` / `--apiurl` values and any
-/// credential-named flag value never reach stderr.
-pub fn startup_line_osc(argv: &[String]) -> String {
+/// ([`crate::debug::mask_argv`]): `-A` / `--apiurl` values, any
+/// credential-named flag value, and any flag the osc surface
+/// does not define never reach stderr.
+pub fn startup_line_osc(argv: &[String], known: &crate::debug::KnownFlags) -> String {
     let mut parts = vec!["osc".to_string(), env!("CARGO_PKG_VERSION").to_string()];
-    parts.extend(crate::debug::mask_argv(&argv[1.min(argv.len())..]));
+    parts.extend(crate::debug::mask_argv(&argv[1.min(argv.len())..], known));
     parts.join(" ")
 }
 
@@ -2738,7 +2747,7 @@ mod tests {
     fn startup_line_redacts_apiurl_values() {
         let line = |args: &[&str]| {
             let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            startup_line_osc(&owned)
+            startup_line_osc(&owned, known_flags())
         };
         let plain = line(&["osc", "st"]);
         assert!(plain.starts_with("osc ") && plain.ends_with(" st"));
@@ -2763,7 +2772,9 @@ mod tests {
             "--other=https:/user:MARKER@example.org/path?next=https://other.example.org",
             "st",
         ]);
-        assert!(masked.contains("<url>"), "{masked}");
+        // An undefined flag is no flag the CLI defines: the argv
+        // allowlist masks its value whole.
+        assert!(masked.contains("--other=[redacted]"), "{masked}");
         assert!(!masked.contains("MARKER"), "{masked}");
         let masked = line(&[
             "osc",
@@ -2960,7 +2971,7 @@ mod tests {
     #[test]
     fn startup_line_names_the_shim() {
         assert_eq!(
-            startup_line_osc(&["osc".to_string(), "st".to_string()]),
+            startup_line_osc(&["osc".to_string(), "st".to_string()], known_flags()),
             format!("osc {} st", env!("CARGO_PKG_VERSION"))
         );
     }

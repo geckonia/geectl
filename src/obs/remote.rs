@@ -10806,11 +10806,15 @@ mod tests {
 
     #[test]
     fn parse_linkinfo_malformed_error_carries_response_preview() {
-        // The failure stays fail-closed, but the error names what was
-        // received, so the caller can diagnose it.
+        // The failure stays fail-closed; the unparsable body is
+        // suppressed whole, byte count only.
         let err = parse_linkinfo("garbage").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.context.contains("garbage"), "{}", err.context);
+        assert!(
+            err.context.contains("<body suppressed, 7 bytes>"),
+            "{}",
+            err.context
+        );
         // A long body is capped: the preview carries the head, not the tail.
         let long = format!("<collection>{}</collection>", "x".repeat(3000));
         let err = parse_linkinfo(&long).unwrap_err();
@@ -10990,11 +10994,15 @@ mod tests {
 
     #[test]
     fn parse_directory_rev_malformed_error_carries_response_preview() {
-        // The failure stays fail-closed, but the error names what was
-        // received, so the caller can diagnose it.
+        // The failure stays fail-closed; the unparsable body is
+        // suppressed whole, byte count only.
         let err = parse_directory_rev("garbage").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.context.contains("garbage"), "{}", err.context);
+        assert!(
+            err.context.contains("<body suppressed, 7 bytes>"),
+            "{}",
+            err.context
+        );
         // A long body is capped: the preview carries the head, not the tail.
         let long = format!("<collection>{}</collection>", "x".repeat(3000));
         let err = parse_directory_rev(&long).unwrap_err();
@@ -11055,11 +11063,15 @@ mod tests {
 
     #[test]
     fn parse_package_names_malformed_error_carries_response_preview() {
-        // The failure stays fail-closed, but the error names what was
-        // received, so the caller can diagnose it.
+        // The failure stays fail-closed; the unparsable body is
+        // suppressed whole, byte count only.
         let err = parse_package_names("garbage").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.context.contains("garbage"), "{}", err.context);
+        assert!(
+            err.context.contains("<body suppressed, 7 bytes>"),
+            "{}",
+            err.context
+        );
         // A long body is capped: the preview carries the head, not the tail.
         let long = format!("<collection>{}</collection>", "x".repeat(3000));
         let err = parse_package_names(&long).unwrap_err();
@@ -17160,11 +17172,15 @@ mod tests {
 
     #[test]
     fn directory_listing_malformed_error_carries_response_preview() {
-        // The failure stays fail-closed, but the error names what was
-        // received, so the caller can diagnose it.
+        // The failure stays fail-closed; the unparsable body is
+        // suppressed whole, byte count only.
         let err = parse_directory("garbage").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.context.contains("garbage"), "{}", err.context);
+        assert!(
+            err.context.contains("<body suppressed, 7 bytes>"),
+            "{}",
+            err.context
+        );
         // A long body is capped: the preview carries the head, not the tail.
         let long = format!("<collection>{}</collection>", "x".repeat(3000));
         let err = parse_directory(&long).unwrap_err();
@@ -19142,11 +19158,15 @@ mod tests {
 
     #[test]
     fn parse_history_malformed_error_carries_response_preview() {
-        // The failure stays fail-closed, but the error names what was
-        // received, so the caller can diagnose it.
+        // The failure stays fail-closed; the unparsable body is
+        // suppressed whole, byte count only.
         let err = parse_history("garbage").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.context.contains("garbage"), "{}", err.context);
+        assert!(
+            err.context.contains("<body suppressed, 7 bytes>"),
+            "{}",
+            err.context
+        );
         // A long body is capped: the preview carries the head, not the tail.
         let long = format!("<collection>{}</collection>", "x".repeat(3000));
         let err = parse_history(&long).unwrap_err();

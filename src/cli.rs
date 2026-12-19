@@ -66,6 +66,15 @@ impl From<(Value, String)> for CommandOutput {
 
 // The binary name is pinned so --help reads the same on every
 // platform: without it clap prints argv[0], `geectl.exe` on Windows.
+/// Every flag this CLI defines, for the debug startup line's
+/// argv allowlist ([`crate::debug::mask_argv`]): collected
+/// once from the clap command tree, so a new flag is known
+/// to the masker the moment it is defined here.
+pub fn known_flags() -> &'static crate::debug::KnownFlags {
+    static FLAGS: std::sync::OnceLock<crate::debug::KnownFlags> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| crate::debug::KnownFlags::collect(&Cli::command()))
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "geectl",
