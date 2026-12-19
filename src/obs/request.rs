@@ -511,7 +511,9 @@ fn refile_unavailable_reason(source_project: &str, target_project: Option<&str>)
 /// One request an [`ObsClient::approve_new_requests`] run
 /// matched: whether its accept landed, and the refusal when it
 /// did not. In dry-run `accepted` is false and `error` is `None`:
-/// the request would be accepted, and nothing was posted.
+/// the request would be accepted, and nothing was posted. An
+/// uncertain accept stops the run with an error instead of
+/// returning an outcome, so a returned refusal is definite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApproveNewOutcome {
     /// The request id.
@@ -521,6 +523,10 @@ pub struct ApproveNewOutcome {
     pub accepted: bool,
     /// The refusal, when the accept was attempted and refused.
     pub error: Option<String>,
+    /// Whether the accept may have landed although its outcome
+    /// could not be confirmed. Returned outcomes carry `false`:
+    /// uncertainty stops the run on the error instead.
+    pub may_have_applied: bool,
 }
 
 /// One source package a request checkout writes: the source
@@ -5861,12 +5867,16 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Whether an accept error stops an approve-new run: a
+    /// Whether an accept error stops an approve-new run: an
+    /// uncertain outcome (the accept may have landed), a
     /// credential failure (401/407, or no status recorded), a
     /// missing credential, or a server-wide rate limit. A 403
     /// permission denial is per-request — that request is
     /// recorded refused and the rest still run.
     fn approve_new_stops(err: &GeectlError) -> bool {
+        if err.may_have_applied() {
+            return true;
+        }
         match err.kind() {
             ErrorKind::MissingCredentials | ErrorKind::RateLimited => true,
             ErrorKind::AuthFailed => matches!(err.status(), None | Some(401 | 407)),
@@ -5882,10 +5892,11 @@ impl<'a> ObsClient<'a> {
     /// accept and records one plan line per request. Live, each
     /// accept is attempted in search order; a refused accept is
     /// recorded in its outcome and the rest still run, except an
-    /// credential failure or a rate limit, which stop the run
-    /// and return that error — retrying the remaining accepts
-    /// against failing credentials only spams the identity
-    /// provider, and the limit is server-wide, so its retry
+    /// uncertain outcome, a credential failure, or a rate limit,
+    /// which stop the run and return that error — retrying the
+    /// remaining accepts against failing credentials only spams
+    /// the identity provider, and the limit is server-wide, so
+    /// its retry
     /// information must survive. Accepts that already landed
     /// stand and are named on the error. Requires credentials.
     pub fn approve_new_requests(
@@ -5920,6 +5931,7 @@ impl<'a> ObsClient<'a> {
                     id: request.id,
                     accepted: !dry_run.enabled(),
                     error: None,
+                    may_have_applied: false,
                 }),
                 Err(err) if Self::approve_new_stops(&err) => {
                     // Accepts that already landed stand; name
@@ -5930,23 +5942,34 @@ impl<'a> ObsClient<'a> {
                         .filter(|outcome| outcome.accepted)
                         .map(|outcome| outcome.id.to_string())
                         .collect();
-                    if landed.is_empty() {
+                    let mut details = Vec::new();
+                    if !landed.is_empty() {
+                        details.push(format!("already accepted: {}", landed.join(", ")));
+                    }
+                    if err.may_have_applied() {
+                        details.push(format!(
+                            "request {} may have been accepted; check it before retrying",
+                            request.id
+                        ));
+                    }
+                    if details.is_empty() {
                         return Err(err);
                     }
-                    return Err(GeectlError::new(
-                        err.kind(),
+                    let context = if err.context.is_empty() {
+                        format!("approve-new stopped; {}", details.join("; "))
+                    } else {
                         format!(
-                            "{} (approve-new stopped; already accepted: {})",
+                            "{} (approve-new stopped; {})",
                             err.context,
-                            landed.join(", ")
-                        ),
-                    )
-                    .with_status_opt(err.status())
-                    .with_retry_after_signal(err.retry_after_signal()));
+                            details.join("; ")
+                        )
+                    };
+                    return Err(err.with_context(context));
                 }
                 Err(err) => outcomes.push(ApproveNewOutcome {
                     id: request.id,
                     accepted: false,
+                    may_have_applied: err.may_have_applied(),
                     error: Some(err.to_string()),
                 }),
             }
@@ -14014,12 +14037,14 @@ description</description>
                 ApproveNewOutcome {
                     id: 41,
                     accepted: true,
-                    error: None
+                    error: None,
+                    may_have_applied: false
                 },
                 ApproveNewOutcome {
                     id: 42,
                     accepted: true,
-                    error: None
+                    error: None,
+                    may_have_applied: false
                 },
             ]
         );
@@ -14052,9 +14077,9 @@ description</description>
                 &approve_new_search_url("devel:example", None),
                 APPROVE_NEW_COLLECTION,
             )
-            .with_post_error(
+            .with_post(
                 "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
-                ErrorKind::ServerError,
+                "<status code=\"not_found\" />",
             )
             .with_post(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
@@ -14166,6 +14191,81 @@ description</description>
             .approve_new_requests("devel:example", None, "", &dry)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn approve_new_requests_preserves_uncertainty_after_an_accepted_request() {
+        // First accept lands. Second POST response is lost and
+        // its read-back is rate-limited: the returned error must
+        // name the accepted id and retain may-have-applied for
+        // the second request.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                ErrorKind::Timeout,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::RateLimited,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .approve_new_requests("devel:example", None, "", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(err.may_have_applied(), "uncertainty survives: {err}");
+        assert!(err.to_string().contains("already accepted: 41"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("request 42 may have been accepted"),
+            "{err}"
+        );
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn approve_new_requests_stops_on_an_unresolved_timeout() {
+        // A timeout whose read-back cannot settle the outcome is
+        // not a refusal: stop before attempting later requests
+        // and preserve uncertainty on the error.
+        let http = FakeHttp::new()
+            .with_get(
+                &approve_new_search_url("devel:example", None),
+                APPROVE_NEW_COLLECTION,
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/41?cmd=changestate&newstate=accepted",
+                ErrorKind::Timeout,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/41?withhistory=1",
+                ErrorKind::ServerError,
+            );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(
+            std::time::Duration::from_secs(61),
+        ));
+        let obs = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock);
+        let err = obs
+            .approve_new_requests("devel:example", None, "", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.may_have_applied(), "uncertainty survives: {err}");
+        assert!(
+            err.to_string()
+                .contains("request 41 may have been accepted"),
+            "{err}"
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 

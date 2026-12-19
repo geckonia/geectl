@@ -515,8 +515,8 @@ pub enum RequestCommand {
     /// message left with each accept. A mutation: dry-run is the
     /// default and lists the requests a live run would accept;
     /// `--live` accepts them. A refused accept is reported in
-    /// the result and the rest still run; a credential failure
-    /// or a rate limit stops the run.
+    /// the result and the rest still run; an uncertain outcome,
+    /// a credential failure, or a rate limit stops the run.
     ApproveNew {
         /// The project the new requests target.
         project: String,
@@ -1650,9 +1650,13 @@ pub fn run_with_reviewer_groups(
                     &dry_run,
                 )?;
                 let accepted = outcomes.iter().filter(|outcome| outcome.accepted).count();
+                let uncertain = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.may_have_applied)
+                    .count();
                 let failed = outcomes
                     .iter()
-                    .filter(|outcome| outcome.error.is_some())
+                    .filter(|outcome| outcome.error.is_some() && !outcome.may_have_applied)
                     .count();
                 let mut payload = json!({
                     "project": project,
@@ -1661,6 +1665,7 @@ pub fn run_with_reviewer_groups(
                     "requests": outcomes.iter().map(|outcome| json!({
                         "id": outcome.id,
                         "accepted": outcome.accepted,
+                        "may_have_applied": outcome.may_have_applied,
                         "error": outcome.error,
                     })).collect::<Vec<_>>(),
                     "dry_run": dry_run.enabled(),
@@ -1684,8 +1689,15 @@ pub fn run_with_reviewer_groups(
                 if failed > 0 {
                     text.push_str(&format!(" ({failed} refused)"));
                 }
+                if uncertain > 0 {
+                    text.push_str(&format!(" ({uncertain} uncertain)"));
+                }
                 for outcome in &outcomes {
                     match &outcome.error {
+                        Some(error) if outcome.may_have_applied => text.push_str(&format!(
+                            "\n{}: uncertain: may have been accepted; check it before retrying: {error}",
+                            outcome.id
+                        )),
                         Some(error) => {
                             text.push_str(&format!("\n{}: refused: {error}", outcome.id))
                         }
