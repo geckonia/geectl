@@ -1,0 +1,42 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-staging-group 1  "geectl-gitea-staging-group 0.4.4" 
+.SH NAME
+geectl\-gitea\-staging\-group \- Group staging project pull requests into one target: move their `PR:` references into the target, label the target in\-progress, and close the grouped sources. Sources are named as `gitea:<owner>/<repo>#<number>` handles, or selected with `\-\-target\-repo` and `\-\-source\-owner` (the open backlog pull requests from those head owners). Without `\-\-target` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the grouping
+.SH SYNOPSIS
+\fBgeectl gitea staging\-group\fR [\fB\-\-target\fR] [\fB\-\-target\-repo\fR] [\fB\-\-source\-owner\fR] [\fB\-\-title\fR] [\fB\-\-fork\-owner\fR] [\fB\-\-fork\-branch\fR] [\fB\-\-remove\-pr\-references\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fISOURCES\fR] 
+.SH DESCRIPTION
+Group staging project pull requests into one target: move their `PR:` references into the target, label the target in\-progress, and close the grouped sources. Sources are named as `gitea:<owner>/<repo>#<number>` handles, or selected with `\-\-target\-repo` and `\-\-source\-owner` (the open backlog pull requests from those head owners). Without `\-\-target` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the grouping
+.SH OPTIONS
+.TP
+\fB\-\-target\fR \fI<TARGET>\fR
+Group into this existing staging project pull request instead of creating a new one
+.TP
+\fB\-\-target\-repo\fR \fI<TARGET_REPO>\fR
+Select the sources from this repository (`owner/repo`): the open backlog pull requests whose head owner is one of `\-\-source\-owner`. Conflicts with a source list
+.TP
+\fB\-\-source\-owner\fR \fI<SOURCE_OWNER>\fR
+A head owner selecting sources with `\-\-target\-repo`; repeatable
+.TP
+\fB\-\-title\fR \fI<TITLE>\fR
+The title of a newly created target; the grouped package names when omitted. Conflicts with `\-\-target`
+.TP
+\fB\-\-fork\-owner\fR \fI<FORK_OWNER>\fR
+The owner of the fork a new target is created from; the token owner when unset and the target repo is not pushable. Conflicts with `\-\-target`. The fork must already exist; grouping never creates one
+.TP
+\fB\-\-fork\-branch\fR \fI<FORK_BRANCH>\fR
+The branch a new target is created from; `for/<target\-branch>/group\-<timestamp>` when omitted. Conflicts with `\-\-target`
+.TP
+\fB\-\-remove\-pr\-references\fR
+Remove the `PR:` references from each grouped source before closing it
+.TP
+\fB\-\-force\fR
+Force\-push the group branch on the fork when it already exists there. Conflicts with `\-\-target`
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fISOURCES\fR]
+The source staging project pull requests, as `gitea:<owner>/<repo>#<number>` handles. Omit with `\-\-target\-repo` and `\-\-source\-owner`
+.SH VERSION
+v0.4.4

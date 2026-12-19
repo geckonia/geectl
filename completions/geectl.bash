@@ -460,6 +460,15 @@ _geectl() {
             geectl__subcmd__gitea,repo-tree)
                 cmd="geectl__subcmd__gitea__subcmd__repo__subcmd__tree"
                 ;;
+            geectl__subcmd__gitea,staging-group)
+                cmd="geectl__subcmd__gitea__subcmd__staging__subcmd__group"
+                ;;
+            geectl__subcmd__gitea,staging-remove)
+                cmd="geectl__subcmd__gitea__subcmd__staging__subcmd__remove"
+                ;;
+            geectl__subcmd__gitea,staging-search)
+                cmd="geectl__subcmd__gitea__subcmd__staging__subcmd__search"
+                ;;
             geectl__subcmd__gitea,team-list)
                 cmd="geectl__subcmd__gitea__subcmd__team__subcmd__list"
                 ;;
@@ -531,6 +540,15 @@ _geectl() {
                 ;;
             geectl__subcmd__gitea__subcmd__help,repo-tree)
                 cmd="geectl__subcmd__gitea__subcmd__help__subcmd__repo__subcmd__tree"
+                ;;
+            geectl__subcmd__gitea__subcmd__help,staging-group)
+                cmd="geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__group"
+                ;;
+            geectl__subcmd__gitea__subcmd__help,staging-remove)
+                cmd="geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__remove"
+                ;;
+            geectl__subcmd__gitea__subcmd__help,staging-search)
+                cmd="geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__search"
                 ;;
             geectl__subcmd__gitea__subcmd__help,team-list)
                 cmd="geectl__subcmd__gitea__subcmd__help__subcmd__team__subcmd__list"
@@ -822,6 +840,15 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__gitea,repo-tree)
                 cmd="geectl__subcmd__help__subcmd__gitea__subcmd__repo__subcmd__tree"
+                ;;
+            geectl__subcmd__help__subcmd__gitea,staging-group)
+                cmd="geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__group"
+                ;;
+            geectl__subcmd__help__subcmd__gitea,staging-remove)
+                cmd="geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__remove"
+                ;;
+            geectl__subcmd__help__subcmd__gitea,staging-search)
+                cmd="geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__search"
                 ;;
             geectl__subcmd__help__subcmd__gitea,team-list)
                 cmd="geectl__subcmd__help__subcmd__gitea__subcmd__team__subcmd__list"
@@ -4586,7 +4613,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea)
-            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami whois repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
+            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami whois repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers staging-search staging-group staging-remove team-list team-list-members team-member-get cleanup-forks build-comment help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4782,7 +4809,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__help)
-            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
+            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers staging-search staging-group staging-remove team-list team-list-members team-member-get cleanup-forks build-comment help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5048,6 +5075,48 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__help__subcmd__repo__subcmd__tree)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__group)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__help__subcmd__staging__subcmd__search)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5400,6 +5469,108 @@ _geectl() {
                 return 0
             fi
             case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__staging__subcmd__group)
+            opts="-h --target --target-repo --source-owner --title --fork-owner --fork-branch --remove-pr-references --force --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --target)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target-repo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --source-owner)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --title)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fork-owner)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --fork-branch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__staging__subcmd__remove)
+            opts="-h --close-removed --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__staging__subcmd__search)
+            opts="-h --type --package-review-state --target-branch --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --type)
+                    COMPREPLY=($(compgen -W "backlog in-progress on-hold" -- "${cur}"))
+                    return 0
+                    ;;
+                --package-review-state)
+                    COMPREPLY=($(compgen -W "approved all" -- "${cur}"))
+                    return 0
+                    ;;
+                --target-branch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --format)
                     COMPREPLY=($(compgen -W "json text" -- "${cur}"))
                     return 0
@@ -6306,7 +6477,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__gitea)
-            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment"
+            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head branch-create pool-resolve pool-create raw-file repo-tree commit-statuses maintainers staging-search staging-group staging-remove team-list team-list-members team-member-get cleanup-forks build-comment"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6558,6 +6729,48 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__gitea__subcmd__repo__subcmd__tree)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__group)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__remove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__gitea__subcmd__staging__subcmd__search)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
