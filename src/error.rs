@@ -618,9 +618,10 @@ pub struct GeectlError {
     /// landed, when it says anything at all. One value only: a
     /// request either may have applied, or is proven to have
     /// created the resource — never both, so no consumer ever
-    /// has to pick a precedence between them. An in-process
-    /// signal for the caller's leftover handling — never part
-    /// of the JSON payload or the display text.
+    /// has to pick a precedence between them. Rendered in the
+    /// JSON payload (`may_have_applied` / `creation_proven`,
+    /// only when set) so an agent deciding whether to retry
+    /// reads the outcome as data, not from the context string.
     mutation_signal: MutationSignal,
     /// The blocking reasons behind a delete-guard refusal, one
     /// entry per blocker: a guard that refuses names every reason
@@ -653,8 +654,8 @@ pub struct GeectlError {
     /// `AuthFailed`). `None` when the error did not come from an
     /// HTTP response, or the status is not recorded. Callers match
     /// on this, never on the context string, which only happens to
-    /// carry the code in its message. Never rendered: the JSON
-    /// shape stays `code`/`message`/`remediation`/`context`.
+    /// carry the code in its message. Rendered in the JSON
+    /// payload as `status` when recorded.
     pub status: Option<u16>,
     /// What the response that produced this error said about
     /// retrying: no `Retry-After`, a named wait, or a header
@@ -662,7 +663,11 @@ pub struct GeectlError {
     /// so a caller with its own retry cadence (changestate,
     /// the convert poll) enforces the same no-retry decision
     /// the transport made instead of re-issuing sooner than
-    /// the server asked. Never rendered, like `status`.
+    /// the server asked. Rendered in the JSON payload as
+    /// `retry_after_seconds` (rounded up, so the rendered wait
+    /// is never shorter than the server named) or
+    /// `retry_after_unusable` when the header was present but
+    /// unreadable.
     pub retry_after: RetryAfterSignal,
 }
 
@@ -910,7 +915,13 @@ impl GeectlError {
     /// "context": ...}}`. `context` is omitted when empty.
     /// `remediation` is this instance's remediation when one was
     /// attached, else the kind's generic remediation — one field,
-    /// never both.
+    /// never both. The structured outcome fields render only when
+    /// set: `status` (the HTTP status that produced the error),
+    /// `retry_after_seconds` / `retry_after_unusable` (the
+    /// response's `Retry-After`), and `may_have_applied` /
+    /// `creation_proven` (whether the mutation landed) — an agent
+    /// deciding whether to retry reads them as data instead of
+    /// parsing the context string.
     pub fn to_json(&self) -> serde_json::Value {
         let mut error = serde_json::json!({
             "code": self.kind.code(),
@@ -920,13 +931,37 @@ impl GeectlError {
         if !self.context.is_empty() {
             error["context"] = serde_json::Value::String(self.context.clone());
         }
+        if let Some(status) = self.status {
+            error["status"] = serde_json::json!(status);
+        }
+        match self.retry_after {
+            RetryAfterSignal::Wait(wait) => {
+                // Round up: a rendered wait shorter than the
+                // server named invites retrying sooner than asked.
+                let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+                error["retry_after_seconds"] = serde_json::json!(seconds);
+            }
+            RetryAfterSignal::Unusable => {
+                error["retry_after_unusable"] = serde_json::json!(true);
+            }
+            RetryAfterSignal::Absent => {}
+        }
+        match self.mutation_signal {
+            MutationSignal::MayHaveApplied => {
+                error["may_have_applied"] = serde_json::json!(true);
+            }
+            MutationSignal::CreationProven => {
+                error["creation_proven"] = serde_json::json!(true);
+            }
+            MutationSignal::None => {}
+        }
         serde_json::json!({ "error": error })
     }
 }
 
 /// `Serialize` delegates to [`GeectlError::to_json`], so the serde
 /// form is the same stable shape as the JSON payload on stdout
-/// (`{"error": {"code", "message", "remediation", "context"}}`). A
+/// (`{"error": {"code", "message", "remediation", "context", ...}}`). A
 /// derived `Serialize` would instead emit `{"kind", "context"}` and
 /// diverge from the contract.
 impl Serialize for GeectlError {
@@ -961,25 +996,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mutation_signals_survive_rewrap_and_stay_out_of_json() {
+    fn mutation_signals_survive_rewrap_and_render_in_json() {
+        // The mutation outcome is structured data for agents: a
+        // caller deciding whether to retry must not parse the
+        // context string to learn the request may have applied.
         let err = GeectlError::new(ErrorKind::ServerError, "put failed").with_may_have_applied();
         assert!(err.may_have_applied());
         assert!(!err.creation_proven());
         let rewrapped = err.with_context("create package");
         assert!(rewrapped.may_have_applied());
+        assert_eq!(rewrapped.to_json()["error"]["may_have_applied"], true);
         assert!(
             rewrapped.to_json()["error"]
-                .get("may_have_applied")
+                .get("creation_proven")
                 .is_none()
         );
         let proven =
             GeectlError::new(ErrorKind::ServerError, "read back failed").with_creation_proven();
         assert!(proven.creation_proven());
         assert!(!proven.may_have_applied());
-        assert!(proven.to_json()["error"].get("creation_proven").is_none());
+        assert_eq!(proven.to_json()["error"]["creation_proven"], true);
+        assert!(proven.to_json()["error"].get("may_have_applied").is_none());
         let rewrapped_proven = proven.with_context("create repo");
         assert!(rewrapped_proven.creation_proven());
         assert!(!rewrapped_proven.may_have_applied());
+        // No signal renders neither field.
+        let plain = GeectlError::new(ErrorKind::ServerError, "put failed");
+        assert!(plain.to_json()["error"].get("may_have_applied").is_none());
+        assert!(plain.to_json()["error"].get("creation_proven").is_none());
+    }
+
+    #[test]
+    fn http_status_and_retry_after_render_in_json() {
+        // Status and Retry-After are structured fields, not only
+        // words in the context: an agent backs off on the number.
+        let err = GeectlError::new(ErrorKind::RateLimited, "slow down")
+            .with_status(429)
+            .with_retry_after_signal(RetryAfterSignal::Wait(Duration::from_millis(1500)));
+        let json = err.to_json();
+        assert_eq!(json["error"]["status"], 429);
+        // The wait rounds up: rendering a shorter wait than the
+        // server named would invite retrying sooner than asked.
+        assert_eq!(json["error"]["retry_after_seconds"], 2);
+        assert!(json["error"].get("retry_after_unusable").is_none());
+        // An unusable header renders as its own field: present but
+        // unreadable is not absent, and no wait is claimed.
+        let err = GeectlError::new(ErrorKind::RateLimited, "slow down")
+            .with_status(429)
+            .with_retry_after_signal(RetryAfterSignal::Unusable);
+        let json = err.to_json();
+        assert_eq!(json["error"]["retry_after_unusable"], true);
+        assert!(json["error"].get("retry_after_seconds").is_none());
+        // No HTTP response renders none of the fields.
+        let plain = GeectlError::new(ErrorKind::InvalidInput, "bad input");
+        let json = plain.to_json();
+        assert!(json["error"].get("status").is_none());
+        assert!(json["error"].get("retry_after_seconds").is_none());
+        assert!(json["error"].get("retry_after_unusable").is_none());
     }
 
     #[test]

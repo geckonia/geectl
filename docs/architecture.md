@@ -136,7 +136,7 @@ line — one authoritative hint, never the generic alongside the override.
 Rules:
 
 There is exactly one exit path: the binary maps the error kind to its exit code.
-The error payload is stable JSON: `{"error": {"code": ..., "message": ..., "remediation": ..., "context": ...}}`. `context` is omitted when empty.
+The error payload is stable JSON: `{"error": {"code": ..., "message": ..., "remediation": ..., "context": ...}}`. `context` is omitted when empty. Structured outcome fields render only when set: `status` (the HTTP status that produced the error), `retry_after_seconds` (the response's `Retry-After`, rounded up) or `retry_after_unusable` (header present but unreadable), and `may_have_applied` / `creation_proven` (whether a failed mutation landed) — an agent deciding whether to retry reads them as data instead of parsing the context string.
 The error path has its own test: every kind renders to JSON and to Display, panic-free.
 The server's error body is parsed with the same hardened XML parser as everything else; if it does not parse, the raw status plus a truncated body excerpt are reported as data.
 
