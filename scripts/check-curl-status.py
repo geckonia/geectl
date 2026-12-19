@@ -1,1431 +1,655 @@
 #!/usr/bin/env python3
-"""Flag shell shapes that dispatch on a curl status capture.
+"""Allowlist guard for curl HTTP-status captures.
 
-A failed curl transfer can still print an HTTP status (a
-truncated 404, say), so the printed status is only a confirmed
-answer when curl's exit status is checked first: capture into
-a variable, handle the capture's own status (`|| code=000`),
-and only then dispatch on the variable. This scan flags the
-shapes that lose that check, over comment-stripped logical
-lines with capture spans located by a small shell tokenizer:
+A failed curl transfer can still print an HTTP status, so a
+printed status is only a confirmed answer when curl's exit
+status is checked. Instead of parsing shell to find every
+masking shape, this guard inverts the check: the only
+permitted shape is the canonical capture
 
-- a `$( )` or backquote capture running `curl` (or a `status`
-  helper) whose status is replaced inside the capture by a
-  following `||`, `&&`, `;`, newline, or background command,
-  or, for a write-out (`-w` in any attached or combined-flag
-  spelling, `--write-out`, or `http_code`) capture, by a
-  pipeline;
-- a dispatch construct (`[ ]`, `[[ ]]`, `test`, `case`,
-  `expr`, `(( ))`, `$(( ))`) whose segment contains such a
-  capture, whatever negation, flag, or value prefix precedes
-  it; `&&`/`||` inside `[[ ]]`/`(( ))` do not split the
-  segment, and parenthesised arithmetic before the capture
-  still counts;
-- an `http_code`/`response_code` line, or a curl write-out
-  line, masked outside the capture by `|| true`/`:`/`echo`/
-  `printf`/`exit 0`, by a pipeline, or by a following
-  `; true`.
+    code="$(curl ... -w '%{http_code}' ...)" || code=000
 
-Command words are decoded (quotes, escapes, ANSI-C, path
-spellings) and resolved through assignment, redirect, and
-keyword (`do`, `then`, ...) command position and through
-`command`/`builtin`/`exec`/`env` prefixes with their flags
-(`-p`, `--`, `-i`, `-u VAR`, ...), for the capture command,
-the dispatch head, and the masking command alike; a brace
-group masks when its last command does. Heredoc bodies are
-not shell code: a quoted-delimiter body is literal text, and
-an unquoted body contributes only its expansions.
-
-The scan is bounded: it sees direct `curl`/`status` command
-words in captures. An alias, `eval`, a variable holding the
-command, a renamed status helper, dispatch on a captured
-variable whose status was never checked, `timeout`/`nice`
-wrappers, `|| ((1))`/`|| test` masking, process
-substitution, and a heredoc nested inside a capture are
-outside it; review owns those. A clean scan means no listed
-shape matched.
+Any other status write-out (a -w/--write-out option in any
+format, including a variable, or a -K/--config file that
+can carry one), status-helper capture, or dispatch
+directly on a curl capture fails, and the fix is to use
+the canonical shape. Dispatch on the variable afterwards
+is safe because the capture's status was handled. A plain
+assignment capture may pipe curl only when the file sets
+pipefail before it, so the pipeline carries curl's exit
+status. A capture split across lines is joined and checked
+as one logical line, and quoting is stripped before
+scrutiny, so neither splitting nor quoting a command or
+option name hides a capture; the permitted shapes are
+matched on the raw text, so a quoted capture fails
+conservatively. Indirect shapes (eval, a variable holding
+the command, a helper under another name, a default curl
+config) are outside the scan; review owns those, as with
+any lint.
 
 Usage:
     scripts/check-curl-status.py FILE...
     scripts/check-curl-status.py --self-test
-
-Findings print as `file:line:text`. Exit status is 1 when a
-finding is reported, 0 when clean, 2 on a usage or read error.
 """
 
-import argparse
 import re
 import sys
 
-_STATUS_WORD_RE = re.compile(r"http_code|response_code")
-# Command words that read an HTTP status: curl itself, or a
-# helper named `status` (path spellings decode to these).
-_STATUS_COMMANDS = {"curl", "status"}
-_DISPATCH_WORDS = {"[[", "[", "test", "case", "expr"}
-# Keywords after which a command word follows.
-_COMMAND_KEYWORDS = {
-    "if",
-    "then",
-    "else",
-    "elif",
-    "while",
-    "until",
-    "do",
-    "!",
-}
-_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+# var="$(curl ...)" || var=000, or var="$(status ...)" ||
+# var=000 for a status helper (same variable both sides,
+# checked in code; the capture may not nest a command
+# substitution or a pipeline, which would replace the status)
+# Capture arguments: quoted spans may contain a closing
+# paren; a nested capture in them is rejected separately.
+_ARGS = r"(?P<args>(?:'[^']*'|\"[^\"]*\"|[^'\")])*)"
+_CANONICAL = re.compile(
+    r'^\s*(?P<var>[A-Za-z_][A-Za-z0-9_]*)="\$\(\s*(?:curl|status)\s'
+    + _ARGS
+    + r'\)"\s*\|\|\s*(?P=var)=000\s*$'
+)
+# Plain or condition assignment capture: var="$(curl ...)"
+# (no status write-out; the assignment or condition carries
+# the exit status). The tail is exact: end of line, or the
+# condition's ; then / ; do. Anything after the capture is
+# a separate statement and belongs on its own line, where
+# it is checked on its own.
+_ASSIGN_CAPTURE = re.compile(
+    r"^\s*(?:(?:if|elif|while|until)\s+!?\s*)?"
+    r"[A-Za-z_][A-Za-z0-9_]*=\"\$\(\s*curl\s"
+    + _ARGS
+    + r"\)\""
+    r"\s*(?:;\s*(?:then|do))?\s*$"
+)
+_WRITE_OUT = re.compile(r"%\{(?:http_code|response_code)\}")
+# An option that can carry a write-out: -w/--write-out in
+# any format (separate, attached, a short cluster, or a
+# variable), or -K/--config, whose file can carry one out
+# of sight of the line. Only meaningful on a curl line, so
+# grep -w stays clean.
+_WRITE_OUT_OPTION = re.compile(
+    r"(?<!\S)(?:--(?:write-out|config)(?:=|\s|$)|-[A-Za-z]*[wK])"
+)
+_CURL = re.compile(r"\bcurl\b(?!-)")
+# Capture openers, including the ${ command; } form.
+_CAPTURE_OPENER = re.compile(r"\$\(|`|[<>]\(|\$\{[\s|]")
+# Command prefixes that can precede a status helper:
+# env assignments, redirects and wrapper commands with
+# their options and plain arguments, plus a shell -c or
+# env -S string whose first word is the helper.
+_PREFIX = (
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+"
+    r"|(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?"
+    r"(?:>>?|<<<|<<|<|>&|<&|&>>?)\s*\S+\s+"
+    r"|(?:command|builtin|exec|env|sudo|nice|timeout|stdbuf|nohup|time"
+    r"|setsid|xargs|flock)"
+    r"(?:\s+(?:-\S+(?:\s+(?:'[^']*'|\"[^\"]*\"|[^-]\S*))?"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)"
+    r"|'[^']*'|\"[^\"]*\"|[^\s;|&()]+))*\s+"
+    r"|(?:bash|sh|zsh)\s+-c\s+['\"]?"
+    r"|env\s+-S\s+['\"]?)*"
+)
+# A status helper in command position: at the start of a
+# capture, or after a separator, pipe, negation, group or
+# condition keyword inside one, behind any prefix. The
+# helper name carries status as a component, so
+# http-status, get_status and status_code count; a plain
+# argument (git status, echo status) does not.
+_STATUS_COMMAND = re.compile(
+    r"(?:\$\(|`|[<>]\(|\$\{[\s|]|;|\||&|\(|\)|\{|\n|!"
+    r"|\b(?:then|do|else|if|elif|while|until)\b)\s*"
+    + _PREFIX
+    + r"(?:\S*[-/_])?status(?:[-_]\w+)?(?![\w=-])"
+)
+# A nested capture inside an allowed capture's arguments
+# discards the inner command's exit status.
+_NESTED = re.compile(r"\$\(|`|[<>]\(|\$\{[\s|]")
 
 
-def logical_lines(text):
-    """Yield (start_line, text) logical lines, comments stripped.
+def _dequote(text):
+    """Text with shell quoting removed, for scrutiny only.
 
-    Quote, ANSI-C-quote, backquote, and `$( )`/`${ }` state
-    carries across physical lines, so a `#` inside a quoted
-    header value or a multiline string is data, and a comment
-    inside a capture — including a backquote capture nested in
-    double quotes — is stripped like one at the top level.
-    Continuation backslashes and trailing `||`/`&&`/`|` join
-    lines; newlines inside a joined line stay as separators.
-    A heredoc body is not shell code: a quoted-delimiter body
-    is dropped, and an unquoted body yields only its
-    expansions, which do run.
+    Quoting a command or option name ('status', c'url',
+    $'status', '-w', st\\atus) does not change what runs, so
+    detection sees through it. Whitespace and metacharacters
+    inside quotes (or escaped) become a placeholder, so a
+    quoted value stays one token: FOO="a b" status and
+    FOO='' status keep the assignment prefix, and a quoted
+    separator does not invent a command position. The
+    allowed shapes are still matched on the raw text, so a
+    quoted capture fails conservatively instead of passing.
     """
-    state = "normal"  # normal, single, double, ansi, backquote
-    # Stack of (kind, return_state): kind is "paren" for $( ),
-    # "brace" for ${ }, "backquote" for ` `. return_state is
-    # the quote state to resume when the construct closes.
-    stack = []
-    parens = []  # plain ( depth per paren context
-    out = []
-    start = 1
-    line_no = 0
-    heredocs = []  # (delimiter, quoted) bodies still to consume
-    physical = text.split("\n")
-    for index, raw in enumerate(physical):
-        line_no = index + 1
+
+    def quoted(match):
+        body = re.sub(r"[\s;|&()<>]", "\x01", match.group(1))
+        return body or "\x01"
+
+    def double_quoted(match):
+        # A ${ command; } capture inside double quotes is
+        # code, not a quoted value: keep its separators.
+        if re.search(r"\$\{[\s|]", match.group(1)):
+            return match.group(1)
+        return quoted(match)
+
+    text = re.sub(r"\\([\s;|&()<>$`\"'])", "\x01", text)
+    text = re.sub(r"\$'([^']*)'", quoted, text)
+    text = re.sub(r'\$"((?:[^"$`]|\$(?!\())*)"', double_quoted, text)
+    text = re.sub(r"'([^']*)'", quoted, text)
+    text = re.sub(r'"((?:[^"$`]|\$(?!\())*)"', double_quoted, text)
+    text = re.sub(r"\$['\"]", "", text)
+    text = text.replace("'", "").replace('"', "")
+    return re.sub(r"\\(?=[A-Za-z])", "", text)
+
+
+_HEREDOC = re.compile(
+    r"<<(-)?[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'"
+    r'|"([A-Za-z_][A-Za-z0-9_]*)"|\\?([A-Za-z_][A-Za-z0-9_]*))'
+    r"(?![\w)])"
+)
+_WORD = re.compile(r"[A-Za-z0-9_]")
+
+
+def _open_constructs(text, initial_quote=None):
+    """Unclosed shell constructs at the end of text.
+
+    A capture split across lines is joined until it closes,
+    so this tracks the frames that can span lines: capture,
+    subshell, backquote and ${ frames, each with its own
+    quote state. A paren in quotes, a comment or a heredoc
+    body does not close a capture, and neither does a case
+    pattern's ). Returns (depth, saw_capture, heredocs,
+    quote, in_comment, in_heredoc_body, in_case): depth is
+    the unclosed frame count, heredocs the pending
+    delimiters, quote the root frame's open quote.
+    """
+    # frame: [kind, quote, ansi_c]
+    stack = [["root", initial_quote, False]]
+    cases = []  # stack depth when each case started
+    heredocs = []
+    saw_capture = False
+    word = ""
+    word_token = ""
+    last_token = ""
+    in_comment = False
+    in_heredoc_body = False
+
+    def finish_word():
+        nonlocal word, last_token
+        if not word:
+            return
+        if word == "case" and word_token in (
+            "", ";", "|", "&", "(", ")", "{", "!", "\n",
+            "then", "do", "else", "if", "elif", "while", "until",
+        ):
+            cases.append(len(stack))
+        elif word == "esac" and cases:
+            cases.pop()
+        last_token = word
+        word = ""
+
+    for line in text.split("\n"):
+        in_comment = False
+        in_heredoc_body = False
         if heredocs:
-            delimiter, quoted = heredocs[0]
-            # Leading whitespace is stripped by a YAML block
-            # scalar before the shell sees the script.
-            if raw.strip() == delimiter:
+            delim, strip_tabs = heredocs[0]
+            body = line.lstrip("\t") if strip_tabs else line
+            if body == delim:
                 heredocs.pop(0)
-            elif not quoted:
-                for expansion in _heredoc_expansions(raw):
-                    yield line_no, expansion
+            in_heredoc_body = True
+            word = ""
+            last_token = "\n"
             continue
-        if not out:
-            start = line_no
-        i = 0
-        stripped = []
-        while i < len(raw):
-            c = raw[i]
-            n = raw[i + 1] if i + 1 < len(raw) else ""
-            if state == "ansi":
-                stripped.append(c)
-                if c == "\\" and n:
-                    stripped.append(n)
-                    i += 2
+        index = 0
+        while index < len(line):
+            ch = line[index]
+            kind, quote, ansi = stack[-1]
+            if quote == "'":
+                if ansi and ch == "\\":
+                    index += 2
                     continue
-                if c == "'":
-                    state = "normal"
-                i += 1
+                if ch == "'":
+                    stack[-1][1] = None
+                    stack[-1][2] = False
+                index += 1
                 continue
-            if state == "single":
-                stripped.append(c)
-                if c == "'":
-                    # A backquote ends even inside quotes in it.
-                    if stack and stack[-1][0] == "backquote":
-                        pass
-                    state = "normal"
-                elif c == "`" and stack and stack[-1][0] == "backquote":
-                    state = stack.pop()[1]
-                i += 1
+            if ch == "\\":
+                finish_word()
+                index += 2
                 continue
-            if state == "double":
-                if c == "\\" and n in '"\\$`':
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                if c == '"':
-                    state = "normal"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == "`":
-                    stack.append(("backquote", "double"))
-                    state = "backquote"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == "$" and n in "({":
-                    kind = "paren" if n == "(" else "brace"
-                    stack.append((kind, "double"))
-                    parens.append(0)
-                    state = "normal"
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                stripped.append(c)
-                i += 1
-                continue
-            if state == "backquote":
-                if c == "\\" and n in "$`\\":
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                if c == "`":
-                    state = stack.pop()[1] if stack else "normal"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == "$" and n == "'":
-                    state = "ansi"
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                if c == "'":
-                    state = "single"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == '"':
-                    # Quotes inside the capture protect a `#`;
-                    # the closing backquote still ends it (the
-                    # double state checks the stack top).
-                    state = "bq_double"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == "$" and n in "({":
-                    kind = "paren" if n == "(" else "brace"
-                    stack.append((kind, "backquote"))
-                    parens.append(0)
-                    state = "normal"
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                if c == "#" and _comment_starts(raw, i):
-                    break
-                stripped.append(c)
-                i += 1
-                continue
-            if state == "bq_double":
-                if c == "\\" and n in '"\\$`':
-                    stripped.append(c + n)
-                    i += 2
-                    continue
-                if c == "`":
-                    state = stack.pop()[1] if stack else "normal"
-                    stripped.append(c)
-                    i += 1
-                    continue
-                if c == '"':
-                    state = "backquote"
-                stripped.append(c)
-                i += 1
-                continue
-            # Normal state.
-            if c == "\\" and n:
-                stripped.append(c + n)
-                i += 2
-                continue
-            if c == "$" and n == "'":
-                state = "ansi"
-                stripped.append(c + n)
-                i += 2
-                continue
-            if c == "'":
-                state = "single"
-                stripped.append(c)
-                i += 1
-                continue
-            if c == '"':
-                state = "double"
-                stripped.append(c)
-                i += 1
-                continue
-            if c == "`":
-                stack.append(("backquote", "normal"))
-                state = "backquote"
-                stripped.append(c)
-                i += 1
-                continue
-            if c == "$" and n in "({":
-                kind = "paren" if n == "(" else "brace"
-                stack.append((kind, "normal"))
-                parens.append(0)
-                stripped.append(c + n)
-                i += 2
-                continue
-            if stack and stack[-1][0] == "brace":
-                if c == "{":
-                    parens[-1] += 1
-                elif c == "}":
-                    if parens[-1] > 0:
-                        parens[-1] -= 1
-                    else:
-                        state = stack.pop()[1]
-                        parens.pop()
-                stripped.append(c)
-                i += 1
-                continue
-            if stack and stack[-1][0] == "paren":
-                if c == "(":
-                    parens[-1] += 1
-                elif c == ")":
-                    if parens[-1] > 0:
-                        parens[-1] -= 1
-                    else:
-                        state = stack.pop()[1]
-                        parens.pop()
-                elif c == "#" and _comment_starts(raw, i):
-                    break
-                stripped.append(c)
-                i += 1
-                continue
-            if c == "#" and _comment_starts(raw, i):
-                break
-            stripped.append(c)
-            i += 1
-        line = "".join(stripped)
-        out.append(line)
-        joined = "\n".join(out)
-        tail = joined.rstrip()
-        continuation = (
-            state != "normal"
-            or bool(stack)
-            or tail.endswith("\\")
-            or tail.endswith("||")
-            or tail.endswith("&&")
-            or (tail.endswith("|") and not tail.endswith("||"))
-        )
-        if continuation and index + 1 < len(physical):
-            continue
-        if joined.strip():
-            heredocs.extend(_heredocs_in(joined))
-            yield start, joined
-        out = []
-    if out and "\n".join(out).strip():
-        yield start, "\n".join(out)
-
-
-def _comment_starts(raw, i):
-    if i == 0:
-        return True
-    return raw[i - 1] in " \t;|&()<>"
-
-
-def _heredocs_in(line):
-    """Top-level heredocs a logical line opens, in order.
-
-    Each entry is (delimiter, quoted). A `<<` inside quotes,
-    a capture, or arithmetic is not a heredoc; `<<<` is a
-    herestring and opens no body.
-    """
-    found = []
-    i = 0
-    depth = 0  # capture / arithmetic paren depth
-    while i < len(line):
-        c = line[i]
-        n = line[i + 1] if i + 1 < len(line) else ""
-        if c == "\\" and n:
-            i += 2
-            continue
-        if c == "$" and n == "'":
-            end = line.find("'", i + 2)
-            i = len(line) if end == -1 else end + 1
-            continue
-        if c in "'\"`":
-            end = line.find(c, i + 1)
-            i = len(line) if end == -1 else end + 1
-            continue
-        if c == "(":
-            depth += 1
-            i += 1
-            continue
-        if c == ")":
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-        if depth == 0 and c == "<" and n == "<" and line[i + 2 : i + 3] != "<":
-            rest = line[i + 2 :]
-            match = re.match(r"-?[ \t]*((?:'[^']*'|\"[^\"]*\"|\\.|[^\s;|&()<>])+)", rest)
-            if match:
-                raw_delimiter = match.group(1)
-                quoted = any(mark in raw_delimiter for mark in "'\"\\")
-                found.append((_decode_word(raw_delimiter), quoted))
-                i += 2 + match.end()
-                continue
-        i += 1
-    return found
-
-
-def _heredoc_expansions(body):
-    """The `$( )`/`$(( ))`/backquote expansions in a body line.
-
-    Only these run in an unquoted heredoc; the rest is text.
-    """
-    expansions = []
-    i = 0
-    while i < len(body):
-        c = body[i]
-        n = body[i + 1] if i + 1 < len(body) else ""
-        if c == "\\" and n in "$`\\":
-            i += 2
-            continue
-        if c == "$" and n == "(":
-            end = _matching_paren(body, i + 1)
-            if end is None:
-                break
-            expansions.append(body[i:end])
-            i = end
-            continue
-        if c == "`":
-            end = _matching_backquote(body, i)
-            if end is None:
-                break
-            expansions.append(body[i:end])
-            i = end
-            continue
-        i += 1
-    return expansions
-
-
-def _blank_quoted(text):
-    """Blank quoted spans, preserving length."""
-    out = list(text)
-    i = 0
-    state = "normal"
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if state == "normal":
-            if c == "\\" and n:
-                i += 2
-                continue
-            if c == "$" and n == "'":
-                state = "ansi"
-                out[i] = out[i + 1] = " "
-                i += 2
-                continue
-            if c == "'":
-                state = "single"
-                out[i] = " "
-            elif c == '"':
-                state = "double"
-                out[i] = " "
-            i += 1
-            continue
-        out[i] = " "
-        if state == "ansi" and c == "\\" and n:
-            out[i + 1] = " "
-            i += 2
-            continue
-        if state == "double" and c == "\\" and n in '"\\$`':
-            out[i + 1] = " "
-            i += 2
-            continue
-        if (state in ("single", "ansi") and c == "'") or (
-            state == "double" and c == '"'
-        ):
-            state = "normal"
-        i += 1
-    return "".join(out)
-
-
-def _capture_spans(text):
-    """All $( ) and backquote spans as (start, end) offsets.
-
-    Nested captures are included. `$((` arithmetic is not a
-    capture; a capture inside it still is.
-    """
-    spans = []
-    i = 0
-    state = "normal"
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if state == "normal":
-            if c == "\\" and n:
-                i += 2
-                continue
-            if c == "$" and n == "'":
-                state = "ansi"
-                i += 2
-                continue
-            if c == "'":
-                state = "single"
-            elif c == '"':
-                state = "double"
-            elif c == "$" and n == "(" and text[i + 2 : i + 3] != "(":
-                end = _matching_paren(text, i + 1)
-                if end is not None:
-                    spans.append((i, end))
-                    spans.extend(
-                        (s + i + 2, e + i + 2)
-                        for s, e in _capture_spans(text[i + 2 : end - 1])
+            if quote == '"':
+                if line.startswith("$(", index) or ch == "`":
+                    stack.append(
+                        ["capture" if ch == "$" else "backquote", None, False]
                     )
-                    i = end
+                    saw_capture = True
+                    index += 2 if ch == "$" else 1
                     continue
-            elif c == "`":
-                end = _matching_backquote(text, i)
-                if end is not None:
-                    spans.append((i, end))
-                    spans.extend(
-                        (s + i + 1, e + i + 1)
-                        for s, e in _capture_spans(text[i + 1 : end - 1])
-                    )
-                    i = end
+                if line.startswith("${", index):
+                    stack.append(["brace", None, False])
+                    index += 2
                     continue
-            i += 1
-            continue
-        # Inside quotes, a capture still starts: "$(curl ...)"
-        # and "`curl ...`" are captures in double quotes.
-        if state == "double" and c == "\\" and n in '"\\$`':
-            i += 2
-            continue
-        if state == "double" and c == "$" and n == "(" and text[i + 2 : i + 3] != "(":
-            end = _matching_paren(text, i + 1)
-            if end is not None:
-                spans.append((i, end))
-                spans.extend(
-                    (s + i + 2, e + i + 2)
-                    for s, e in _capture_spans(text[i + 2 : end - 1])
-                )
-                i = end
+                if ch == '"':
+                    stack[-1][1] = None
+                index += 1
                 continue
-        if state == "double" and c == "`":
-            end = _matching_backquote(text, i)
-            if end is not None:
-                spans.append((i, end))
-                spans.extend(
-                    (s + i + 1, e + i + 1)
-                    for s, e in _capture_spans(text[i + 1 : end - 1])
-                )
-                i = end
+            # Unquoted.
+            if _WORD.match(ch) and kind != "brace":
+                if not word:
+                    word_token = last_token
+                word += ch
+                index += 1
                 continue
-        if state == "ansi" and c == "\\" and n:
-            i += 2
-            continue
-        if (state in ("single", "ansi") and c == "'") or (
-            state == "double" and c == '"'
-        ):
-            state = "normal"
-        i += 1
-    return spans
-
-
-def _matching_paren(text, open_at):
-    depth = 0
-    i = open_at
-    state = "normal"
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if state == "normal":
-            if c == "\\" and n:
-                i += 2
-                continue
-            if c == "$" and n == "'":
-                state = "ansi"
-                i += 2
-                continue
-            if c == "'":
-                state = "single"
-            elif c == '"':
-                state = "double"
-            elif c == "`":
-                end = _matching_backquote(text, i)
-                if end is None:
-                    return None
-                i = end
-                continue
-            elif c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-                if depth == 0:
-                    return i + 1
-            i += 1
-            continue
-        if state == "double" and c == "\\" and n in '"\\$`':
-            i += 2
-            continue
-        if state == "double" and c == "$" and n == "(":
-            end = _matching_paren(text, i + 1)
-            if end is None:
-                return None
-            i = end
-            continue
-        if state == "double" and c == "`":
-            end = _matching_backquote(text, i)
-            if end is None:
-                return None
-            i = end
-            continue
-        if state == "ansi" and c == "\\" and n:
-            i += 2
-            continue
-        if (state in ("single", "ansi") and c == "'") or (
-            state == "double" and c == '"'
-        ):
-            state = "normal"
-        i += 1
-    return None
-
-
-def _matching_backquote(text, open_at):
-    i = open_at + 1
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if c == "\\" and n in "$`\\":
-            i += 2
-            continue
-        if c == "`":
-            return i + 1
-        i += 1
-    return None
-
-
-class _Token:
-    """One shell token: a word, an operator, or a redirect."""
-
-    __slots__ = ("kind", "raw", "start", "end", "attached")
-
-    def __init__(self, kind, raw, start, end, attached=False):
-        self.kind = kind  # "word", "op", or "redirect"
-        self.raw = raw
-        self.start = start
-        self.end = end
-        # A redirect whose target is part of the token
-        # (`2>/dev/null`), so no following word is consumed.
-        self.attached = attached
-
-    @property
-    def word(self):
-        return _decode_word(self.raw)
-
-
-def _tokens(text):
-    """Tokenise shell text into words, operators, redirects.
-
-    Quotes, escapes, ANSI-C quotes, `$( )`/`${ }` expansions,
-    and backquotes stay inside the word they belong to, so a
-    quoted or escaped command word decodes to the command it
-    runs and an operator inside quotes is data.
-    """
-    tokens = []
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if c in " \t\r":
-            i += 1
-            continue
-        if c == "\n":
-            tokens.append(_Token("op", "\n", i, i + 1))
-            i += 1
-            continue
-        two = text[i : i + 2]
-        if two in ("||", "&&", ";;", "|&"):
-            tokens.append(_Token("op", two, i, i + 2))
-            i += 2
-            continue
-        if two in ("&>",) or text[i : i + 3] == "&>>":
-            redirect = re.match(r"&>>?", text[i:])
-            end = i + redirect.end()
-            attached = end < len(text) and text[end] not in " \t\n;|&()"
-            if attached:
-                end = _word_end(text, end)
-            tokens.append(_Token("redirect", text[i:end], i, end, attached))
-            i = end
-            continue
-        if c in ";|&()":
-            tokens.append(_Token("op", c, i, i + 1))
-            i += 1
-            continue
-        redirect = re.match(r"\d*(?:>>|>&|<>|>\||<<<?|<&|<|>)|&>>?", text[i:])
-        if redirect and not (
-            redirect.group(0).endswith("<")
-            and text[i + redirect.end() : i + redirect.end() + 1] == "("
-        ):
-            end = i + redirect.end()
-            attached = end < len(text) and text[end] not in " \t\n;|&()"
-            if attached:
-                end = _word_end(text, end)
-            tokens.append(_Token("redirect", text[i:end], i, end, attached))
-            i = end
-            continue
-        end = _word_end(text, i)
-        if end == i:  # a stray character: consume it as a word
-            end = i + 1
-        tokens.append(_Token("word", text[i:end], i, end))
-        i = end
-    return tokens
-
-
-def _word_end(text, i):
-    """The offset where the shell word starting at `i` ends."""
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if c in " \t\r\n;|&()<>":
-            break
-        if c == "\\" and n:
-            i += 2
-            continue
-        if c == "$" and n == "'":
-            end = text.find("'", i + 2)
-            i = len(text) if end == -1 else end + 1
-            continue
-        if c == "$" and n == '"':
-            end = text.find('"', i + 2)
-            i = len(text) if end == -1 else end + 1
-            continue
-        if c in "'\"":
-            end = text.find(c, i + 1)
-            i = len(text) if end == -1 else end + 1
-            continue
-        if c == "`":
-            end = _matching_backquote(text, i)
-            i = len(text) if end is None else end
-            continue
-        if c == "$" and n == "(":
-            end = _matching_paren(text, i + 1)
-            i = len(text) if end is None else end
-            continue
-        if c == "$" and n == "{":
-            depth = 1
-            i += 2
-            while i < len(text) and depth:
-                if text[i] == "{":
-                    depth += 1
-                elif text[i] == "}":
-                    depth -= 1
-                i += 1
-            continue
-        if c in "<>" and n == "(":  # process substitution
-            end = _matching_paren(text, i + 1)
-            i = len(text) if end is None else end
-            continue
-        i += 1
-    return i
-
-
-def _skip_redirect(tokens, i):
-    """The token after the redirect at `i` and its target."""
-    if tokens[i].attached:
-        return i + 1
-    if i + 1 < len(tokens) and tokens[i + 1].kind == "word":
-        return i + 2
-    return i + 1
-
-
-def _resolve_command(tokens, i):
-    """Index of the command word at command position `i`.
-
-    Assignment, redirect, and keyword prefixes keep command
-    position; `command`/`builtin`/`exec`/`env`/`xargs`/`time`
-    prefixes are consumed with their flags, so the word that
-    actually runs is returned. A `((` arithmetic head returns
-    its first paren token. None when no command runs there
-    (`command -v curl` only prints a path).
-    """
-    while i < len(tokens):
-        token = tokens[i]
-        if token.kind == "redirect":
-            i = _skip_redirect(tokens, i)
-            continue
-        if token.kind == "op":
-            if token.raw == "(":
-                if i + 1 < len(tokens) and tokens[i + 1].raw == "(":
-                    return i
-                i += 1
-                continue
-            return None
-        word = token.word
-        if word in _COMMAND_KEYWORDS or word == "{":
-            i += 1
-            continue
-        if _ASSIGNMENT_RE.match(token.raw):
-            i += 1
-            continue
-        if word in ("command", "builtin"):
-            i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
-                flag = tokens[i].word
-                if flag == "--":
-                    i += 1
-                    break
-                if not flag.startswith("-") or flag == "-":
-                    break
-                if word == "command" and any(mark in flag for mark in "vV"):
-                    return None
-                i += 1
-            continue
-        if word == "exec":
-            i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
-                flag = tokens[i].word
-                if flag == "--":
-                    i += 1
-                    break
-                if not flag.startswith("-") or flag == "-":
-                    break
-                i += 2 if flag == "-a" else 1
-            continue
-        if word == "env":
-            i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
-                flag = tokens[i].word
-                if flag == "--":
-                    i += 1
-                    break
-                if _ASSIGNMENT_RE.match(tokens[i].raw):
-                    i += 1
-                    continue
-                if flag in ("-u", "--unset"):
-                    i += 2
-                    continue
-                if flag.startswith("-") and flag != "-":
-                    i += 1
-                    continue
-                if flag == "-":
-                    i += 1
-                    continue
-                break
-            continue
-        if word == "time":
-            i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
-                flag = tokens[i].word
-                if flag == "--":
-                    i += 1
-                    break
-                if not flag.startswith("-") or flag == "-":
-                    break
-                i += 1
-            continue
-        if word == "xargs":
-            i += 1
-            while i < len(tokens) and tokens[i].kind == "word":
-                flag = tokens[i].word
-                if not flag.startswith("-") or flag == "-":
-                    break
-                i += 2 if flag in ("-I", "-n", "-P", "-L", "-s", "-E", "-a", "-d") else 1
-            continue
-        return i
-    return None
-
-
-def _command_positions(tokens):
-    """Token indexes where a command may start."""
-    positions = [0]
-    for at, token in enumerate(tokens):
-        if token.kind == "op" and token.raw in (
-            ";",
-            "\n",
-            "||",
-            "&&",
-            "|",
-            "|&",
-            "&",
-            "(",
-            ")",
-            ";;",
-        ):
-            positions.append(at + 1)
-        elif token.kind == "word" and token.word in ("{", "}"):
-            positions.append(at + 1)
-    return positions
-
-
-def _write_out(tokens, command_at):
-    """True when the command's arguments carry a write-out.
-
-    `-w` in any spelling: separate, attached (`-w$fmt`), or
-    in a combined short-flag cluster (`-sw`), plus
-    `--write-out` separate or attached.
-    """
-    for token in tokens[command_at + 1 :]:
-        if token.kind == "op":
-            break
-        if token.kind != "word":
-            continue
-        word = token.word
-        if word == "--":
-            break
-        if word in ("-w", "--write-out") or word.startswith("--write-out="):
-            return True
-        if re.match(r"^-[A-Za-z]*w", word):
-            return True
-    return False
-
-
-def _status_command(text):
-    """(end_offset, write_out) of a curl/status command in text.
-
-    The command word may be quoted, escaped, path-spelled, or
-    behind assignment, redirect, keyword, and prefix-command
-    position; an argument that merely names curl is not one.
-    """
-    tokens = _tokens(text)
-    for position in _command_positions(tokens):
-        at = _resolve_command(tokens, position)
-        if at is None or tokens[at].kind != "word":
-            continue
-        if tokens[at].word.rsplit("/", 1)[-1] in _STATUS_COMMANDS:
-            return tokens[at].end, _write_out(tokens, at)
-    return None
-
-
-def _span_command(span_text):
-    """(end_offset, write_out) when a capture runs curl/status."""
-    if span_text.startswith("$(") and span_text.endswith(")"):
-        inner, offset = span_text[2:-1], 2
-    elif span_text.startswith("`") and span_text.endswith("`"):
-        inner, offset = span_text[1:-1], 1
-    else:
-        inner, offset = span_text, 0
-    found = _status_command(inner)
-    if not found:
-        return None
-    end, write_out = found
-    return end + offset, bool(write_out or _STATUS_WORD_RE.search(span_text))
-
-
-def _masked_inside(span_text):
-    found = _span_command(span_text)
-    if not found:
-        return False
-    end, write_out = found
-    blanked = _blank_quoted(span_text)
-    rest = blanked[end:]
-    original_rest = span_text[end:]
-    for op in re.finditer(r"\|\||&&|;|\n|(?<![<>&])&(?![&>])", rest):
-        # A quoted masking word blanks out, so the following
-        # content check reads the original text at the same
-        # offset.
-        following = original_rest[op.end() :].strip(" \t\n)")
-        if following:
-            return True
-    if write_out and re.search(r"(?<!\|)\|(?!\|)", rest):
-        return True
-    return False
-
-
-def _decode_word(text):
-    """Decode one shell word: quotes, escapes, ANSI-C escapes."""
-    out = []
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if c == "$" and text[i + 1 : i + 2] == "'":
-            end = text.find("'", i + 2)
-            if end == -1:
-                break
-            body = text[i + 2 : end]
-            out.append(
-                re.sub(
-                    r"\\x([0-9a-fA-F]{1,2})|\\u([0-9a-fA-F]{1,4})|\\(.)",
-                    lambda m: chr(int(m.group(1) or m.group(2), 16))
-                    if m.group(1) or m.group(2)
-                    else m.group(3),
-                    body,
-                )
-            )
-            i = end + 1
-            continue
-        if c in "'\"":
-            end = text.find(c, i + 1)
-            if end == -1:
-                break
-            out.append(text[i + 1 : end])
-            i = end + 1
-            continue
-        if c == "\\" and i + 1 < len(text):
-            out.append(text[i + 1])
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def _masking_rhs(rhs, semicolon):
-    """True when the command after || or ; masks a status.
-
-    The masking word resolves through the same assignment,
-    redirect, and prefix spellings as any command word; a
-    brace or subshell group masks when its last command does.
-    """
-    tokens = _tokens(rhs)
-    if not tokens:
-        return False
-    first = tokens[0]
-    if first.raw in ("{", "("):
-        closer = "}" if first.raw == "{" else ")"
-        depth = 0
-        for at, token in enumerate(tokens):
-            if token.raw == first.raw:
-                depth += 1
-            elif token.raw == closer:
-                depth -= 1
-                if depth == 0:
-                    inner = rhs[first.end : token.start]
-                    return _masking_group(inner, semicolon)
-        return False
-    at = _resolve_command(tokens, 0)
-    if at is None or tokens[at].kind != "word":
-        return False
-    negated = any(
-        token.kind == "word" and token.word == "!" for token in tokens[:at]
-    )
-    word = tokens[at].word.rsplit("/", 1)[-1]
-    rest = rhs[tokens[at].end :]
-    if word == "true":
-        return not negated
-    if word == "false":
-        return negated
-    if word == ":":
-        return True
-    if word in ("echo", "printf"):
-        # A diagnostic to stderr is not a fallback value; after
-        # a semicolon an echo is logging, not masking.
-        if semicolon or ">&2" in rest.split(";")[0]:
-            return False
-        return True
-    if word in ("exit", "return"):
-        arg = re.match(r"\s+([^\s;|&()<>]+)", rest)
-        return bool(arg) and _decode_word(arg.group(1)) == "0"
-    return False
-
-
-def _masking_group(inner, semicolon):
-    """True when a brace/subshell group's last command masks."""
-    segments = []
-    start = 0
-    depth = 0
-    for token in _tokens(inner):
-        if token.raw in ("{", "("):
-            depth += 1
-        elif token.raw in ("}", ")"):
-            depth -= 1
-        elif depth == 0 and token.kind == "op" and token.raw in (
-            ";",
-            "\n",
-            "&&",
-            "||",
-            "|",
-            "&",
-        ):
-            segments.append(inner[start : token.start])
-            start = token.end
-    segments.append(inner[start:])
-    for segment in reversed(segments):
-        if segment.strip():
-            return _masking_rhs(segment, semicolon)
-    return False
-
-
-def _segments(masked):
-    """Segment (start, end) offsets split on command operators.
-
-    `&&`/`||`/`;` inside `[[ ]]` or `(( ))` are part of the
-    dispatch construct, not command separators, so they do
-    not split.
-    """
-    segments = []
-    start = 0
-    bracket = 0
-    paren = 0
-    i = 0
-    while i < len(masked):
-        two = masked[i : i + 2]
-        before = masked[i - 1] if i else " "
-        after = masked[i + 2] if i + 2 < len(masked) else " "
-        if two == "[[" and before in " \t\n;|&({!" and after in " \t\n\x01!-":
-            bracket += 1
-            i += 2
-            continue
-        if two == "]]" and bracket:
-            bracket -= 1
-            i += 2
-            continue
-        if two == "((" and before in " \t\n;|&({!$":
-            paren += 1
-            i += 2
-            continue
-        if two == "))" and paren:
-            paren -= 1
-            i += 2
-            continue
-        if bracket or paren:
-            i += 1
-            continue
-        if two in ("&&", "||", ";;"):
-            segments.append((start, i))
-            i += 2
-            start = i
-            continue
-        if masked[i] in ";\n" or (
-            masked[i] == "|" and two != "||"
-        ) or (masked[i] == "&" and two != "&&"):
-            segments.append((start, i))
-            i += 1
-            start = i
-            continue
-        i += 1
-    segments.append((start, len(masked)))
-    return segments
-
-
-def _arithmetic_hit(text, spans, span_hit):
-    """True when a `$(( ))` expansion contains a status capture.
-
-    Parenthesised subexpressions before the capture do not
-    end the expansion; only the matching `))` does.
-    """
-    i = 0
-    while i < len(text):
-        c = text[i]
-        n = text[i + 1] if i + 1 < len(text) else ""
-        if c == "\\" and n:
-            i += 2
-            continue
-        if c == "$" and n == "'":
-            end = text.find("'", i + 2)
-            i = len(text) if end == -1 else end + 1
-            continue
-        if c == "'":
-            end = text.find("'", i + 1)
-            i = len(text) if end == -1 else end + 1
-            continue
-        if c == "$" and text[i + 1 : i + 3] == "((":
-            end = _matching_paren(text, i + 1)
-            if end is not None and any(
-                i < start and span_end <= end
-                for (start, span_end) in spans
-                if (start, span_end) in span_hit
+            finish_word()
+            if ch == "'":
+                stack[-1][1] = "'"
+            elif ch == '"':
+                stack[-1][1] = '"'
+            elif ch == "#" and kind != "brace" and (
+                index == 0 or line[index - 1] in " \t;|&()<>"
             ):
-                return True
-            i += 3
-            continue
-        i += 1
-    return False
+                in_comment = True
+                break
+            elif line.startswith("$(", index) or (
+                ch in "<>"
+                and line[index + 1:index + 2] == "("
+                and not line.startswith("<<", index)
+            ):
+                stack.append(["capture", None, False])
+                saw_capture = True
+                index += 1
+            elif line.startswith("${", index):
+                stack.append(["brace", None, False])
+                index += 1
+            elif line.startswith("$'", index):
+                stack[-1][1] = "'"
+                stack[-1][2] = True
+                index += 1
+            elif line.startswith('$"', index):
+                stack[-1][1] = '"'
+                index += 1
+            elif line.startswith("<<<", index):
+                index += 2
+            elif line.startswith("<<", index) and kind != "brace":
+                match = _HEREDOC.match(line, index)
+                if match:
+                    delim = (
+                        match.group(2) or match.group(3) or match.group(4)
+                    )
+                    heredocs.append((delim, bool(match.group(1))))
+                    index = match.end() - 1
+                else:
+                    index += 1
+            elif ch == "`":
+                if kind == "backquote":
+                    stack.pop()
+                else:
+                    stack.append(["backquote", None, False])
+                    saw_capture = True
+            elif ch == "(":
+                stack.append(["subshell", None, False])
+            elif ch == ")":
+                if kind in ("capture", "subshell") and not (
+                    cases and len(stack) == cases[-1]
+                ):
+                    stack.pop()
+            elif ch == "}" and kind == "brace":
+                stack.pop()
+            if not ch.isspace():
+                last_token = ch
+            index += 1
+        finish_word()
+        last_token = "\n"
+    return (
+        len(stack) - 1,
+        saw_capture,
+        heredocs,
+        stack[0][1] if len(stack) == 1 else None,
+        in_comment,
+        in_heredoc_body,
+        bool(cases),
+    )
 
 
-def line_is_hit(text):
-    spans = _capture_spans(text)
-    span_hit = {}
-    for start, end in spans:
-        span_text = text[start:end]
-        found = _span_command(span_text)
-        if found:
-            span_hit[(start, end)] = found[1]  # write_out
-            if _masked_inside(span_text):
-                return True
-    # Masked line: outermost captures become a marker padded to
-    # the same length, quotes blanked, offsets preserved.
-    masked = list(_blank_quoted(text))
-    outermost = [
-        (s, e)
-        for s, e in spans
-        if not any(s2 <= s and e <= e2 and (s2, e2) != (s, e) for s2, e2 in spans)
-    ]
-    for start, end in outermost:
-        for at in range(start, end):
-            masked[at] = " "
-        masked[start] = "\x01" if (start, end) in span_hit else "\x02"
-    masked = "".join(masked)
-    # Dispatch: a segment whose command is a dispatch construct
-    # and which contains a status capture. Arithmetic
-    # expansion around a capture counts wherever it sits.
-    if _arithmetic_hit(text, spans, span_hit):
+def _continues(text):
+    """True when the logical line continues on the next line."""
+    depth, saw_capture, heredocs, quote, in_comment, in_body, in_case = (
+        _open_constructs(text)
+    )
+    if depth > 0 or (saw_capture and (heredocs or in_case)):
         return True
-    for seg_start, seg_end in _segments(masked):
-        if "\x01" not in masked[seg_start:seg_end]:
+    if in_comment or in_body:
+        return False
+    last = text.rsplit("\n", 1)[-1]
+    trailing = len(last) - len(last.rstrip("\\"))
+    return trailing % 2 == 1 and quote != "'"
+
+
+def _logical_lines(text):
+    """(line number, logical line) pairs.
+
+    Physical lines are joined while a capture or other
+    construct is unclosed or the line ends in a backslash
+    continuation, so a split capture is checked as one.
+    """
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        start = index
+        joined = lines[index]
+        if not joined.strip().startswith("#"):
+            while index + 1 < len(lines) and _continues(joined):
+                index += 1
+                joined += "\n" + lines[index]
+        yield start + 1, joined
+        index += 1
+
+
+def _masked(args):
+    """Unquoted pipeline/separator inside a capture."""
+    args = re.sub(r"'[^']*'|\"[^\"]*\"", "", args).strip()
+    return bool(re.search(r"[|;&\n]", args))
+
+
+def check_line(line):
+    """True when the logical line is clean.
+
+    A curl/status capture is only permitted in assignment
+    position: canonical (|| var=000) for a status write-out,
+    plain or condition assignment otherwise. Dispatch or any
+    other use of a capture inline flags. Scrutiny sees
+    through quoting; the permitted shapes do not.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return True
+    logical = line.replace("\\\n", "")
+    scrutiny = _dequote(logical)
+    write_out = _WRITE_OUT.search(scrutiny) or (
+        _CURL.search(scrutiny) and _WRITE_OUT_OPTION.search(scrutiny)
+    )
+    # A line is scrutinised when a capture opener is
+    # followed by curl anywhere (a closing paren before it,
+    # in a quoted string or a case pattern, does not hide
+    # it) or by a status helper in command position. The
+    # allowed shapes are matched separately; anything else
+    # on such a line belongs on its own line.
+    opener = _CAPTURE_OPENER.search(scrutiny)
+    capture = opener and (
+        _CURL.search(scrutiny, opener.end())
+        or _STATUS_COMMAND.search(scrutiny, opener.start())
+    )
+    if not (write_out or capture):
+        return True
+    canonical = _CANONICAL.match(logical)
+    if canonical:
+        args = canonical.group("args")
+        return not _masked(args) and not _NESTED.search(args)
+    if write_out:
+        return False
+    assign = _ASSIGN_CAPTURE.match(logical)
+    if not assign:
+        return False
+    # A pipeline here is carried by pipefail in the
+    # condition/assignment status, which check_text
+    # requires the file to set; ;, &, || and a second
+    # command on the next line mask it outright. A newline
+    # next to the pipeline bar is the same pipeline.
+    args = assign.group("args")
+    bare = re.sub(r"'[^']*'|\"[^\"]*\"", "", args).strip()
+    if "||" in bare:
+        return False
+    bare = re.sub(r"\s*\n\s*(\|)", r"\1", bare)
+    bare = re.sub(r"(\|)\s*\n\s*", r"\1", bare)
+    return not _NESTED.search(args) and not re.search(r"[;&\n]", bare)
+
+
+def _pipeline_assign(line):
+    assign = _ASSIGN_CAPTURE.match(line.replace("\\\n", ""))
+    if not assign:
+        return False
+    args = re.sub(r"'[^']*'|\"[^\"]*\"", "", assign.group("args"))
+    return "|" in args
+
+
+# Only a set statement in statement position counts: a set
+# inside a capture, a shell -c string, a condition or a
+# heredoc body does not set pipefail for the file, the last
+# set on a line wins, and credit resets at each workflow
+# step, which is a separate shell.
+_STEP = re.compile(r"^\s*(?:-\s+(?:name|uses|run):|run:)")
+
+
+def _pipefail_update(scrutiny, pipefail):
+    for segment in scrutiny.split(";"):
+        tokens = segment.split()
+        if tokens[:1] == ["run:"]:
+            tokens = tokens[1:]
+        if tokens[:1] != ["set"]:
             continue
-        # The segment in original text, captures marked, so a
-        # quoted dispatch head still decodes.
-        segment = list(text[seg_start:seg_end])
-        for start, end in outermost:
-            if seg_start <= start and end <= seg_end:
-                for at in range(start - seg_start, end - seg_start):
-                    segment[at] = " "
-                segment[start - seg_start] = (
-                    "\x01" if (start, end) in span_hit else "\x02"
-                )
-        tokens = _tokens("".join(segment))
-        at = _resolve_command(tokens, 0)
-        if at is None:
-            continue
-        head = tokens[at]
-        if head.raw == "(":  # `(( ))` arithmetic dispatch
-            return True
-        if head.kind != "word":
-            continue
-        word = head.word.rsplit("/", 1)[-1]
-        # `[`/`[[` may touch the capture directly.
-        if word in _DISPATCH_WORDS or word.startswith("["):
-            return True
-    # Masking outside the capture: a status word, a write-out
-    # capture, or a write-out curl command on the line, whose
-    # status a following `||`, `;`, newline, or pipeline
-    # replaces.
-    line_command = _status_command(text)
-    if (
-        _STATUS_WORD_RE.search(text)
-        or any(span_hit.values())
-        or (line_command and line_command[1])
-    ):
-        for op in re.finditer(r"\|\||;|\n|(?<!\|)\|(?!\|)", masked):
-            if op.group(0) == "|":
-                # A pipeline replaces the status with the next
-                # command's, whatever it is, when the pipeline
-                # is in the trigger's own command segment.
-                seg_start = max(
-                    masked.rfind(sep, 0, op.start()) for sep in (";", "\n", "&&", "||")
-                )
-                segment = text[seg_start + 1 : op.start()]
-                trigger_here = (
-                    _STATUS_WORD_RE.search(segment)
-                    or any(
-                        write_out and seg_start < start < op.start()
-                        for (start, _end), write_out in span_hit.items()
-                    )
-                    or (
-                        (found := _status_command(segment)) is not None
-                        and found[1]
-                    )
-                )
-                if trigger_here and masked[op.end() :].strip(" \t\n)"):
-                    return True
-                continue
-            if _masking_rhs(text[op.end() :], semicolon=op.group(0) != "||"):
-                return True
-    return False
+        index = 1
+        while index < len(tokens):
+            token = tokens[index]
+            if token in ("&&", "||", "|", "--"):
+                break
+            if re.fullmatch(r"[-+][A-Za-z]*o", token) and (
+                index + 1 < len(tokens)
+            ):
+                if tokens[index + 1] == "pipefail":
+                    pipefail = token[0] == "-"
+                index += 1
+            index += 1
+    return pipefail
 
 
-def scan_text(text):
-    return [
-        (start, " ".join(line.split()))
-        for start, line in logical_lines(text)
-        if line_is_hit(line)
-    ]
+def check_text(text):
+    hits = []
+    pipefail = False
+    heredocs = []
+    quote = None
+    for number, line in _logical_lines(text):
+        if heredocs:
+            delim, strip_tabs = heredocs[0]
+            body = line.lstrip("\t") if strip_tabs else line
+            if body == delim:
+                heredocs.pop(0)
+        elif quote is None:
+            if _STEP.match(line):
+                pipefail = False
+            pipefail = _pipefail_update(
+                _dequote(line.replace("\\\n", "")), pipefail
+            )
+        if not check_line(line) or (
+            _pipeline_assign(line) and not pipefail
+        ):
+            hits.append((number, " ".join(line.split())))
+        depth, _saw, pending, quote, _c, _b, _case = _open_constructs(
+            line, quote
+        )
+        if not heredocs:
+            heredocs = pending
+        if depth > 0:
+            quote = None
+    return hits
 
 
-_HIT_CASES = [
-    'code=$(curl -w "%{http_code}" https://x || true)',
-    'code=$(curl -H "X: #y" -w "%{http_code}" https://x || true)',
-    "code=$(curl -H 'X: #y' -w '%{http_code}' https://x || true)",
-    'code="$(curl -H "X: #y" -w "%{http_code}" https://x || true)"',
-    'code=`curl -H "X: #y" -w "%{http_code}" https://x || true`',
-    'code="$(curl -H "X:\n#y" -w "%{http_code}" https://x || true)"',
-    "code=$(curl -H 'X:\n#y' -w '%{http_code}' https://x || true)",
-    'code=`curl -H "X: #y" -w "%{http_code}" https://x\n|| true`',
-    '[ "`curl -w \\"%{http_code}\\" https://x`" = 404 ]',
-    'case `curl -w "%{http_code}" https://x` in 404) echo y;; esac',
-    '[[ `curl -w "%{http_code}" https://x` = 200 ]]',
-    'test -n "$(curl -w "%{http_code}" https://x)"',
-    '[ -n "`curl -w \\"%{http_code}\\" https://x`" ]',
-    '(( $(curl -w "%{http_code}" https://x) == 404 ))',
-    '(( `curl -w "%{http_code}" https://x` == 404 ))',
-    'code=$(curl -w "%{http_code}" https://x || # mask\ntrue)',
-    'code=`curl -w "%{http_code}" https://x || # mask\ntrue`',
-    'code=$(curl -w "%{http_code}" https://x ||\n# mask\ntrue)',
-    "curl -w \"%{http_code}\" -H $'X: \\' #y' https://x || true",
-    "code=`curl -H $'X: \\' #y' -w \"%{http_code}\" https://x || true`",
-    "code=$(curl -w \"%{http_code}\" https://x || 'true')",
-    'code=$(curl -w "%{http_code}" https://x || "true")',
-    'code=$(curl -w "%{http_code}" https://x || \\true)',
-    'code=$(curl -w "%{http_code}" https://x || tr\\ue)',
-    "code=$(curl -w \"%{http_code}\" https://x || $'true')",
-    "code=$(curl -w \"%{http_code}\" https://x || ':')",
-    # Negated, prefixed, and spaced dispatch.
-    '[ ! "$(curl -w "%{http_code}" https://x)" = 404 ]',
-    'test ! "$(curl -w "%{http_code}" https://x)" = 404',
-    '[[ ! $(curl -w "%{http_code}" https://x) == 404 ]]',
-    '(( ! $(curl -w "%{http_code}" https://x) == 404 ))',
-    '[ "x$(curl -w "%{http_code}" https://x)" = x404 ]',
-    'case "x$(curl -w "%{http_code}" https://x)" in x404) echo y;; esac',
-    '[[ x$(curl -w "%{http_code}" https://x) == x404 ]]',
-    '(( 0 + $(curl -w "%{http_code}" https://x) == 404 ))',
-    '[ "$( curl -w "%{http_code}" https://x)" = 404 ]',
-    'case "$( curl -w "%{http_code}" https://x)" in 404) echo y;; esac',
-    'expr "$(curl -w "%{http_code}" https://x)" = 404',
-    'x=$(( $(curl -w "%{http_code}" https://x) == 404 ))',
-    '[ "$(status)" = 404 ]',
-    # Masking behind prefixes and grouping, format in a
-    # variable so no http_code literal appears.
-    'code=$( curl -w "$fmt" https://x || true)',
-    'code=$(command curl -w "$fmt" https://x || true)',
-    'code=$(env curl -w "$fmt" https://x || true)',
-    'code=$(env FOO=1 curl -w "$fmt" https://x || true)',
-    'code=$(/usr/bin/curl -w "$fmt" https://x || true)',
-    'code=$( (curl -w "$fmt" https://x || true) )',
-    'code=$( { curl -w "$fmt" https://x || true; } )',
-    'code=` curl -w "$fmt" https://x || true`',
-    # Masking operators and spellings.
-    'code=$(curl -w "$fmt" https://x; true)',
-    'code=$(curl -w "$fmt" https://x; :)',
-    'code=`curl -w "$fmt" https://x; true`',
-    'code=$(curl -w "$fmt" https://x || echo 404)',
-    'code=$(curl -w "$fmt" https://x || exit 0)',
-    'code=$(curl -w "$fmt" https://x || { true; })',
-    'code=$(curl -w "$fmt" https://x || (true))',
-    'code=$(curl -w "$fmt" https://x || ! false)',
-    "code=$(curl -w \"$fmt\" https://x || ''true)",
-    "code=$(curl -w \"$fmt\" https://x || t''rue)",
-    "code=$(curl -w \"$fmt\" https://x || $'tr\\x75e')",
-    'code=$(curl -w "$fmt" https://x || /bin/true)',
-    'code=$(curl -w "$fmt" https://x || command true)',
-    'code=$(curl -w "$fmt" https://x | cat)',
-    'code="`curl -w "%{http_code}" https://x || # mask\ntrue`"',
-    'curl -w "%{http_code}" https://x || echo 404',
-    'code=$(curl -w "%{http_code}" https://x || code=000 # mask\n)',
-    # Operators inside [[ ]]/(( )) do not split the dispatch
-    # segment; parenthesised arithmetic still dispatches.
-    '[[ -n x && $(curl -w "%{http_code}" https://x) == 404 ]]',
-    '[[ -n x || $(curl -w "%{http_code}" https://x) == 404 ]]',
-    'if [[ -n x && $(curl -w "%{http_code}" https://x) == 404 ]]; then echo y; fi',
-    '(( x > 0 && $(curl -w "%{http_code}" https://x) == 404 ))',
-    '(( x > 0 || $(curl -w "%{http_code}" https://x) == 404 ))',
-    'x=$(( (0) + $(curl -w "%{http_code}" https://x) ))',
-    'x=$(( 1 + (2) + $(curl -w "%{http_code}" https://x) ))',
-    # Dispatch heads decoded and resolved through prefixes.
-    '/usr/bin/test "$(curl -w "%{http_code}" https://x)" = 404',
-    'command test "$(curl -w "%{http_code}" https://x)" = 404',
-    'command -p test "$(curl -w "%{http_code}" https://x)" = 404',
-    'builtin test "$(curl -w "%{http_code}" https://x)" = 404',
-    'exec test "$(curl -w "%{http_code}" https://x)" = 404',
-    'env --unset FOO test "$(curl -w "%{http_code}" https://x)" = 404',
-    '"test" "$(curl -w "%{http_code}" https://x)" = 404',
-    "'test' \"$(curl -w \"%{http_code}\" https://x)\" = 404",
-    '\\test "$(curl -w "%{http_code}" https://x)" = 404',
-    "t''est \"$(curl -w \"%{http_code}\" https://x)\" = 404",
-    'command [ "$(curl -w "%{http_code}" https://x)" = 404 ]',
-    '(case $(curl -w "%{http_code}" https://x) in 404) echo y;; esac)',
-    'FOO=1 test "$(curl -w "%{http_code}" https://x)" = 404',
-    '2>/dev/null test "$(curl -w "%{http_code}" https://x)" = 404',
-    'while x; do test "$(curl -w "%{http_code}" https://x)" = 404; done',
-    # Curl command words decoded and resolved the same way.
-    "code=$('curl' -w \"$fmt\" https://x || true)",
-    'code=$("curl" -w "$fmt" https://x || true)',
-    'code=$(\\curl -w "$fmt" https://x || true)',
-    "code=$(c''url -w \"$fmt\" https://x || true)",
-    "code=$($'curl' -w \"$fmt\" https://x || true)",
-    'code=$(FOO=1 curl -w "$fmt" https://x || true)',
-    'FOO=1 curl -w "$fmt" https://x || true',
-    'code=$(command -p curl -w "$fmt" https://x || true)',
-    'code=$(command -- curl -w "$fmt" https://x || true)',
-    'code=$(env -i curl -w "$fmt" https://x || true)',
-    'code=$(env -u FOO curl -w "$fmt" https://x || true)',
-    'code=$(env -- curl -w "$fmt" https://x || true)',
-    'code=$(exec curl -w "$fmt" https://x || true)',
-    'code=$(2>/dev/null curl -w "$fmt" https://x || true)',
-    'while x; do curl -w "$fmt" https://x || true; done',
-    # Attached and combined-flag write-out spellings.
-    'curl -w$fmt https://x | cat',
-    'curl -sw "$fmt" https://x | cat',
-    'curl -w$fmt https://x || true',
-    'curl -sw "$fmt" https://x || true',
-    'code=$(curl -w$fmt https://x) || true',
-    'code=$(curl -sw "$fmt" https://x) || true',
-    'code=$(curl -fsSw "$fmt" https://x || true)',
-    'code=$(curl --write-out=$fmt https://x || true)',
-    'code=$(curl -w"$fmt" https://x) || true',
-    'code=$(curl -w "$fmt" https://x) | cat',
-    # Masking commands behind prefixes and in a brace group
-    # whose last command masks.
-    'code=$(curl -w "$fmt" https://x) || command -p true',
-    'code=$(curl -w "$fmt" https://x) || command -- true',
-    'code=$(curl -w "$fmt" https://x) || env -i true',
-    'code=$(curl -w "$fmt" https://x) || env -u FOO true',
-    'code=$(curl -w "$fmt" https://x) || exec true',
-    'code=$(curl -w "$fmt" https://x) || FOO=1 true',
-    'code=$(curl -w "$fmt" https://x) || 2>/dev/null true',
-    'code=$(curl -w "$fmt" https://x) || { echo failed >&2; echo 404; }',
-    'code=$(curl -w "$fmt" https://x) || { echo 404; }',
-    # An unquoted heredoc expansion runs.
-    'cat <<EOF\n$(curl -w "$fmt" https://x || true)\nEOF',
+_CLEAN = [
+    'code="$(curl -s -o /dev/null -w \'%{http_code}\' "$url")" || code=000',
+    '  readiness_code="$(curl -sS -w "%{http_code}" "$BASE/about" 2>/dev/null)" || readiness_code=000',
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then',
+    'case "$code" in 200) ;; esac',
+    'curl -fsSL -o /tmp/x.tar.gz "$url"',
+    'code="$(status "$url")" || code=000',
+    'body="$(curl -fsS "$url")"',
+    'code="$(curl -s -w "$fmt" "$url")" || code=000',
+    'status="$(git status --porcelain)"',
+    'grep -w pattern file',
+    '# code="$(curl -w %{http_code})" in a comment',
+    'code="$(curl -s -K cfg -w \'%{http_code}\' "$url")" || code=000',
+    'x="$(echo status)"',
+    'for cmd in git curl; do',
+    'sphinx_dir_status "$dir"',
+    "x=\"$(echo 'status')\"",
+    "x=\"$(\ngit rev-parse HEAD\n)\"",
+    "body=\"$(\ncurl -fsS \"$url\"\n)\"",
+    "code=\"$(\ncurl -s -w '%{http_code}' \"$url\"\n)\" || code=000",
+    "code=\"$(curl -s \\\n-w '%{http_code}' \"$url\")\" || code=000",
+    "x=\"$(\ncase $y in\nx) echo one ;;\n*) echo other ;;\nesac\n)\"",
+    "x=\"$(echo 'a; status')\"",
+    "body=\"$(curl -fsS -H 'X: -w foo' \"$url\")\"",
+    "code=\"$(curl -s -H 'X: )' -w '%{http_code}' \"$url\")\" || code=000",
+    'x="${status}"',
 ]
-
-_MISS_CASES = [
-    'code=`curl -H "X: #y" -w "%{http_code}" https://x` || code=000',
-    'code="$(curl -H "X:\n#y" -w "%{http_code}" https://x)" || code=000',
-    'code=$(curl -H "X: #y" -w "%{http_code}" https://x) || code=000',
-    'code=$(curl -w "%{http_code}" https://x) || code=000 # never || true',
-    '# code=$(curl -w "%{http_code}" https://x || true)',
-    "code=$(curl -H $'X: #y' -w \"%{http_code}\" https://x) || code=000",
-    'code=$(curl -w "%{http_code}" https://x) || code=000',
-    '[ "$code" = 404 ]',
-    'case "$code" in 404) echo y;; esac',
-    'if sha="$(curl -fsSL --max-time 60 "$url" | sha256sum | cut -d" " -f1)"; then echo ok; fi',
-    'body="$(curl --max-time 10 -fsS -H "Authorization: token $TOKEN" "$BASE_URL/api")"',
-    'code=$(curl -w "%{http_code}" https://x) || exit 1',
-    'code=$(curl -w "%{http_code}" https://x) || { echo "lookup failed" >&2; exit 1; }',
-    'code=$(curl -w "%{http_code}" https://x); echo "HTTP $code"',
-    'x=$(echo curl || true)',
-    'until curl --max-time 5 -fsS -o /dev/null "$BASE_URL/api/healthz"; do sleep 1; done',
-    'code=$(curl -sS -o /dev/null -w "%{http_code}" "$url" 2>/dev/null) || code=000',
-    # Heredoc bodies are text, not shell code.
-    "cat <<'EOF'\ncode=$(curl -w \"%{http_code}\" https://x || true)\nEOF",
-    'cat <<EOF\ncurl -w "%{http_code}" https://x || true\nEOF',
-    # A pipeline in a later segment does not mask the capture.
-    'code=$(curl -w "%{http_code}" https://x) || code=000; echo "$code" | cat',
-    'curl -fsSL https://x | sha256sum',
-    "echo 'curl' -w x || true",
-    'command -v curl || true',
-    'x=$(( (0) + 1 )); code=$(curl -w "%{http_code}" https://x) || code=000',
-    'code=$(curl -w "%{http_code}" https://x) || { echo "lookup failed" >&2; code=000; }',
+_FLAGGED = [
+    'code="$(curl -s -w \'%{http_code}\' "$url")"',
+    'code="$(curl -s -w \'%{http_code}\' "$url")" || true',
+    'code="$(curl -s -w \'%{http_code}\' "$url")" || other=000',
+    '[ "$(curl -s -w \'%{http_code}\' "$url")" = 404 ]',
+    'case "$(curl -s -w \'%{http_code}\' "$url")" in 404) ;; esac',
+    'code="$(curl -s -w \'%{http_code}\' "$url" | cat)" || code=000',
+    'code="$(curl -s -w "%{http_code}" "$url" || true)" || code=000',
+    'curl -s -w "%{http_code}" "$url"',
+    'code=`curl -s -w %{http_code} "$url"`',
+    'test "$(curl -s "$url")" = ok',
+    'code="$(curl -s -w "%{http_code}" "$url"; true)" || code=000',
+    'code="$(status "$url"; true)" || code=000',
+    'if [ "$(curl -s "$url")" = ok ]; then',
+    'while [ "$(curl -s "$url")" != ok ]; do sleep 1; done',
+    'else [ "$(curl -s "$url")" = ok ]',
+    '{ [ "$(curl -s "$url")" = ok ]; }',
+    '(( $(curl -s "$url") == 200 ))',
+    'echo "$(curl -s "$url")"',
+    'curl -s -o /dev/null -w "%{http_code}" "$url" || true',
+    'local code="$(curl -s -w "%{http_code}" "$url")" || code=000',
+    'local body="$(curl -fsS "$url")"',
+    'body="$(curl -fsS "$url" || echo ok)"',
+    '[ "$(/usr/bin/curl -s "$url")" = ok ]',
+    '[ "$(command curl -s "$url")" = ok ]',
+    '[ "$(env curl -s "$url")" = ok ]',
+    'code="$(curl -s -w "$fmt" "$url")"',
+    'body="$(curl -fsS "$url")"; [ "$(curl -s "$url")" = ok ]',
+    '[ "`status x`" = 200 ]',
+    '[ "$(env FOO=1 curl -s "$url")" = ok ]',
+    'code="$(curl -s --write-out "$fmt" "$url")"',
+    'code="$(curl -sw "$fmt" "$url")"',
+    'curl -s -w "$fmt" "$url"',
+    '[ "$(env FOO=1 status "$url")" = 200 ]',
+    '[ "`env FOO=1 status x`" = 200 ]',
+    '[ "$(FOO=1 status "$url")" = 200 ]',
+    'body="$(curl -fsS "$url")"; echo "$body"',
+    'if body="$(curl -fsS "$url")"; then [ "$(curl -s "$url")" = ok ]; fi',
+    "code=\"$(curl -s -w '%{http_code}' `curl -s \"$url\"`)\" || code=000",
+    'body="$(curl -fsS "$(curl -s "$url")")"',
+    'diff <(curl -s "$url") expected',
+    '[ "$(timeout 5 curl -s "$url")" = ok ]',
+    '[ "$(env FOO="a b" status "$url")" = 200 ]',
+    '[ "$(echo x | status)" = 200 ]',
+    '[ "$(foo; status x)" = 200 ]',
+    '[ "$(foo && status x)" = 200 ]',
+    '[ "$(foo || status x)" = 200 ]',
+    '[ "$(! status x)" = 200 ]',
+    '[ "$( (status x) )" = 200 ]',
+    '[ "$({ status x; })" = 200 ]',
+    '[ "$(if status x; then echo 200; fi)" = 200 ]',
+    '[ "$(while status x; do echo 200; done)" = 200 ]',
+    'diff <(echo x | status) expected',
+    '[ "`echo x | status`" = 200 ]',
+    '[ "$(xargs status)" = 200 ]',
+    '[ "$(setsid status x)" = 200 ]',
+    '[ "$(flock /tmp/l status x)" = 200 ]',
+    '[ "$(bash -c "status x")" = 200 ]',
+    '[ "$(env -S "status x")" = 200 ]',
+    '[ "$(get_status x)" = 200 ]',
+    '[ "$(status_code x)" = 200 ]',
+    '[ "$(http-status x)" = 200 ]',
+    '[ "$(printf \')\'; curl -s "$url")" = ok ]',
+    '[ "$(case x in x) curl -s "$url";; esac)" = ok ]',
+    'diff <(printf \')\'; curl -s "$url") expected',
+    'code="$(curl -s -K cfg "$url")"',
+    'code="$(curl -s --config cfg "$url")"',
+    'curl -s -K cfg "$url"',
+    "[ \"$('status' x)\" = 200 ]",
+    '[ "$("status" x)" = 200 ]',
+    "[ \"$(st'atus' x)\" = 200 ]",
+    "[ \"$($'status' x)\" = 200 ]",
+    "[ \"$(env 'status' x)\" = 200 ]",
+    "[ \"$('env' status x)\" = 200 ]",
+    '[ "$(\\status x)" = 200 ]',
+    "[ \"$(c'url' -s \"$url\")\" = ok ]",
+    "code=\"$(curl -s '-w' \"$fmt\" \"$url\")\"",
+    "code=\"$(curl -s '--write-out' \"$fmt\" \"$url\")\"",
+    "code=\"$(curl -s '-K' cfg \"$url\")\"",
+    "body=\"$(\ncurl -fsS \"$url\" || echo ok\n)\"",
+    "[ \"$(\nstatus x\n)\" = 200 ]",
+    "body=`\ncurl -fsS \"$url\" || echo ok\n`",
+    "diff <(\ncurl -s \"$url\"\n) expected",
+    "body=\"$(\ncase x in\nx)\ncurl -s \"$url\" || echo ok\n;;\nesac\n)\"",
+    "body=\"$(\nprintf ')'\ncurl -s \"$url\" || echo ok\n)\"",
+    "body=\"$(\ncurl -fsS \"$url\"\necho ok\n)\"",
+    "code=\"$(\ncurl -s -w \"$fmt\" \"$url\"\necho ok\n)\" || code=000",
+    '[ "$(FOO="a b" status x)" = 200 ]',
+    "[ \"$(FOO='' status x)\" = 200 ]",
+    '[ "$(2>/dev/null status x)" = 200 ]',
+    '[ "$(<in status x)" = 200 ]',
+    '[ "$(case x in x) status x;; esac)" = 200 ]',
+    'body="${ curl -fsS "$url" || echo ok; }"',
+    '[ "${ status x; }" = 200 ]',
+    '[ "${|status x; }" = 200 ]',
+]
+# Whole-file cases: a pipeline assignment capture needs
+# pipefail set before it in the same file.
+_CLEAN_TEXT = [
+    "set -euo pipefail\n"
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    "set -euo pipefail\n"
+    'sha="$(curl -fsSL "$url" |\nsha256sum)"\n',
+]
+_FLAGGED_TEXT = [
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    'sha="$(curl -fsSL "$url" | sha256sum)"\nset -o pipefail\n',
+    "x=\"$(\nset -o pipefail\n)\"\n"
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    "set -o pipefail\nset +o pipefail\n"
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    "bash -c 'set -o pipefail'\n"
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    "cat <<EOF\nset -o pipefail\nEOF\n"
+    'if sha="$(curl -fsSL "$url" | sha256sum)"; then\n',
+    "set -o pipefail; set +o pipefail\n"
+    'sha="$(curl -fsSL "$url" | sha256sum)"\n',
+    "      - name: a\n        run: |\n          set -euo pipefail\n"
+    "      - name: b\n        run: |\n"
+    '          sha="$(curl -fsSL "$url" | sha256sum)"\n',
 ]
 
 
 def self_test():
-    failures = []
-    for case in _HIT_CASES:
-        if not scan_text(case + "\n"):
-            failures.append(f"missed: {case!r}")
-    for case in _MISS_CASES:
-        hits = scan_text(case + "\n")
-        if hits:
-            failures.append(f"flagged: {case!r} -> {hits}")
-    for failure in failures:
-        print(f"self-test: {failure}", file=sys.stderr)
-    if failures:
-        return 1
-    print(
-        f"self-test: {len(_HIT_CASES)} flagged, "
-        f"{len(_MISS_CASES)} clean, all as expected"
-    )
-    return 0
+    failures = [line for line in _CLEAN if not check_line(line)]
+    failures += [line for line in _FLAGGED if check_line(line)]
+    failures += [text for text in _CLEAN_TEXT if check_text(text)]
+    failures += [text for text in _FLAGGED_TEXT if not check_text(text)]
+    for line in failures:
+        print(f"self-test FAIL: {line}", file=sys.stderr)
+    return 1 if failures else 0
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="run sample checks")
-    parser.add_argument("files", nargs="*", help="shell/workflow files to scan")
-    args = parser.parse_args(argv)
-    if args.self_test:
-        if args.files:
-            parser.error("--self-test scans nothing; combine it with no files")
+def main(argv):
+    if argv == ["--self-test"]:
         return self_test()
-    if not args.files:
-        parser.error("no files to scan")
-    findings = 0
-    for path in args.files:
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    status = 0
+    for path in argv:
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
-        except OSError as err:
-            print(f"{path}: {err}", file=sys.stderr)
+        except OSError as error:
+            print(f"{path}: {error}", file=sys.stderr)
             return 2
-        for start, line in scan_text(text):
-            print(f"{path}:{start}:{line}")
-            findings += 1
-    return 1 if findings else 0
+        for number, line in check_text(text):
+            print(f"{path}:{number}:{line.strip()}")
+            status = 1
+    return status
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
