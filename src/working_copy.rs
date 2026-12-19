@@ -4400,16 +4400,28 @@ fn checkout_file_plan(
     )];
     let mut depth = 0;
     loop {
-        let (cur_project, cur_package, cur_pin, linkinfo) = {
+        let (cur_project, cur_package, cur_pin, linkinfo, link_present) = {
             let (project, package, listing, pin, _) = levels.last().unwrap();
             (
                 project.clone(),
                 package.clone(),
                 pin.clone(),
                 listing.linkinfo.clone(),
+                listing.link_present,
             )
         };
         let Some((target_project, target_package)) = linkinfo else {
+            // A linkinfo naming no target is still a link: the
+            // checkout cannot read its target files, so it
+            // refuses instead of checking out the delta alone.
+            if link_present {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the directory listing of {cur_project}/{cur_package} carries a linkinfo naming no target"
+                    ),
+                ));
+            }
             break;
         };
         // Same boundary as `expand_link_merged`: `depth` counts the
@@ -4455,11 +4467,8 @@ fn checkout_file_plan(
         if link.branch
             && let Some(baserev) = &link.baserev
         {
-            let base_listing = client.directory_listing_expanded_rev(
-                &link.project,
-                &link.package,
-                Some(baserev),
-            )?;
+            let base_listing =
+                client.list_files_expanded(&link.project, &link.package, Some(baserev))?;
             let own_names: std::collections::HashSet<&str> = levels
                 .last()
                 .unwrap()
@@ -4472,7 +4481,7 @@ fn checkout_file_plan(
                 .entries
                 .iter()
                 .map(|entry| entry.name.clone())
-                .filter(|name| name != "_link" && !own_names.contains(name.as_str()))
+                .filter(|name| !own_names.contains(name.as_str()))
                 .collect();
             levels.last_mut().unwrap().4 = removed;
         }

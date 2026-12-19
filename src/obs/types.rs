@@ -422,12 +422,26 @@ pub struct DirectoryListing {
     /// `(project, package)` from `<linkinfo project package/>`, when
     /// the listing carries one.
     pub linkinfo: Option<(String, String)>,
+    /// Whether the listing carries a `<linkinfo>` element at
+    /// all. A linkinfo naming no target — no project, or a
+    /// project with no package the listing cannot default —
+    /// leaves `linkinfo` empty but is still a link, so link
+    /// presence rides its own field instead of being inferred
+    /// from the target.
+    pub link_present: bool,
     /// The link expansion error from `<linkinfo error="..."/>`,
     /// when the listing carries one. A linkinfo can name its target
     /// and still carry an expansion error, so the error rides its
     /// own field instead of replacing the target: callers need both
     /// to tell a link that resolves from one that does not.
     pub link_error: Option<String>,
+    /// The unexpanded revision the link expansion was computed
+    /// from (`lsrcmd5` on `<linkinfo>`), when the listing carries
+    /// one. An expanded listing's `srcmd5` is the expanded
+    /// revision; this binds it to the package revision the
+    /// expansion belongs to, so a caller pinning an unexpanded
+    /// revision can tell the expansion is that revision's.
+    pub link_lsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
     pub serviceinfo: Option<ServiceState>,

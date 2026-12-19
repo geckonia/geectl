@@ -13057,7 +13057,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__list__subcmd__files)
-            opts="-h --rev --include-deleted --format --debug --debug-body --live --instance --help"
+            opts="-h --rev --include-deleted --expand --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

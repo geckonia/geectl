@@ -2,7 +2,9 @@
 
 use crate::debug::flatten_one_line;
 use crate::error::{ErrorKind, GeectlError};
-use crate::obs::{BuildHistoryEntry, DirectoryListing, DryRun, ObsClient};
+use crate::obs::{
+    BuildHistoryEntry, DirectoryListing, DryRun, ExpandedPin, ObsClient, RevisionSpec,
+};
 use crate::obs_name::valid_obs_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -19,24 +21,22 @@ pub struct ReleasedBuild<'a> {
     pub arch: &'a str,
 }
 
-/// Read an immutable, expanded OBS source tree.
+/// Read an immutable, expanded OBS source tree. The digest
+/// names the expanded tree, so the listing binds to it as its
+/// expanded revision: a linked package's unexpanded binding
+/// legitimately differs and evidences nothing here.
 pub(crate) fn pinned_source(
     client: &ObsClient,
     project: &str,
     package: &str,
     srcmd5: &str,
 ) -> Result<DirectoryListing, GeectlError> {
-    let listing =
-        client.authed_directory_listing(project, package, &[("expand", "1"), ("rev", srcmd5)])?;
-    if !listing
-        .srcmd5
-        .as_deref()
-        .is_some_and(|actual| actual.eq_ignore_ascii_case(srcmd5))
-        || listing.link_error.is_some()
-    {
-        return Err(detection_error("OBS did not return the pinned source tree"));
-    }
-    Ok(listing)
+    let RevisionSpec::Md5(digest) = RevisionSpec::parse(srcmd5)
+        .map_err(|_| detection_error("OBS build origin digest is not a srcmd5"))?
+    else {
+        return Err(detection_error("OBS build origin digest is not a srcmd5"));
+    };
+    client.list_files_expanded_pinned(project, package, ExpandedPin::Expanded(&digest))
 }
 
 /// Resolve the original build counter from a released source RPM and its
@@ -627,6 +627,35 @@ mod tests {
                 None => assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput),
             }
             assert!(http.mutation_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn pinned_source_binds_to_the_expanded_digest() {
+        // The build-origin digest names the expanded tree: a
+        // linked listing whose srcmd5 is that digest binds to it
+        // although its link binding names the unexpanded
+        // revision, and a listing whose link binding alone
+        // matches does not.
+        let unexpanded = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other = "cccccccccccccccccccccccccccccccc";
+        for (srcmd5, lsrcmd5, binds) in [(expanded, unexpanded, true), (other, expanded, false)] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/Origin/example?expand=1&rev={expanded}"
+                ),
+                &format!(
+                    "<directory name=\"example\" srcmd5=\"{srcmd5}\"><linkinfo project=\"Devel\" package=\"example\" xsrcmd5=\"{srcmd5}\" lsrcmd5=\"{lsrcmd5}\" /><entry name=\"example.spec\" md5=\"{other}\"/></directory>"
+                ),
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let result = pinned_source(&client, "Origin", "example", expanded);
+            if binds {
+                assert_eq!(result.unwrap().srcmd5.as_deref(), Some(expanded));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
+            }
         }
     }
 

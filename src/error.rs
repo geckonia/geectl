@@ -638,6 +638,15 @@ pub struct GeectlError {
     /// signal — never part of the JSON payload or the display
     /// text.
     pub stale_submitted_record: bool,
+    /// The expanded listing's link did not resolve: a link
+    /// expansion error or a residual `_link` entry. Set only by
+    /// the expanded-listing check, so a caller with a broken-link
+    /// fallback tells an unresolved expansion from every other
+    /// validation failure the read can raise — another package's
+    /// listing, a malformed document, a pin binding to nothing —
+    /// without matching the context string. An in-process signal
+    /// — never part of the JSON payload or the display text.
+    unresolved_link: bool,
     /// The HTTP status that produced this error, when it came from
     /// an HTTP response — the typed datum that distinguishes
     /// statuses sharing one kind (a 401 from a 403 under
@@ -730,6 +739,7 @@ impl GeectlError {
             mutation_signal: MutationSignal::None,
             refusal_blockers: Vec::new(),
             stale_submitted_record: false,
+            unresolved_link: false,
             status: None,
             retry_after: RetryAfterSignal::Absent,
         }
@@ -847,6 +857,20 @@ impl GeectlError {
     /// record behind because the recovery clear also failed.
     pub fn stale_submitted_record(&self) -> bool {
         self.stale_submitted_record
+    }
+
+    /// Mark this error as an expanded listing whose link did
+    /// not resolve. Only the expanded-listing check sets it, on
+    /// its link-error and residual-`_link` arms.
+    pub fn with_unresolved_link(mut self) -> Self {
+        self.unresolved_link = true;
+        self
+    }
+
+    /// Whether this error is an expanded listing whose link did
+    /// not resolve.
+    pub fn unresolved_link(&self) -> bool {
+        self.unresolved_link
     }
 
     /// Re-wrap this error in a new context, keeping everything
@@ -989,6 +1013,24 @@ mod tests {
                 .get("refusal_blockers")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unresolved_link_survives_rewrap_and_stays_out_of_json() {
+        let err =
+            GeectlError::new(ErrorKind::ServerError, "link did not resolve").with_unresolved_link();
+        assert!(err.unresolved_link());
+        let rewrapped = err.with_context("expanded listing did not resolve");
+        assert!(rewrapped.unresolved_link());
+        assert!(
+            rewrapped
+                .to_json()
+                .get("error")
+                .and_then(|error| error.get("unresolved_link"))
+                .is_none()
+        );
+        let plain = GeectlError::new(ErrorKind::ServerError, "another package");
+        assert!(!plain.unresolved_link());
     }
 
     #[test]
