@@ -3947,7 +3947,7 @@ impl<'a> ObsClient<'a> {
             }
             Ok(spec) => spec,
         };
-        let head = match self.directory_listing_expanded_rev(source_project, source_package, None) {
+        let head = match self.list_files_expanded(source_project, source_package, None) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 action.reason = Some(self.source_not_found_reason(source_project, source_package));
@@ -3958,17 +3958,14 @@ impl<'a> ObsClient<'a> {
                 return action;
             }
         };
-        let pinned_listing = match self.directory_listing_expanded_rev(
-            source_project,
-            source_package,
-            Some(&spec),
-        ) {
-            Ok(listing) => listing,
-            Err(_) => {
-                action.reason = Some("pinned revision lookup failed".to_string());
-                return action;
-            }
-        };
+        let pinned_listing =
+            match self.list_files_expanded(source_project, source_package, Some(&spec)) {
+                Ok(listing) => listing,
+                Err(_) => {
+                    action.reason = Some("pinned revision lookup failed".to_string());
+                    return action;
+                }
+            };
         let head_files = expanded_files(&head);
         let pinned_files = expanded_files(&pinned_listing);
         if expanded_files_match(&head_files, &pinned_files) {

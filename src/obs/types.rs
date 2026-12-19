@@ -428,6 +428,13 @@ pub struct DirectoryListing {
     /// own field instead of replacing the target: callers need both
     /// to tell a link that resolves from one that does not.
     pub link_error: Option<String>,
+    /// The unexpanded revision the link expansion was computed
+    /// from (`lsrcmd5` on `<linkinfo>`), when the listing carries
+    /// one. An expanded listing's `srcmd5` is the expanded
+    /// revision; this binds it to the package revision the
+    /// expansion belongs to, so a caller pinning an unexpanded
+    /// revision can tell the expansion is that revision's.
+    pub link_lsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
     pub serviceinfo: Option<ServiceState>,

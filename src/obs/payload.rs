@@ -6406,13 +6406,7 @@ impl<'a> SrFiling<'a> {
         project: &str,
         package: &str,
     ) -> Result<DirectoryListing, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs
-                .authed_directory_listing(project, package, &[("expand", "1")])
-        } else {
-            self.obs
-                .directory_listing_expanded_rev(project, package, None)
-        }
+        self.obs.list_files_expanded(project, package, None)
     }
 
     /// Read one file of a package with the link expanded, on the
@@ -6471,7 +6465,11 @@ impl<'a> SrFiling<'a> {
     /// reports the link broken — OBS refuses to expand a broken
     /// link — while any other status, or a 400 without a recorded
     /// link error, propagates: a 405 or 422 is an unrelated
-    /// refusal, not a broken link.
+    /// refusal, not a broken link. An expanded listing that
+    /// answers but does not resolve (the read's own server error,
+    /// no HTTP status) is the same fallback on the same
+    /// condition; a server error carrying an HTTP status is the
+    /// server failing, not the link, and propagates.
     fn listing_expanded_when_linked(
         &self,
         project: &str,
@@ -6486,6 +6484,19 @@ impl<'a> SrFiling<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.debug.emit(&format!(
                     "decision: link in {project}/{package} does not resolve; validating the link delta"
+                ));
+                Ok((plain, false))
+            }
+            Err(err)
+                if err.kind() == ErrorKind::ServerError
+                    && err.status().is_none()
+                    && plain.link_error.is_some() =>
+            {
+                // The expanded listing answered without resolving
+                // the link, and the plain listing already reports
+                // it broken: run on the delta, like the 400 below.
+                self.debug.emit(&format!(
+                    "decision: link in {project}/{package} is broken; validating the link delta"
                 ));
                 Ok((plain, false))
             }
@@ -13178,6 +13189,84 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
                 ErrorKind::InvalidInput,
                 400,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        // The refusal proves the check ran; the recorded calls
+        // prove it ran through the expansion attempt and the
+        // Factory probe, not around them.
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1"),
+            "{:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta"),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn new_dep_in_broken_link_target_unresolved_listing_reads_the_delta() {
+        // The expanded listing answers without resolving the
+        // link (link error plus a residual `_link` entry), and
+        // the plain listing already reports the expansion error,
+        // so the link is confirmed broken: the check falls back
+        // to the plain delta instead of failing the filing.
+        // The source carries `qux`, which Factory does not hold,
+        // so the check must refuse on it: the refusal and the
+        // probes it rests on are the assertion, and the test fails
+        // if the dependency check were skipped after attempting
+        // the expansion.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",

@@ -10754,13 +10754,29 @@ impl<'a> LocalBuild<'a> {
         };
         // A link that does not resolve keeps the plain listing:
         // the check runs on the delta instead of failing a gate
-        // for a broken link.
+        // for a broken link. The fallback arms match the filing
+        // check's: a 400, or an expanded listing that answers
+        // without resolving, each only when the plain listing
+        // already reports the link broken; any other failure
+        // propagates.
         let (listing, expanded) = if listing.entries.iter().any(|entry| entry.name == "_link") {
             match self.obs_listing_expanded(obs, project, package) {
                 Ok(expanded) => (expanded, true),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     self.debug.emit(&format!(
                         "decision: link in {project}/{package} does not resolve; validating the link delta"
+                    ));
+                    (listing, false)
+                }
+                Err(err)
+                    if listing.link_error.is_some()
+                        && ((err.kind() == ErrorKind::InvalidInput
+                            && err.status() == Some(400))
+                            || (err.kind() == ErrorKind::ServerError
+                                && err.status().is_none())) =>
+                {
+                    self.debug.emit(&format!(
+                        "decision: link in {project}/{package} is broken; validating the link delta"
                     ));
                     (listing, false)
                 }
@@ -10827,7 +10843,7 @@ impl<'a> LocalBuild<'a> {
         project: &str,
         package: &str,
     ) -> Result<DirectoryListing, GeectlError> {
-        obs.authed_directory_listing(project, package, &[("expand", "1")])
+        obs.list_files_expanded(project, package, None)
     }
 
     /// Run `spec-cleaner` on `spec` in the container. `spec` is a

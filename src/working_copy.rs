@@ -4455,11 +4455,8 @@ fn checkout_file_plan(
         if link.branch
             && let Some(baserev) = &link.baserev
         {
-            let base_listing = client.directory_listing_expanded_rev(
-                &link.project,
-                &link.package,
-                Some(baserev),
-            )?;
+            let base_listing =
+                client.list_files_expanded(&link.project, &link.package, Some(baserev))?;
             let own_names: std::collections::HashSet<&str> = levels
                 .last()
                 .unwrap()
@@ -4472,7 +4469,7 @@ fn checkout_file_plan(
                 .entries
                 .iter()
                 .map(|entry| entry.name.clone())
-                .filter(|name| name != "_link" && !own_names.contains(name.as_str()))
+                .filter(|name| !own_names.contains(name.as_str()))
                 .collect();
             levels.last_mut().unwrap().4 = removed;
         }

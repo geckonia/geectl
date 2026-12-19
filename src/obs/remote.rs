@@ -81,7 +81,7 @@ use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
-use crate::debug::strip_terminal_controls;
+use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{valid_obs_login, valid_obs_name};
@@ -1108,10 +1108,20 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// malformed listing, not a skippable entry. An `<entry>` whose `md5`
 /// is not exactly 32 hex digits is a malformed listing too, as is a
 /// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5` is not exactly 32 hex
-/// digits. Other children (`<devel
+/// digits, as is a `<linkinfo>` whose `lsrcmd5` is not exactly 32
+/// hex digits. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
+    parse_directory_named(body).map(|(listing, _name)| listing)
+}
+
+/// [`parse_directory`] plus the `<directory name>` attribute, when
+/// the listing carries one: the expanded-listing read checks it
+/// names the package that was asked for.
+pub(crate) fn parse_directory_named(
+    body: &str,
+) -> Result<(DirectoryListing, Option<String>), GeectlError> {
     let malformed = || malformed_xml_document(body, "directory", "directory");
     let doc = open_xml_document(body, "directory", "directory")?;
     let open_tag = doc.open_tag;
@@ -1125,16 +1135,21 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         Some(_) => return Err(malformed()),
         None => None,
     };
+    let name = tag_attr(open_tag, "name").map(|value| xml_unescape(&value));
     let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, so no files
         // and no service state.
-        return Ok(DirectoryListing {
-            entries: Vec::new(),
-            linkinfo: None,
-            link_error: None,
-            serviceinfo: None,
-            srcmd5,
-        });
+        return Ok((
+            DirectoryListing {
+                entries: Vec::new(),
+                linkinfo: None,
+                link_error: None,
+                link_lsrcmd5: None,
+                serviceinfo: None,
+                srcmd5,
+            },
+            name,
+        ));
     };
     let mut entries = Vec::new();
     let mut rest = inner;
@@ -1185,6 +1200,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
     }
     let mut linkinfo = None;
     let mut link_error = None;
+    let mut link_lsrcmd5 = None;
     let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
@@ -1211,6 +1227,14 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         // name>`. A linkinfo without a project names no parent, so
         // it carries no target.
         link_error = tag_attr(element, "error").map(|value| xml_unescape(&value));
+        // The lsrcmd5 binds the expansion to the unexpanded
+        // revision it was computed from: a value that is not
+        // exactly 32 hex digits is malformed, not a binding.
+        link_lsrcmd5 = match tag_attr(element, "lsrcmd5").map(|value| xml_unescape(&value)) {
+            Some(value) if is_md5(&value) => Some(value),
+            Some(_) => return Err(malformed()),
+            None => None,
+        };
         let project = tag_attr(element, "project").map(|value| xml_unescape(&value));
         let package = tag_attr(element, "package").map(|value| xml_unescape(&value));
         let own_package = tag_attr(open_tag, "name")
@@ -1307,13 +1331,192 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         }
         None => None,
     };
-    Ok(DirectoryListing {
-        entries,
-        linkinfo,
-        link_error,
-        serviceinfo,
-        srcmd5,
-    })
+    Ok((
+        DirectoryListing {
+            entries,
+            linkinfo,
+            link_error,
+            link_lsrcmd5,
+            serviceinfo,
+            srcmd5,
+        },
+        name,
+    ))
+}
+
+/// The digest an expanded-listing read pins, and which revision
+/// it names: the unexpanded package revision, the expanded
+/// tree, or a revision whose kind the caller does not know (a
+/// user-supplied or request-pinned md5, which the server
+/// resolves as either). The binding check holds each kind to
+/// its own evidence, so an expanded pin never binds against
+/// the unexpanded digest and an unexpanded pin never binds
+/// against the expanded one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExpandedPin<'a> {
+    /// The unexpanded revision: the link or service binding
+    /// evidences it.
+    Unexpanded(&'a str),
+    /// The expanded tree: the listing `srcmd5` evidences it.
+    Expanded(&'a str),
+    /// A revision of unknown kind: either evidenced digest
+    /// binds it.
+    Revision(&'a str),
+}
+
+impl ExpandedPin<'_> {
+    /// The pinned digest, whichever revision it names.
+    fn digest(&self) -> &str {
+        match self {
+            ExpandedPin::Unexpanded(digest)
+            | ExpandedPin::Expanded(digest)
+            | ExpandedPin::Revision(digest) => digest,
+        }
+    }
+}
+
+/// Check an expanded listing is the resolved files it promises:
+/// it names the package that was asked for, carries no link
+/// expansion error, holds no residual `_link` entry, and — when
+/// `pin` names a revision the read pinned — binds to that
+/// revision on the pin kind's own evidence. A listing failing
+/// any of these is a server error, not resolved files. The
+/// ordinary listing read does not run this check: a broken
+/// link stays readable there for diagnostics.
+pub(crate) fn check_expanded_listing(
+    project: &str,
+    package: &str,
+    listing: &DirectoryListing,
+    name: Option<&str>,
+    pin: Option<ExpandedPin<'_>>,
+) -> Result<(), GeectlError> {
+    // The name rides in two forms, the bare package and
+    // `project/package`; either must be the package that was
+    // asked for. A listing with no name carries no claim to
+    // check: the link binding (`link_lsrcmd5`) is the identity
+    // a pinning caller checks.
+    if let Some(name) = name
+        && name != package
+        && name != format!("{project}/{package}")
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "expanded listing for {project}/{package} names {name:?}, not the package that was asked for"
+            ),
+        ));
+    }
+    if let Some(error) = &listing.link_error {
+        let detail = flatten_one_line(error);
+        let detail = detail.trim();
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            if detail.is_empty() {
+                format!("expanded listing for {project}/{package} did not resolve its link")
+            } else {
+                format!(
+                    "expanded listing for {project}/{package} did not resolve its link: {detail}"
+                )
+            },
+        ));
+    }
+    if listing.entries.iter().any(|entry| entry.name == "_link") {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "expanded listing for {project}/{package} still carries a `_link` entry: the link did not resolve into files"
+            ),
+        ));
+    }
+    if let Some(pin) = pin {
+        check_expanded_pin(project, package, listing, pin)?;
+    }
+    Ok(())
+}
+
+/// Hold an expanded listing to the revision its read pinned,
+/// on the pin kind's own evidence. The unexpanded revision is
+/// evidenced by the link binding — a link carrying no
+/// `lsrcmd5` evidences none, however plausible its expanded
+/// `srcmd5` — or, without a link, by the service binding when
+/// the service expansion carries one, else by the listing
+/// `srcmd5` itself. The expanded tree is evidenced by the
+/// listing `srcmd5` alone. A revision pin of unknown kind
+/// binds to any digest the listing evidences. Missing or
+/// conflicting evidence is a server error: the listing is not
+/// the pinned revision's files.
+fn check_expanded_pin(
+    project: &str,
+    package: &str,
+    listing: &DirectoryListing,
+    pin: ExpandedPin<'_>,
+) -> Result<(), GeectlError> {
+    let service = listing.serviceinfo.as_ref();
+    let unexpanded = if listing.link_lsrcmd5.is_some() || listing.linkinfo.is_some() {
+        listing.link_lsrcmd5.as_deref()
+    } else if let Some(service) =
+        service.filter(|service| service.lsrcmd5.is_some() || service.xsrcmd5.is_some())
+    {
+        service.lsrcmd5.as_deref()
+    } else {
+        listing.srcmd5.as_deref()
+    };
+    let expanded = listing.srcmd5.as_deref();
+    let digest = pin.digest();
+    let binds = |evidence: Option<&str>| {
+        evidence.is_some_and(|evidence| evidence.eq_ignore_ascii_case(digest))
+    };
+    let evidenced: Vec<&str> = [
+        listing.link_lsrcmd5.as_deref(),
+        service.and_then(|service| service.lsrcmd5.as_deref()),
+        service.and_then(|service| service.xsrcmd5.as_deref()),
+        expanded,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(Vec::new(), |mut seen, evidence| {
+        if !seen
+            .iter()
+            .any(|prior: &&str| prior.eq_ignore_ascii_case(evidence))
+        {
+            seen.push(evidence);
+        }
+        seen
+    });
+    let bound = match pin {
+        ExpandedPin::Unexpanded(_) => binds(unexpanded),
+        ExpandedPin::Expanded(_) => binds(expanded),
+        ExpandedPin::Revision(_) => evidenced.iter().any(|evidence| binds(Some(evidence))),
+    };
+    if bound {
+        return Ok(());
+    }
+    let message = match pin {
+        ExpandedPin::Unexpanded(_) => match unexpanded {
+            Some(evidence) => format!(
+                "expanded listing for {project}/{package} binds to unexpanded revision {evidence}, not the pinned {digest}"
+            ),
+            None => format!(
+                "expanded listing for {project}/{package} carries no unexpanded revision binding for the pinned {digest}"
+            ),
+        },
+        ExpandedPin::Expanded(_) => match expanded {
+            Some(evidence) => format!(
+                "expanded listing for {project}/{package} binds to expanded revision {evidence}, not the pinned {digest}"
+            ),
+            None => format!(
+                "expanded listing for {project}/{package} carries no expanded revision for the pinned {digest}"
+            ),
+        },
+        ExpandedPin::Revision(_) if evidenced.is_empty() => format!(
+            "expanded listing for {project}/{package} carries no revision digest binding for the pinned {digest}"
+        ),
+        ExpandedPin::Revision(_) => format!(
+            "expanded listing for {project}/{package} binds to revision {}, not the pinned {digest}",
+            evidenced.join(", ")
+        ),
+    };
+    Err(GeectlError::new(ErrorKind::ServerError, message))
 }
 
 /// Parse an OBS package history (`<revisionlist>` with `<revision
@@ -3804,7 +4007,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<SpecVersion, GeectlError> {
-        let listing = match self.directory_listing_expanded_rev(project, package, None) {
+        let listing = match self.list_files_expanded(project, package, None) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok(SpecVersion::Absent);
@@ -3887,7 +4090,7 @@ impl<'a> ObsClient<'a> {
         product: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let listing = match self.directory_listing_expanded_rev(product, package, None) {
+        let listing = match self.list_files_expanded(product, package, None) {
             Ok(listing) => listing,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.ensure_product_visible(product)?;
@@ -4813,17 +5016,32 @@ impl<'a> ObsClient<'a> {
         Ok((listing, rev))
     }
 
-    /// List the expanded files of package `package` in project
-    /// `project` at revision `rev` (`GET
-    /// /source/<project>/<package>?expand=1[&rev=...]`): the
-    /// link-expanded form of
-    /// [`ObsClient::directory_listing_rev`], for comparing a pinned
-    /// revision's files with the current ones. `None` reads the
-    /// latest revision. Requires credentials: the read sends the
-    /// client's credentials. The `rev`
-    /// is a revision number or a srcmd5; a git SHA is refused,
-    /// never sent as `?rev=`.
-    pub(crate) fn directory_listing_expanded_rev(
+    /// List the files of package `package` in project `project`
+    /// with the link expanded (`GET
+    /// /source/<project>/<package>?expand=1[&rev=...]`), optionally
+    /// at revision `rev`: the expanded form of
+    /// [`ObsClient::list_files`]. A link package lists as its
+    /// resolved files, never as a `_link` entry; the listing's
+    /// `srcmd5` is the expanded revision and its `link_lsrcmd5`
+    /// the unexpanded revision the expansion was computed from.
+    /// A `rev` naming a digest binds the listing to it: the
+    /// listing must evidence the digest as its unexpanded
+    /// revision or as its expanded `srcmd5`, and a listing
+    /// evidencing neither — a conflicting binding, or no
+    /// binding digest at all — is a server error. A revision
+    /// number names no digest and binds nothing. `None` reads
+    /// the latest revision. An authenticated read with the
+    /// client's credentials, so a package that is not publicly
+    /// visible lists as its owner sees it. The `rev` is a
+    /// revision number or a srcmd5; a git SHA is refused, never
+    /// sent as `?rev=`. A listing whose `<directory name>`
+    /// names another package is a server error, not the listing
+    /// that was asked for. A link that did not resolve — the
+    /// listing carries a link expansion error or a residual
+    /// `_link` entry — is a server error too, never a partial
+    /// file set; the ordinary [`ObsClient::list_files`] listing
+    /// keeps both for diagnostics.
+    pub fn list_files_expanded(
         &self,
         project: &str,
         package: &str,
@@ -4831,13 +5049,62 @@ impl<'a> ObsClient<'a> {
     ) -> Result<DirectoryListing, GeectlError> {
         validate_project_package(project, package)?;
         assert_obs_revision(rev)?;
+        let rev_text = rev.map(ToString::to_string);
+        self.expanded_directory_listing(project, package, rev_text.as_deref())
+    }
+
+    /// The expanded listing at a digest pin of known kind: the
+    /// pin is sent as `?rev=` and the listing binds to it on
+    /// that kind's own evidence — an unexpanded pin to the link
+    /// or service binding, an expanded pin to the listing
+    /// `srcmd5` — never to the other revision's digest.
+    pub(crate) fn list_files_expanded_pinned(
+        &self,
+        project: &str,
+        package: &str,
+        pin: ExpandedPin<'_>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        validate_project_package(project, package)?;
+        self.expanded_listing(project, package, Some(pin.digest()), Some(pin))
+    }
+
+    /// The expanded listing read behind
+    /// [`ObsClient::list_files_expanded`], with the revision as
+    /// the raw `?rev=` value: the cross-instance copy pins the
+    /// source revision as the caller spelled it (`latest`
+    /// included), which the typed revision specifier refuses. An
+    /// md5 revision binds as a revision pin of unknown kind; a
+    /// revision number or `latest` names no digest to bind
+    /// against.
+    pub(crate) fn expanded_directory_listing(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        validate_project_package(project, package)?;
+        let pin = rev.filter(|rev| is_md5(rev)).map(ExpandedPin::Revision);
+        self.expanded_listing(project, package, rev, pin)
+    }
+
+    /// Fetch an expanded listing at `rev` and hold it to the
+    /// resolved-files check and the pin's binding evidence.
+    fn expanded_listing(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+        pin: Option<ExpandedPin<'_>>,
+    ) -> Result<DirectoryListing, GeectlError> {
         let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
-        let rev_text;
         if let Some(rev) = rev {
-            rev_text = rev.to_string();
-            query.push(("rev", &rev_text));
+            query.push(("rev", rev));
         }
-        self.authed_directory_listing(project, package, &query)
+        let url = build_url(&self.base, &["source", project, package], &query);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let (listing, name) = parse_directory_named(&body)?;
+        check_expanded_listing(project, package, &listing, name.as_deref(), pin)?;
+        Ok(listing)
     }
 
     /// List the files of package `package` in project `project` with
@@ -4847,7 +5114,10 @@ impl<'a> ObsClient<'a> {
     /// (`rev`, `vrev`, `srcmd5`) from the same body, so the caller
     /// pins the expanded revision without a second read. The authed
     /// source route: the expand read is a working-copy operation, and
-    /// the caller holds credentials.
+    /// the caller holds credentials. The listing passes the same
+    /// resolved-files check as [`ObsClient::list_files_expanded`]:
+    /// another package's name, a link expansion error, or a
+    /// residual `_link` entry is a server error.
     pub(crate) fn directory_listing_expanded(
         &self,
         project: &str,
@@ -4860,7 +5130,8 @@ impl<'a> ObsClient<'a> {
             &[("expand", "1")],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let listing = parse_directory(&body)?;
+        let (listing, name) = parse_directory_named(&body)?;
+        check_expanded_listing(project, package, &listing, name.as_deref(), None)?;
         let rev = parse_directory_rev(&body)?;
         Ok((listing, rev))
     }
@@ -5292,9 +5563,11 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the packages of project `project` (`GET
-    /// /source/<project>`), with the client's credentials: the
-    /// listing sees the project's real packages, including
-    /// embargoed incidents the public access check cannot see.
+    /// /source/<project>`), authenticated with the client's
+    /// credentials: the listing sees the project as the
+    /// credentials see it, including a project that is not
+    /// publicly visible and embargoed incidents the public access
+    /// check cannot see.
     /// Multibuild flavors (`pkg:flavor1`, `pkg:flavor2`) are separate
     /// entries, exactly as the listing carries them.
     pub fn list_packages(&self, project: &str) -> Result<Vec<String>, GeectlError> {
@@ -5310,10 +5583,9 @@ impl<'a> ObsClient<'a> {
 
     /// List the top-level projects (`GET /source`): the names of
     /// every project on the server, sorted. The top-level listing
-    /// has no public route, so the read uses the client's
-    /// credentials (whatever they are — no fail-closed pre-check: a
-    /// client without credentials gets the server's 401 as an error,
-    /// like any other authenticated read).
+    /// has no public route, so the read is authenticated with the
+    /// client's credentials, like every other read: a client
+    /// cannot be constructed without them.
     pub fn list_projects(&self) -> Result<Vec<String>, GeectlError> {
         let url = build_url(&self.base, &["source"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -5329,10 +5601,9 @@ impl<'a> ObsClient<'a> {
     /// Read the history of package `package` in project `project`
     /// (`GET /source/<project>/<package>/_history`), optionally
     /// restricted to `range` and to the newest `limit` entries. The
-    /// read uses the client's credentials (whatever they are — no
-    /// fail-closed pre-check: a
-    /// client without credentials gets the server's 401 as an error,
-    /// like any other authenticated read). Entries come back newest
+    /// read is authenticated with the client's credentials, like
+    /// every other read: a client cannot be constructed without
+    /// them. Entries come back newest
     /// first: the server lists them oldest first, so the log is
     /// reversed before it is returned; a range filter preserves the
     /// newest-first order. A limit of 0 is an error: it is rejected
@@ -15331,7 +15602,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
-            .directory_listing_expanded_rev("home:alice", "foo", None)
+            .list_files_expanded("home:alice", "foo", None)
             .unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "foo");
@@ -15345,7 +15616,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_listing_expanded_rev_reads_the_authenticated_route() {
+    fn list_files_expanded_reads_the_authenticated_route() {
         // The expanded listing reads authenticated, with the
         // client's credentials.
         let http = FakeHttp::new().with_get(
@@ -15354,7 +15625,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
-            .directory_listing_expanded_rev("openSUSE:Factory", "foo", None)
+            .list_files_expanded("openSUSE:Factory", "foo", None)
             .unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(
@@ -18069,6 +18340,356 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn list_files_expanded_reads_the_expanded_revision() {
+        // The expanded listing of a linked package: resolved files,
+        // the expanded srcmd5, and the link's lsrcmd5 binding the
+        // expansion to the unexpanded revision it was computed from.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" vrev=\"1\"><linkinfo project=\"devel:foo\" package=\"foo\" srcmd5=\"cccccccccccccccccccccccccccccccc\" baserev=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /><entry name=\"foo.spec\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" size=\"23\" mtime=\"1700000000\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                )),
+            )
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "foo.spec");
+        assert_eq!(
+            listing.srcmd5.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            listing.link_lsrcmd5.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(listing.link_error, None);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn list_files_expanded_rejects_a_listing_for_another_package() {
+        // A directory naming another package is not the expanded
+        // listing that was asked for, whatever entries it carries.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"bar.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn list_files_expanded_accepts_the_project_package_name_form() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"home:alice/foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+    }
+
+    #[test]
+    fn list_files_expanded_fails_on_a_link_error() {
+        // A matching directory whose linkinfo carries an expansion
+        // error is not resolved files: the expanded read fails and
+        // names the server's error.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" error=\"patch bad.patch failed to apply\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("patch bad.patch failed to apply"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn list_files_expanded_fails_on_a_residual_link_entry() {
+        // A `_link` entry in the expanded listing means the link
+        // did not resolve into files, whatever else it carries.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"_link\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("_link"), "{}", err.context);
+    }
+
+    #[test]
+    fn list_files_expanded_rejects_a_conflicting_link_digest() {
+        // A matching directory evidencing neither digest as the
+        // pinned revision — the link binds to one revision, the
+        // expanded srcmd5 names another — is not the pinned
+        // source, however plausible its files.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                )),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("cccccccccccccccccccccccccccccccc"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn list_files_expanded_rejects_a_conflicting_unexpanded_digest() {
+        // Without a link the listing srcmd5 is the unexpanded
+        // revision itself: a pinned read answering with another
+        // digest is another revision, not the pin.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                )),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn list_files_expanded_at_a_revision_number_binds_no_digest() {
+        // A revision-number pin names no digest to bind against:
+        // the link binding rides along for the caller, unchecked.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=7",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .list_files_expanded("home:alice", "foo", Some(&RevisionSpec::Rev(7)))
+            .unwrap();
+        assert_eq!(
+            listing.link_lsrcmd5.as_deref(),
+            Some("cccccccccccccccccccccccccccccccc")
+        );
+    }
+
+    #[test]
+    fn list_files_expanded_at_the_expanded_digest_binds_to_it() {
+        // A pin naming the expanded digest binds to the listing
+        // srcmd5: the link binding names the different unexpanded
+        // revision the expansion was computed from.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                )),
+            )
+            .unwrap();
+        assert_eq!(
+            listing.link_lsrcmd5.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn list_files_expanded_refuses_a_link_without_a_binding_digest() {
+        // A linked listing carrying no lsrcmd5 evidences no
+        // unexpanded revision: a pin naming one binds to nothing
+        // in the listing and is refused, whatever srcmd5 it
+        // carries.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                )),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn list_files_expanded_refuses_a_pin_with_no_digest_evidence() {
+        // A listing carrying no digest at all evidences no
+        // revision: a digest pin binds to nothing and is refused.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"foo\" rev=\"7\"><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded(
+                "home:alice",
+                "foo",
+                Some(&RevisionSpec::Md5(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                )),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn list_files_expanded_pinned_binds_each_kind_to_its_evidence() {
+        // A service expansion binds like a link expansion: the
+        // unexpanded pin to the service binding, the expanded
+        // pin to the listing srcmd5, and neither pin to the
+        // other revision's digest.
+        let body = "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /><entry name=\"foo.spec\" /></directory>";
+        for (pin, binds) in [
+            (
+                ExpandedPin::Unexpanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                true,
+            ),
+            (
+                ExpandedPin::Expanded("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                true,
+            ),
+            (
+                ExpandedPin::Unexpanded("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                false,
+            ),
+            (
+                ExpandedPin::Expanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                false,
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let result = client.list_files_expanded_pinned("home:alice", "foo", pin);
+            assert_eq!(result.is_ok(), binds, "{pin:?}");
+            if !binds {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
+            }
+        }
+    }
+
+    #[test]
+    fn list_files_keeps_a_broken_link_for_diagnostics() {
+        // The ordinary listing still returns the broken link's
+        // error and `_link` entry: diagnostics read it there.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><linkinfo project=\"devel:foo\" package=\"foo\" error=\"patch bad.patch failed to apply\" /><entry name=\"_link\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client.list_files("home:alice", "foo", None, false).unwrap();
+        assert_eq!(
+            listing.link_error.as_deref(),
+            Some("patch bad.patch failed to apply")
+        );
+        assert_eq!(listing.entries[0].name, "_link");
+    }
+
+    #[test]
+    fn directory_listing_expanded_fails_on_an_unresolved_link() {
+        // The pull/check expanded read carries the same promise:
+        // a link error or a residual `_link` fails it.
+        for body in [
+            "<directory name=\"foo\" rev=\"7\"><linkinfo project=\"devel:foo\" package=\"foo\" error=\"expansion failed\" /><entry name=\"foo.spec\" /></directory>",
+            "<directory name=\"foo\" rev=\"7\"><entry name=\"_link\" /><entry name=\"foo.spec\" /></directory>",
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .directory_listing_expanded("home:alice", "foo")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}");
+        }
+    }
+
+    #[test]
+    fn list_files_expanded_refuses_a_sha_and_zero() {
+        // A git SHA or a zero revision never reaches the server
+        // as `?rev=` on the expanded read either.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let sha = RevisionSpec::Sha("a".repeat(40));
+        for rev in [Some(&sha), Some(&RevisionSpec::Rev(0))] {
+            assert_eq!(
+                client
+                    .list_files_expanded("openSUSE:Factory", "foo", rev)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn parse_directory_rejects_a_malformed_link_lsrcmd5() {
+        // The lsrcmd5 is a checksum binding the expansion to a
+        // revision: a value that is not exactly 32 hex digits is a
+        // malformed listing, not a binding to carry.
+        let err = parse_directory(
+            "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" lsrcmd5=\"zzzz\" /></directory>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]

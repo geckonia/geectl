@@ -2636,7 +2636,6 @@ mod tests {
                     "build.specials.obscpio",
                     "foo.obsinfo",
                     "gcc.spec.in",
-                    "_link",
                     "_service",
                     "_multibuild",
                     ".gitignore",
@@ -2649,7 +2648,7 @@ mod tests {
         let client = source_files_client(&http);
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
-        assert_eq!(payload["files"], 13);
+        assert_eq!(payload["files"], 12);
     }
 
     /// The `obs_scm` + buildtime `tar`/`recompress` shape (live:
@@ -2763,7 +2762,7 @@ mod tests {
     fn source_files_with_no_spec_is_invalid_input() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:alice/foo?expand=1",
-            &directory_xml(&["_link"]),
+            &directory_xml(&["README"]),
         );
         let client = source_files_client(&http);
         let err = source_files(&client, "home:alice", "foo").unwrap_err();
