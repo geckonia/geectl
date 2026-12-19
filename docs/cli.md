@@ -130,6 +130,20 @@ login under `$XDG_STATE_HOME/geectl/session-cookies/` (default
 and a corrupt store file is a configuration error naming the
 file. Without the opt-in the cookie lives only in memory.
 
+A credential the server rejects with 401 is not presented
+again: the first 401 trips a per-credential, per-origin
+circuit breaker, persisted for one hour in a 0600 file under
+`$XDG_STATE_HOME/geectl/auth-breaker/` (default
+`~/.local/state/geectl/auth-breaker/`), and later requests
+carrying that credential are refused locally without reaching
+the server — repeated failed logins lock the account. No
+credential value is stored: the file is named by a salted
+fingerprint of the credential. Fixing the credential probes
+at once (a changed credential is a different fingerprint), the
+cooldown expiring probes once, and a successful request
+clears the trip. A 403 (permission denied with accepted
+credentials) and a proxy 407 never trip the breaker.
+
 The devel-packages index lookup is no exception: it is a Gitea
 API raw read on src.opensuse.org and authenticates with the
 Gitea token, resolved strictly when the index is consulted; a

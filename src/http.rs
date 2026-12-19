@@ -79,11 +79,20 @@
 //! Unauthenticated and Bearer requests never send or store a
 //! session cookie.
 //!
+//! Auth breaker: a credential rejected with 401 is not
+//! presented again — the first 401 trips a per-credential,
+//! per-origin circuit breaker, persisted across processes
+//! for one hour, and later requests carrying that credential
+//! are refused locally (see `crate::auth_breaker`). A changed
+//! credential probes at once; a 403 or a proxy 407 never
+//! trips it.
+//!
 //! Non-2xx statuses are converted to a [`crate::error::GeectlError`] at
 //! this layer, before any caller sees the body, so callers never have to
 //! remember to check the status.
 
 use crate::auth::{AuthProvider, Credentials, validate_basic, validate_bearer_token};
+use crate::auth_breaker::{AuthBreaker, BreakerKey};
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError, RetryAfterSignal};
 use crate::http_recording::{OriginalCoding, RecordingConnector};
@@ -1159,6 +1168,9 @@ pub struct UreqClient {
     /// reused instead of Basic auth (see
     /// `crate::session_cookie`).
     session_cookies: SessionCookies,
+    /// The cross-request 401 circuit breaker (see
+    /// `crate::auth_breaker`).
+    auth_breaker: AuthBreaker,
     debug: Debug,
     /// The timeouts this client was built with: the event stream
     /// reuses the connect timeout instead of the default.
@@ -1439,6 +1451,7 @@ impl UreqClient {
             agent,
             auth,
             session_cookies: SessionCookies::from_env()?,
+            auth_breaker: AuthBreaker::from_env(),
             debug: Debug::disabled(),
             timeout,
             proxy,
@@ -1625,6 +1638,37 @@ impl UreqClient {
         }
     }
 
+    /// Consult the auth breaker before a credentialed
+    /// request is sent: a tripped credential is refused
+    /// locally, with nothing reaching the wire. Returns the
+    /// key the outcome is recorded under, or `None` when the
+    /// request carries no credential to protect.
+    fn breaker_check(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+    ) -> Result<Option<BreakerKey>, GeectlError> {
+        let Some(key) = BreakerKey::for_request(url, credentials)? else {
+            return Ok(None);
+        };
+        self.auth_breaker.check(&key)?;
+        Ok(Some(key))
+    }
+
+    /// Record a response outcome with the auth breaker. A
+    /// session-cookie response records nothing: the password
+    /// was not presented, so its 401 is the cookie's failure
+    /// and its 2xx proves the session, not the credential —
+    /// the Basic retry's outcome decides.
+    fn breaker_record(&self, key: Option<&BreakerKey>, applied: &AppliedAuth, status: u16) {
+        if applied.used_cookie() {
+            return;
+        }
+        if let Some(key) = key {
+            self.auth_breaker.record(key, status);
+        }
+    }
+
     /// The retry executor, counted: one `http_errors` increment
     /// when the call returns an error (see [`crate::metrics`]).
     /// Attempts and retries record inside the loop, where the send
@@ -1721,6 +1765,7 @@ impl UreqClient {
         // Credentials never travel over cleartext http, except to a
         // loopback host (see require_credentials_transport).
         require_credentials_transport(url, credentials)?;
+        let breaker_key = self.breaker_check(url, credentials)?;
         let mut last_error: Option<GeectlError>;
         let mut last_desc: String;
         // Whether an earlier attempt already failed ambiguously (a
@@ -1758,6 +1803,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
+                    self.breaker_record(breaker_key.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop the refused cookie even when the
                         // one Basic retry is already spent (a
@@ -2086,6 +2132,7 @@ impl UreqClient {
         >,
     ) -> Result<String, GeectlError> {
         require_credentials_transport(url, credentials)?;
+        let breaker_key = self.breaker_check(url, credentials)?;
         debug_assert!(
             !is_retryable_method(method),
             "{method} must stay non-retryable; {non_retryable_reason}"
@@ -2107,6 +2154,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
+                    self.breaker_record(breaker_key.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         // Drop even when the retry is spent, as
                         // in the retry executor.
@@ -2301,6 +2349,7 @@ impl UreqClient {
         // anyway — the guard still runs per hop, so a credentialed
         // first hop over plain http fails here instead of leaking.
         require_credentials_transport(url, credentials)?;
+        let breaker_key = self.breaker_check(url, credentials)?;
         // A session cookie refused with 401 drops and the hop
         // retries once with Basic auth, like every other path.
         // Later hops carry no credentials (the caller strips
@@ -2317,6 +2366,7 @@ impl UreqClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     self.record_session_cookies(&applied, url, &resp);
+                    self.breaker_record(breaker_key.as_ref(), &applied, status);
                     if status == 401 && applied.used_cookie() {
                         self.drop_session_cookie(&applied);
                         if !cookie_retry_used {
@@ -8136,6 +8186,395 @@ mod tests {
             "the spent-retry 401 must still drop the cookie"
         );
         assert_eq!(request_header(&requests[4], "cookie"), None);
+    }
+
+    #[test]
+    fn auth_breaker_blocks_repeat_requests_after_a_401() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(server.hits(), 1);
+        // The same credential to the same origin is refused
+        // locally: no second probe reaches the server.
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(server.hits(), 1, "a tripped breaker sends nothing");
+        // A changed password is a different credential: it
+        // probes once, and its own 401 trips its own breaker.
+        let changed = Credentials::Basic {
+            username: "alice".to_string(),
+            password: "rotated".to_string(),
+        };
+        let _ = client.get_with(&url, &changed).unwrap_err();
+        assert_eq!(server.hits(), 2, "a changed credential probes once");
+        let _ = client.get_with(&url, &changed).unwrap_err();
+        assert_eq!(server.hits(), 2);
+        // Another login probes on its own breaker.
+        let _ = client.get_with(&url, &basic("bob")).unwrap_err();
+        assert_eq!(server.hits(), 3);
+        // An unauthenticated read carries no credential to
+        // protect and is never blocked by the breaker.
+        let _ = client.get_with(&url, &Credentials::None).unwrap_err();
+        assert_eq!(server.hits(), 4);
+    }
+
+    #[test]
+    fn auth_breaker_persists_across_clients_without_storing_the_secret() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        drop(first);
+        assert_eq!(server.hits(), 1);
+        // The persisted trip: one 0600 file under the state
+        // directory, and the password appears nowhere in it.
+        let breaker_dir = state.0.join("geectl").join("auth-breaker");
+        let files: Vec<_> = std::fs::read_dir(&breaker_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "breaker file mode {mode:o}");
+            let dir_mode = std::fs::metadata(&breaker_dir)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "breaker dir mode {dir_mode:o}");
+        }
+        let stored = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(
+            !stored.contains("hunter2"),
+            "the secret must not be persisted"
+        );
+        // A new client (a new process, for the breaker's
+        // purposes) refuses the same credential locally.
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(server.hits(), 1, "the persisted breaker sends nothing");
+    }
+
+    #[test]
+    fn auth_breaker_does_not_trip_on_403() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        // A 403 is a permission denial with accepted
+        // credentials, not a failed login: it never trips.
+        let server = CountingServer::serve_status("forbidden", 403);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(server.hits(), 2);
+    }
+
+    #[test]
+    fn auth_breaker_shares_state_across_methods() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        // A POST 401 (single-attempt executor) trips the same
+        // breaker a GET (retry executor) consults, and a
+        // Bearer <redacted> trips its own.
+        let _ = client
+            .post(&url, "<request/>", &basic("alice"))
+            .unwrap_err();
+        assert_eq!(server.hits(), 1);
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(server.hits(), 1, "the GET is refused locally");
+        let bearer = Credentials::Bearer {
+            token: "token-one".to_string(),
+        };
+        let _ = client.get_with(&url, &bearer).unwrap_err();
+        assert_eq!(server.hits(), 2, "the Bearer <redacted> probes once");
+        let _ = client.get_with(&url, &bearer).unwrap_err();
+        assert_eq!(
+            server.hits(),
+            2,
+            "the Bearer <redacted> is then refused locally"
+        );
+    }
+
+    #[test]
+    fn auth_breaker_bounds_401s_after_a_proven_success_without_persisting() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-proven");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        // The credential proves itself, then answers 401: a
+        // resource-specific refusal (a download-on-demand
+        // binary answers 401 to valid credentials), not a
+        // failed login. It must not persist a trip that blocks
+        // the next process, but consecutive 401s in this
+        // process are still bounded.
+        let server = SessionServer::serve(vec![
+            session_response(200, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(401, None),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        client.get_with(&url, &basic("alice")).unwrap();
+        for _ in 0..3 {
+            let err = client.get_with(&url, &basic("alice")).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        }
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        drop(client);
+        // No persisted trip: a new client probes again.
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        second.get_with(&url, &basic("alice")).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+    }
+
+    #[test]
+    fn corrupt_auth_breaker_state_fails_closed_before_any_request() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-corrupt");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        drop(first);
+        let breaker_dir = state.0.join("geectl").join("auth-breaker");
+        let breaker_file = std::fs::read_dir(&breaker_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("persisted breaker file");
+        std::fs::write(&breaker_file, "not json").unwrap();
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(&breaker_file.display().to_string()),
+            "{}",
+            err.context
+        );
+        assert_eq!(server.hits(), 1, "no request after the corrupt state");
+    }
+
+    #[test]
+    fn auth_breaker_probes_once_after_the_cooldown_and_clears_on_success() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-cooldown");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = SessionServer::serve(vec![
+            session_response(401, None),
+            session_response(200, None),
+            session_response(200, None),
+        ]);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        drop(first);
+        // Move the persisted trip into the past: the cooldown
+        // has elapsed, so the next client probes once.
+        let breaker_dir = state.0.join("geectl").join("auth-breaker");
+        let breaker_file = std::fs::read_dir(&breaker_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("persisted breaker file");
+        let mut stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&breaker_file).unwrap()).unwrap();
+        stored["tripped_at_unix"] = serde_json::json!(1);
+        stored["tripped_until_unix"] = serde_json::json!(3601);
+        std::fs::write(&breaker_file, stored.to_string()).unwrap();
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        second.get_with(&url, &basic("alice")).unwrap();
+        // The success cleared the trip: the next request runs.
+        second.get_with(&url, &basic("alice")).unwrap();
+        assert!(
+            !breaker_file.exists(),
+            "a proven credential clears its persisted trip"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+    }
+
+    #[test]
+    fn auth_breaker_covers_mirror_downloads() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let dir = crate::obs::test_support::TestTempDir::new("auth-breaker-mirror");
+        let path = dir.0.join("download.bin");
+        let err = client
+            .get_to_file_mirror(&url, &basic("alice"), &path, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(server.hits(), 1);
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(server.hits(), 1, "the mirror 401 trips the shared breaker");
+    }
+
+    #[test]
+    fn auth_breaker_trips_on_the_basic_retry_after_a_cookie_401() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-cookie");
+        let _opt_in = RestoreVar::set("GEECTL_OBS_SESSION_COOKIE", "1");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        // The first client proves the credential and persists
+        // the session cookie. The second client's cookie is
+        // refused and its Basic retry is refused too: the
+        // password itself was rejected, with no proven success
+        // in that process, so the trip persists and a third
+        // client is refused locally.
+        let server = SessionServer::serve(vec![
+            session_response(200, Some("openSUSE_session=stale; Path=/; HttpOnly")),
+            session_response(401, None),
+            session_response(401, None),
+        ]);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        first.get_with(&url, &basic("alice")).unwrap();
+        drop(first);
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        drop(second);
+        let third = UreqClient::new(Timeout::default()).unwrap();
+        let err = third.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            request_header(&requests[1], "cookie").is_some(),
+            "the second client presented the persisted cookie"
+        );
+        assert!(
+            request_header(&requests[2], "authorization").is_some_and(|v| v.starts_with("Basic ")),
+            "the retry presented the password the breaker then tripped on"
+        );
+    }
+
+    #[test]
+    fn auth_breaker_does_not_trip_on_407() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        // A 407 is the proxy refusing its own credentials, not
+        // the origin refusing this credential: it never trips.
+        let server = CountingServer::serve_status("proxy auth", 407);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(server.hits(), 2);
+    }
+
+    #[test]
+    fn auth_breaker_refusal_carries_the_remaining_cooldown() {
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::remove("XDG_STATE_HOME");
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = server.url();
+        let _ = client.get_with(&url, &basic("alice")).unwrap_err();
+        let err = client.get_with(&url, &basic("alice")).unwrap_err();
+        // No response produced the refusal, so no status rides
+        // it; the retry-after signal carries the cooldown so a
+        // cadence caller does not re-ask sooner.
+        assert_eq!(err.status(), None);
+        let wait = err.retry_after().expect("remaining cooldown");
+        assert!(wait <= std::time::Duration::from_secs(3600), "{wait:?}");
+        assert!(wait > std::time::Duration::from_secs(3500), "{wait:?}");
+        assert!(
+            err.remediation().contains("changed credential"),
+            "{}",
+            err.remediation()
+        );
+    }
+
+    #[test]
+    fn auth_breaker_retrips_when_the_cooldown_probe_is_rejected() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-retrip");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        drop(first);
+        let breaker_dir = state.0.join("geectl").join("auth-breaker");
+        let breaker_file = std::fs::read_dir(&breaker_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("persisted breaker file");
+        let mut stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&breaker_file).unwrap()).unwrap();
+        stored["tripped_at_unix"] = serde_json::json!(1);
+        stored["tripped_until_unix"] = serde_json::json!(3601);
+        std::fs::write(&breaker_file, stored.to_string()).unwrap();
+        // The expired trip probes once; the fresh 401 re-trips
+        // and the next client is refused locally again.
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let _ = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(server.hits(), 2, "one probe after the cooldown");
+        drop(second);
+        let third = UreqClient::new(Timeout::default()).unwrap();
+        let err = third.get_with(&url, &basic("alice")).unwrap_err();
+        assert!(err.context.contains("circuit breaker"), "{}", err.context);
+        assert_eq!(server.hits(), 2, "the re-trip sends nothing");
+    }
+
+    #[test]
+    fn planted_auth_breaker_state_cannot_block_forever_or_borrow_a_credential() {
+        let state = crate::obs::test_support::TestTempDir::new("auth-breaker-planted");
+        let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
+        let _xdg = RestoreVar::set("XDG_STATE_HOME", state.0.to_str().unwrap());
+        let server = CountingServer::serve_status("bad credentials", 401);
+        let url = server.url();
+        let first = UreqClient::new(Timeout::default()).unwrap();
+        let _ = first.get_with(&url, &basic("alice")).unwrap_err();
+        drop(first);
+        let breaker_dir = state.0.join("geectl").join("auth-breaker");
+        let breaker_file = std::fs::read_dir(&breaker_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("persisted breaker file");
+        let original = std::fs::read_to_string(&breaker_file).unwrap();
+        // A window longer than one cooldown is corrupt state,
+        // not a longer block.
+        let mut stored: serde_json::Value = serde_json::from_str(&original).unwrap();
+        stored["tripped_until_unix"] = serde_json::json!(9_999_999_999u64);
+        std::fs::write(&breaker_file, stored.to_string()).unwrap();
+        let second = UreqClient::new(Timeout::default()).unwrap();
+        let err = second.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        drop(second);
+        // An envelope naming another login is corrupt state.
+        let mut stored: serde_json::Value = serde_json::from_str(&original).unwrap();
+        stored["username"] = serde_json::json!("mallory");
+        std::fs::write(&breaker_file, stored.to_string()).unwrap();
+        let third = UreqClient::new(Timeout::default()).unwrap();
+        let err = third.get_with(&url, &basic("alice")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        assert_eq!(server.hits(), 1, "planted state sends nothing");
     }
 
     /// A recorded request with the Authorization header value

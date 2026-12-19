@@ -229,6 +229,32 @@ only, keyed by origin and login and dropped on a 401.
 Rationale: a corrupt store surfaces as a structured error, and the
 lock covers every read-modify-write.
 
+### Auth breaker: a rejected credential is not presented again
+
+The first 401 on a request that presented a credential trips
+a per-credential, per-origin circuit breaker, persisted for
+one hour under `$XDG_STATE_HOME/geectl/auth-breaker/` and
+refusing later requests with that credential locally, before
+anything is sent. The persisted form is a salted fingerprint
+of the credential plus the origin, kind, and login — never
+the secret — in a 0600 file in a 0700 directory, written
+atomically under a flock; a corrupt file fails closed naming
+the path. Recovery is fixing the credential (a changed
+credential probes at once), waiting out the cooldown (one
+probe), or deleting the file the refusal names. A 403, a
+proxy 407, and a session-cookie 401 never trip it. A
+credential that already proved itself in the process does
+not persist a trip on a later 401 — that refusal is
+resource-specific (a download-on-demand binary answers 401
+to valid credentials) — but consecutive 401s after a proven
+success are bounded in-process. When no state directory can
+be resolved the breaker still applies for the life of the
+client.
+
+Rationale: repeated failed logins lock the account, so a
+rejected credential stops at the first refusal, across
+requests and across processes, without storing the secret.
+
 ## Configuration
 
 ### One config file, explicit precedence, `config show`
