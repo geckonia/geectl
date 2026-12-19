@@ -248,10 +248,8 @@ fn has_userinfo(value: &str) -> bool {
 fn mask_arg_value(value: &str) -> String {
     if has_userinfo(value) {
         "<url>".to_string()
-    } else if encoded_layers_carry_credential(value) {
-        REDACTED.to_string()
     } else {
-        crate::url::redact_credentials_in_text(value)
+        redact_text(value)
     }
 }
 
@@ -326,6 +324,18 @@ pub fn mask_argv(args: &[String]) -> Vec<String> {
         // line never ends on a dangling flag a reader could mistake
         // for a value that printed.
         out.push(marker.to_string());
+    }
+    // The startup line joins the words with spaces, so a credential
+    // split across words (`Bearer` in one, its value in the next)
+    // is judged joined, not only word by word.
+    let segments: Segments = out
+        .iter()
+        .map(|arg| residual_segment(&sanitize_sentinel(arg), false))
+        .filter(|segment| !segment.text.is_empty())
+        .collect();
+    let mut budget = segment_budget(out.iter().map(|arg| arg.len()).sum());
+    if judge_segments(&segments, &mut budget) {
+        return vec![REDACTED.to_string()];
     }
     out
 }
@@ -775,12 +785,9 @@ fn redact_pem_blocks(text: &str) -> String {
 }
 
 /// One encoding layer peeled: form `+` spacing, percent-decoding,
-/// then XML entity decoding. A layer that changes the value
-/// shortens it (an entity spelling is longer than its character, a
-/// `%XX` sequence longer than its byte; a lossy replacement
-/// character is no longer than the sequence it came from and
-/// holds no further sequence), so peeling to a fixed point
-/// terminates.
+/// then XML entity decoding. Callers peel at most
+/// `crate::url::MAX_ENCODED_LAYERS` layers and fail closed past
+/// the cap, so a nested encoding costs bounded scans.
 fn decode_layer(text: &str) -> String {
     let percent = crate::url::percent_decode(&text.replace('+', " "));
     match quick_xml::escape::unescape(&percent) {
@@ -810,14 +817,15 @@ fn redact_text(text: &str) -> String {
 /// plain checks redact: a percent- or entity-encoded URL, auth
 /// scheme, token prefix, or assignment is recoverable from the
 /// encoded spelling, so the encoded form is a credential too.
-/// Layers peel until a fixed point, so a doubly encoded value
-/// counts the same as a singly encoded one.
+/// Layers peel up to the cap, so a doubly encoded value counts
+/// the same as a singly encoded one; a value still peelable past
+/// the cap is not proven benign and counts as a credential.
 fn encoded_layers_carry_credential(value: &str) -> bool {
     if !value.contains(['%', '&', '+']) {
         return false;
     }
     let mut current = value.to_string();
-    loop {
+    for _ in 0..crate::url::MAX_ENCODED_LAYERS {
         let decoded = decode_layer(&current);
         if decoded == current {
             return false;
@@ -827,6 +835,7 @@ fn encoded_layers_carry_credential(value: &str) -> bool {
         }
         current = decoded;
     }
+    decode_layer(&current) != current
 }
 
 /// True when `value` itself, or any encoded layer of it, carries
@@ -837,10 +846,11 @@ fn value_carries_credential(value: &str) -> bool {
 
 /// True when `name` is credential-bearing after peeling its
 /// encoding layers, so a doubly encoded form name counts the same
-/// as a singly encoded one.
+/// as a singly encoded one. A name still peelable past the layer
+/// cap counts as credential-bearing.
 fn encoded_name_is_credential(name: &str) -> bool {
     let mut current = name.to_string();
-    loop {
+    for _ in 0..crate::url::MAX_ENCODED_LAYERS {
         if crate::url::is_credential_name(&current) {
             return true;
         }
@@ -850,6 +860,247 @@ fn encoded_name_is_credential(name: &str) -> bool {
         }
         current = decoded;
     }
+    crate::url::is_credential_name(&current) || decode_layer(&current) != current
+}
+
+/// The text segments of one structured value — an XML element's
+/// character data, attribute values, and child elements; a JSON
+/// object's keys and values; argv words — after each segment's own
+/// redaction. A credential split across segments is one value to a
+/// reader, so the segments are also judged joined
+/// ([`judge_segments`]).
+type Segments = Vec<Segment>;
+
+/// One residual segment: its text, and whether it is direct
+/// character data of the frame being judged (a continuation of a
+/// partial value can only follow direct text; a child element's
+/// text is a separate field).
+#[derive(Clone)]
+struct Segment {
+    text: std::rc::Rc<str>,
+    direct: bool,
+}
+
+/// The placeholder for an unknown XML entity reference in decoded
+/// text: its DOCTYPE is redacted, so the reference stands for
+/// whatever the declaration held, and both readings — nothing and
+/// a space — are judged. Literal text carrying the character is
+/// mapped away from it ([`sanitize_sentinel`]) before decoding, so
+/// only a real reference produces it.
+const UNKNOWN_ENTITY: char = '\u{E000}';
+
+fn sanitize_sentinel(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains([UNKNOWN_ENTITY, REDACTED_BARRIER]) {
+        std::borrow::Cow::Owned(
+            text.replace(UNKNOWN_ENTITY, "\u{E001}")
+                .replace(REDACTED_BARRIER, "\u{E003}"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// The placeholder for an already redacted value in a residual
+/// segment, judged both as a delimiter and as value characters:
+/// a partial value redacted in one segment (`Authorization:
+/// Bearer` before a comment) continues into the next segment, so
+/// the delimiter reading alone would miss the continuation.
+const REDACTED_BARRIER: char = '\u{E002}';
+
+/// One segment's residual text for joined judging: an already
+/// redacted value becomes a barrier placeholder, while a PEM
+/// block keeps its markers so a key body split into the next
+/// segment still reads as one block. Literal text is sanitized by
+/// the caller; decoded XML text carries [`UNKNOWN_ENTITY`] for a
+/// real reference and keeps it.
+fn residual_segment(text: &str, direct: bool) -> Segment {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(begin) = rest.find("-----BEGIN ") else {
+            out.push_str(&rest.replace(REDACTED, &REDACTED_BARRIER.to_string()));
+            break;
+        };
+        let after_begin = &rest[begin..];
+        let Some(marker_end) = after_begin.find("PRIVATE KEY-----") else {
+            out.push_str(&rest.replace(REDACTED, &REDACTED_BARRIER.to_string()));
+            break;
+        };
+        out.push_str(&rest[..begin].replace(REDACTED, &REDACTED_BARRIER.to_string()));
+        let body_start = begin + marker_end + "PRIVATE KEY-----".len();
+        let pem_end = rest[body_start..]
+            .find("-----END ")
+            .and_then(|end_rel| {
+                let end_start = body_start + end_rel;
+                rest[end_start + "-----END ".len()..]
+                    .find("-----")
+                    .map(|close_rel| end_start + "-----END ".len() + close_rel + "-----".len())
+            })
+            .unwrap_or(rest.len());
+        out.push_str(&rest[begin..pem_end]);
+        rest = &rest[pem_end..];
+    }
+    Segment {
+        text: std::rc::Rc::from(out.as_str()),
+        direct,
+    }
+}
+
+/// The joined-judging work budget for a body of `len` bytes:
+/// judging every nesting level's segments costs a multiple of the
+/// body length, and past the budget the value fails closed
+/// instead of costing quadratic scans on crafted nesting.
+fn segment_budget(len: usize) -> usize {
+    len.saturating_mul(16).saturating_add(4096)
+}
+
+/// True when the segments joined carry a credential no segment
+/// carried alone. Both readings of a segment boundary are judged
+/// — glued (`tok` + `en=...`) and spaced (`Bearer` + value) —
+/// and both readings of an unknown entity. A single segment was
+/// already judged alone, except one carrying an unknown entity,
+/// whose readings only the joined check sees.
+fn judge_segments(segments: &[Segment], budget: &mut usize) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    let has_unknown_entity = segments
+        .iter()
+        .any(|segment| segment.text.contains(UNKNOWN_ENTITY));
+    if segments.len() < 2 && !has_unknown_entity {
+        return false;
+    }
+    let has_barrier = segments
+        .iter()
+        .any(|segment| segment.text.contains(REDACTED_BARRIER));
+    let total: usize = segments.iter().map(|segment| segment.text.len()).sum();
+    let variants = if segments.len() > 1 { 2 } else { 1 } * if has_unknown_entity { 2 } else { 1 };
+    let charge = total.saturating_mul(variants);
+    if charge > *budget {
+        *budget = 0;
+        return true;
+    }
+    *budget -= charge;
+    // A partial value redacted at the end of a direct-text
+    // segment continues into the next direct segment when that
+    // segment opens with a bare value token: the continuation is
+    // part of the credential, whatever it spells.
+    for pair in segments.windows(2) {
+        let (head, next) = (&pair[0], &pair[1]);
+        let head_text = head.text.trim_end();
+        if !next.direct
+            || !head_text.ends_with(REDACTED_BARRIER)
+            || head_text.trim() == REDACTED_BARRIER.to_string()
+        {
+            continue;
+        }
+        let token = next.text.split_whitespace().next().unwrap_or("");
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| is_credential_value_byte(byte) && byte != b'=')
+        {
+            return true;
+        }
+    }
+    let glued: String = segments.iter().map(|segment| &*segment.text).collect();
+    let mut readings = vec![glued];
+    if segments.len() > 1 {
+        readings.push(
+            segments
+                .iter()
+                .map(|segment| &*segment.text)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    for reading in readings {
+        let barrier_readings: Vec<String> = if has_barrier {
+            vec![reading.replace(REDACTED_BARRIER, ";")]
+        } else {
+            vec![reading]
+        };
+        for reading in barrier_readings {
+            if has_unknown_entity {
+                if value_carries_credential(&reading.replace(UNKNOWN_ENTITY, ""))
+                    || value_carries_credential(&reading.replace(UNKNOWN_ENTITY, " "))
+                {
+                    return true;
+                }
+            } else if value_carries_credential(&reading) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when either segment sequence carries a credential: all
+/// segments (attribute and comment content included, for a piece
+/// carried there) and the text-only sequence (transparent markup
+/// excluded, for a piece split across it).
+fn judge_segment_sequences(
+    segments: &[Segment],
+    text_segments: &[Segment],
+    budget: &mut usize,
+) -> bool {
+    if judge_segments(segments, budget) {
+        return true;
+    }
+    let identical = segments.len() == text_segments.len()
+        && segments
+            .iter()
+            .zip(text_segments)
+            .all(|(a, b)| std::rc::Rc::ptr_eq(&a.text, &b.text));
+    !identical && judge_segments(text_segments, budget)
+}
+
+/// XML entity decoding for character data and attribute values:
+/// the five predefined entities and character references decode,
+/// an unknown reference becomes [`UNKNOWN_ENTITY`], and a bare
+/// `&` stays literal.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&sanitize_sentinel(&rest[..amp]));
+        let after = &rest[amp + 1..];
+        let reference_len = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_'))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let reference = &after[..reference_len];
+        if reference.is_empty() || !after[reference_len..].starts_with(';') {
+            out.push('&');
+            rest = after;
+            continue;
+        }
+        match reference {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "apos" => out.push('\''),
+            "quot" => out.push('"'),
+            _ => {
+                let decoded = reference.strip_prefix('#').and_then(|digits| {
+                    let value = match digits.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                        None => digits.parse::<u32>().ok(),
+                    };
+                    value.and_then(char::from_u32)
+                });
+                match decoded {
+                    Some(c) if c == UNKNOWN_ENTITY => out.push('\u{E001}'),
+                    Some(c) => out.push(c),
+                    None => out.push(UNKNOWN_ENTITY),
+                }
+            }
+        }
+        rest = &after[reference_len + 1..];
+    }
+    out.push_str(&sanitize_sentinel(rest));
+    out
 }
 
 /// Replace each whitespace- or quote-delimited token whose encoded
@@ -890,23 +1141,36 @@ fn redact_encoded_tokens(text: &str) -> String {
 /// number, array, object), and the key check sees the decoded
 /// key, so an escaped spelling (`tok\u0065n`) cannot smuggle its
 /// value past. String values elsewhere still pass the URL and
-/// credential-shape redaction. The result is re-serialized
-/// compactly: a preview, not a round-trip. `None` when the body
-/// is not JSON, so the caller falls through to the next shape.
+/// credential-shape redaction, and an object's or array's
+/// segments are judged joined, so a credential split across
+/// string values redacts the container whole. The result is
+/// re-serialized compactly: a preview, not a round-trip. `None`
+/// when the body is not JSON, so the caller falls through to the
+/// next shape.
 fn redact_json_body(body: &str) -> Option<String> {
     let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return None;
     }
     let mut value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    redact_json_value(&mut value);
+    let mut budget = segment_budget(body.len());
+    redact_json_value(&mut value, &mut budget);
     serde_json::to_string(&value).ok()
 }
 
-fn redact_json_value(value: &mut serde_json::Value) {
+/// Redact one JSON value in place, returning its residual
+/// segments (keys interleaved, and values only) and whether they
+/// were already judged joined.
+fn redact_json_value(
+    value: &mut serde_json::Value,
+    budget: &mut usize,
+) -> (Segments, Segments, bool) {
     match value {
         serde_json::Value::Object(map) => {
+            let mut segments: Segments = Vec::new();
+            let mut text_segments: Segments = Vec::new();
             for (key, item) in map.iter_mut() {
+                segments.push(residual_segment(&sanitize_sentinel(key), false));
                 if crate::url::is_credential_name(key) {
                     let empty = match &*item {
                         serde_json::Value::String(text) => text.is_empty(),
@@ -918,22 +1182,57 @@ fn redact_json_value(value: &mut serde_json::Value) {
                     if !empty {
                         *item = serde_json::Value::String(REDACTED.to_string());
                     }
+                    segments.push(residual_segment(REDACTED, false));
+                    text_segments.push(residual_segment(REDACTED, false));
                 } else {
-                    redact_json_value(item);
+                    let (child, child_text, _) = redact_json_value(item, budget);
+                    segments.extend(child);
+                    text_segments.extend(child_text);
                 }
             }
+            segments.retain(|segment| !segment.text.is_empty());
+            text_segments.retain(|segment| !segment.text.is_empty());
+            if judge_segment_sequences(&segments, &text_segments, budget) {
+                *value = serde_json::Value::String(REDACTED.to_string());
+                let barrier = vec![residual_segment(REDACTED, false)];
+                return (barrier.clone(), barrier, true);
+            }
+            (segments, text_segments, true)
         }
         serde_json::Value::Array(items) => {
-            for item in items {
-                redact_json_value(item);
+            let mut segments: Segments = Vec::new();
+            let mut text_segments: Segments = Vec::new();
+            let mut judged = true;
+            for item in items.iter_mut() {
+                let (child, child_text, child_judged) = redact_json_value(item, budget);
+                if segments.is_empty() && text_segments.is_empty() {
+                    judged = child_judged;
+                } else if !child.is_empty() || !child_text.is_empty() {
+                    judged = false;
+                }
+                segments.extend(child);
+                text_segments.extend(child_text);
             }
+            segments.retain(|segment| !segment.text.is_empty());
+            text_segments.retain(|segment| !segment.text.is_empty());
+            if !judged && judge_segment_sequences(&segments, &text_segments, budget) {
+                *value = serde_json::Value::String(REDACTED.to_string());
+                let barrier = vec![residual_segment(REDACTED, false)];
+                return (barrier.clone(), barrier, true);
+            }
+            (segments, text_segments, true)
         }
         serde_json::Value::String(text) => {
             *text = redact_credential_shapes(&crate::url::redact_credentials_in_text(
                 &redact_body_scan(text),
             ));
+            let segment = vec![residual_segment(&sanitize_sentinel(text), false)];
+            (segment.clone(), segment, true)
         }
-        _ => {}
+        other => {
+            let segment = vec![residual_segment(&other.to_string(), false)];
+            (segment.clone(), segment, true)
+        }
     }
 }
 
@@ -943,9 +1242,14 @@ fn redact_json_value(value: &mut serde_json::Value) {
 /// text, CDATA, nested markup, attributes on the tag — redacts,
 /// as does a credential attribute's value and the content of an
 /// element whose `name` attribute names a credential (the OBS
-/// token shape, entity spellings decoded for the check). `None`
-/// when the body does not walk as balanced markup, so the caller
-/// falls through to the name scan.
+/// token shape, entity spellings decoded for the check). Each
+/// element frame also accumulates its residual segments —
+/// character data, attribute values, comment and processing
+/// instruction content, child elements — and judges them joined
+/// when the frame closes, so a credential split across
+/// transparent markup redacts the frame content instead of
+/// leaking piece by piece. `None` when the body does not walk as
+/// balanced markup, so the caller falls through to the name scan.
 fn redact_xml_body(body: &str) -> Option<String> {
     use quick_xml::events::Event;
 
@@ -961,14 +1265,11 @@ fn redact_xml_body(body: &str) -> Option<String> {
     config.allow_dangling_amp = true;
     config.allow_unmatched_ends = true;
 
-    struct Frame {
-        name: String,
-        credential: bool,
-        content_start: usize,
-    }
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<XmlFrame> = Vec::new();
+    let mut top = SegmentAcc::new();
     let mut spans: Vec<(usize, usize, Option<String>)> = Vec::new();
     let mut saw_element = false;
+    let mut budget = segment_budget(body.len());
     // Consecutive character-data events (text, entity references,
     // CDATA) form one span: a credential split across them
     // (`Bearer&#32;...`, `Bearer <![CDATA[...]]>`) is one value
@@ -980,16 +1281,16 @@ fn redact_xml_body(body: &str) -> Option<String> {
         let end = base + reader.buffer_position() as usize;
         match event {
             Event::Text(text) => {
-                let decoded = quick_xml::escape::unescape(&text)
-                    .map(|value| value.into_owned())
-                    .unwrap_or_else(|_| text.to_string());
+                let decoded = decode_entities(&text);
                 push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
             }
             Event::CData(text) => {
-                push_character_data(body, &mut spans, &mut pending, start, end, &text);
+                let decoded = sanitize_sentinel(&text).into_owned();
+                push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
             }
             Event::GeneralRef(reference) => {
                 let decoded = match reference.resolve_char_ref() {
+                    Ok(Some(c)) if c == UNKNOWN_ENTITY => "\u{E001}".to_string(),
                     Ok(Some(c)) => c.to_string(),
                     Ok(None) => match &*reference {
                         "amp" => "&".to_string(),
@@ -997,67 +1298,161 @@ fn redact_xml_body(body: &str) -> Option<String> {
                         "gt" => ">".to_string(),
                         "apos" => "'".to_string(),
                         "quot" => "\"".to_string(),
-                        _ => format!("&{};", &*reference),
+                        _ => UNKNOWN_ENTITY.to_string(),
                     },
-                    Err(_) => format!("&{};", &*reference),
+                    Err(_) => UNKNOWN_ENTITY.to_string(),
                 };
                 push_character_data(body, &mut spans, &mut pending, start, end, &decoded);
             }
             Event::Start(tag) => {
-                flush_character_data(body, &mut spans, &mut pending);
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 saw_element = true;
-                let credential = xml_tag_credential(&tag, start, &mut spans)?;
-                stack.push(Frame {
+                let (credential, attr_segments) = xml_tag_credential(&tag, start, &mut spans)?;
+                let mut acc = SegmentAcc::new();
+                if judge_segments(&attr_segments, &mut budget) {
+                    spans.push((start, end, None));
+                    acc.add(
+                        vec![residual_segment(REDACTED, false)],
+                        Vec::new(),
+                        true,
+                        None,
+                    );
+                } else {
+                    acc.add(attr_segments, Vec::new(), true, None);
+                }
+                stack.push(XmlFrame {
                     name: tag.name().as_ref().to_string(),
                     credential,
                     content_start: end,
+                    raw_start: start,
+                    acc,
                 });
             }
             Event::Empty(tag) => {
-                flush_character_data(body, &mut spans, &mut pending);
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 saw_element = true;
-                xml_tag_credential(&tag, start, &mut spans)?;
+                let (_, attr_segments) = xml_tag_credential(&tag, start, &mut spans)?;
+                let segments = if judge_segments(&attr_segments, &mut budget) {
+                    spans.push((start, end, None));
+                    vec![residual_segment(REDACTED, false)]
+                } else {
+                    attr_segments
+                };
+                add_to_current(
+                    &mut stack,
+                    &mut top,
+                    segments,
+                    Vec::new(),
+                    true,
+                    Some((start, end)),
+                );
             }
             Event::End(tag) => {
-                flush_character_data(body, &mut spans, &mut pending);
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 let name = tag.name().as_ref().to_string();
                 let pos = stack.iter().rposition(|frame| frame.name == name)?;
                 // Every drained frame judges: a mismatched close
                 // (`<a><password>x</a>`) must not drop the
-                // credential frame it implicitly closes.
-                for frame in stack.drain(pos..) {
-                    if frame.credential && start > frame.content_start {
-                        spans.push((frame.content_start, start, None));
-                    }
+                // credential frame it implicitly closes. Inner
+                // frames close first, so their residual segments
+                // reach the frame that contains them.
+                while stack.len() > pos {
+                    let Some(frame) = stack.pop() else { break };
+                    let raw = (frame.raw_start, end);
+                    let (segments, text_segments) = if frame.credential {
+                        if start > frame.content_start {
+                            spans.push((frame.content_start, start, None));
+                            let barrier = vec![residual_segment(REDACTED, false)];
+                            (barrier.clone(), barrier)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        }
+                    } else if !frame.acc.judged
+                        && judge_segment_sequences(
+                            &frame.acc.segments,
+                            &frame.acc.text_segments,
+                            &mut budget,
+                        )
+                    {
+                        if start > frame.content_start {
+                            spans.push((frame.content_start, start, None));
+                        }
+                        let barrier = vec![residual_segment(REDACTED, false)];
+                        (barrier.clone(), barrier)
+                    } else {
+                        (frame.acc.segments, frame.acc.text_segments)
+                    };
+                    let segments: Segments = segments
+                        .into_iter()
+                        .map(|mut segment| {
+                            segment.direct = false;
+                            segment
+                        })
+                        .collect();
+                    let text_segments: Segments = text_segments
+                        .into_iter()
+                        .map(|mut segment| {
+                            segment.direct = false;
+                            segment
+                        })
+                        .collect();
+                    add_to_current(
+                        &mut stack,
+                        &mut top,
+                        segments,
+                        text_segments,
+                        true,
+                        Some(raw),
+                    );
                 }
             }
             Event::Eof => {
-                flush_character_data(body, &mut spans, &mut pending);
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 break;
             }
-            // Comments and processing instructions are not
-            // credential elements, but their content can still
-            // carry a credential assignment: scan it and replace
-            // the span when the scan redacts.
-            Event::Comment(_) | Event::PI(_) => {
-                flush_character_data(body, &mut spans, &mut pending);
+            // Comments, processing instructions, and the XML
+            // declaration are not credential elements, but their
+            // content can carry a credential assignment or one
+            // piece of a split credential: scan the span and keep
+            // its content as a segment of the enclosing frame.
+            Event::Comment(_) | Event::PI(_) | Event::Decl(_) => {
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 let inner = &body[start..end];
                 let scanned = redact_body_scan(inner);
                 if scanned != inner {
                     spans.push((start, end, Some(scanned)));
                 }
+                let content = markup_content(inner);
+                let segment =
+                    residual_segment(&sanitize_sentinel(&redact_body_scan(content)), false);
+                add_to_current(
+                    &mut stack,
+                    &mut top,
+                    vec![segment],
+                    Vec::new(),
+                    true,
+                    Some((start, end)),
+                );
             }
             // A DOCTYPE can declare entities carrying anything:
             // it never rides the preview.
             Event::DocType(_) => {
-                flush_character_data(body, &mut spans, &mut pending);
+                flush_into(body, &mut spans, &mut pending, &mut stack, &mut top);
                 spans.push((start, end, None));
             }
-            _ => flush_character_data(body, &mut spans, &mut pending),
         }
     }
     if !saw_element || !stack.is_empty() {
         return None;
+    }
+    // Character data outside the root element is a frame of its
+    // own: a credential split across the root boundary redacts
+    // the span its segments cover.
+    if !top.judged
+        && judge_segment_sequences(&top.segments, &top.text_segments, &mut budget)
+        && let Some((span_start, span_end)) = top.span
+    {
+        spans.push((span_start, span_end, None));
     }
     // Outermost span wins: a credential element's content span
     // contains any attribute spans inside it.
@@ -1076,6 +1471,109 @@ fn redact_xml_body(body: &str) -> Option<String> {
     Some(out)
 }
 
+/// One open XML element frame.
+struct XmlFrame {
+    name: String,
+    credential: bool,
+    content_start: usize,
+    raw_start: usize,
+    acc: SegmentAcc,
+}
+
+/// The residual segments accumulated for one frame, whether they
+/// were already judged joined as they stand, and the raw span
+/// they cover at the top level.
+struct SegmentAcc {
+    segments: Segments,
+    text_segments: Segments,
+    judged: bool,
+    span: Option<(usize, usize)>,
+}
+
+impl SegmentAcc {
+    fn new() -> Self {
+        SegmentAcc {
+            segments: Vec::new(),
+            text_segments: Vec::new(),
+            judged: true,
+            span: None,
+        }
+    }
+
+    /// Add residual segments: an unchanged inheritance keeps the
+    /// judged flag, any addition beside existing segments needs a
+    /// fresh joined judging.
+    fn add(
+        &mut self,
+        segments: Segments,
+        text_segments: Segments,
+        judged: bool,
+        raw: Option<(usize, usize)>,
+    ) {
+        let segments: Segments = segments
+            .into_iter()
+            .filter(|segment| !segment.text.is_empty())
+            .collect();
+        let text_segments: Segments = text_segments
+            .into_iter()
+            .filter(|segment| !segment.text.is_empty())
+            .collect();
+        if self.segments.is_empty() && self.text_segments.is_empty() {
+            self.segments = segments;
+            self.text_segments = text_segments;
+            self.judged = judged;
+        } else if !segments.is_empty() || !text_segments.is_empty() {
+            self.segments.extend(segments);
+            self.text_segments.extend(text_segments);
+            self.judged = false;
+        }
+        if let Some((start, end)) = raw {
+            self.span = Some(match self.span {
+                Some((span_start, span_end)) => (span_start.min(start), span_end.max(end)),
+                None => (start, end),
+            });
+        }
+    }
+}
+
+/// Add residual segments to the innermost open frame, or to the
+/// top-level accumulator outside any element.
+fn add_to_current(
+    stack: &mut [XmlFrame],
+    top: &mut SegmentAcc,
+    segments: Segments,
+    text_segments: Segments,
+    judged: bool,
+    raw: Option<(usize, usize)>,
+) {
+    match stack.last_mut() {
+        Some(frame) => frame.acc.add(segments, text_segments, judged, raw),
+        None => top.add(segments, text_segments, judged, raw),
+    }
+}
+
+/// The content of a comment, processing instruction, or XML
+/// declaration span: between the delimiters, past the target
+/// name for an instruction.
+fn markup_content(inner: &str) -> &str {
+    if let Some(content) = inner
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.strip_suffix("-->"))
+    {
+        return content;
+    }
+    if let Some(content) = inner
+        .strip_prefix("<?")
+        .and_then(|rest| rest.strip_suffix("?>"))
+    {
+        return match content.find(|c: char| c.is_whitespace()) {
+            Some(pos) => content[pos..].trim_start(),
+            None => "",
+        };
+    }
+    inner
+}
+
 /// Append one character-data event to the pending span, flushing
 /// the previous span first when the events are not contiguous.
 fn push_character_data(
@@ -1092,7 +1590,7 @@ fn push_character_data(
             pending_decoded.push_str(decoded);
         }
         _ => {
-            flush_character_data(body, spans, pending);
+            let _ = flush_character_data(body, spans, pending);
             *pending = Some((start, end, decoded.to_string()));
         }
     }
@@ -1103,70 +1601,94 @@ fn push_character_data(
 /// credential split across text, entity, and CDATA events redacts
 /// even when no single event carries it. The scanned form stands
 /// when it no longer carries the credential; otherwise the whole
-/// span redacts.
+/// span redacts. Returns the span's residual segment.
 fn flush_character_data(
     body: &str,
     spans: &mut Vec<(usize, usize, Option<String>)>,
     pending: &mut Option<(usize, usize, String)>,
-) {
-    let Some((start, end, decoded)) = pending.take() else {
-        return;
-    };
+) -> Option<(Segment, usize, usize)> {
+    let (start, end, decoded) = pending.take()?;
     let raw = &body[start..end];
     let scanned = redact_text(raw);
-    if value_carries_credential(&decoded)
-        && value_carries_credential(&decode_character_data(&scanned))
-    {
+    let residual = decode_character_data(&scanned);
+    let carries = |text: &str| {
+        value_carries_credential(&text.replace(UNKNOWN_ENTITY, ""))
+            || value_carries_credential(&text.replace(UNKNOWN_ENTITY, " "))
+    };
+    if carries(&decoded) && carries(&residual) {
         spans.push((start, end, None));
-    } else if scanned != raw {
-        spans.push((start, end, Some(scanned)));
+        Some((residual_segment(REDACTED, false), start, end))
+    } else {
+        if scanned != raw {
+            spans.push((start, end, Some(scanned)));
+        }
+        let segment = residual_segment(&residual, true);
+        (!segment.text.is_empty()).then_some((segment, start, end))
+    }
+}
+
+/// Flush the pending character-data span into the enclosing
+/// frame's segments.
+fn flush_into(
+    body: &str,
+    spans: &mut Vec<(usize, usize, Option<String>)>,
+    pending: &mut Option<(usize, usize, String)>,
+    stack: &mut [XmlFrame],
+    top: &mut SegmentAcc,
+) {
+    if let Some((segment, start, end)) = flush_character_data(body, spans, pending) {
+        add_to_current(
+            stack,
+            top,
+            vec![segment.clone()],
+            vec![segment],
+            true,
+            Some((start, end)),
+        );
     }
 }
 
 /// The character data a raw span reads as: CDATA wrappers drop,
-/// entity spellings decode. Used to re-judge a scanned span.
+/// entity spellings decode, an unknown reference becomes
+/// [`UNKNOWN_ENTITY`]. Used to re-judge a scanned span.
 fn decode_character_data(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     loop {
         let Some(open) = rest.find("<![CDATA[") else {
-            out.push_str(&unescape_or_raw(rest));
+            out.push_str(&decode_entities(rest));
             return out;
         };
-        out.push_str(&unescape_or_raw(&rest[..open]));
+        out.push_str(&decode_entities(&rest[..open]));
         let after = &rest[open + "<![CDATA[".len()..];
         match after.find("]]>") {
             Some(close) => {
-                out.push_str(&after[..close]);
+                out.push_str(&sanitize_sentinel(&after[..close]));
                 rest = &after[close + "]]>".len()..];
             }
             None => {
-                out.push_str(after);
+                out.push_str(&sanitize_sentinel(after));
                 return out;
             }
         }
     }
 }
 
-fn unescape_or_raw(text: &str) -> String {
-    quick_xml::escape::unescape(text)
-        .map(|value| value.into_owned())
-        .unwrap_or_else(|_| text.to_string())
-}
-
 /// Whether an XML tag is a credential element — its local name is
 /// credential-bearing, or a `name` attribute's decoded value is —
 /// recording a redaction span for every credential attribute's
-/// value. `tag_start` is the `<` position in the body. `None`
-/// when an attribute does not parse, so the caller falls through
-/// to the name scan.
+/// value and returning every attribute's residual segment.
+/// `tag_start` is the `<` position in the body. `None` when an
+/// attribute does not parse, so the caller falls through to the
+/// name scan.
 fn xml_tag_credential(
     tag: &quick_xml::events::BytesStart<'_>,
     tag_start: usize,
     spans: &mut Vec<(usize, usize, Option<String>)>,
-) -> Option<bool> {
+) -> Option<(bool, Segments)> {
     let local = tag.local_name().as_ref().to_string();
     let mut credential = crate::url::is_credential_name(&local);
+    let mut segments: Segments = Vec::new();
     // Attribute values borrow from the tag buffer, whose start is
     // the name's start, one byte past the `<` in the body.
     let buffer_start = tag.name().as_ref().as_ptr() as usize;
@@ -1175,8 +1697,10 @@ fn xml_tag_credential(
         let key = attr.key.as_ref().to_string();
         let key_local = key.rsplit(':').next().unwrap_or(&key);
         if key_local.eq_ignore_ascii_case("name") {
-            let decoded = quick_xml::escape::unescape(&attr.value).ok()?;
-            if crate::url::is_credential_name(&decoded) {
+            let decoded = decode_entities(&attr.value);
+            if crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, ""))
+                || crate::url::is_credential_name(&decoded.replace(UNKNOWN_ENTITY, " "))
+            {
                 credential = true;
             }
         }
@@ -1194,16 +1718,22 @@ fn xml_tag_credential(
         let value_start = tag_start + 1 + value_offset;
         if crate::url::is_credential_name(key_local) {
             spans.push((value_start, value_start + attr.value.len(), None));
+            segments.push(residual_segment(REDACTED, false));
         } else {
             // A non-credential attribute can still carry a
             // credential assignment in its value.
             let scanned = redact_body_scan(&attr.value);
             if scanned != attr.value.as_ref() {
-                spans.push((value_start, value_start + attr.value.len(), Some(scanned)));
+                spans.push((
+                    value_start,
+                    value_start + attr.value.len(),
+                    Some(scanned.clone()),
+                ));
             }
+            segments.push(residual_segment(&decode_entities(&scanned), false));
         }
     }
-    Some(credential)
+    Some((credential, segments))
 }
 
 /// Parser-based form redaction: a body in
@@ -1261,11 +1791,147 @@ fn redact_form_body(body: &str) -> Option<String> {
 /// preview whatever carried it. The redaction never fails: an
 /// unparsable body still scans.
 pub fn redact_body(body: &str) -> String {
-    let redacted = redact_json_body(body)
+    if let Some(redacted) = redact_json_body(body)
         .or_else(|| redact_xml_body(body))
         .or_else(|| redact_form_body(body))
-        .unwrap_or_else(|| redact_body_scan(body));
-    redact_credential_shapes(&crate::url::redact_credentials_in_text(&redacted))
+    {
+        return redact_credential_shapes(&crate::url::redact_credentials_in_text(&redacted));
+    }
+    let scanned = redact_body_scan(body);
+    // Markup in a body no parser claimed is still transparent to
+    // a reader: a credential split across a comment or tag in
+    // prose redacts whole, judged over the scanned segments.
+    if scanned.contains('<') {
+        let (segments, text_segments) = markup_segments(&scanned);
+        let mut budget = segment_budget(body.len());
+        if judge_segment_sequences(&segments, &text_segments, &mut budget) {
+            return REDACTED.to_string();
+        }
+    }
+    redact_credential_shapes(&crate::url::redact_credentials_in_text(&scanned))
+}
+
+/// The residual segments of scanned prose split at markup: text
+/// chunks, comment and instruction content, tag names, and
+/// attribute values, in order.
+fn markup_segments(scanned: &str) -> (Segments, Segments) {
+    let mut segments: Segments = Vec::new();
+    let mut rest = scanned;
+    while !rest.is_empty() {
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            segments.push(residual_segment(&sanitize_sentinel(&rest[..end]), true));
+            rest = &rest[end..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(close) => {
+                    segments.push(residual_segment(&sanitize_sentinel(&after[..close]), false));
+                    rest = &after[close + "-->".len()..];
+                }
+                None => {
+                    segments.push(residual_segment(&sanitize_sentinel(after), false));
+                    break;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with("<?") {
+            match rest.find("?>") {
+                Some(close) => {
+                    let content = markup_content(&rest[..close + "?>".len()]);
+                    segments.push(residual_segment(&sanitize_sentinel(content), false));
+                    rest = &rest[close + "?>".len()..];
+                }
+                None => break,
+            }
+            continue;
+        }
+        // A tag: runs to the first `>` outside quotes.
+        let bytes = rest.as_bytes();
+        let mut quote = 0u8;
+        let mut close = None;
+        for (index, byte) in bytes.iter().enumerate().skip(1) {
+            match (quote, byte) {
+                (0, b'"' | b'\'') => quote = *byte,
+                (0, b'>') => {
+                    close = Some(index);
+                    break;
+                }
+                (q, b) if *b == q => quote = 0,
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            segments.push(residual_segment(&sanitize_sentinel(rest), false));
+            break;
+        };
+        let inner = rest[1..close].trim_start_matches('/');
+        let (name_end, name) = read_name(inner, 0).unwrap_or((0, ""));
+        if !name.is_empty() {
+            segments.push(residual_segment(&sanitize_sentinel(name), false));
+        }
+        // Attribute values, quoted or bare.
+        let mut pos = name_end;
+        let inner_bytes = inner.as_bytes();
+        while pos < inner_bytes.len() {
+            while pos < inner_bytes.len()
+                && (inner_bytes[pos].is_ascii_whitespace() || inner_bytes[pos] == b'/')
+            {
+                pos += 1;
+            }
+            let Some((attr_end, _)) = read_name(inner, pos) else {
+                break;
+            };
+            pos = attr_end;
+            while pos < inner_bytes.len() && inner_bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= inner_bytes.len() || inner_bytes[pos] != b'=' {
+                continue;
+            }
+            pos += 1;
+            while pos < inner_bytes.len() && inner_bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= inner_bytes.len() {
+                break;
+            }
+            if inner_bytes[pos] == b'"' || inner_bytes[pos] == b'\'' {
+                match scan_quoted(inner, pos, inner_bytes[pos]) {
+                    Some(value_close) => {
+                        segments.push(residual_segment(
+                            &decode_entities(&inner[pos + 1..value_close]),
+                            false,
+                        ));
+                        pos = value_close + 1;
+                    }
+                    None => break,
+                }
+            } else {
+                let value_start = pos;
+                while pos < inner_bytes.len()
+                    && !inner_bytes[pos].is_ascii_whitespace()
+                    && inner_bytes[pos] != b'/'
+                {
+                    pos += 1;
+                }
+                segments.push(residual_segment(
+                    &decode_entities(&inner[value_start..pos]),
+                    false,
+                ));
+            }
+        }
+        rest = &rest[close + 1..];
+    }
+    segments.retain(|segment| !segment.text.is_empty());
+    let text_segments: Segments = segments
+        .iter()
+        .filter(|segment| segment.direct)
+        .cloned()
+        .collect();
+    (segments, text_segments)
 }
 
 /// The name scan plus the encoded-token pass: a token whose
@@ -2052,6 +2718,137 @@ Host: api.opensuse.org";
         let redacted = redact_body(r#"{"next":"https%3A%2F%2Fhost.example%2Fhome","name":"keep"}"#);
         assert!(redacted.contains("keep"), "{redacted}");
         assert!(redacted.contains("host.example"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_body_redacts_xml_credentials_split_across_transparent_markup() {
+        // Transparent markup (comment, processing instruction, empty
+        // or child element) does not split the element's text for a
+        // reader, so it must not split the credential check either:
+        // the frame's concatenated text is judged as one value.
+        for body in [
+            "<next>Bearer <!--x-->MARKERvalue123</next>",
+            "<next>Bearer<?x y?>MARKERvalue123</next>",
+            "<next>Bearer <b/>MARKERvalue123</next>",
+            r#"<next>Bearer <b id="1"/>MARKERvalue123</next>"#,
+            "<next>Bearer <b></b>MARKERvalue123</next>",
+            "<next>Bearer <b>MARKERvalue123</b></next>",
+            "<next><b>Bearer </b>MARKERvalue123</next>",
+            "<next>Bearer <![CDATA[ ]]><!--x-->MARKERvalue123</next>",
+            "<next>tok<!--x-->en=MARKERvalue123</next>",
+            "<next>ghp_<!--x-->MARKERvalue1234567890abcd</next>",
+            "<next>Bearer<!--x-->MARKERvalue123</next>",
+            "<next><a>Keep</a><b>Bearer </b>MARKERvalue123</next>",
+            r#"<next title="Bearer ">MARKERvalue123</next>"#,
+            r#"<a x="Bearer " y="MARKERvalue123">keep</a>"#,
+            r#"<a x="Bearer " y="MARKERvalue123"/>"#,
+            "<next>Bearer <!--MARKERvalue123--></next>",
+            "<next>Bearer <?x MARKERvalue123?></next>",
+            "<a/>Bearer <!--x-->MARKERvalue123<b/>",
+            "<next>Bearer <b title=\"MARKERvalue123\"/></next>",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        // An unknown entity stands for whatever its (redacted)
+        // DOCTYPE declares, so both readings are judged.
+        let body = "<!DOCTYPE x [<!ENTITY foo \" \">]><next>Bearer&foo;MARKERvalue123</next>";
+        assert!(
+            !redact_body(body).contains("MARKER"),
+            "{}",
+            redact_body(body)
+        );
+        let body = "<next>tok&foo;en=MARKERvalue123</next>";
+        assert!(
+            !redact_body(body).contains("MARKER"),
+            "{}",
+            redact_body(body)
+        );
+        // Benign split prose and benign structured XML keep content.
+        let body = "<p>the <b>bearer</b> token expired</p>";
+        assert_eq!(redact_body(body), body);
+        let body =
+            r#"<package name="geectl"><title>Keep</title><data name="id">1</data></package>"#;
+        assert_eq!(redact_body(body), body);
+        // A partial value redacted in one segment continues into
+        // the next: the continuation must not leak.
+        for body in [
+            "<next>Authorization: Bearer <!--x-->MARKERvalue123</next>",
+            "<next>token=partial<!--x-->MARKERvalue123</next>",
+            "<next>Bearer abcdefgh<!--x-->MARKERvalue123</next>",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_body_redacts_credentials_split_across_structured_segments() {
+        // The same per-segment gap in the other structured shapes:
+        // JSON string segments and argv words are judged joined,
+        // not only one by one.
+        for body in [
+            r#"{"next":["Bearer ","MARKERvalue123"],"name":"keep"}"#,
+            r#"{"a":"Bearer ","b":"MARKERvalue123"}"#,
+            r#"{"Bearer ":"MARKERvalue123"}"#,
+            "see Bearer <!--x-->MARKERvalue123 end",
+        ] {
+            let redacted = redact_body(body);
+            assert!(!redacted.contains("MARKER"), "{body} -> {redacted}");
+        }
+        let args: Vec<String> = ["Bearer", "MARKERvalue123"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!mask_argv(&args).join(" ").contains("MARKER"));
+        // Benign structured content keeps its shape.
+        let body = r#"{"name":"keep","title":"Bearer token expired"}"#;
+        assert!(redact_body(body).contains("keep"), "{}", redact_body(body));
+    }
+
+    #[test]
+    fn redact_body_bounds_nested_encoding_peeling() {
+        // Peeling is capped and fails closed past the cap: a deeply
+        // nested encoding redacts in bounded time instead of
+        // costing a full scan per layer.
+        let mut nested = "Bearer%20MARKERvalue123".to_string();
+        for _ in 0..4000 {
+            nested = nested.replace('%', "%25");
+        }
+        let body = format!("next={nested}&name=keep");
+        let start = std::time::Instant::now();
+        let redacted = redact_body(&body);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("name=keep"), "{redacted}");
+        // A benign value nested past the cap still redacts: past
+        // the cap the layers are not peeled, so the value is not
+        // proven benign.
+        let mut nested = "hello%20world".to_string();
+        for _ in 0..20 {
+            nested = nested.replace('%', "%25");
+        }
+        let redacted = redact_body(&format!("next={nested}&name=keep"));
+        assert!(!redacted.contains("hello"), "{redacted}");
+        assert!(redacted.contains("name=keep"), "{redacted}");
+        // A nested-encoded credentialed URL in prose is bounded
+        // the same way through the URL sanitizer.
+        let mut nested = "https%3A%2F%2Fuser%3AMARKERpw%40host.example%2Fx".to_string();
+        for _ in 0..2000 {
+            nested = nested.replace('%', "%25");
+        }
+        let start = std::time::Instant::now();
+        let redacted = redact_body(&format!("see https://host.example/r/{nested} end"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
     }
 
     #[test]
