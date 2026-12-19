@@ -1658,6 +1658,37 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
     offenders
 }
 
+/// The length of an attribute prefix (`#[...]` or
+/// `#![...]`) at the start of `tokens`, or 0 when the
+/// tokens do not start with one. Nested groups inside
+/// the attribute bracket count toward its close.
+fn attribute_prefix_len(tokens: &[MacroToken]) -> usize {
+    let bracket = match tokens {
+        [MacroToken::Punct('#'), MacroToken::Open('['), ..] => 1,
+        [
+            MacroToken::Punct('#'),
+            MacroToken::Punct('!'),
+            MacroToken::Open('['),
+            ..,
+        ] => 2,
+        _ => return 0,
+    };
+    let mut depth = 0usize;
+    for (offset, token) in tokens[bracket..].iter().enumerate() {
+        match token {
+            MacroToken::Open(_) => depth += 1,
+            MacroToken::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return bracket + offset + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
 /// True when the group opening at `open` is a call or
 /// macro argument list: a callable expression directly
 /// precedes it (a name, a path or turbofish call, a macro
@@ -1666,8 +1697,10 @@ fn silencing_allows(tokens: &[MacroToken]) -> Vec<(usize, String)> {
 /// arguments (`make_cmd!{$b}`, `make_cmd{$b}`) from a
 /// block receiver (`{ $b }.spawn()`). A keyword
 /// introducing the grouped expression
-/// (`return ($b).spawn()`, `unsafe { $b }.spawn()`) and
-/// a bare `!` negation do not make it one.
+/// (`return ($b).spawn()`, `unsafe { $b }.spawn()`), a
+/// bare `!` negation, and an attribute bracket
+/// (`#[cfg(unix)] { $b }.spawn()`) do not make it one;
+/// an index group (`cmds[0]($b)`) does.
 fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
     // A turbofish call (`make_cmd::<_>($b)`): the `<`
     // matching the `>` before the group follows a `::`.
@@ -1707,6 +1740,35 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
         }
         false
     };
+    // An attribute bracket close (`#[cfg(unix)] { $b }`)
+    // is not a callable; an index close (`cmds[0]($b)`)
+    // is. The matching open tells them apart.
+    let attribute_close = |close: usize| {
+        let mut depth = 0usize;
+        for back in (0..=close).rev() {
+            match tokens.get(back) {
+                Some(MacroToken::Close) => depth += 1,
+                Some(MacroToken::Open('[')) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (back > 0
+                            && matches!(tokens.get(back - 1), Some(MacroToken::Punct('#'))))
+                            || (back >= 2
+                                && matches!(tokens.get(back - 1), Some(MacroToken::Punct('!')))
+                                && matches!(tokens.get(back - 2), Some(MacroToken::Punct('#'))));
+                    }
+                }
+                Some(MacroToken::Open(_)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
     let callable_name = |at: usize| match tokens.get(at) {
         Some(MacroToken::Ident(name, _)) => !matches!(
             name.as_str(),
@@ -1724,7 +1786,7 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
                 | "const"
                 | "loop"
         ),
-        Some(MacroToken::Close) => true,
+        Some(MacroToken::Close) => !attribute_close(at),
         Some(MacroToken::Punct('>')) => turbofish_before(at),
         _ => false,
     };
@@ -1755,7 +1817,9 @@ fn group_is_call_arguments(tokens: &[MacroToken], open: usize) -> bool {
 /// `$b.$m::<_, _>()`), and a grouped simple receiver
 /// (`($b).spawn()`, `(&b).spawn()`, `(&mut $b).spawn()`,
 /// `{ $b }.spawn()`, `({ $b }).spawn()`,
-/// `{ unsafe { $b } }.spawn()`, `{ 'a: { $b } }.spawn()`),
+/// `{ unsafe { $b } }.spawn()`, `{ 'a: { $b } }.spawn()`,
+/// `{ #[cfg(unix)] $b }.spawn()`,
+/// `#[cfg(unix)] { $b }.spawn()`),
 /// which reads the same as the plain receiver. A
 /// `.spawn(` on a chained receiver reads as a group boundary
 /// before the dot and is left alone here: the chain root is
@@ -1938,6 +2002,9 @@ fn macro_bypasses(
                 let mut inner_at = open + 1;
                 // Unwrap nested groups and references, with
                 // the `mut` of a mutable borrow (`&mut $b`),
+                // an attribute before the receiver or a
+                // nested group (`{ #[cfg(unix)] $b }`,
+                // `{ #[allow(dead_code)] unsafe { $b } }`),
                 // and a block keyword or label before a
                 // nested brace group (`{ unsafe { $b } }`,
                 // `{ 'a: { $b } }`). A nested brace group
@@ -1957,38 +2024,62 @@ fn macro_bypasses(
                     // `async`, `loop`, with the `move` of
                     // `async move`) or a label (`'a:`)
                     // directly before a nested brace group,
-                    // or a label before such a keyword: the
-                    // group is the block, so skip the prefix
-                    // and keep unwrapping.
-                    let block_prefix = match inner {
-                        [MacroToken::Ident(name, _), MacroToken::Open('{'), ..]
-                            if matches!(name.as_str(), "unsafe" | "const" | "async" | "loop") =>
+                    // or a label before such a keyword, with
+                    // an attribute run between the prefix
+                    // and the group: the group is the
+                    // block, so skip the prefix and keep
+                    // unwrapping.
+                    let block_prefix = {
+                        let is_keyword = |at: usize| {
+                            matches!(inner.get(at), Some(MacroToken::Ident(name, _))
+                            if matches!(
+                                name.as_str(),
+                                "unsafe" | "const" | "async" | "loop"
+                            ))
+                        };
+                        let is_brace =
+                            |at: usize| matches!(inner.get(at), Some(MacroToken::Open('{')));
+                        // The token after any attribute
+                        // run starting at `at`.
+                        let after_attributes = |at: usize| {
+                            let mut at = at;
+                            loop {
+                                let attribute =
+                                    attribute_prefix_len(inner.get(at..).unwrap_or(&[]));
+                                if attribute == 0 {
+                                    return at;
+                                }
+                                at += attribute;
+                            }
+                        };
+                        if matches!(inner.first(), Some(MacroToken::Ident(name, _)) if name == "async")
+                            && matches!(inner.get(1), Some(MacroToken::Ident(name, _)) if name == "move")
+                            && is_brace(after_attributes(2))
                         {
+                            2
+                        } else if is_keyword(0) && is_brace(after_attributes(1)) {
                             1
+                        } else if matches!(
+                            inner,
+                            [
+                                MacroToken::Punct('\''),
+                                MacroToken::Ident(..),
+                                MacroToken::Punct(':'),
+                                ..
+                            ]
+                        ) && (is_brace(after_attributes(3))
+                            || is_keyword(after_attributes(3)))
+                        {
+                            3
+                        } else {
+                            0
                         }
-                        [
-                            MacroToken::Ident(name, _),
-                            MacroToken::Ident(mv, _),
-                            MacroToken::Open('{'),
-                            ..,
-                        ] if name == "async" && mv == "move" => 2,
-                        [
-                            MacroToken::Punct('\''),
-                            MacroToken::Ident(..),
-                            MacroToken::Punct(':'),
-                            MacroToken::Open('{'),
-                            ..,
-                        ] => 3,
-                        [
-                            MacroToken::Punct('\''),
-                            MacroToken::Ident(..),
-                            MacroToken::Punct(':'),
-                            MacroToken::Ident(name, _),
-                            ..,
-                        ] if matches!(name.as_str(), "unsafe" | "const" | "async" | "loop") => 3,
-                        _ => 0,
                     };
-                    if grouped {
+                    let attribute = attribute_prefix_len(inner);
+                    if attribute > 0 {
+                        inner = &inner[attribute..];
+                        inner_at += attribute;
+                    } else if grouped {
                         inner = &inner[1..inner.len() - 1];
                         inner_at += 1;
                     } else if block_prefix > 0 && matches!(inner.last(), Some(MacroToken::Close)) {
@@ -3367,6 +3458,39 @@ mod tests {
             "macro_rules! m { ($b:ident) => { fn f() { let v = (&'a mut $b).spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = { &'a mut $b }.spawn(|| {}); } } }",
             "macro_rules! m { ($b:ident) => { fn f() { let v = (&raw const $b).spawn(|| {}); } } }",
+            // An attribute before the receiver, a nested
+            // block keyword or label, or the grouped
+            // receiver itself composes the same receiver.
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[allow(dead_code)] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg_attr(unix, allow(dead_code))] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { { #![allow(dead_code)] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[allow(dead_code)] unsafe { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe { #[cfg(unix)] $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { #[cfg(unix)] { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { #[allow(dead_code)] ($b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] #[allow(dead_code)] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = (#[cfg(unix)] $b).spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] ($b) }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] &mut $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] &'a mut $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] *$b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] 'a: { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { 'a: #[cfg(unix)] { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] async move { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] const { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe #[cfg(unix)] { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { unsafe { #[allow(dead_code)] unsafe { $b } } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { #[cfg(unix)] #[allow(dead_code)] { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { #[cfg(unix)] unsafe { $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($a:ident, $b:ident) => { fn f() { let v = { #[$a(dead_code)] $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident, $s:ident) => { fn f() { let v = { #[cfg(unix)] $b }.spawn_scoped($s, || {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] self.b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(unix)] loop { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #[cfg(any(unix, windows))] &raw mut $b }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { let v = { #![allow(dead_code)] unsafe { $b } }.spawn(|| {}); } } }",
+            "macro_rules! m { ($b:ident) => { fn f() { #[cfg(unix)] 'a: { $b }.spawn(|| {}); } } }",
             "fn f(b: std::thread::Builder) { { b }.spawn(|| {}); }",
             "fn f() { let cmd = { std::thread::Builder::new() }; cmd.spawn(|| {}); }",
         ] {
@@ -3468,6 +3592,21 @@ mod tests {
             "fn f(cmd: &mut std::process::Command) { unsafe { cmd }.spawn(); }",
             "fn f() { { crate::env::command(\"git\") }.spawn(); }",
             "fn f() { let x = { crate::env::command(\"git\") }; x.spawn(); }",
+            // An attribute-wrapped command receiver and
+            // macro arguments stay wrapped; an index
+            // group before call arguments is a chain,
+            // not an attribute.
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { #[cfg(unix)] cmd }.spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { { #[cfg(unix)] unsafe { cmd } }.spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { #[cfg(unix)] { cmd }.spawn(); } } }",
+            "macro_rules! m { () => { fn f(cmd: &mut std::process::Command) { #[allow(dead_code)] (cmd).spawn(); } } }",
+            "macro_rules! m { ($b:ident) => { { #[cfg(unix)] make_cmd!{$b} }.spawn() } }",
+            "macro_rules! m { ($b:ident) => { { #[cfg(unix)] make_cmd{$b} }.spawn() } }",
+            "macro_rules! m { ($b:ident) => { #[cfg(unix)] make_cmd!{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident) => { #[cfg(unix)] make_cmd{$b}.spawn() } }",
+            "macro_rules! m { ($b:ident) => { { unsafe { #[cfg(unix)] make_cmd!{$b} } }.spawn() } }",
+            "macro_rules! m { ($b:ident) => { cmds[0]($b).spawn() } }",
+            "macro_rules! m { ($b:ident) => { #[cfg(unix)] cmds[$b].spawn() } }",
         ] {
             let offenders = env_bypass_offenders(source).expect("probe source parses");
             assert!(offenders.is_empty(), "flagged {source}: {offenders:?}");
