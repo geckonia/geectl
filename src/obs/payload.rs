@@ -22,7 +22,7 @@ use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::local_build::{UrlDownloader, local_build_for_check};
+use crate::local_build::local_build_for_check;
 use crate::maintainership::Maintainership;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
 use crate::pull_request::{
@@ -32,7 +32,7 @@ use crate::spec::{SpecInfo, parse_spec};
 use crate::text::has_suffix_ci;
 use crate::validators::{
     EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
-    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, target_kind_for,
+    has_pending_url_downloads, partition_findings, target_kind_for,
 };
 use crate::xml::xml_escape;
 use std::cell::RefCell;
@@ -6024,13 +6024,7 @@ impl<'a> SrFiling<'a> {
         // scan would need no download, masking registry errors
         // that must refuse first; when a download is pending and
         // the construction fails, the failure becomes a
-        // source-url-mechanism finding on the run instead. When
-        // podman is absent the downloads cannot run, so the ctx
-        // carries no downloader and the validator reports
-        // `skipped` instead of failing the mechanism; the
-        // two-stage rule (§5) refuses registry errors first,
-        // otherwise a missing podman. A package with no pending
-        // download never constructs a vertical or probes podman.
+        // source-url-mechanism finding on the run instead.
         let md5s: HashMap<String, String> = source_listing
             .entries
             .iter()
@@ -6056,17 +6050,11 @@ impl<'a> SrFiling<'a> {
         } else {
             (None, None)
         };
-        let podman_available = downloader_vertical
-            .as_ref()
-            .map(|vertical| vertical.podman_available())
-            .unwrap_or(true);
-        let downloader: Option<&(dyn UrlDownloader + Send + Sync)> = match &downloader_vertical {
-            Some(vertical) if podman_available => Some(vertical),
-            _ => None,
-        };
         let ctx = ValidationCtx {
             target_kind: Some(target_kind_for(&payload.target_project)),
-            downloader,
+            downloader: downloader_vertical
+                .as_ref()
+                .map(|v| v.submission_downloader()),
             committed: Some(&committed),
             ..ValidationCtx::default()
         };
@@ -6100,23 +6088,6 @@ impl<'a> SrFiling<'a> {
                 registry.skipped(&source_view, target_view.as_ref(), ctx),
             );
             return Err(GeectlError::new(ErrorKind::InvalidInput, message));
-        }
-        if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
-            // The refusal carries its findings on the report too,
-            // like the error refusal above: the report holds the
-            // whole run, not only the refusing half.
-            let mut findings = errors;
-            findings.extend(warnings);
-            *self.validator_report.borrow_mut() = ValidatorReport::new(
-                findings,
-                registry.skipped(&source_view, target_view.as_ref(), ctx),
-            );
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing to submit {source} to {target}: podman is required to verify URL Source: entries but was not found",
-                ),
-            ));
         }
         *self.validator_report.borrow_mut() = ValidatorReport::new(
             warnings,
@@ -14438,30 +14409,26 @@ mod tests {
     }
 
     #[test]
-    fn check_source_validators_refuses_without_podman_when_a_download_is_pending() {
+    fn check_source_validators_detects_mismatch_without_podman() {
         let _env = crate::obs::test_support::pin_effective_env_unset();
         run_test_in_subprocess(
-            "obs::payload::tests::check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper",
+            "obs::payload::tests::check_source_validators_detects_mismatch_without_podman_subprocess_helper",
             &[("PATH", "/nonexistent"), ("GEectl_PODMAN_SUBPROCESS", "1")],
         );
     }
 
     /// Helper run only as a subprocess by
-    /// `check_source_validators_refuses_without_podman_when_a_download_is_pending`:
+    /// `check_source_validators_detects_mismatch_without_podman`:
     /// podman availability is read off PATH, which cannot be
     /// scrubbed in-process without changing what other tests in
     /// the shared process resolve. Run directly it does nothing.
     #[test]
-    fn check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper()
-    {
+    fn check_source_validators_detects_mismatch_without_podman_subprocess_helper() {
         if crate::env::var("GEectl_PODMAN_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
-        // A clean run with a pending download refuses for the
-        // missing podman — and the refusal carries its findings on
-        // the report too, like the error refusal above: a warning
-        // from a fake validator rides along, so the report holds
-        // the whole run, not only the refusing half.
+        let _proxy = crate::http::tests::pin_proxy_env_unset();
+        let server = crate::http::tests::LoopbackServer::serve("different-bytes");
         use crate::validators::{SourceValidator, ValidationCtx};
         struct WarningValidator;
         impl SourceValidator for WarningValidator {
@@ -14486,7 +14453,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n%changelog\n",
+                &format!("# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: {}/foo-2.0.tar.gz\n%changelog\n", server.url()),
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
@@ -14513,25 +14480,15 @@ mod tests {
             .check_source_validators(&factory_payload())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string()
-                .contains("podman is required to verify URL Source: entries"),
-            "refusal names the missing podman: {err}"
-        );
-        // The refusal carries its findings on the report too: the
-        // warning the run produced is recorded, not dropped.
+        assert!(err.to_string().contains("source-url-mismatch"), "{err}");
+        let request = server.request().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("authorization:"));
+        assert!(!request.contains("cookie:"));
         let findings = filing.validator_findings();
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].rule, "fake-warning");
-        assert_eq!(findings[0].severity.as_str(), "warning");
-        assert!(
-            filing
-                .validator_skipped()
-                .iter()
-                .any(|line| line == "skipped: source-urls: no downloader"),
-            "no-downloader skip is recorded: {:?}",
-            filing.validator_skipped()
-        );
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].rule, "source-url-mismatch");
+        assert_eq!(findings[1].rule, "fake-warning");
+        assert_eq!(findings[1].severity.as_str(), "warning");
     }
 
     #[test]

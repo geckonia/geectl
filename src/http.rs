@@ -1201,6 +1201,18 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
     None
 }
 
+/// Source mirrors follow redirects but never share OBS credentials or cookies.
+pub(crate) fn source_agent(total: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(proxy_from_env())
+        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
+        .timeout_per_read(Some(DEFAULT_READ_TIMEOUT))
+        .timeout_global(Some(total))
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
+        .into()
+}
+
 /// Attach the `NO_PROXY` list to a parsed proxy. `Proxy::new`
 /// carries no list, so the proxy is rebuilt through the
 /// builder from its parsed parts — protocol, host, port,
@@ -4411,7 +4423,7 @@ impl HttpClient for UreqClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::obs::test_support::RestoreVar;
     use std::sync::Arc;
@@ -7556,7 +7568,7 @@ mod tests {
     /// loopback only, fixture credentials only, never a real endpoint
     /// and never a real credential. The accept/read are bounded (5s)
     /// so a test that never connects fails instead of hanging the suite.
-    struct LoopbackServer {
+    pub(crate) struct LoopbackServer {
         port: u16,
         handle: std::thread::JoinHandle<Option<String>>,
     }
@@ -7604,12 +7616,12 @@ mod tests {
 
         /// Answer one request with raw `response` bytes: for
         /// bodies that are not valid UTF-8, which cannot be a `String`.
-        fn serve_raw(response: Vec<u8>) -> Self {
+        pub(crate) fn serve_raw(response: Vec<u8>) -> Self {
             let (port, handle) = Self::serve_once(response);
             LoopbackServer { port, handle }
         }
 
-        fn serve(body: &'static str) -> Self {
+        pub(crate) fn serve(body: &'static str) -> Self {
             Self::serve_status(body, 200)
         }
 
@@ -7626,7 +7638,7 @@ mod tests {
 
         /// Answer 302 to `location`: the client must follow it, and
         /// must not carry the Authorization header to the target.
-        fn serve_redirect(location: &str) -> Self {
+        pub(crate) fn serve_redirect(location: &str) -> Self {
             let response = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -7634,13 +7646,13 @@ mod tests {
             LoopbackServer { port, handle }
         }
 
-        fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             format!("http://127.0.0.1:{}/test", self.port)
         }
 
         /// The recorded request (method line, headers, body), if the
         /// client connected.
-        fn request(self) -> Option<String> {
+        pub(crate) fn request(self) -> Option<String> {
             self.handle.join().ok().flatten()
         }
 
@@ -11510,7 +11522,7 @@ mod tests {
 
     /// Pin every proxy variable unset, so the ambient
     /// environment cannot change what the client picks up.
-    fn pin_proxy_env_unset() -> Vec<RestoreVar> {
+    pub(crate) fn pin_proxy_env_unset() -> Vec<RestoreVar> {
         [
             "ALL_PROXY",
             "all_proxy",

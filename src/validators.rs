@@ -15,8 +15,7 @@
 //! The version-downgrade guard is the fourth: it refuses a filed
 //! `Version:` older than the target's on a release target, and
 //! allows it on Tumbleweed. The source-URL check is the fifth: it
-//! downloads every URL `Source:` in the new file set inside the
-//! local-build service container and compares each download with
+//! downloads every URL `Source:` in the new file set and compares it with
 //! the committed file, returning one error finding per mismatch or
 //! unreachable URL. It is the one validator that fetches: its
 //! downloader and committed side arrive through the run context,
@@ -1777,8 +1776,7 @@ pub(crate) fn check_url_sources(
 /// whose URL sources are all pure-skipped (service-generated,
 /// unresolved macro, no committed file, non-http(s)) never needs
 /// podman at all. A scan failure counts as pending: the validator
-/// must run to report the mechanism error instead of a podman
-/// refusal masking it.
+/// must run to report the mechanism error.
 pub(crate) fn has_pending_url_downloads(
     new_files: &EffectivePackage,
     committed: &dyn CommittedFiles,
@@ -1787,21 +1785,6 @@ pub(crate) fn has_pending_url_downloads(
         Ok(scan) => !scan.pending.is_empty(),
         Err(_) => true,
     }
-}
-
-/// Whether the run must refuse for a missing podman after the
-/// registry ran: registry errors refuse first — the caller refuses
-/// on those before asking — so a missing podman refuses only when
-/// the registry is otherwise clean and a download is still
-/// pending. A package with no pending download never probes
-/// podman at all. Shared by the precommit gate and the filing
-/// check so the two sites cannot drift apart.
-pub(crate) fn refuse_for_missing_podman(
-    errors: &[Finding],
-    has_pending_downloads: bool,
-    podman_available: bool,
-) -> bool {
-    errors.is_empty() && has_pending_downloads && !podman_available
 }
 
 /// The per-source pure skip lines of a scan: `skipped:
@@ -2733,27 +2716,6 @@ mod tests {
     }
 
     #[test]
-    fn refuse_for_missing_podman_only_refuses_a_clean_run_with_pending_downloads() {
-        let errors = vec![Finding::error("fake-rule", "fake problem".to_string())];
-        assert!(
-            refuse_for_missing_podman(&[], true, false),
-            "clean run, pending downloads, no podman refuses"
-        );
-        assert!(
-            !refuse_for_missing_podman(&[], true, true),
-            "podman present never refuses"
-        );
-        assert!(
-            !refuse_for_missing_podman(&[], false, false),
-            "no pending downloads never probes podman"
-        );
-        assert!(
-            !refuse_for_missing_podman(&errors, true, false),
-            "registry errors refuse first, not podman"
-        );
-    }
-
-    #[test]
     fn has_pending_url_downloads_is_false_for_pure_skipped_sources() {
         // A package whose URL sources are all pure-skipped needs
         // no podman: service-generated, unresolved macro, no
@@ -2800,8 +2762,6 @@ mod tests {
 
     #[test]
     fn has_pending_url_downloads_counts_a_scan_failure_as_pending() {
-        // The validator must run to report the mechanism error
-        // instead of a podman refusal masking it.
         assert!(
             has_pending_url_downloads(&url_view(URL_SPEC), &FailingCommitted),
             "a scan failure counts as pending"
