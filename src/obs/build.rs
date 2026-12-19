@@ -6,6 +6,8 @@ use super::Repository;
 use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
+use super::parse_directory;
+use super::parse_linkinfo;
 use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
@@ -1023,6 +1025,56 @@ pub struct JobHistoryEntry {
     pub reason: Option<String>,
     /// The md5 the job verified against.
     pub verifymd5: Option<String>,
+}
+
+/// One row of a revision-bound build display: a package (or one
+/// multibuild flavor) in one repository/architecture cell, with
+/// the state proven for the display's revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildDisplayRow {
+    /// The repository the row belongs to.
+    pub repository: String,
+    /// The architecture the row belongs to.
+    pub arch: String,
+    /// The multibuild flavor, when the row is a flavor build;
+    /// None for the plain package.
+    pub flavor: Option<String>,
+    /// The full package name the row reports: `pkg` or
+    /// `pkg:flavor`.
+    pub package: String,
+    /// The proven state: `succeeded`, `failed`, `broken` or
+    /// `unresolvable` when revision-bound; `scheduled` or
+    /// `building` for confirmed branch activity; `unknown`
+    /// otherwise. A `broken`/`unresolvable` row without
+    /// `revision_bound` is the matrix state, unproven for the
+    /// revision.
+    pub state: String,
+    /// Whether `state` is proven for the display's revision:
+    /// the latest completed job for the cell built the expanded
+    /// sources of that revision and ended in `state`.
+    pub revision_bound: bool,
+}
+
+/// A revision-bound build display for one package at one
+/// unexpanded source revision: one row per
+/// repository/architecture/flavor cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildDisplay {
+    pub project: String,
+    pub package: String,
+    /// The unexpanded source srcmd5 the display binds to.
+    pub revision: String,
+    /// The expanded srcmd5 the jobs must match: the revision
+    /// itself for an unlinked package, the link expansion's
+    /// srcmd5 for a linked one. None when the expansion could
+    /// not be proven for the revision.
+    pub expanded_srcmd5: Option<String>,
+    pub rows: Vec<BuildDisplayRow>,
+    /// The read was partial: the source head moved, a cell
+    /// belonged to another project, the link expansion was
+    /// unproven, or a confirming read failed. Rows still report
+    /// what was proven; nothing unproven reads as bound.
+    pub incomplete: bool,
 }
 
 /// Parse a `<buildinfo ...>...</buildinfo>` document into the error
@@ -4519,6 +4571,258 @@ impl<'a> ObsClient<'a> {
         parse_job_history(&body)
     }
 
+    /// The revision-bound build display for `package` at the
+    /// unexpanded source revision `revision` (a srcmd5): one row
+    /// per repository/architecture/flavor cell of the
+    /// multibuild-expanded results matrix, each row's state
+    /// proven for that revision or honestly unproven.
+    ///
+    /// A terminal state (`succeeded`, `failed`, `broken`,
+    /// `unresolvable`) is `revision_bound` only when the latest
+    /// completed job for the cell (`_jobhistory`, completed jobs
+    /// only) ended in that state on the expanded sources of
+    /// `revision` — for a linked package the expansion is read
+    /// with `expand=1&rev=<revision>` and must carry
+    /// `linkinfo.lsrcmd5 == revision` with no expansion error.
+    /// `scheduled` is confirmed through `_status` and `building`
+    /// through `_jobstatus`; both are branch activity, never
+    /// revision proof, so they report unbound. Dirty cells,
+    /// missing statuses, unproven expansions and every other
+    /// code report `unknown` (a matrix `broken`/`unresolvable`
+    /// keeps its code, unbound). The source head must sit at
+    /// `revision` before and after the read: a moved head
+    /// reports no rows and `incomplete`, never rows bound to the
+    /// wrong revision. A confirming read that fails marks the
+    /// display `incomplete` and its row `unknown`.
+    /// Requires OBS credentials.
+    pub fn build_display(
+        &self,
+        project: &str,
+        package: &str,
+        revision: &str,
+    ) -> Result<BuildDisplay, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if !is_md5(revision) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS source revision: {revision:?} is not a srcmd5"),
+            ));
+        }
+        self.require_build_credentials()?;
+        let display = |expanded_srcmd5, rows, incomplete| BuildDisplay {
+            project: project.to_string(),
+            package: package.to_string(),
+            revision: revision.to_string(),
+            expanded_srcmd5,
+            rows,
+            incomplete,
+        };
+        let head = self.list_files(project, package, None, false)?;
+        if head.srcmd5.as_deref() != Some(revision) {
+            return Ok(display(None, Vec::new(), true));
+        }
+        let linked = head.linkinfo.is_some()
+            || head.link_error.is_some()
+            || head.entries.iter().any(|entry| entry.name == "_link");
+        let mut incomplete = false;
+        let expanded_srcmd5 = if linked {
+            self.expanded_srcmd5(project, package, revision)
+                .ok()
+                .flatten()
+        } else {
+            Some(revision.to_string())
+        };
+        if expanded_srcmd5.is_none() {
+            incomplete = true;
+        }
+        let matrix = self.results(
+            project,
+            &ResultsQuery {
+                package: Some(package.to_string()),
+                multibuild: true,
+                ..ResultsQuery::default()
+            },
+        )?;
+        let mut rows = Vec::new();
+        for cell in &matrix.results {
+            if cell.project != project {
+                incomplete = true;
+                continue;
+            }
+            let statuses: Vec<(&PackageBuildStatus, Option<String>)> = if cell.dirty {
+                Vec::new()
+            } else {
+                cell.statuses
+                    .iter()
+                    .filter_map(|status| {
+                        if status.package == package {
+                            Some((status, None))
+                        } else {
+                            status
+                                .package
+                                .strip_prefix(package)
+                                .and_then(|rest| rest.strip_prefix(':'))
+                                .filter(|flavor| !flavor.is_empty())
+                                .map(|flavor| (status, Some(flavor.to_string())))
+                        }
+                    })
+                    .collect()
+            };
+            if statuses.is_empty() {
+                rows.push(BuildDisplayRow {
+                    repository: cell.repository.clone(),
+                    arch: cell.arch.clone(),
+                    flavor: None,
+                    package: package.to_string(),
+                    state: "unknown".to_string(),
+                    revision_bound: false,
+                });
+                continue;
+            }
+            for (status, flavor) in statuses {
+                let (state, revision_bound) = self.confirm_display_state(
+                    project,
+                    cell,
+                    status,
+                    expanded_srcmd5.as_deref(),
+                    &mut incomplete,
+                );
+                rows.push(BuildDisplayRow {
+                    repository: cell.repository.clone(),
+                    arch: cell.arch.clone(),
+                    flavor,
+                    package: status.package.clone(),
+                    state,
+                    revision_bound,
+                });
+            }
+        }
+        let head = self.list_files(project, package, None, false)?;
+        if head.srcmd5.as_deref() != Some(revision) {
+            return Ok(display(expanded_srcmd5, Vec::new(), true));
+        }
+        Ok(display(expanded_srcmd5, rows, incomplete))
+    }
+
+    /// The expanded srcmd5 of a linked package at `revision`:
+    /// the `expand=1&rev=<revision>` directory's srcmd5, proven
+    /// by `linkinfo.lsrcmd5 == revision` and no expansion error.
+    /// None when the expansion is unproven for the revision.
+    fn expanded_srcmd5(
+        &self,
+        project: &str,
+        package: &str,
+        revision: &str,
+    ) -> Result<Option<String>, GeectlError> {
+        let url = build_url(
+            &self.base,
+            &["source", project, package],
+            &[("expand", "1"), ("rev", revision)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let listing = parse_directory(&body)?;
+        let Some(link) = parse_linkinfo(&body)? else {
+            return Ok(None);
+        };
+        if link.error.is_some() || link.lsrcmd5.as_deref() != Some(revision) {
+            return Ok(None);
+        }
+        Ok(listing.srcmd5.filter(|srcmd5| is_md5(srcmd5)))
+    }
+
+    /// Confirm one matrix status for the display: the proven
+    /// state and whether it is revision-bound. A confirming read
+    /// that fails marks `incomplete` and proves nothing.
+    fn confirm_display_state(
+        &self,
+        project: &str,
+        cell: &BuildResult,
+        status: &PackageBuildStatus,
+        expanded_srcmd5: Option<&str>,
+        incomplete: &mut bool,
+    ) -> (String, bool) {
+        let unknown = || ("unknown".to_string(), false);
+        match status.code.as_str() {
+            "scheduled" => {
+                match self.build_status(project, &status.package, &cell.repository, &cell.arch) {
+                    Ok(Some(code)) if code == "scheduled" => ("scheduled".to_string(), false),
+                    Ok(_) => unknown(),
+                    Err(_) => {
+                        *incomplete = true;
+                        unknown()
+                    }
+                }
+            }
+            "building" => {
+                match self.job_status(project, &status.package, &cell.repository, &cell.arch) {
+                    Ok(Some(job))
+                        if job.code == "building"
+                            && job.result.is_none()
+                            && job.endtime.is_none()
+                            && job.arch.as_ref().is_none_or(|arch| arch == &cell.arch) =>
+                    {
+                        ("building".to_string(), false)
+                    }
+                    Ok(_) => unknown(),
+                    Err(_) => {
+                        *incomplete = true;
+                        unknown()
+                    }
+                }
+            }
+            code @ ("succeeded" | "failed" | "broken" | "unresolvable") => {
+                let Some(expanded) = expanded_srcmd5 else {
+                    return if matches!(code, "broken" | "unresolvable") {
+                        (code.to_string(), false)
+                    } else {
+                        unknown()
+                    };
+                };
+                match self.job_history(
+                    project,
+                    &cell.repository,
+                    &cell.arch,
+                    Some(&status.package),
+                    Some(1),
+                    None,
+                ) {
+                    Ok(jobs) => match jobs.as_slice() {
+                        [job]
+                            if job.package == status.package
+                                && job.code == code
+                                && job.srcmd5.as_deref() == Some(expanded)
+                                && job
+                                    .repository
+                                    .as_ref()
+                                    .is_none_or(|repo| repo == &cell.repository)
+                                && job.arch.as_ref().is_none_or(|arch| arch == &cell.arch) =>
+                        {
+                            (code.to_string(), true)
+                        }
+                        _ if matches!(code, "broken" | "unresolvable") => (code.to_string(), false),
+                        _ => unknown(),
+                    },
+                    Err(_) => {
+                        *incomplete = true;
+                        if matches!(code, "broken" | "unresolvable") {
+                            (code.to_string(), false)
+                        } else {
+                            unknown()
+                        }
+                    }
+                }
+            }
+            _ => unknown(),
+        }
+    }
+
     /// The built files for `package` in `repository`/`arch`: the
     /// binary RPMs plus the build artifacts (`_buildenv`,
     /// `_statistics`, `rpmlint.log`, the `.src.rpm`, `-debuginfo` and
@@ -7445,6 +7749,180 @@ mod tests {
             None,
             &repos
         ));
+    }
+
+    const DISPLAY_REV: &str = "0123456789abcdef0123456789abcdef";
+
+    fn display_http(head: &str, matrix: &str) -> FakeHttp {
+        FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/home:test/foo", head)
+            .with_get(
+                "https://api.opensuse.org/build/home:test/_result?package=foo&multibuild=1",
+                matrix,
+            )
+    }
+
+    #[test]
+    fn build_display_binds_terminal_rows_to_the_revision() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/><status package=\"foo:test\" code=\"succeeded\"/></result></resultlist>";
+        let http = display_http(&head, matrix)
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+                &format!("<jobhistlist><jobhist package=\"foo\" code=\"failed\" srcmd5=\"{DISPLAY_REV}\"/></jobhistlist>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo%3Atest&limit=1",
+                &format!("<jobhistlist><jobhist package=\"foo:test\" code=\"succeeded\" srcmd5=\"{DISPLAY_REV}\"/></jobhistlist>"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(!display.incomplete);
+        assert_eq!(display.expanded_srcmd5.as_deref(), Some(DISPLAY_REV));
+        assert_eq!(display.rows.len(), 2);
+        assert_eq!(display.rows[0].state, "failed");
+        assert!(display.rows[0].revision_bound);
+        assert_eq!(display.rows[0].flavor, None);
+        assert_eq!(display.rows[1].state, "succeeded");
+        assert!(display.rows[1].revision_bound);
+        assert_eq!(display.rows[1].flavor.as_deref(), Some("test"));
+        assert_eq!(display.rows[1].package, "foo:test");
+    }
+
+    #[test]
+    fn build_display_stale_job_is_unknown_not_bound() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
+        let http = display_http(&head, matrix).with_get(
+            "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+            "<jobhistlist><jobhist package=\"foo\" code=\"succeeded\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></jobhistlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(!display.incomplete);
+        assert_eq!(display.rows[0].state, "unknown");
+        assert!(!display.rows[0].revision_bound);
+    }
+
+    #[test]
+    fn build_display_scheduled_and_building_are_unbound_activity() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"building\" state=\"building\"><status package=\"foo\" code=\"scheduled\"/></result><result project=\"home:test\" repository=\"standard\" arch=\"aarch64\" code=\"building\" state=\"building\"><status package=\"foo\" code=\"building\"/></result></resultlist>";
+        let http = display_http(&head, matrix)
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/foo/_status",
+                "<status package=\"foo\" code=\"scheduled\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/aarch64/foo/_jobstatus",
+                "<jobstatus code=\"building\"><arch>aarch64</arch></jobstatus>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(!display.incomplete);
+        assert_eq!(display.rows[0].state, "scheduled");
+        assert!(!display.rows[0].revision_bound);
+        assert_eq!(display.rows[1].state, "building");
+        assert!(!display.rows[1].revision_bound);
+    }
+
+    #[test]
+    fn build_display_dirty_and_missing_cells_are_unknown() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"foo.spec\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"true\"><status package=\"foo\" code=\"succeeded\"/></result><result project=\"home:test\" repository=\"standard\" arch=\"aarch64\" code=\"published\" state=\"published\"></result></resultlist>";
+        let http = display_http(&head, matrix);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert_eq!(display.rows.len(), 2);
+        assert!(
+            display
+                .rows
+                .iter()
+                .all(|row| row.state == "unknown" && !row.revision_bound)
+        );
+    }
+
+    #[test]
+    fn build_display_linked_package_binds_through_the_expansion() {
+        let expanded = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"_link\"/><linkinfo project=\"devel:example\" package=\"foo\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"failed\"/></result></resultlist>";
+        let http = display_http(&head, matrix)
+            .with_get(
+                &format!("https://api.opensuse.org/source/home:test/foo?expand=1&rev={DISPLAY_REV}"),
+                &format!("<directory name=\"foo\" srcmd5=\"{expanded}\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{DISPLAY_REV}\" xsrcmd5=\"{expanded}\"/></directory>"),
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+                &format!("<jobhistlist><jobhist package=\"foo\" code=\"failed\" srcmd5=\"{expanded}\"/></jobhistlist>"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(!display.incomplete);
+        assert_eq!(display.expanded_srcmd5.as_deref(), Some(expanded));
+        assert_eq!(display.rows[0].state, "failed");
+        assert!(display.rows[0].revision_bound);
+    }
+
+    #[test]
+    fn build_display_unproven_expansion_is_incomplete_and_unbound() {
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"_link\"/><linkinfo project=\"devel:example\" package=\"foo\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"unresolvable\"/></result></resultlist>";
+        let http = display_http(&head, matrix).with_get(
+            &format!("https://api.opensuse.org/source/home:test/foo?expand=1&rev={DISPLAY_REV}"),
+            "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" error=\"patch failed\"/></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(display.incomplete);
+        assert_eq!(display.expanded_srcmd5, None);
+        assert_eq!(display.rows[0].state, "unresolvable");
+        assert!(!display.rows[0].revision_bound);
+    }
+
+    #[test]
+    fn build_display_moved_head_reports_no_rows() {
+        let head = "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\"/></directory>";
+        let http = FakeHttp::new().with_get("https://api.opensuse.org/source/home:test/foo", head);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let display = client
+            .build_display("home:test", "foo", DISPLAY_REV)
+            .unwrap();
+        assert!(display.incomplete);
+        assert!(display.rows.is_empty());
+    }
+
+    #[test]
+    fn build_display_rejects_a_non_srcmd5_revision_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.build_display("home:test", "foo", "42").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
