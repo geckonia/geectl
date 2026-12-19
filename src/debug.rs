@@ -1222,24 +1222,40 @@ fn leaf_for_join_masked(original: &str, rendered: &str) -> String {
 /// either order. Both the full leaf sequence (names and
 /// values) and the value-only sequence are judged, glued and
 /// space-joined; a `[redacted]` leaf is a barrier the join
-/// does not cross. Only the preview window is judged — past
-/// it nothing prints — so a large body costs a bounded check.
+/// does not cross. The joined scan of one segment is bounded
+/// by a byte budget, and the budget fails closed: a segment
+/// that outgrows it with leaves still unjudged counts as
+/// carrying a credential, so the caller suppresses whole.
+/// Counting original leaf bytes cannot bound what prints — a
+/// masked leaf renders far shorter than its original, so a
+/// following leaf enters the printed preview however long
+/// the masked original was — and stopping the scan there
+/// printed that leaf unjudged.
 fn joined_leaves_carry_credential(all: &[String], values: &[String]) -> bool {
-    const WINDOW: usize = 8192;
+    const BUDGET: usize = 8192;
     for leaves in [all, values] {
         let mut segment: Vec<&str> = Vec::new();
         let mut segment_len = 0usize;
         let mut segments: Vec<Vec<&str>> = Vec::new();
-        for leaf in leaves {
+        for (index, leaf) in leaves.iter().enumerate() {
+            if segment_len > BUDGET {
+                // Leaves past the budget are unjudged joined:
+                // fail closed unless nothing but barriers and
+                // empty leaves remains, which carries nothing.
+                if leaves[index..]
+                    .iter()
+                    .any(|leaf| !leaf.is_empty() && leaf != REDACTED)
+                {
+                    return true;
+                }
+                break;
+            }
             if leaf == REDACTED {
                 if !segment.is_empty() {
                     segments.push(std::mem::take(&mut segment));
                     segment_len = 0;
                 }
                 continue;
-            }
-            if segment_len > WINDOW {
-                break;
             }
             segment_len += leaf.len();
             segment.push(leaf);
@@ -1620,10 +1636,9 @@ fn redact_xml_body(body: &str) -> BodyPreview {
 /// A body that is one URL: parsed whole by the `url` crate,
 /// sanitized by the shared URL sanitizer (userinfo stripped,
 /// credential query/fragment values redacted), and suppressed
-/// when the sanitized form still carries a credential — an
-/// entity-spelled pair separator (`&#38;token=...`) is not a
-/// pair the sanitizer splits, so the residual detector
-/// suppresses instead of judging readings.
+/// when the sanitized form still reads as carrying a
+/// credential — the residual detector suppresses instead of
+/// judging readings of a credential assignment.
 fn redact_url_body(body: &str) -> BodyPreview {
     let trimmed = body.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) || !trimmed.contains("://")
@@ -3306,6 +3321,39 @@ mod tests {
         );
         assert_eq!(redact_text_leaf("bad input"), "bad input");
     }
+
+    #[test]
+    fn joined_leaf_scan_budget_fails_closed() {
+        // A masked first leaf longer than the joined-scan
+        // budget renders short, so the next leaf enters the
+        // printed preview: when the scan budget runs out
+        // before that leaf is judged joined, the preview
+        // suppresses whole instead of printing it unjudged.
+        let bearer = format!("Bearer {}", "a".repeat(9000));
+        let body = format!(r#"["{bearer}","MARKERcontinuation123"]"#);
+        let preview = format_body_preview(&body);
+        assert!(!preview.contains("MARKER"), "{preview}");
+        assert!(preview.contains("suppressed"), "{preview}");
+        // The same split across XML text leaves suppresses.
+        let body = format!("<r><a>{bearer}</a><b>MARKERcontinuation123</b></r>");
+        let preview = format_body_preview(&body);
+        assert!(!preview.contains("MARKER"), "{preview}");
+        assert!(preview.contains("suppressed"), "{preview}");
+        // Benign leaves past the budget suppress too: the
+        // budget is a fail-closed bound, not a truncation the
+        // preview can hide behind.
+        let leaves: Vec<String> = (0..200)
+            .map(|i| format!(r#""leaf{i:04}-{}""#, "x".repeat(64)))
+            .collect();
+        let body = format!("[{}]", leaves.join(","));
+        assert!(format_body_preview(&body).contains("suppressed"));
+        // A single huge benign leaf has no following leaf to
+        // leave unjudged and still previews truncated.
+        let body = format!(r#"["{}"]"#, "x".repeat(9000));
+        let preview = format_body_preview(&body);
+        assert!(preview.contains("[truncated,"), "{preview}");
+    }
+
     #[test]
     fn credential_name_beside_value_never_prints() {
         // Name/value pattern on every body surface, prose
