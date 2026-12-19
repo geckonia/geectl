@@ -2077,12 +2077,102 @@ pub(crate) fn normalize_name(name: &str) -> String {
 /// fails closed. Over-matching only redacts more, which is
 /// the safe direction. The match is on the name only; the
 /// value is never inspected.
+/// Short credential names judged as whole name parts only:
+/// `auth` as a stem would redact every `author`, `key` every
+/// `monkey`. A part is a run of alphanumerics between
+/// separators, so `x-auth`, `api-key`, and `session_id` hit
+/// while `author` and `monkey` do not.
+const CREDENTIAL_NAME_PARTS: &[&str] = &[
+    "auth", "session", "key", "jwt", "otp", "sid", "private", "refresh",
+];
+
 pub(crate) fn is_credential_name(name: &str) -> bool {
     let normalized = normalize_name(name);
-    normalized.contains(UNRESOLVABLE_NAME)
+    if normalized.contains(UNRESOLVABLE_NAME)
         || CREDENTIAL_NAME_STEMS
             .iter()
             .any(|candidate| normalized.contains(candidate))
+    {
+        return true;
+    }
+    let decoded = decode_name_spelling(name);
+    decoded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            CREDENTIAL_NAME_PARTS
+                .iter()
+                .any(|candidate| part.eq_ignore_ascii_case(candidate))
+        })
+}
+
+/// True when free text carries a credential assignment: a
+/// credential stem or name part immediately followed by a
+/// separator in the folded text — case folded, fullwidth
+/// folded, separators and invisible format characters dropped,
+/// so `api key=`, `api.key:` and `pass\u{200b}word=` read as
+/// the assignment they spell, and attached punctuation
+/// (`password]value`) counts as the separator it is. The
+/// caller peels encoding layers
+/// first ([`decode_name_spelling`]); an unresolvable name
+/// sentinel in the text also counts, failing closed. This is a
+/// detector for whole-leaf masking/suppression, never a
+/// span redactor: over-matching only masks more.
+pub(crate) fn text_has_credential_assignment(text: &str) -> bool {
+    if text.contains(UNRESOLVABLE_NAME) {
+        return true;
+    }
+    // Two foldings judged: separators dropped (`api.key=`
+    // reads `apikey=`) and attached punctuation kept as a
+    // separator marker (`password]value`, `token/value` read
+    // as assignments). Whitespace never marks: `user not
+    // found` is prose, not an assignment.
+    let chars: Vec<char> = text.chars().collect();
+    let folded_char = |c: char| -> Option<char> {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            Some(c.to_ascii_lowercase())
+        } else {
+            None
+        }
+    };
+    let mut dropped = String::new();
+    let mut marked = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        if let Some(folded) = folded_char(c) {
+            dropped.push(folded);
+            marked.push(folded);
+            continue;
+        }
+        if c == '=' || c == ':' {
+            dropped.push(c);
+            marked.push(c);
+            continue;
+        }
+        if c.is_whitespace() || is_name_format_char(c) || matches!(c, '-' | '_' | '.') || c == '~' {
+            // Name separators glue a name together; they do
+            // not separate a name from a value.
+            continue;
+        }
+        let prev_alnum = index > 0 && folded_char(chars[index - 1]).is_some();
+        let next_alnum = chars
+            .get(index + 1)
+            .is_some_and(|&next| folded_char(next).is_some());
+        if prev_alnum && next_alnum {
+            marked.push(':');
+        }
+    }
+    let stems = CREDENTIAL_NAME_STEMS
+        .iter()
+        .copied()
+        .chain(CREDENTIAL_NAME_PARTS.iter().copied());
+    stems.into_iter().any(|stem| {
+        [dropped.as_str(), marked.as_str()].iter().any(|folded| {
+            folded.contains(&format!("{stem}=")) || folded.contains(&format!("{stem}:"))
+        })
+    })
 }
 
 /// True when `name` is credential-bearing under the shared

@@ -7511,8 +7511,8 @@ mod tests {
 </request>"#;
 
     /// The malformed target listing the loopback server answers
-    /// with: no `<directory>` element, so the parse fails carrying
-    /// this body as its preview.
+    /// with: no `<directory>` element, so the parse fails; the
+    /// body does not parse, so no preview carries it.
     const MALFORMED_TARGET_BODY: &str = "not-a-directory-marker-7f3a9";
 
     /// The exact kind-only diagnostic line the failed target lookup
@@ -7521,9 +7521,10 @@ mod tests {
     const FAILED_LOOKUP_DIAGNOSTIC: &str = "target revision lookup for home:foo/bar failed: server_error: the server returned an error; target commit stays unknown";
 
     /// The exact transport body-preview line the failed listing
-    /// read emits under --debug-body.
+    /// read emits under --debug-body: the body does not parse,
+    /// so the preview suppresses it whole.
     const FAILED_LOOKUP_BODY_PREVIEW: &str =
-        "http: GET /source/home:foo/bar response body (28 bytes): not-a-directory-marker-7f3a9";
+        "http: GET /source/home:foo/bar response body (28 bytes): <body suppressed, 28 bytes>";
 
     /// Bind the loopback server answering the show read and one
     /// malformed target listing. Returns the port and the listener;
@@ -7743,10 +7744,9 @@ mod tests {
             .filter(|line| line.contains(MALFORMED_TARGET_BODY))
             .map(String::as_str)
             .collect();
-        assert_eq!(
-            marker_lines,
-            [FAILED_LOOKUP_BODY_PREVIEW],
-            "the transport preview is the only captured line containing the body marker: {lines:?}"
+        assert!(
+            marker_lines.is_empty(),
+            "no captured line contains the unparsable body marker: {lines:?}"
         );
         assert_ne!(
             diagnostic, preview,

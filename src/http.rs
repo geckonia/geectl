@@ -4011,7 +4011,7 @@ fn json_error_message(body: &str) -> Option<String> {
 
 /// Clean a server diagnosis for the error message: strip terminal controls, redact credential shapes (the diagnosis is echoed into the error and the debug retry line, so a credential the server names must not ride along), collapse to one line, cap it. Redaction runs before the cap, so a secret cannot straddle the cap boundary. An empty result is no diagnosis.
 fn clean_summary(raw: &str) -> Option<String> {
-    let summary = crate::debug::redact_body(&strip_terminal_controls(raw));
+    let summary = crate::debug::redact_text_leaf(&strip_terminal_controls(raw));
     let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary: String = summary.chars().take(STATUS_SUMMARY_MAX_CHARS).collect();
     if summary.is_empty() {
