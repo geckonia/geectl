@@ -144,8 +144,9 @@ pub(crate) fn pin_effective_env_unset() -> Vec<RestoreVar> {
 type HeaderCall = (String, Vec<(String, String)>);
 
 /// One recorded `get_bytes_with_headers` call: the URL, the
-/// (name, value) header pairs it carried, and the byte cap.
-type CappedBytesCall = (String, Vec<(String, String)>, usize);
+/// (name, value) header pairs it carried, the byte cap, and
+/// whether credentials travelled with it.
+type CappedBytesCall = (String, Vec<(String, String)>, usize, bool);
 
 /// One canned GET answer carrying a Retry-After signal on error.
 type SignalResult = Result<String, (ErrorKind, RetryAfterSignal)>;
@@ -1271,8 +1272,8 @@ impl HttpClient for FakeHttp {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             max_bytes,
+            !matches!(credentials, Credentials::None),
         ));
-        let _ = credentials;
         // A canned error wins over a canned body, as on `get_bytes`:
         // the capped read must not bypass an error a test canned for
         // the URL.
