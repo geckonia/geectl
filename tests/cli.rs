@@ -13473,7 +13473,7 @@ fn bump_version_stale_check_scopes_to_release_surfaces() {
         format!("geectl {current}\n"),
     )
     .expect("write docs fixture");
-    let workflow = dir.0.join(".github/workflows/dependency-review.yml");
+    let workflow = dir.0.join(".github/workflows/lint.yml");
     let mut text = fs::read_to_string(&workflow).expect("read workflow");
     text.push_str(&format!("# unrelated tool {current}\n"));
     fs::write(&workflow, text).expect("write workflow fixture");
@@ -13481,7 +13481,7 @@ fn bump_version_stale_check_scopes_to_release_surfaces() {
         vec![
             "add",
             "docs/stale-version-fixture.md",
-            ".github/workflows/dependency-review.yml",
+            ".github/workflows/lint.yml",
         ],
         vec![
             "-c",
@@ -13517,7 +13517,7 @@ fn bump_version_stale_check_scopes_to_release_surfaces() {
         "bump names the stale docs copy: {stderr}"
     );
     assert!(
-        !stderr.contains("dependency-review.yml"),
+        !stderr.contains("lint.yml"),
         "bump does not name the unrelated workflow occurrence: {stderr}"
     );
     let out = git(&["worktree", "remove", "--force", wt], &repo);
