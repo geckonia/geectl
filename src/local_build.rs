@@ -5526,8 +5526,10 @@ impl<'a> LocalBuild<'a> {
             // target reads as the engine's refusal, not as a
             // generic engine failure scraped from the log.
             let verdict_line = match &buildcrab_verdict {
-                Some(verdict) => format!("{}; ", verdict.failure_summary()),
-                None => String::new(),
+                Some(verdict) if !verdict.is_success() => {
+                    format!("{}; ", verdict.failure_summary())
+                }
+                _ => String::new(),
             };
             let mut message = format!(
                 "build of {package} failed with exit code {}; {verdict_line}log at {}; tail:\n{tail}",
@@ -6505,12 +6507,6 @@ impl BuildContainer {
             }
         };
         match parse_verdict(&text) {
-            Ok(verdict) if verdict.contract_version != BUILDCRAB_CONTRACT_VERSION => {
-                synthesized_failure_verdict(format!(
-                    "the buildcrab verdict speaks contract version {}, geectl speaks {BUILDCRAB_CONTRACT_VERSION}",
-                    verdict.contract_version
-                ))
-            }
             Ok(verdict)
                 if verdict
                     .backend
