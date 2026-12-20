@@ -39,6 +39,7 @@
 //! ride in the JSON payload only (a DOCUMENTED omission).
 
 use crate::auth::EnvObsAuth;
+use crate::buildcrab::{BuildEngine, BuildcrabOptions};
 use crate::config;
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -52,9 +53,37 @@ use crate::obs::{DryRun, ObsClient};
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
 use crate::table::with_header;
 use crate::validators::ValidatorRegistry;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+/// The engine selection flags on `local-build build`, hidden
+/// while buildcrab claims no target: selecting it surfaces the
+/// engine's refusal, it does not build.
+#[derive(Debug, Args)]
+pub struct EngineFlags {
+    /// The build engine: `stock` (the `build` package in the
+    /// container, the default) or `buildcrab` (the pinned
+    /// buildcrab binary delivered into the container).
+    #[arg(long, default_value = "stock", value_parser = ["stock", "buildcrab"], hide = true)]
+    engine: String,
+    /// The pinned buildcrab binary to deliver into the
+    /// container. Defaults to `build.buildcrab_binary` in
+    /// the config; a missing binary refuses, never falls
+    /// back to the stock engine.
+    #[arg(long, hide = true)]
+    buildcrab_binary: Option<PathBuf>,
+    /// The distro the buildcrab request names (e.g.
+    /// `openSUSE:Factory`). Defaults to
+    /// `build.buildcrab_distro` in the config.
+    #[arg(long, hide = true)]
+    buildcrab_distro: Option<String>,
+    /// The distro release the buildcrab request names.
+    /// Defaults to `build.buildcrab_distro_release` in the
+    /// config.
+    #[arg(long, hide = true)]
+    buildcrab_distro_release: Option<String>,
+}
 
 /// The `local-build` subcommands. Names are the library operation
 /// names in kebab-case, grouped under the top-level noun.
@@ -210,6 +239,10 @@ pub enum LocalBuildCommand {
         /// Timeout in seconds for the whole run.
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
+        /// The engine selection (hidden flags; see
+        /// `EngineFlags`).
+        #[command(flatten)]
+        engine_flags: Box<EngineFlags>,
     },
     /// Wipe a build root: delete its contents (the lock file
     /// stays). A mutation: dry-run is the default (only the
@@ -371,6 +404,11 @@ fn validated_build_request(
     keep_rpms: Option<&PathBuf>,
     prefer_packages: Option<&PathBuf>,
     timeout_secs: u64,
+    engine: &str,
+    buildcrab_binary: Option<&PathBuf>,
+    buildcrab_distro: Option<&str>,
+    buildcrab_distro_release: Option<&str>,
+    config: &config::Config,
     live: bool,
 ) -> Result<BuildRequest, GeectlError> {
     let mut req = BuildRequest::new(directory.to_path_buf(), project, repo, arch);
@@ -388,6 +426,30 @@ fn validated_build_request(
     req.prefer_packages = prefer_packages.cloned();
     req.timeout_secs = timeout_secs;
     req.dry_run = !live;
+    req.engine = BuildEngine::from_name(engine)?;
+    // The buildcrab options resolve flag over config. They are
+    // set when the engine is buildcrab, or when any buildcrab
+    // flag is named beside the stock engine — the validator
+    // refuses that combination instead of ignoring the flags.
+    let binary = buildcrab_binary
+        .cloned()
+        .or_else(|| config.build_buildcrab_binary.as_ref().map(PathBuf::from));
+    let distro = buildcrab_distro
+        .map(str::to_string)
+        .or_else(|| config.build_buildcrab_distro.clone());
+    let distro_release = buildcrab_distro_release
+        .map(str::to_string)
+        .or_else(|| config.build_buildcrab_distro_release.clone());
+    let flags_named = buildcrab_binary.is_some()
+        || buildcrab_distro.is_some()
+        || buildcrab_distro_release.is_some();
+    if req.engine == BuildEngine::Buildcrab || flags_named {
+        req.buildcrab = Some(BuildcrabOptions {
+            binary: binary.unwrap_or_default(),
+            distro: distro.unwrap_or_default(),
+            distro_release,
+        });
+    }
     validate_build_request(&req)?;
     Ok(req)
 }
@@ -463,6 +525,7 @@ pub fn run_local_build(
         keep_rpms,
         prefer_packages,
         timeout_secs,
+        engine_flags,
     } = &command
     {
         Some(validated_build_request(
@@ -483,6 +546,11 @@ pub fn run_local_build(
             keep_rpms.as_ref(),
             prefer_packages.as_ref(),
             *timeout_secs,
+            &engine_flags.engine,
+            engine_flags.buildcrab_binary.as_ref(),
+            engine_flags.buildcrab_distro.as_deref(),
+            engine_flags.buildcrab_distro_release.as_deref(),
+            &effective.config,
             live,
         )?)
     } else {
@@ -691,6 +759,7 @@ pub fn run_local_build(
                 "privileged": privileged,
                 "keep_rpms": keep_rpms,
                 "prefer_packages": prefer_packages,
+                "engine": record.engine.name(),
                 "dry_run": !live,
                 "periodic_auto_install": auto_install_notice,
                 "services": services,
@@ -1038,6 +1107,21 @@ fn render_build(record: &BuildRecord) -> String {
                 if let Some(prefer) = &plan.prefer_packages {
                     lines.push(format!("prefer-packages: {}", prefer.display()));
                 }
+                if let Some(buildcrab) = &plan.buildcrab {
+                    lines.push(format!("engine: {}", plan.engine.name()));
+                    lines.push(format!(
+                        "buildcrab: {} (pin {}, contract {})",
+                        buildcrab.binary.display(),
+                        buildcrab.pin.sha,
+                        buildcrab.pin.contract_version
+                    ));
+                    match &buildcrab.distro_release {
+                        Some(release) => {
+                            lines.push(format!("distro: {} {release}", buildcrab.distro))
+                        }
+                        None => lines.push(format!("distro: {}", buildcrab.distro)),
+                    }
+                }
                 lines.join("\n")
             }
             None => "no plan".to_string(),
@@ -1076,6 +1160,12 @@ fn render_build(record: &BuildRecord) -> String {
             "engine: {}",
             record.engine_version.as_deref().unwrap_or("<unknown>")
         ));
+        if record.engine == BuildEngine::Buildcrab {
+            lines.push(format!("engine-kind: {}", record.engine.name()));
+        }
+        if let Some(verdict) = &record.buildcrab_verdict {
+            lines.push(format!("buildcrab-verdict: {}", verdict.failure_summary()));
+        }
         if record.root_reused {
             lines.push(format!("root: {} (reused)", record.root_path.display()));
         } else {
@@ -1602,6 +1692,38 @@ mod tests {
                 assert!(!trust_all_projects);
                 assert!(!refresh_image);
                 assert_eq!(timeout_secs, 3600);
+            }
+            _ => panic!("wrong variant"),
+        }
+        // The hidden engine flags parse; the stock engine is the
+        // default when they are absent.
+        match parse(&[
+            "geectl",
+            "local-build",
+            "build",
+            "/tmp/pkg",
+            "--project",
+            "home:foo",
+            "--repository",
+            "standard",
+            "--engine",
+            "buildcrab",
+            "--buildcrab-binary",
+            "/opt/buildcrab",
+            "--buildcrab-distro",
+            "openSUSE:Factory",
+        ]) {
+            LocalBuildCommand::Build { engine_flags, .. } => {
+                assert_eq!(engine_flags.engine, "buildcrab");
+                assert_eq!(
+                    engine_flags.buildcrab_binary,
+                    Some(PathBuf::from("/opt/buildcrab"))
+                );
+                assert_eq!(
+                    engine_flags.buildcrab_distro.as_deref(),
+                    Some("openSUSE:Factory")
+                );
+                assert_eq!(engine_flags.buildcrab_distro_release, None);
             }
             _ => panic!("wrong variant"),
         }
@@ -2504,6 +2626,8 @@ mod tests {
             trusted_foreign_projects: Vec::new(),
             dry_run: false,
             plan: None,
+            engine: BuildEngine::Stock,
+            buildcrab_verdict: None,
         }
     }
 
@@ -2545,7 +2669,11 @@ mod tests {
                     "--root=/tmp/root".to_string(),
                     "foo.spec".to_string(),
                 ],
+                engine: BuildEngine::Stock,
+                buildcrab: None,
             }),
+            engine: BuildEngine::Stock,
+            buildcrab_verdict: None,
         }
     }
 

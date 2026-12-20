@@ -81,6 +81,13 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::auth::{OBS_CREDENTIALS_HINT, split_api_url};
+use crate::buildcrab::{
+    BUILDCRAB_CONTAINER_BINARY, BUILDCRAB_CONTRACT_VERSION, BUILDCRAB_PINNED_SHA,
+    BUILDCRAB_REQUIRED_CAPABILITIES, BuildEngine, BuildcrabDependency, BuildcrabDistro,
+    BuildcrabInfo, BuildcrabOptions, BuildcrabPin, BuildcrabRequest, BuildcrabRootLayout,
+    BuildcrabVerdict, check_info_against_pin, parse_info, parse_verdict,
+    synthesized_failure_verdict, validate_buildcrab_options,
+};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::{self, Config};
@@ -184,6 +191,12 @@ const RPMLIST: &str = ".rpmlist";
 const BUILDCONFIG: &str = ".buildconfig";
 /// The build record file inside a build root.
 const BUILD_RECORD: &str = ".geectl-build-record.json";
+/// The buildcrab request file inside a build root.
+const BUILDCRAB_REQUEST: &str = ".buildcrab-request.json";
+/// The buildcrab verdict file inside a build root.
+const BUILDCRAB_VERDICT: &str = ".buildcrab-verdict.json";
+/// The buildcrab info file inside a build root.
+const BUILDCRAB_INFO: &str = ".buildcrab-info.json";
 /// The image sidecar in the cache dir (last refresh per image).
 const IMAGE_SIDECAR: &str = "image.json";
 /// The global eviction lock in the cache dir.
@@ -267,6 +280,13 @@ pub struct BuildRequest {
     pub timeout_secs: u64,
     /// Print the plan and touch nothing.
     pub dry_run: bool,
+    /// Which engine runs the build: the stock `build` script by
+    /// default, buildcrab only when selected explicitly.
+    pub engine: BuildEngine,
+    /// The buildcrab inputs (binary, distro target): required
+    /// when `engine` is buildcrab, refused with the stock engine
+    /// so the selection is never a silent no-op.
+    pub buildcrab: Option<BuildcrabOptions>,
 }
 
 impl BuildRequest {
@@ -294,6 +314,8 @@ impl BuildRequest {
             prefer_packages: None,
             timeout_secs: DEFAULT_BUILD_TIMEOUT_SECS,
             dry_run: false,
+            engine: BuildEngine::Stock,
+            buildcrab: None,
         }
     }
 
@@ -366,6 +388,19 @@ pub struct CacheStats {
     /// downloaded.
     pub pkg_preferred: u64,
     pub sccache_hits: Option<u64>,
+}
+
+/// What `prepare_deps` resolved: the cache stats, the stock
+/// engine's rpmlist, the preinstall image used, whether sccache
+/// resolved, and the structured dep set the buildcrab request
+/// carries.
+#[derive(Debug)]
+struct PreparedDeps {
+    cache: CacheStats,
+    rpmlist: String,
+    used_preinstall: Option<String>,
+    sccache: bool,
+    dependencies: Vec<BuildcrabDependency>,
 }
 
 impl std::ops::AddAssign for CacheStats {
@@ -466,8 +501,28 @@ pub struct EnginePlan {
     /// The directory preferred RPMs are taken from, when
     /// `--prefer-packages` was passed.
     pub prefer_packages: Option<PathBuf>,
-    /// The in-container engine argv, `build` first, spec last.
+    /// The in-container engine argv, `build` first, spec last. A
+    /// buildcrab plan carries the `buildcrab run` argv instead.
     pub argv: Vec<String>,
+    /// Which engine the plan runs.
+    #[serde(default)]
+    pub engine: BuildEngine,
+    /// The buildcrab pin and target, when the plan selects
+    /// buildcrab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildcrab: Option<BuildcrabPlan>,
+}
+
+/// The buildcrab half of an engine plan: the pin the delivered
+/// binary must match and the target its request names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct BuildcrabPlan {
+    pub pin: BuildcrabPin,
+    /// The host binary delivered into the container.
+    pub binary: PathBuf,
+    pub distro: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro_release: Option<String>,
 }
 
 /// The build record: the typed result of one build. Written to
@@ -542,6 +597,17 @@ pub struct BuildRecord {
     /// invocation.
     pub dry_run: bool,
     pub plan: Option<EnginePlan>,
+    /// Which engine ran the build. Records written before the
+    /// selection existed read as the stock engine.
+    #[serde(default)]
+    pub engine: BuildEngine,
+    /// The buildcrab verdict, when the buildcrab engine ran: the
+    /// authoritative outcome a consumer (freshcrab) reads through
+    /// geectl instead of speaking to the engine itself. A missing
+    /// or invalid engine verdict is recorded as the synthesized
+    /// failure verdict geectl built from its own observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildcrab_verdict: Option<BuildcrabVerdict>,
 }
 
 /// The result of `build-shell`: the in-container command's exit
@@ -1546,7 +1612,139 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             "build timeout must be greater than 0 seconds",
         ));
     }
+    validate_engine_selection(req)?;
     Ok(())
+}
+
+/// The engine-selection rules, checked before anything runs. The
+/// stock engine refuses buildcrab inputs (a silent no-op would
+/// read as a buildcrab build that never happened); buildcrab
+/// requires its inputs and refuses the shapes it cannot honour
+/// yet, naming each one instead of dropping it: `--no-init` (the
+/// request carries no reused-root form geectl proves),
+/// `--preinstall-image` (an unhonoured contract field),
+/// `--privileged` (the rootless shape is the proven delivery
+/// shape), and a multibuild flavor (the rpm backend refuses the
+/// `variant` field at init). Dependency flags from the buildinfo
+/// travel faithfully and refuse at the engine naming the flag.
+fn validate_engine_selection(req: &BuildRequest) -> Result<(), GeectlError> {
+    match req.engine {
+        BuildEngine::Stock => {
+            if req.buildcrab.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "buildcrab options need the buildcrab engine: select it explicitly or drop the options",
+                ));
+            }
+            Ok(())
+        }
+        BuildEngine::Buildcrab => {
+            let Some(options) = &req.buildcrab else {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "the buildcrab engine needs a binary and a distro target: set build.buildcrab_binary and build.buildcrab_distro in the config file, or pass --buildcrab-binary and --buildcrab-distro",
+                ));
+            };
+            if options.binary.as_os_str().is_empty() || options.distro.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "the buildcrab engine needs a binary and a distro target: set build.buildcrab_binary and build.buildcrab_distro in the config file, or pass --buildcrab-binary and --buildcrab-distro",
+                ));
+            }
+            validate_buildcrab_options(options)?;
+            for (flag, set) in [
+                ("--no-init", req.noinit),
+                ("--preinstall-image", req.preinstall_image),
+                ("--privileged", req.privileged),
+            ] {
+                if set {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "{flag} is not supported with the buildcrab engine; refusing instead of dropping it"
+                        ),
+                    ));
+                }
+            }
+            if let Some(flavor) = &req.flavor {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "multibuild flavor {flavor:?} is not supported with the buildcrab engine: the rpm backend refuses the variant field"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The in-container buildcrab argv: the delivered binary, the
+/// request file, the verdict file. The same shape the dry-run
+/// plan carries, so the plan is the invocation.
+fn buildcrab_argv(engine_root: &Path) -> Vec<String> {
+    vec![
+        BUILDCRAB_CONTAINER_BINARY.to_string(),
+        "run".to_string(),
+        engine_root.join(BUILDCRAB_REQUEST).display().to_string(),
+        engine_root.join(BUILDCRAB_VERDICT).display().to_string(),
+    ]
+}
+
+/// The buildcrab half of a plan, when the request selects it.
+fn buildcrab_plan(req: &BuildRequest) -> Option<BuildcrabPlan> {
+    if req.engine != BuildEngine::Buildcrab {
+        return None;
+    }
+    let options = req.buildcrab.as_ref()?;
+    Some(BuildcrabPlan {
+        pin: BuildcrabPin::current(),
+        binary: std::path::absolute(&options.binary).unwrap_or_else(|_| options.binary.clone()),
+        distro: options.distro.clone(),
+        distro_release: options.distro_release.clone(),
+    })
+}
+
+/// The contract request for one buildcrab build. The recipe is
+/// the spec file name inside the source directory; the root
+/// layout's topdir sits under `.build.packages` so both engines'
+/// outputs collect the same way; the log path is the root's
+/// `.build.log`, the file `build-log` reads for either engine.
+fn buildcrab_request(
+    req: &BuildRequest,
+    spec: &Path,
+    source_dir: &Path,
+    engine_root: &Path,
+    dependencies: Vec<BuildcrabDependency>,
+) -> BuildcrabRequest {
+    let options = req
+        .buildcrab
+        .as_ref()
+        .expect("buildcrab request needs validated options");
+    BuildcrabRequest {
+        contract_version: BUILDCRAB_CONTRACT_VERSION,
+        backend: "rpm".to_string(),
+        recipe: spec
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| spec.to_path_buf()),
+        sources: source_dir.to_path_buf(),
+        arch: req.arch.clone(),
+        distro: BuildcrabDistro {
+            id: options.distro.clone(),
+            release: options.distro_release.clone(),
+        },
+        dependencies,
+        root_layout: BuildcrabRootLayout::under(engine_root.join(".mount")),
+        timeout_secs: Some(req.timeout_secs),
+        required_capabilities: BUILDCRAB_REQUIRED_CAPABILITIES
+            .iter()
+            .map(|capability| capability.to_string())
+            .collect(),
+        root_preparation: if req.clean { "clean" } else { "init" }.to_string(),
+        release: req.release.clone(),
+        log_path: Some(engine_root.join(BUILD_LOG)),
+    }
 }
 
 /// True when the build record in `root` names a failed previous
@@ -1713,14 +1911,17 @@ impl<'a> LocalBuild<'a> {
             };
             // A dry run resolves no sccache: the plan carries the
             // invocation, and sccache is resolved at build time.
-            let argv = self.engine_argv(
-                &engine_root,
-                &spec,
-                &req,
-                &engine_root.join(RPMLIST),
-                &engine_root.join(BUILDCONFIG),
-                None,
-            );
+            let argv = match req.engine {
+                BuildEngine::Stock => self.engine_argv(
+                    &engine_root,
+                    &spec,
+                    &req,
+                    &engine_root.join(RPMLIST),
+                    &engine_root.join(BUILDCONFIG),
+                    None,
+                ),
+                BuildEngine::Buildcrab => buildcrab_argv(&engine_root),
+            };
             if clean_forced {
                 self.debug.emit(&format!(
                     "local-build: previous build in {} failed; forcing --clean",
@@ -1758,6 +1959,8 @@ impl<'a> LocalBuild<'a> {
                 preinstall_image: None,
                 trusted_foreign_projects: Vec::new(),
                 dry_run: true,
+                engine: req.engine,
+                buildcrab_verdict: None,
                 plan: Some(EnginePlan {
                     image: DEFAULT_IMAGE.to_string(),
                     root: engine_root.clone(),
@@ -1770,6 +1973,8 @@ impl<'a> LocalBuild<'a> {
                     keep_rpms,
                     prefer_packages,
                     argv,
+                    engine: req.engine,
+                    buildcrab: buildcrab_plan(&req),
                 }),
             });
         }
@@ -1934,11 +2139,35 @@ impl<'a> LocalBuild<'a> {
         // the mounts bind-fallback, so the engine mounts inside a
         // rootless container.
         let container = BuildContainer::start(self, &source_dir, &root, req.privileged, deadline)?;
-        container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
-        if !req.privileged {
-            container.patch_engine(&engine_root, deadline)?;
-        }
-        let engine_version = container.engine_version(deadline);
+        // The stock engine is installed in the container and its
+        // scripts patched for the rootless shape; the buildcrab
+        // engine is the pinned binary delivered into the container
+        // and probed against the pin. Either way the version the
+        // record carries is the version that ran.
+        let engine_version = match req.engine {
+            BuildEngine::Stock => {
+                container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
+                if !req.privileged {
+                    container.patch_engine(&engine_root, deadline)?;
+                }
+                container.engine_version(deadline)
+            }
+            BuildEngine::Buildcrab => {
+                let options = req
+                    .buildcrab
+                    .as_ref()
+                    .expect("validated buildcrab selection carries options");
+                let info = container.deliver_buildcrab(options, &root, &engine_root, deadline)?;
+                self.debug.emit(&format!(
+                    "local-build buildcrab: version {} distro {} claimed {}",
+                    info.engine_version,
+                    options.distro,
+                    info.backend("rpm")
+                        .map_or(0, |backend| backend.claimed.len())
+                ));
+                Some(info.engine_version)
+            }
+        };
         if engine_version.is_none() {
             self.debug
                 .emit("local-build: engine reported no version; recording unknown");
@@ -2001,7 +2230,7 @@ impl<'a> LocalBuild<'a> {
         // from the reused rpmlist (`--no-init`, where the engine
         // installs nothing and sccache is used only when the root
         // already carries it).
-        let (cache, used_preinstall, sccache, deps_verified) = if req.noinit {
+        let (cache, used_preinstall, sccache, deps_verified, prepared_deps) = if req.noinit {
             let rpmlist = fs::read_to_string(root.join(RPMLIST)).map_err(|e| {
                 GeectlError::new(
                     ErrorKind::InternalError,
@@ -2014,10 +2243,16 @@ impl<'a> LocalBuild<'a> {
                 None,
                 rpmlist_has_sccache(&rpmlist),
                 rpmlist_verified(&root, &rpmlist, &dep_names),
+                Vec::new(),
             )
         } else {
-            let (cache, rpmlist, used_preinstall, sccache) =
-                self.prepare_deps(req, &info, &root, &package)?;
+            let PreparedDeps {
+                cache,
+                rpmlist,
+                used_preinstall,
+                sccache,
+                dependencies: prepared_deps,
+            } = self.prepare_deps(req, &info, &root, &package)?;
             let rpmlist_path = root.join(RPMLIST);
             write_atomic(&rpmlist_path, rpmlist.as_bytes()).map_err(|e| {
                 GeectlError::new(
@@ -2040,7 +2275,7 @@ impl<'a> LocalBuild<'a> {
                     ),
                 )
             })?;
-            (cache, used_preinstall, sccache, true)
+            (cache, used_preinstall, sccache, true, prepared_deps)
         };
         let rpmlist_path = root.join(RPMLIST);
         let buildconfig_path = root.join(BUILDCONFIG);
@@ -2104,17 +2339,59 @@ impl<'a> LocalBuild<'a> {
                 }
             }
         }
-        let argv = self.engine_argv(
-            &engine_root,
-            &spec,
-            req,
-            &engine_root.join(RPMLIST),
-            &engine_root.join(BUILDCONFIG),
-            sccache.then_some(sccache_uri.as_path()),
-        );
+        let argv = match req.engine {
+            BuildEngine::Stock => self.engine_argv(
+                &engine_root,
+                &spec,
+                req,
+                &engine_root.join(RPMLIST),
+                &engine_root.join(BUILDCONFIG),
+                sccache.then_some(sccache_uri.as_path()),
+            ),
+            BuildEngine::Buildcrab => {
+                // The request file rides the host root (the audit
+                // trail beside the record) and a copy in the
+                // in-container root the engine reads.
+                let request =
+                    buildcrab_request(req, &spec, &source_dir, &engine_root, prepared_deps);
+                let text = serde_json::to_string_pretty(&request).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("cannot serialize the buildcrab request: {e}"),
+                    )
+                })?;
+                let request_path = root.join(BUILDCRAB_REQUEST);
+                write_atomic(&request_path, text.as_bytes()).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot write buildcrab request {}: {e}",
+                            request_path.display()
+                        ),
+                    )
+                })?;
+                container.copy_into(
+                    &request_path,
+                    &engine_root.join(BUILDCRAB_REQUEST),
+                    deadline,
+                )?;
+                buildcrab_argv(&engine_root)
+            }
+        };
         self.debug
             .emit(&format!("local-build engine: {}", argv.join(" ")));
         let (outcome, _, _) = run_engine_in_container(&container, &argv, deadline)?;
+        // The verdict is copied out before the root sync: it is
+        // the authoritative outcome, and a sync failure must not
+        // mask it. A missing or invalid verdict synthesizes the
+        // failure verdict from geectl's own observation. A timed
+        // out engine's container is killed, so there is no verdict
+        // to copy and the timeout is the result.
+        let buildcrab_verdict = if req.engine == BuildEngine::Buildcrab && !outcome.timed_out {
+            Some(container.read_buildcrab_verdict(&root, &engine_root, deadline))
+        } else {
+            None
+        };
         // The rootless container's results live in the in-container
         // root: the log and the built RPMs are copied out to the
         // host root before the record is read. The privileged
@@ -2130,8 +2407,22 @@ impl<'a> LocalBuild<'a> {
         // output, not a build failure — the build already ran, and
         // the log and RPMs are already synced out.
         let preserved_root_bytes = if !req.privileged && !outcome.timed_out {
+            // A buildcrab engine that died before writing its log
+            // leaves nothing to sync: the verdict already states
+            // the failure, so the sync is best-effort there. The
+            // stock engine always writes its logfile, and a sync
+            // failure there stays an error.
             let synced_rpms =
-                container.sync_out(&engine_root, &root, outcome.exit_code, deadline)?;
+                match container.sync_out(&engine_root, &root, outcome.exit_code, deadline) {
+                    Ok(synced) => synced,
+                    Err(e) if req.engine == BuildEngine::Buildcrab => {
+                        self.debug.emit(&format!(
+                            "local-build: cannot sync the buildcrab root out: {e}"
+                        ));
+                        0
+                    }
+                    Err(e) => return Err(e),
+                };
             match container.preserve_root(&engine_root, &root, deadline, synced_rpms) {
                 Ok(bytes) => {
                     self.debug.emit(&format!(
@@ -2169,6 +2460,7 @@ impl<'a> LocalBuild<'a> {
             outcome,
             preserved_root_bytes,
             clean_forced,
+            buildcrab_verdict,
         )?;
         Ok(record)
     }
@@ -3875,7 +4167,7 @@ impl<'a> LocalBuild<'a> {
         info: &crate::obs::BuildInfo,
         root: &Path,
         package: &str,
-    ) -> Result<(CacheStats, String, Option<String>, bool), GeectlError> {
+    ) -> Result<PreparedDeps, GeectlError> {
         let mut stats = CacheStats::default();
         let preinstall_image =
             self.prepare_preinstall_image(req, info, root, package, &mut stats)?;
@@ -3891,12 +4183,17 @@ impl<'a> LocalBuild<'a> {
         // is never installed unless the rpmlist names it. The image
         // covers it the same way it covers a dep: no download, no
         // `<name> <file>` line — the image lines carry it.
-        let mut sccache = covered.contains("sccache");
-        let sccache_file: Option<ResolvedSccache> = if sccache {
-            None
-        } else {
-            self.resolve_sccache(req, info)
-        };
+        // The buildcrab request carries no sccache store (an
+        // unhonoured contract field), so no sccache is resolved
+        // for it: the record states the build ran without it
+        // instead of the engine refusing a field geectl sent.
+        let mut sccache = req.engine == BuildEngine::Stock && covered.contains("sccache");
+        let sccache_file: Option<ResolvedSccache> =
+            if sccache || req.engine == BuildEngine::Buildcrab {
+                None
+            } else {
+                self.resolve_sccache(req, info)
+            };
         let mut lines: Vec<String> = Vec::new();
         let mut preinstall: Vec<String> = Vec::new();
         let mut vminstall: Vec<String> = Vec::new();
@@ -3954,6 +4251,26 @@ impl<'a> LocalBuild<'a> {
             work.push(DepWork { dep, filename });
         }
         let cached = self.ensure_all_cached(req, info, &work, &mut stats)?;
+        // The structured dep set the buildcrab request carries:
+        // every downloaded dep with its cache location and the
+        // flags the buildinfo named, in dep order. The rpmlist
+        // below is the same set in the stock engine's shape.
+        let prepared_deps: Vec<BuildcrabDependency> = work
+            .iter()
+            .zip(cached.iter())
+            .map(|(item, path)| BuildcrabDependency {
+                name: item.dep.name.clone(),
+                preinstall: item.dep.preinstall,
+                vminstall: item.dep.vminstall,
+                runscripts: item.dep.runscripts,
+                noinstall: item.dep.noinstall,
+                installonly: item.dep.installonly,
+                sysroot: item.dep.sysroot,
+                location: Some(path.clone()),
+                hdrmd5: item.dep.hdrmd5.clone(),
+                origin: item.dep.project.clone(),
+            })
+            .collect();
         for (item, path) in work.iter().zip(cached.iter()) {
             if item.dep.sysroot {
                 lines.push(format!("sysroot: {} {}", item.dep.name, path.display()));
@@ -4031,7 +4348,13 @@ impl<'a> LocalBuild<'a> {
         if !installonly.is_empty() {
             lines.push(format!("installonly: {}", installonly.join(" ")));
         }
-        Ok((stats, lines.join("\n") + "\n", used_image, sccache))
+        Ok(PreparedDeps {
+            cache: stats,
+            rpmlist: lines.join("\n") + "\n",
+            used_preinstall: used_image,
+            sccache,
+            dependencies: prepared_deps,
+        })
     }
 
     /// Resolve a dep's binary file name. The scheduler's buildinfo
@@ -5084,6 +5407,7 @@ impl<'a> LocalBuild<'a> {
         outcome: EngineOutcome,
         preserved_root_bytes: Option<u64>,
         clean_forced: bool,
+        buildcrab_verdict: Option<BuildcrabVerdict>,
     ) -> Result<BuildRecord, GeectlError> {
         // Lossy on purpose: a non-UTF-8 log must still parse (a
         // strict read would empty the log and fail a good build on
@@ -5100,8 +5424,21 @@ impl<'a> LocalBuild<'a> {
         let finished = has_finished_line(&log_text, package);
         // Green is exit code 0, the finished line, and RPMs present:
         // a `--keep-rpms` copy only ever carries built RPMs, never
-        // stale ones from a previous build in a reused root.
-        let green = !outcome.timed_out && outcome.exit_code == 0 && finished && !rpms.is_empty();
+        // stale ones from a previous build in a reused root. The
+        // buildcrab verdict is authoritative instead of the log
+        // line: green is a success verdict with a complete
+        // manifest, exit code 0, and the RPMs present — a success
+        // verdict whose artifacts did not arrive is failed, never
+        // green on the verdict alone.
+        let green = !outcome.timed_out
+            && outcome.exit_code == 0
+            && !rpms.is_empty()
+            && match req.engine {
+                BuildEngine::Stock => finished,
+                BuildEngine::Buildcrab => buildcrab_verdict
+                    .as_ref()
+                    .is_some_and(|verdict| verdict.is_success() && verdict.manifest.complete),
+            };
         let kept_rpms = if green {
             self.keep_rpms(req, &rpms)?
         } else {
@@ -5133,6 +5470,8 @@ impl<'a> LocalBuild<'a> {
             trusted_foreign_projects,
             dry_run: false,
             plan: None,
+            engine: req.engine,
+            buildcrab_verdict: buildcrab_verdict.clone(),
         };
         // The record is written even on failure: `build-log` reads
         // the verdict from it, and the next build reuses the root. A
@@ -5182,8 +5521,16 @@ impl<'a> LocalBuild<'a> {
         }
         if outcome.exit_code != 0 {
             let tail = last_lines(&log_text, 20).join("\n");
+            // The buildcrab failure names the verdict's stage,
+            // error kind, and diagnostic first: an unclaimed
+            // target reads as the engine's refusal, not as a
+            // generic engine failure scraped from the log.
+            let verdict_line = match &buildcrab_verdict {
+                Some(verdict) => format!("{}; ", verdict.failure_summary()),
+                None => String::new(),
+            };
             let mut message = format!(
-                "build of {package} failed with exit code {}; log at {}; tail:\n{tail}",
+                "build of {package} failed with exit code {}; {verdict_line}log at {}; tail:\n{tail}",
                 outcome.exit_code,
                 log_path.display()
             );
@@ -6039,6 +6386,146 @@ impl BuildContainer {
             None
         } else {
             Some(version)
+        }
+    }
+
+    /// Deliver the pinned buildcrab binary into the container
+    /// and probe it against the pin: the binary is copied to
+    /// [`BUILDCRAB_CONTAINER_BINARY`], made executable, and its
+    /// `info` document is read back and checked (exact pinned
+    /// version, contract range, rpm backend declared). Any
+    /// failure refuses before the build starts — a missing,
+    /// unrunnable, or skewed binary never falls back to the
+    /// stock engine. The info document lands in the host root
+    /// beside the record.
+    fn deliver_buildcrab(
+        &self,
+        options: &BuildcrabOptions,
+        root: &Path,
+        engine_root: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<BuildcrabInfo, GeectlError> {
+        let refuse = |detail: String| {
+            GeectlError::new(
+                ErrorKind::ImageUnavailable,
+                format!(
+                    "cannot deliver the pinned buildcrab binary {} (pin {BUILDCRAB_PINNED_SHA}): {detail}",
+                    options.binary.display()
+                ),
+            )
+        };
+        let output = self.exec(
+            &[
+                "mkdir".to_string(),
+                "-p".to_string(),
+                engine_root.to_string_lossy().to_string(),
+            ],
+            deadline,
+        )?;
+        if !output.status.success() {
+            return Err(refuse(format!(
+                "cannot create the in-container root {}: {}",
+                engine_root.display(),
+                last_lines(&String::from_utf8_lossy(&output.stderr), 5).join("\n")
+            )));
+        }
+        let binary =
+            std::path::absolute(&options.binary).unwrap_or_else(|_| options.binary.clone());
+        self.copy_into(&binary, Path::new(BUILDCRAB_CONTAINER_BINARY), deadline)
+            .map_err(|e| refuse(e.to_string()))?;
+        let output = self.exec(
+            &[
+                "chmod".to_string(),
+                "755".to_string(),
+                BUILDCRAB_CONTAINER_BINARY.to_string(),
+            ],
+            deadline,
+        )?;
+        if !output.status.success() {
+            return Err(refuse(format!(
+                "cannot make {BUILDCRAB_CONTAINER_BINARY} executable: {}",
+                last_lines(&String::from_utf8_lossy(&output.stderr), 5).join("\n")
+            )));
+        }
+        let info_path = engine_root.join(BUILDCRAB_INFO);
+        let output = self.exec(
+            &[
+                BUILDCRAB_CONTAINER_BINARY.to_string(),
+                "info".to_string(),
+                info_path.display().to_string(),
+            ],
+            deadline,
+        )?;
+        if !output.status.success() {
+            return Err(refuse(format!(
+                "the delivered binary does not run in the container (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                last_lines(&String::from_utf8_lossy(&output.stderr), 5).join("\n")
+            )));
+        }
+        let host_info = root.join(BUILDCRAB_INFO);
+        self.copy_out(&info_path, &host_info, deadline)
+            .map_err(|e| refuse(e.to_string()))?;
+        let text = fs::read_to_string(&host_info)
+            .map_err(|e| refuse(format!("cannot read {}: {e}", host_info.display())))?;
+        let info = parse_info(&text).map_err(refuse)?;
+        check_info_against_pin(&info).map_err(refuse)?;
+        Ok(info)
+    }
+
+    /// Read the buildcrab verdict out of the container into the
+    /// host root and parse it. A missing, unparsable, or
+    /// contract-mismatched verdict synthesizes the failure
+    /// verdict from geectl's own observation, trusting no field
+    /// of what arrived: the record always carries a typed
+    /// verdict for a buildcrab build that ran.
+    fn read_buildcrab_verdict(
+        &self,
+        root: &Path,
+        engine_root: &Path,
+        deadline: std::time::Instant,
+    ) -> BuildcrabVerdict {
+        let host_verdict = root.join(BUILDCRAB_VERDICT);
+        if let Err(e) = self.copy_out(
+            &engine_root.join(BUILDCRAB_VERDICT),
+            &host_verdict,
+            deadline,
+        ) {
+            return synthesized_failure_verdict(format!(
+                "the buildcrab engine wrote no readable verdict: {e}"
+            ));
+        }
+        let text = match fs::read_to_string(&host_verdict) {
+            Ok(text) => text,
+            Err(e) => {
+                return synthesized_failure_verdict(format!(
+                    "cannot read the buildcrab verdict {}: {e}",
+                    host_verdict.display()
+                ));
+            }
+        };
+        match parse_verdict(&text) {
+            Ok(verdict) if verdict.contract_version != BUILDCRAB_CONTRACT_VERSION => {
+                synthesized_failure_verdict(format!(
+                    "the buildcrab verdict speaks contract version {}, geectl speaks {BUILDCRAB_CONTRACT_VERSION}",
+                    verdict.contract_version
+                ))
+            }
+            Ok(verdict)
+                if verdict
+                    .backend
+                    .as_deref()
+                    .is_some_and(|backend| backend != "rpm") =>
+            {
+                synthesized_failure_verdict(format!(
+                    "the buildcrab verdict names backend {:?}, geectl requested \"rpm\"",
+                    verdict.backend
+                ))
+            }
+            Ok(verdict) => verdict,
+            Err(detail) => {
+                synthesized_failure_verdict(format!("the buildcrab verdict is invalid: {detail}"))
+            }
         }
     }
 
@@ -14738,7 +15225,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
-        let (stats, rpmlist, image, sccache) = vertical
+        let PreparedDeps {
+            cache: stats,
+            rpmlist,
+            used_preinstall: image,
+            sccache,
+            dependencies: _,
+        } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         assert!(image.is_none());
@@ -14763,7 +15256,13 @@ mod tests {
             assert!(std::path::Path::new(path).exists(), "{path}");
         }
         assert_eq!(http.get_bytes_calls().len(), 7);
-        let (stats, _, _, sccache) = vertical
+        let PreparedDeps {
+            cache: stats,
+            rpmlist: _,
+            used_preinstall: _,
+            sccache,
+            dependencies: _,
+        } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         assert!(sccache);
@@ -14828,7 +15327,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
-        let (stats, rpmlist, image, sccache) = vertical
+        let PreparedDeps {
+            cache: stats,
+            rpmlist,
+            used_preinstall: image,
+            sccache,
+            dependencies: _,
+        } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         assert!(image.is_none());
@@ -15041,7 +15546,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
-        let (stats, _, _, sccache) = vertical
+        let PreparedDeps {
+            cache: stats,
+            rpmlist: _,
+            used_preinstall: _,
+            sccache,
+            dependencies: _,
+        } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         // No binary-versions stub: the lookup fails and the build
@@ -15079,7 +15590,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
-        let (stats, rpmlist, _, sccache) = vertical
+        let PreparedDeps {
+            cache: stats,
+            rpmlist,
+            used_preinstall: _,
+            sccache,
+            dependencies: _,
+        } = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap();
         // No binary-versions stub: the lookup fails and the build
@@ -15297,6 +15814,15 @@ mod tests {
             /// line. A test that pins a failure message sets the
             /// log the engine would have written.
             engine_log: Option<String>,
+            /// The buildcrab scenario the stub engine plays:
+            /// `unclaimed` (the failure verdict a target with no
+            /// claimed entry gets), `success`, `invalid` (a
+            /// verdict that is not JSON), or `missing` (no
+            /// verdict file at all).
+            buildcrab_mode: &'static str,
+            /// The version the stub `info` document reports; the
+            /// pinned version unless a test skews it.
+            buildcrab_version: &'static str,
         }
 
         impl PodmanStubOpts {
@@ -15312,6 +15838,8 @@ mod tests {
                     finish_line: true,
                     tar_fails: false,
                     engine_log: None,
+                    buildcrab_mode: "unclaimed",
+                    buildcrab_version: crate::buildcrab::BUILDCRAB_PINNED_VERSION,
                 }
             }
         }
@@ -15426,6 +15954,7 @@ if [ "$1" = "cp" ]; then
   fi
   case "$dst" in
     /usr/lib/build/build|/usr/lib/build/init_buildsystem) exit 0 ;;
+    /usr/local/bin/buildcrab) exit 0 ;;
   esac
   mkdir -p "$(dirname "$dst")"
   cp -r "$src" "$dst"
@@ -15492,6 +16021,37 @@ fi
     fi
     exit 0
   fi
+  if [ "$1" = "/usr/local/bin/buildcrab" ]; then
+    echo "$@" >> "{argv_log}"
+    if [ "$2" = "info" ]; then
+      printf '%s' '{{"engine_version":"{bc_version}","contract_range":{{"min":1,"max":1}},"backends":[{{"id":"rpm","capabilities":[],"execution_modes":["engine-root"],"claimed":[]}}]}}' > "$3"
+      exit 0
+    fi
+    if [ "$2" = "run" ]; then
+      rootdir=$(dirname "$4")
+      printf 'buildcrab log\n' > "$rootdir/.build.log"
+      case "{bc_mode}" in
+        success)
+          mkdir -p "$rootdir/.mount/.build.packages/RPMS"
+          printf 'fake' > "$rootdir/.mount/.build.packages/RPMS/foo-1.0-1.{arch}.rpm"
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"success","stage":"artifacts","manifest":{{"complete":true,"artifacts":[{{"kind":"rpm","path":"RPMS/foo-1.0-1.{arch}.rpm","size_bytes":4,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}},"stages":[{{"stage":"init","outcome":"succeeded","duration_ms":1}},{{"stage":"build","outcome":"succeeded","duration_ms":1}},{{"stage":"artifacts","outcome":"succeeded","duration_ms":1}}]}}' > "$4"
+          exit 0
+          ;;
+        invalid)
+          printf 'not json' > "$4"
+          exit 1
+          ;;
+        missing)
+          exit 1
+          ;;
+        *)
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"failure","stage":"init","error_kind":"unsupported","diagnostic":"backend \"rpm\" does not claim distro \"openSUSE:Factory\" arch \"{arch}\" mode engine-root","manifest":{{"complete":false,"artifacts":[]}},"stages":[{{"stage":"init","outcome":"failed","exit_code":1,"duration_ms":1,"message":"unclaimed"}},{{"stage":"build","outcome":"skipped"}},{{"stage":"artifacts","outcome":"skipped"}}]}}' > "$4"
+          exit 1
+          ;;
+      esac
+    fi
+    exit 0
+  fi
   if [ "$1" = "mkdir" ]; then shift 1; mkdir "$@"; exit $?; fi
   if [ "$1" = "find" ]; then shift 1; find "$@"; exit $?; fi
   exit 0
@@ -15513,6 +16073,8 @@ exit 0
                     shell_exit = opts.shell_exit,
                     engine_exit = opts.engine_exit,
                     engine_log_line = engine_log_line,
+                    bc_mode = opts.buildcrab_mode,
+                    bc_version = opts.buildcrab_version,
                 ),
             );
             (script, call_log, argv_log)
@@ -15857,6 +16419,265 @@ exit 0
             assert!(!dir.path().join("cache").join("build-roots").exists());
             assert!(setup.http.get_calls().is_empty());
             assert!(setup.http.get_bytes_calls().is_empty());
+        }
+
+        /// A buildcrab request against a stub binary file: the
+        /// binary only needs to exist and be executable for
+        /// validation; the stub container plays the engine.
+        fn buildcrab_req(dir: &Path, source: PathBuf) -> BuildRequest {
+            let binary = dir.join("buildcrab-bin");
+            write_script(&binary, "#!/bin/sh\nexit 0\n");
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.engine = BuildEngine::Buildcrab;
+            req.buildcrab = Some(BuildcrabOptions {
+                binary,
+                distro: "openSUSE:Factory".to_string(),
+                distro_release: None,
+            });
+            req
+        }
+
+        #[test]
+        fn buildcrab_dry_run_plan_carries_the_pin_and_touches_nothing() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = buildcrab_req(dir.path(), source);
+            req.dry_run = true;
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "dry-run");
+            assert_eq!(record.engine, BuildEngine::Buildcrab);
+            assert!(record.buildcrab_verdict.is_none());
+            let plan = record.plan.unwrap();
+            assert_eq!(plan.engine, BuildEngine::Buildcrab);
+            assert_eq!(plan.argv[0], BUILDCRAB_CONTAINER_BINARY);
+            assert_eq!(plan.argv[1], "run");
+            assert!(
+                plan.argv[2].ends_with(BUILDCRAB_REQUEST),
+                "{}",
+                plan.argv[2]
+            );
+            assert!(
+                plan.argv[3].ends_with(BUILDCRAB_VERDICT),
+                "{}",
+                plan.argv[3]
+            );
+            let buildcrab = plan.buildcrab.unwrap();
+            assert_eq!(buildcrab.pin.sha, BUILDCRAB_PINNED_SHA);
+            assert_eq!(
+                buildcrab.pin.version,
+                crate::buildcrab::BUILDCRAB_PINNED_VERSION
+            );
+            assert_eq!(buildcrab.distro, "openSUSE:Factory");
+            assert!(!dir.path().join("cache").join("build-roots").exists());
+            assert!(setup.http.get_calls().is_empty());
+        }
+
+        #[test]
+        fn buildcrab_selection_refuses_unusable_combinations() {
+            let dir = TempDir::new();
+            let source = write_source(dir.path(), "foo.spec");
+            // No options at all: the config keys are named.
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            req.engine = BuildEngine::Buildcrab;
+            let err = validate_build_request(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(
+                err.context.contains("build.buildcrab_binary"),
+                "{}",
+                err.context
+            );
+            // Options beside the stock engine refuse instead of
+            // being silently ignored.
+            let mut req = buildcrab_req(dir.path(), source.clone());
+            req.engine = BuildEngine::Stock;
+            let err = validate_build_request(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            // A missing binary refuses naming the pin.
+            let mut req = buildcrab_req(dir.path(), source.clone());
+            req.buildcrab.as_mut().unwrap().binary = dir.path().join("no-such-binary");
+            let err = validate_build_request(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(
+                err.context.contains(BUILDCRAB_PINNED_SHA),
+                "{}",
+                err.context
+            );
+            // Flags the engine cannot honour refuse by name.
+            for flag in ["noinit", "preinstall", "privileged", "flavor"] {
+                let mut req = buildcrab_req(dir.path(), source.clone());
+                match flag {
+                    // --no-init alone refuses earlier (rootless
+                    // shape); privileged carries it to the engine
+                    // check, which names --no-init first.
+                    "noinit" => {
+                        req.noinit = true;
+                        req.privileged = true;
+                    }
+                    "preinstall" => req.preinstall_image = true,
+                    "privileged" => req.privileged = true,
+                    _ => req.flavor = Some("lib".to_string()),
+                }
+                let err = validate_build_request(&req).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::InvalidInput,
+                    "{flag}: {}",
+                    err.context
+                );
+                // On macOS the platform refusal for
+                // `--privileged` runs before the engine check, so
+                // the privileged-bearing cases name the platform;
+                // the engine refusal is unreachable there.
+                if cfg!(target_os = "macos") && matches!(flag, "noinit" | "privileged") {
+                    assert!(
+                        err.context.contains("--privileged is refused on macOS"),
+                        "{flag}: {}",
+                        err.context
+                    );
+                } else {
+                    assert!(err.context.contains("buildcrab"), "{flag}: {}", err.context);
+                }
+            }
+        }
+
+        #[test]
+        fn buildcrab_unclaimed_target_surfaces_the_engine_refusal() {
+            let dir = TempDir::new();
+            let (podman, call_log, argv_log) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source);
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            assert!(err.context.contains("unsupported"), "{}", err.context);
+            assert!(err.context.contains("does not claim"), "{}", err.context);
+            // The stock engine was never installed: delivery and
+            // the info probe are the only engine steps.
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(!calls.contains("zypper"), "{calls}");
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(argv.contains("info"), "{argv}");
+            assert!(argv.contains("run"), "{argv}");
+            // The record carries the typed verdict for consumers.
+            let roots = dir.path().join("cache").join("build-roots");
+            let record_path = find_file(&roots, BUILD_RECORD).expect("build record written");
+            let record: BuildRecord =
+                serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+            assert_eq!(record.engine, BuildEngine::Buildcrab);
+            assert_eq!(record.verdict, "failed");
+            let verdict = record.buildcrab_verdict.expect("typed verdict in record");
+            assert_eq!(verdict.error_kind.as_deref(), Some("unsupported"));
+            assert_eq!(verdict.stage, "init");
+            // The request file rides the root and names the
+            // changelog capability the stock invocation requires.
+            let request_path = record_path.with_file_name(BUILDCRAB_REQUEST);
+            let request: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
+            assert_eq!(request["backend"], "rpm");
+            assert_eq!(request["distro"]["id"], "openSUSE:Factory");
+            assert_eq!(request["required_capabilities"][0], "changelog");
+            assert!(request.get("changelog").is_none());
+            assert!(request.get("sccache_store").is_none());
+            let deps = request["dependencies"].as_array().unwrap();
+            assert!(
+                deps.iter()
+                    .any(|dep| dep["name"] == "glibc" && dep["location"].is_string())
+            );
+            assert!(
+                deps.iter()
+                    .any(|dep| dep["name"] == "pre" && dep["preinstall"] == true)
+            );
+        }
+
+        #[test]
+        fn buildcrab_success_verdict_builds_green() {
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "success";
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source);
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            assert_eq!(record.engine, BuildEngine::Buildcrab);
+            assert!(!record.rpms.is_empty());
+            let verdict = record.buildcrab_verdict.expect("typed verdict");
+            assert!(verdict.is_success());
+            assert!(verdict.manifest.complete);
+            assert_eq!(
+                record.engine_version.as_deref(),
+                Some(crate::buildcrab::BUILDCRAB_PINNED_VERSION)
+            );
+            assert_eq!(record.sccache, Some(false));
+        }
+
+        #[test]
+        fn buildcrab_invalid_or_missing_verdict_synthesizes_failure() {
+            for mode in ["invalid", "missing"] {
+                let dir = TempDir::new();
+                let mut opts = PodmanStubOpts::new(true);
+                opts.buildcrab_mode = mode;
+                let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let source = write_source(dir.path(), "foo.spec");
+                let req = buildcrab_req(dir.path(), source);
+                let err = vertical.build(&req).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::BuildFailed, "{mode}");
+                assert!(err.context.contains("verdict"), "{mode}: {}", err.context);
+                let roots = dir.path().join("cache").join("build-roots");
+                let record_path = find_file(&roots, BUILD_RECORD).expect("build record written");
+                let record: BuildRecord =
+                    serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+                let verdict = record.buildcrab_verdict.expect("synthesized verdict");
+                assert_eq!(verdict.outcome, "failure", "{mode}");
+                assert_eq!(verdict.error_kind.as_deref(), Some("engine"), "{mode}");
+            }
+        }
+
+        #[test]
+        fn buildcrab_info_version_skew_refuses_before_the_build() {
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_version = "9.9.9";
+            let (podman, _, argv_log) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source);
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
+            assert!(err.context.contains("9.9.9"), "{}", err.context);
+            // The engine never ran.
+            let argv = fs::read_to_string(&argv_log).unwrap_or_default();
+            assert!(!argv.contains(" run "), "{argv}");
+        }
+
+        /// The first file named `name` under `root`, recursively.
+        fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
+            let entries = fs::read_dir(root).ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                } else if path.file_name().is_some_and(|file| file == name) {
+                    return Some(path);
+                }
+            }
+            None
         }
 
         #[test]
@@ -19749,7 +20570,11 @@ exit 0
                     keep_rpms: None,
                     prefer_packages: None,
                     argv: vec![],
+                    engine: BuildEngine::Stock,
+                    buildcrab: None,
                 }),
+                engine: BuildEngine::Stock,
+                buildcrab_verdict: None,
             };
             fs::write(
                 root.join(BUILD_RECORD),
