@@ -9471,6 +9471,13 @@ mod tests {
         )
     }
 
+    /// The spelling a descriptor carries for a configured
+    /// path: absolutized at resolution, so a rooted unix
+    /// spelling gains the current drive on Windows.
+    fn absolute(path: &str) -> PathBuf {
+        std::path::absolute(path).unwrap()
+    }
+
     #[test]
     fn obs_descriptor_precedence_table_names_winning_form_only() {
         // (env, secret files, key files, form, source var,
@@ -9577,7 +9584,7 @@ mod tests {
             assert_eq!(descriptor.username_var(), username_var);
             assert_eq!(
                 descriptor.file_path(),
-                file_path.map(Path::new),
+                file_path.map(absolute).as_deref(),
                 "{descriptor:?}"
             );
             assert_eq!(descriptor.key_fingerprint(), fingerprint);
@@ -9680,7 +9687,7 @@ mod tests {
             );
             assert_eq!(
                 descriptor.file_path(),
-                Some(Path::new("/run/secrets/alias-pw"))
+                Some(absolute("/run/secrets/alias-pw").as_path())
             );
         }
     }
@@ -9797,7 +9804,7 @@ mod tests {
         assert_eq!(descriptor.source_var(), OBS_APIKEY_FILE_VAR);
         assert_eq!(
             descriptor.file_path(),
-            Some(Path::new("/run/secrets/obs-token"))
+            Some(absolute("/run/secrets/obs-token").as_path())
         );
     }
 
@@ -9902,7 +9909,7 @@ mod tests {
         assert_eq!(descriptor.source_var(), GITEA_TOKEN_FILE_VAR);
         assert_eq!(
             descriptor.file_path(),
-            Some(Path::new("/run/secrets/gitea-token"))
+            Some(absolute("/run/secrets/gitea-token").as_path())
         );
 
         // A matching alias carrying a token shadows the plain
@@ -9932,7 +9939,7 @@ mod tests {
         assert_eq!(descriptor.source_var(), "GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
         assert_eq!(
             descriptor.file_path(),
-            Some(Path::new("/run/secrets/alias-token"))
+            Some(absolute("/run/secrets/alias-token").as_path())
         );
 
         let map = vars(&[(GITEA_TOKEN_VAR, "plain-token")]);
@@ -10038,7 +10045,7 @@ mod tests {
         assert_eq!(descriptor.source_var(), "GEECTL_GITEA_SSH_KEY_EXAMPLE");
         assert_eq!(
             descriptor.file_path(),
-            Some(Path::new("/run/secrets/gitea-key"))
+            Some(absolute("/run/secrets/gitea-key").as_path())
         );
 
         // An alias without its own key falls back to the
@@ -10121,7 +10128,7 @@ mod tests {
         assert_eq!(descriptor.source_var(), SCM_TOKEN_FILE_VAR);
         assert_eq!(
             descriptor.file_path(),
-            Some(Path::new("/run/secrets/scm-token"))
+            Some(absolute("/run/secrets/scm-token").as_path())
         );
 
         let empty = vars(&[]);
@@ -10183,7 +10190,7 @@ mod tests {
                 },
             );
             add("file on a value source", &|v| {
-                v["file_path"] = "/etc/shadow".into()
+                v["file_path"] = absolute("/etc/shadow").to_str().unwrap().into()
             });
             add("fingerprint on a token form", &|v| {
                 v["key_fingerprint"] = TEST_FINGERPRINT.into()
@@ -10196,7 +10203,7 @@ mod tests {
             add("reserved alias", &|v| {
                 v["effective_scope"] = serde_json::json!({"alias": "file"});
                 v["source_var"]["name"] = "GEECTL_OBS_APIKEY_FILE".into();
-                v["file_path"] = "/run/secrets/token".into();
+                v["file_path"] = absolute("/run/secrets/token").to_str().unwrap().into();
             });
             rows
         };
@@ -10248,7 +10255,9 @@ mod tests {
         for name in ["file beside fingerprint", "private kind", "bad fingerprint"] {
             let mut forged = valid_json.clone();
             match name {
-                "file beside fingerprint" => forged["file_path"] = "/etc/shadow".into(),
+                "file beside fingerprint" => {
+                    forged["file_path"] = absolute("/etc/shadow").to_str().unwrap().into()
+                }
                 "private kind" => forged["key_kind"] = "private-key-file".into(),
                 _ => forged["key_fingerprint"] = "SHA256:not-a-fingerprint".into(),
             }
@@ -10276,12 +10285,15 @@ mod tests {
             "winning_form": "obs-basic",
             "source_var": {"name": "GEECTL_OBS_PASSWORD_FILE", "origin": "process-env"},
             "username_var": {"name": "GEECTL_OBS_USERNAME", "origin": "process-env"},
-            "file_path": "/etc/shadow",
+            "file_path": absolute("/etc/shadow").to_str().unwrap(),
             "key_fingerprint": null,
             "key_kind": null,
         }))
         .unwrap();
-        assert_eq!(forged_file.file_path(), Some(Path::new("/etc/shadow")));
+        assert_eq!(
+            forged_file.file_path(),
+            Some(absolute("/etc/shadow").as_path())
+        );
 
         let forged_alias: ResolvedCredential = serde_json::from_value(serde_json::json!({
             "version": 1,
@@ -10518,7 +10530,7 @@ mod tests {
         assert_eq!(descriptor.agent_socket_var(), Some(SSH_AGENT_SOCKET_VAR));
         assert_eq!(
             descriptor.companion_private_key_path().as_deref(),
-            Some(Path::new("/run/secrets/obs-key"))
+            Some(absolute("/run/secrets/obs-key").as_path())
         );
         assert_eq!(
             descriptor.source_vars(),
@@ -10543,7 +10555,7 @@ mod tests {
         assert_eq!(descriptor.key_kind(), Some(SshKeyKind::PublicKeyFile));
         assert_eq!(
             descriptor.companion_private_key_path().as_deref(),
-            Some(Path::new("/run/secrets/obs-key"))
+            Some(absolute("/run/secrets/obs-key").as_path())
         );
 
         // Agent fingerprint: no file, the fingerprint and
