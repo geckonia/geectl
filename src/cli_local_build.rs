@@ -2710,6 +2710,17 @@ mod tests {
         assert_eq!(render_build(&record), "no plan");
         let text = render_build(&build_record());
         assert!(text.contains("verdict: green"));
+        let mut mismatched = build_record();
+        mismatched.verdict = "failed".to_string();
+        mismatched.engine = BuildEngine::Buildcrab;
+        mismatched.buildcrab_verdict = Some(crate::buildcrab::synthesized_failure_verdict(
+            "the buildcrab success verdict manifest does not reconcile with the delivered artifacts: manifest artifact foo.rpm did not arrive as recorded"
+                .to_string(),
+        ));
+        let text = render_build(&mismatched);
+        assert!(text.contains("buildcrab-verdict:"), "{text}");
+        assert!(text.contains("did not arrive as recorded"), "{text}");
+        assert!(!text.contains("buildcrab-verdict: success"), "{text}");
         assert!(text.contains("sccache: used"));
         let mut unavailable = build_record();
         unavailable.sccache = Some(false);
