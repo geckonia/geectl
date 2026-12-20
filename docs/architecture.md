@@ -186,8 +186,12 @@ instance alias's variables (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
 `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or
 `GEECTL_OBS_PASSWORD_FILE`, or `GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_SSH_KEY` when the URL is the configured default.
-OBS login takes a username and password, or a username and
-SSH key; a token login fails with a 401 (upstream
+Against api.opensuse.org only Basic works: it never offers a
+Signature challenge, has no SSH-key registry, and rejects
+Bearer (OBS tokens are trigger-scoped only). Bearer/Signature
+forms serve instances supporting them. OBS login takes a
+username and password, or a username and SSH key on a
+Signature-challenging instance; a token login fails with a 401 (upstream
 https://github.com/openSUSE/open-build-service/issues/20322). Gitea Bearer token credentials come from
 `EnvGiteaAuth` the same way (per-URL, via `credentials_for_url`):
 the matching alias's variables (`GEECTL_GITEA_TOKEN_<ALIAS>`),
@@ -570,8 +574,8 @@ person) and writes (filing POST, superseding, deleting, creating,
 uploading, repository add and remove, every `/build` read, and every
 request read and act) alike. Client construction refuses without
 credentials (`MissingCredentials`, exit 51) before any backend is
-contacted, in dry-run as in live runs. OBS accepts Basic
-credentials or a Bearer <redacted> Requests carry credentials over cleartext http only to a
+contacted, in dry-run as in live runs. api.opensuse.org accepts
+Basic credentials only; Bearer and Signature credentials are refused there and serve supporting instances. Requests carry credentials over cleartext http only to a
 loopback host (the transport guard in `http.rs`).
 
 Dry-run is the default (`DryRun::default()`): every

@@ -135,8 +135,9 @@ pub(crate) fn admit_retry_delay(
 }
 
 impl<'a> ObsClient<'a> {
-    /// A client with OBS credentials. Accepts Basic, Bearer,
-    /// and Signature credentials; no credentials and a git SSH
+    /// A client with OBS credentials. Accepts Basic credentials
+    /// (Bearer/Signature only on instances supporting them;
+    /// neither works against api.opensuse.org); no credentials and a git SSH
     /// key cannot authenticate OBS and are refused with
     /// `MissingCredentials`.
     pub fn with_credentials(
@@ -164,7 +165,7 @@ impl<'a> ObsClient<'a> {
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
             )),
         }
     }
@@ -211,7 +212,7 @@ impl<'a> ObsClient<'a> {
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
             )),
         }
     }

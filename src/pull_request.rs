@@ -4433,7 +4433,7 @@ impl<'a> PullRequestClient<'a> {
             Some(user) => ReviewTarget::new(Some(user), None, None, None),
             None => Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot approve or request changes on a submit request without a review target or an OBS username — an API token carries no username (pass a target, or unset the OBS API key first and set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
+                "cannot approve or request changes on a submit request without a review target or an OBS username — an API token carries no username (pass a target, or unset the OBS API key first and set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY on Signature-supporting instances; not api.opensuse.org)",
             )),
         }
     }

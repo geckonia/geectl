@@ -2162,7 +2162,7 @@ mod tests {
         let err = resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
             Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "OBS accepts Basic credentials, a Bearer token, or a username + SSH key (Signature); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
             ))
         })
         .unwrap_err();

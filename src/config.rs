@@ -1248,10 +1248,13 @@ pub const CONFIG_TEMPLATE: &str = r#"# geectl configuration — endpoint URLs, t
 #
 # Credentials are NEVER stored here. Pass them via the environment
 # (or mounted secret files):
-#   OBS:   GEECTL_OBS_APIKEY (or GEECTL_OBS_APIKEY_FILE)
-#          or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD
-#          (or GEECTL_OBS_PASSWORD_FILE)
-#          or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY
+#   OBS:   GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD
+#          (or GEECTL_OBS_PASSWORD_FILE) — the only form
+#          api.opensuse.org accepts. GEECTL_OBS_APIKEY[_FILE]
+#          (Bearer) and GEECTL_OBS_USERNAME +
+#          GEECTL_OBS_SSH_KEY (Signature) work only on
+#          instances supporting them; neither works against
+#          api.opensuse.org.
 #   Gitea: GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)
 #          GEECTL_GITEA_SSH_KEY for git operations over SSH
 #          (or GEECTL_GITEA_SSH_KEY_<ALIAS> for one instance)

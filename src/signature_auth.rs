@@ -7,8 +7,14 @@
 //! SSH key, in the SSHSIG format (`ssh-keygen -Y sign`, namespace
 //! = the realm), and retries with
 //! `Authorization: Signature keyId="<login>",algorithm="ssh",headers="(created)",created=<unix time>,signature="<base64 SSHSIG>"`.
-//! The public key is registered on the user's OBS profile; no
-//! password crosses the wire.
+//! The public key must be registered server-side on an
+//! instance that challenges Signature auth; no password
+//! crosses the wire. api.opensuse.org does not: it never
+//! offers a Signature challenge and has no SSH-key registry,
+//! so this credential does not work there — Basic is the only
+//! working OBS credential against it. SSH keys registered on
+//! src.opensuse.org authenticate git/Gitea operations, not
+//! the OBS API.
 //!
 //! Signing goes through OpenSSH's `ssh-keygen`, the same tool osc
 //! uses: it covers every key type the server accepts (Ed25519,

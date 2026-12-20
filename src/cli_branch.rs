@@ -241,9 +241,11 @@ pub struct CopyPackageArgs {
     /// configured one. The target's credentials come from the
     /// instance alias matching that URL in the config file's
     /// `[instances]` table
-    /// (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`,
-    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`, or
-    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`;
+    /// (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`;
+    /// `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
+    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`
+    /// only on instances supporting them — neither works against
+    /// api.opensuse.org;
     /// see `auth::resolve_obs_for_url`) and the copy fails
     /// clearly when none are configured — the source instance's
     /// credentials are never forwarded to the target. The copy is
