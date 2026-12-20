@@ -29,7 +29,7 @@
 
 // Integration tests drive the binary and the process environment directly, outside the library env seam.
 #![allow(clippy::disallowed_methods)]
-use geectl::auth::Credentials;
+use geectl::auth::{Credentials, EnvObsAuth};
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{Timeout, UreqClient};
@@ -112,29 +112,22 @@ fn with_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
     let vertical = LocalBuild::new(None, live_cache_dir()).with_debug(Debug::disabled());
     f(&vertical)
 }
-/// The OBS credentials for the chroot live tests, from the standard
-/// variables (the Mac wires them from oscrc; the live runner must
-/// wire them too). The `/build` reads require Basic auth, so a build
-/// cannot run anonymously — a missing credential panics, like the
-/// e2e tests panic when their live URL is missing, so a broken
-/// fixture never goes green silently.
+/// The OBS credentials for the chroot live tests, resolved by the
+/// shared environment resolver for `OBS_API_BASE` — the same
+/// resolution the CLI uses, so `GEECTL_OBS_USERNAME` +
+/// `GEECTL_OBS_SSH_KEY` (Signature auth, what CI wires) and a
+/// Basic pair both work, with the resolver precedence and
+/// fail-closed rules. The `/build` reads require authentication,
+/// so a build cannot run anonymously — a missing or malformed
+/// credential panics, like the e2e tests panic when their live
+/// URL is missing, so a broken fixture never goes green silently.
 fn chroot_credentials() -> Credentials {
-    let username = std::env::var("GEECTL_OBS_USERNAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let password = std::env::var("GEECTL_OBS_PASSWORD")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (username, password) {
-        (Some(username), Some(password)) => Credentials::Basic { username, password },
-        _ => panic!(
-            "the chroot live tests need OBS credentials: set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD"
-        ),
-    }
+    EnvObsAuth::credentials_for_url(OBS_API_BASE, OBS_API_BASE, &[])
+        .unwrap_or_else(|e| panic!("the chroot live tests need OBS credentials: {e}"))
 }
 
 /// Run `f` with a credentialed vertical for the chroot live tests:
-/// the `/build` reads (buildinfo) require Basic auth, so the
+/// the `/build` reads (buildinfo) require authentication, so the
 /// anonymous `with_vertical` client cannot build.
 fn with_chroot_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
     let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");

@@ -18,8 +18,11 @@
 # Unlike the local-build end-to-end job, this job provisions no local
 # OBS instance: the tests build against api.opensuse.org directly
 # (the buildinfo reads need the real Leap projects), and the /build
-# reads require Basic auth, so the job authenticates with the
-# GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD repository secrets.
+# reads require authentication, so the job authenticates with SSH
+# Signature auth: GEECTL_OBS_USERNAME plus the dedicated CI key in
+# the GEECTL_OBS_SSH_KEY repository secret (public key registered
+# in SUSE ID). No workflow uses the OBS password secret; it is
+# deleted once this lands.
 # The host needs podman only: the engine runs inside the build
 # container.
 #
@@ -99,6 +102,13 @@ jobs:
             echo "expected 2 live_chroot_after_* tests, found $count" >&2
             exit 1
           fi
+      - name: Write the CI OBS SSH key
+        env:
+          GEECTL_OBS_SSH_KEY_CONTENT: ${{ secrets.GEECTL_OBS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$GEECTL_OBS_SSH_KEY_CONTENT" > "${RUNNER_TEMP:-/tmp}/geectl-obs-ssh-key"
       - name: Run the live chroot tests
         env:
           # The tests skip without this marker: a missing marker here
@@ -109,7 +119,7 @@ jobs:
           # silently skipping, so a broken wiring is visible.
           GEECTL_LOCAL_BUILD_LIVE_REQUIRED: "true"
           GEECTL_OBS_USERNAME: ${{ secrets.GEECTL_OBS_USERNAME }}
-          GEECTL_OBS_PASSWORD: ${{ secrets.GEECTL_OBS_PASSWORD }}
+          GEECTL_OBS_SSH_KEY: ${{ runner.temp }}/geectl-obs-ssh-key
         # Only the chroot tests: three of the file's service tests need
         # a host file server the nested container cannot reach on a
         # GitHub runner, so they stay on the manual geectl-gate runner.
