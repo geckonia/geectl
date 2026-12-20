@@ -28657,7 +28657,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
         assert_eq!(
-            http.get_calls()
+            http.whole_file_get_calls()
                 .iter()
                 .filter(|(url, _)| url.ends_with("_scmsync.obsinfo"))
                 .count(),
@@ -29373,12 +29373,12 @@ mod tests {
         assert_eq!(origin_head, head);
         // The poll read the obsinfo on the authenticated route.
         assert!(
-            http.get_calls().contains(&(
+            http.whole_file_get_calls().contains(&(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo".to_string(),
                 true
             )),
             "poll reads: {:?}",
-            http.get_calls()
+            http.whole_file_get_calls()
         );
     }
 

@@ -3748,7 +3748,7 @@ mod tests {
         assert_eq!(result.detail, "1008 by bob review current");
         // The pinned reads happened: the devel `_link` at the
         // forward's revision and the target's `_link` at the pin.
-        let calls = http.get_calls();
+        let calls = http.whole_file_get_calls();
         assert!(
             calls
                 .iter()

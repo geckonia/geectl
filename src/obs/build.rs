@@ -10918,7 +10918,7 @@ mod tests {
                 .unwrap(),
             Some(1_700_000_000)
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.whole_file_get_calls().len(), 1);
     }
 
     #[test]
@@ -11406,7 +11406,7 @@ mod tests {
                 origin_detail: Some(String::new()),
             }]
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.whole_file_get_calls().len(), 6);
     }
 
     #[test]
@@ -11503,7 +11503,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.line.contains("sources (linked)"));
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.whole_file_get_calls().len(), 7);
     }
 
     #[test]
@@ -11566,7 +11566,7 @@ mod tests {
         );
         // Results, directory, origin results, history, link,
         // origin history, judged job history, origin job history.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.whole_file_get_calls().len(), 8);
     }
 
     #[test]
@@ -12081,7 +12081,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::BlockedUpstream);
         assert!(outcome.line.contains("blocked in openSUSE:Factory too"));
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.whole_file_get_calls().len(), 6);
     }
 
     #[test]

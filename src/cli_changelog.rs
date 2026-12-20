@@ -3588,10 +3588,6 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
@@ -3600,6 +3596,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
                     true
@@ -3722,10 +3722,6 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
                     true
@@ -3736,6 +3732,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
@@ -3809,10 +3809,6 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
                     true
@@ -3823,6 +3819,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
@@ -3911,10 +3911,6 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
@@ -3929,6 +3925,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
                     true
@@ -4009,6 +4009,10 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/home:alice/foo/foo.changes".to_string(),
                     true
                 ),
@@ -4077,10 +4081,6 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
@@ -4095,6 +4095,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/home:alice/foo/bar.spec".to_string(),
                     true
@@ -4296,15 +4300,7 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
-                    true
-                ),
-                (
                     "https://api.opensuse.org/source/home:alice/bar".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/source/home:alice/bar/_link".to_string(),
                     true
                 ),
                 (
@@ -4316,6 +4312,14 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:alice/bar/_link".to_string(),
+                    true
+                ),
                 (
                     "https://api.opensuse.org/source/home:alice/bar/bar.spec".to_string(),
                     true

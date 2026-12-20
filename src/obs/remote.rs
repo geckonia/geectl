@@ -5182,7 +5182,8 @@ impl<'a> ObsClient<'a> {
     /// before any request. A missing file is an
     /// error, never an empty string. A `.changes` file transcodes
     /// instead of failing on legacy bytes, a `.spec` file reads
-    /// lossy; any other file stays strict.
+    /// lossy; any other file stays strict and refuses invalid
+    /// UTF-8 with [`ErrorKind::UndecodableContent`] naming the file.
     pub fn cat(
         &self,
         project: &str,
@@ -5211,30 +5212,39 @@ impl<'a> ObsClient<'a> {
             query.push(("rev", &rev_text));
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
-        self.cat_text(&url, file, &self.credentials)
+        self.cat_text(&url, project, package, file, &self.credentials)
     }
 
     /// Read the file at `url` with `credentials`, decoding by
     /// suffix: a `.changes` file transcodes legacy bytes, a `.spec`
-    /// file reads lossy, any other file stays strict. Every file
-    /// read shares it, so a base file decodes the same whichever
-    /// of them fetched it.
+    /// file reads lossy, any other file stays strict. `cat`,
+    /// `authed_cat`, and `cat_expanded` share it, so a base file
+    /// decodes the same whichever of them fetched it; the byte
+    /// reads do not decode at all, and `cat_capped` decodes
+    /// checked, refusing a lossy `.spec` this read accepts.
     fn cat_text(
         &self,
         url: &str,
+        project: &str,
+        package: &str,
         file: &str,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
-        if has_suffix_ci(file, ".changes") || has_suffix_ci(file, ".spec") {
-            let bytes = self.http.get_bytes(url, credentials)?;
-            // The display decode never refuses these suffixes:
-            // `.changes` transcodes, `.spec` reads lossy.
-            decode_package_text(file, &bytes).map_err(|error| {
-                GeectlError::new(error.error_kind(), format!("file {file} {error}"))
-            })
-        } else {
-            self.http.get_with(url, credentials)
-        }
+        // Bytes first, then the shared display decode, for every
+        // suffix: a strict generic file's invalid UTF-8 refuses
+        // here with the typed kind naming the file, like
+        // `cat_capped` and the git-tree view, instead of the
+        // transport's `ServerError` for a non-UTF-8 text body.
+        // The byte read sends no `Accept` header, as the
+        // `.changes`/`.spec` reads and `cat_bytes` already do on
+        // this route: the body is the file, not an XML document.
+        let bytes = self.http.get_bytes(url, credentials)?;
+        decode_package_text(file, &bytes).map_err(|error| {
+            GeectlError::new(
+                error.error_kind(),
+                format!("file {project}/{package}/{file} {error}"),
+            )
+        })
     }
 
     /// The commit the OBS side synced a git-backed package to, as
@@ -5406,7 +5416,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let url = build_url(&self.base, &["source", project, package, file], &[]);
-        self.cat_text(&url, file, &self.credentials)
+        self.cat_text(&url, project, package, file, &self.credentials)
     }
 
     /// Read file `file` of package `package` in project `project`
@@ -5449,7 +5459,7 @@ impl<'a> ObsClient<'a> {
         // The shared decode: the expanded read agrees with the
         // plain read on the same bytes, or the validators and the
         // diffs disagree about what the file says.
-        self.cat_text(&url, file, &self.credentials)
+        self.cat_text(&url, project, package, file, &self.credentials)
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -17381,8 +17391,8 @@ mod tests {
             client.scmsync_commit("home:alice", "foo").unwrap(),
             Some("abcdef0123456789abcdef0123456789abcdef01".to_string())
         );
-        assert!(!http.get_calls().is_empty());
-        assert!(http.get_calls().iter().all(|(_, authed)| *authed));
+        assert!(!http.get_bytes_calls().is_empty());
+        assert!(http.get_bytes_calls().iter().all(|(_, authed)| *authed));
     }
 
     #[test]
@@ -17468,8 +17478,11 @@ mod tests {
 
     #[test]
     fn cat_reads_other_files_with_the_strict_read() {
-        // Any other file stays on the strict read: only `.changes`
-        // files transcode and only `.spec` files read lossy.
+        // Any other file stays strict: only `.changes` files
+        // transcode and only `.spec` files read lossy. The bytes
+        // arrive through the byte read like every suffix, so the
+        // strict refusal is the typed decode kind, not the
+        // transport's text-body error.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_service",
             "<services/>\n",
@@ -17482,13 +17495,43 @@ mod tests {
             "<services/>\n"
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_service".to_string(),
                 true
             )]
         );
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_refuses_invalid_utf8_in_a_generic_file_with_the_typed_kind() {
+        // A generic file stays strict, and the refusal is the
+        // typed undecodable-content kind naming the file path —
+        // the same kind `cat_capped` and the git-tree view give
+        // for the same bytes, never the transport's ServerError.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_service",
+            b"<services/>\n# \xff\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat("openSUSE:Factory", "foo", "_service", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UndecodableContent);
+        assert!(
+            err.to_string()
+                .contains("file openSUSE:Factory/foo/_service is not valid UTF-8"),
+            "error names the file path and the failure: {err}"
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_service".to_string(),
+                true
+            )]
+        );
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -17952,12 +17995,13 @@ mod tests {
             "mtime: 1763900000\ncommit: abcdef1234567890abcdef1234567890abcdef12\n"
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo".to_string(),
                 true
             )]
         );
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -21266,7 +21310,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
                     .to_string(),
@@ -21288,7 +21332,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
                     .to_string(),
@@ -24304,7 +24348,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/home:alice/foo".to_string(),
@@ -24647,7 +24691,7 @@ mod tests {
         // The target is read once, at the pin: the listing, the
         // _link, and the pinned target listing.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/home:alice/foo".to_string(),
@@ -24706,7 +24750,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/home:alice/foo".to_string(),
@@ -24758,7 +24802,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/home:alice/foo".to_string(),

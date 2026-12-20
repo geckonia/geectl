@@ -19301,7 +19301,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -19879,7 +19879,7 @@ mod tests {
         assert!(err.context.contains(GSL_HEAD), "{}", err.context);
         assert!(err.context.contains(OTHER_HEAD), "{}", err.context);
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/devel:languages:python/gsl/_meta".to_string(),
@@ -19956,7 +19956,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20029,10 +20029,6 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
                     true
                 ),
 
@@ -20110,7 +20106,7 @@ mod tests {
         );
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20225,7 +20221,7 @@ mod tests {
         assert!(!resolved.get());
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20548,7 +20544,7 @@ mod tests {
         // no branch read: the pin is the expected head.
         // Plus the validator check's source and target
         // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -24104,7 +24100,7 @@ mod tests {
             filing.file_change_devel(&change_devel_payload()).unwrap(),
             Some("1400001".to_string())
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.whole_file_get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 

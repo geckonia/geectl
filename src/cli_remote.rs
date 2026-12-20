@@ -18794,7 +18794,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.whole_file_get_calls().len(), 1);
     }
 
     #[test]
@@ -18821,7 +18821,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
         assert_eq!(err.retry_after(), Some(Duration::from_secs(120)));
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.whole_file_get_calls().len(), 1);
     }
 
     #[test]
@@ -18848,7 +18848,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.whole_file_get_calls().len(), 1);
     }
 
     #[test]
@@ -18885,7 +18885,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Timeout);
             assert_eq!(
-                http.get_calls().len(),
+                http.whole_file_get_calls().len(),
                 expected_gets,
                 "overshoot {overshoot:?}"
             );
@@ -18919,7 +18919,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RateLimited);
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.whole_file_get_calls().len(), 2);
     }
 
     #[test]
@@ -18955,7 +18955,7 @@ mod tests {
             err.to_string().contains("canned GET error"),
             "timeout names the secondary throttle: {err}"
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.whole_file_get_calls().len(), 2);
     }
 
     #[test]
@@ -20419,7 +20419,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            http.get_calls()
+            http.whole_file_get_calls()
                 .iter()
                 .filter(|(url, _)| {
                     url == "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo"
@@ -20458,7 +20458,7 @@ mod tests {
             &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap();
-        let calls = http.get_calls();
+        let calls = http.whole_file_get_calls();
         let obsinfo = calls
             .iter()
             .position(|(url, _)| {

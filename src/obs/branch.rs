@@ -2771,7 +2771,7 @@ mod tests {
         // A plain branch reads the source meta first (the scmsync
         // check, plus the obsinfo fallback read when the meta
         // carries no scmsync), then makes a single POST.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.whole_file_get_calls().len(), 2);
     }
 
     /// The rpmcrab stanza, byte-identical to `home:scarabeus_iv`'s
@@ -2987,7 +2987,7 @@ mod tests {
             )
             .unwrap();
         assert!(result.is_some());
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.whole_file_get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -3657,7 +3657,7 @@ mod tests {
             )
             .unwrap();
         assert!(result.is_some());
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.whole_file_get_calls().len(), 2);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4236,7 +4236,7 @@ mod tests {
         // Source meta and obsinfo, plus the maintained-product
         // lookup: the bypass skips the devel guard lookup, and
         // the branch POST is the only write.
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.whole_file_get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
     #[test]
