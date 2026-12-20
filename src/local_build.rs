@@ -86,7 +86,7 @@ use crate::buildcrab::{
     BUILDCRAB_REQUIRED_CAPABILITIES, BuildEngine, BuildcrabDependency, BuildcrabDistro,
     BuildcrabInfo, BuildcrabOptions, BuildcrabPin, BuildcrabRequest, BuildcrabRootLayout,
     BuildcrabVerdict, check_info_against_pin, parse_info, parse_verdict,
-    synthesized_failure_verdict, validate_buildcrab_options,
+    synthesized_failure_verdict, validate_buildcrab_options, verify_manifest,
 };
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
@@ -1691,6 +1691,32 @@ fn buildcrab_argv(engine_root: &Path) -> Vec<String> {
     ]
 }
 
+/// Remove a previous build's buildcrab audit files from a reused
+/// host root. The request, info, and verdict files are this
+/// build's audit trail: a stale verdict beside a new record
+/// would read as this build's outcome. Cleared when either
+/// engine starts — the buildcrab engine rewrites all three, the
+/// stock engine leaves none — so the files in the root always
+/// belong to the last build that ran there.
+fn clear_buildcrab_audit_files(root: &Path) -> Result<(), GeectlError> {
+    for file in [BUILDCRAB_REQUEST, BUILDCRAB_INFO, BUILDCRAB_VERDICT] {
+        match fs::remove_file(root.join(file)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot clear stale buildcrab file {}: {e}",
+                        root.join(file).display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The buildcrab half of a plan, when the request selects it.
 fn buildcrab_plan(req: &BuildRequest) -> Option<BuildcrabPlan> {
     if req.engine != BuildEngine::Buildcrab {
@@ -2146,6 +2172,7 @@ impl<'a> LocalBuild<'a> {
         // record carries is the version that ran.
         let engine_version = match req.engine {
             BuildEngine::Stock => {
+                clear_buildcrab_audit_files(&root)?;
                 container.install_engine(deadline, &self.repo_oss_fallback_url, &self.debug)?;
                 if !req.privileged {
                     container.patch_engine(&engine_root, deadline)?;
@@ -5427,12 +5454,33 @@ impl<'a> LocalBuild<'a> {
         // stale ones from a previous build in a reused root. The
         // buildcrab verdict is authoritative instead of the log
         // line: green is a success verdict with a complete
-        // manifest, exit code 0, and the RPMs present — a success
-        // verdict whose artifacts did not arrive is failed, never
+        // manifest, exit code 0, and the manifest reconciled
+        // against the artifacts that arrived (name, size, and
+        // sha256, no unclaimed extras) — a success verdict whose
+        // artifacts did not arrive as recorded is failed, never
         // green on the verdict alone.
+        let manifest_reconciled = match req.engine {
+            BuildEngine::Stock => true,
+            BuildEngine::Buildcrab => match buildcrab_verdict
+                .as_ref()
+                .filter(|verdict| verdict.is_success())
+            {
+                Some(verdict) => match verify_manifest(&verdict.manifest, &rpms) {
+                    Ok(()) => true,
+                    Err(detail) => {
+                        self.debug.emit(&format!(
+                            "local-build buildcrab: manifest does not reconcile: {detail}"
+                        ));
+                        false
+                    }
+                },
+                None => false,
+            },
+        };
         let green = !outcome.timed_out
             && outcome.exit_code == 0
             && !rpms.is_empty()
+            && manifest_reconciled
             && match req.engine {
                 BuildEngine::Stock => finished,
                 BuildEngine::Buildcrab => buildcrab_verdict
@@ -6416,6 +6464,7 @@ impl BuildContainer {
                 ),
             )
         };
+        clear_buildcrab_audit_files(root)?;
         let output = self.exec(
             &[
                 "mkdir".to_string(),
@@ -6488,40 +6537,42 @@ impl BuildContainer {
         deadline: std::time::Instant,
     ) -> BuildcrabVerdict {
         let host_verdict = root.join(BUILDCRAB_VERDICT);
+        // A synthesized verdict is written to the host verdict
+        // file, replacing whatever arrived: the file beside the
+        // record always carries this build's verdict, never a
+        // stale success from a reused root or the invalid output
+        // geectl refused to trust.
+        let synthesized = |diagnostic: String| {
+            let verdict = synthesized_failure_verdict(diagnostic);
+            let written = serde_json::to_string_pretty(&verdict)
+                .map_err(std::io::Error::other)
+                .and_then(|text| write_atomic(&host_verdict, text.as_bytes()));
+            if written.is_err() {
+                let _ = fs::remove_file(&host_verdict);
+            }
+            verdict
+        };
         if let Err(e) = self.copy_out(
             &engine_root.join(BUILDCRAB_VERDICT),
             &host_verdict,
             deadline,
         ) {
-            return synthesized_failure_verdict(format!(
+            return synthesized(format!(
                 "the buildcrab engine wrote no readable verdict: {e}"
             ));
         }
         let text = match fs::read_to_string(&host_verdict) {
             Ok(text) => text,
             Err(e) => {
-                return synthesized_failure_verdict(format!(
+                return synthesized(format!(
                     "cannot read the buildcrab verdict {}: {e}",
                     host_verdict.display()
                 ));
             }
         };
         match parse_verdict(&text) {
-            Ok(verdict)
-                if verdict
-                    .backend
-                    .as_deref()
-                    .is_some_and(|backend| backend != "rpm") =>
-            {
-                synthesized_failure_verdict(format!(
-                    "the buildcrab verdict names backend {:?}, geectl requested \"rpm\"",
-                    verdict.backend
-                ))
-            }
             Ok(verdict) => verdict,
-            Err(detail) => {
-                synthesized_failure_verdict(format!("the buildcrab verdict is invalid: {detail}"))
-            }
+            Err(detail) => synthesized(format!("the buildcrab verdict is invalid: {detail}")),
         }
     }
 
@@ -16027,10 +16078,11 @@ fi
       rootdir=$(dirname "$4")
       printf 'buildcrab log\n' > "$rootdir/.build.log"
       case "{bc_mode}" in
-        success)
+        success|bad-manifest)
           mkdir -p "$rootdir/.mount/.build.packages/RPMS"
           printf 'fake' > "$rootdir/.mount/.build.packages/RPMS/foo-1.0-1.{arch}.rpm"
-          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"success","stage":"artifacts","manifest":{{"complete":true,"artifacts":[{{"kind":"rpm","path":"RPMS/foo-1.0-1.{arch}.rpm","size_bytes":4,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}},"stages":[{{"stage":"init","outcome":"succeeded","duration_ms":1}},{{"stage":"build","outcome":"succeeded","duration_ms":1}},{{"stage":"artifacts","outcome":"succeeded","duration_ms":1}}]}}' > "$4"
+          if [ "{bc_mode}" = "bad-manifest" ]; then digest="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; else digest="b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78"; fi
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"success","stage":"artifacts","manifest":{{"complete":true,"artifacts":[{{"kind":"rpm","path":".build.packages/RPMS/foo-1.0-1.{arch}.rpm","size_bytes":4,"sha256":"'$digest'"}}]}},"stages":[{{"stage":"init","outcome":"succeeded","duration_ms":1}},{{"stage":"build","outcome":"succeeded","duration_ms":1}},{{"stage":"artifacts","outcome":"succeeded","duration_ms":1}}]}}' > "$4"
           exit 0
           ;;
         invalid)
@@ -16041,7 +16093,7 @@ fi
           exit 1
           ;;
         *)
-          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"failure","stage":"init","error_kind":"unsupported","diagnostic":"backend \"rpm\" does not claim distro \"openSUSE:Factory\" arch \"{arch}\" mode engine-root","manifest":{{"complete":false,"artifacts":[]}},"stages":[{{"stage":"init","outcome":"failed","exit_code":1,"duration_ms":1,"message":"unclaimed"}},{{"stage":"build","outcome":"skipped"}},{{"stage":"artifacts","outcome":"skipped"}}]}}' > "$4"
+          printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"failure","stage":"init","error_kind":"unsupported","diagnostic":"backend \"rpm\" does not claim distro \"openSUSE:Factory\" arch \"{arch}\" mode engine-root","manifest":{{"complete":false,"artifacts":[]}},"stages":[{{"stage":"init","outcome":"failed","exit_code":1,"duration_ms":1,"message":"unclaimed"}},{{"stage":"build","outcome":"skipped","message":"init refused"}},{{"stage":"artifacts","outcome":"skipped","message":"init refused"}}]}}' > "$4"
           exit 1
           ;;
       esac
@@ -16639,6 +16691,64 @@ exit 0
                 assert_eq!(verdict.outcome, "failure", "{mode}");
                 assert_eq!(verdict.error_kind.as_deref(), Some("engine"), "{mode}");
             }
+        }
+
+        #[test]
+        fn buildcrab_manifest_mismatch_is_not_green() {
+            // A success verdict whose manifest digest does not
+            // match the delivered artifact never builds green:
+            // the manifest is reconciled against the artifacts
+            // that arrived, size and sha256 alike.
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "bad-manifest";
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source);
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "failed");
+            assert!(record.kept_rpms.is_empty());
+        }
+
+        #[test]
+        fn buildcrab_stale_verdict_never_survives_a_reused_root() {
+            // First build succeeds and leaves its verdict in the
+            // host root; the second build's engine writes no
+            // verdict at all. The host verdict file must carry
+            // the second build's synthesized failure, never the
+            // first build's stale success.
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "success";
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical1 = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source.clone());
+            let record = vertical1.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let roots = dir.path().join("cache").join("build-roots");
+            let verdict_path =
+                find_file(&roots, BUILDCRAB_VERDICT).expect("verdict file in host root");
+            let stale: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+            assert_eq!(stale["outcome"], "success");
+
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "missing";
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let vertical2 = vertical(&client, dir.path(), podman);
+            let req = buildcrab_req(dir.path(), source);
+            let err = vertical2.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let verdict: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+            assert_eq!(verdict["outcome"], "failure", "{verdict}");
+            assert_eq!(verdict["error_kind"], "engine", "{verdict}");
         }
 
         #[test]
