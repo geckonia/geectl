@@ -45,7 +45,7 @@ jobs:
       # (the single source of truth) by the shared
       # read-rust-version step, which also exports
       # RUSTUP_TOOLCHAIN so it outranks rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -54,4 +54,4 @@ jobs:
       # Cache the cargo registry and target dir so repeat runs do not
       # re-download and rebuild every dependency.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: geckonia/shared-ci-actions/freshness@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/freshness@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
