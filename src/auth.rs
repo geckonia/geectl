@@ -44,6 +44,15 @@
 //! channel prints no headers, and error messages name the
 //! variable, never the value.
 //!
+//! A consumer that must select, pass through, mount, or
+//! fingerprint exactly the credential resolution picks reads
+//! a [`ResolvedCredential`] descriptor — effective scope,
+//! winning form, source variable(s), file path, no secret
+//! values — from the `*_descriptor` entry points below,
+//! instead of mirroring the precedence rules. The descriptor
+//! is built in the same pass that resolves the credential,
+//! so the two cannot diverge.
+//!
 //! [`NoAuth`] is the only provider that supplies no credentials.
 //! It exists for the HTTP client's unauthenticated sub-reads
 //! (published-repo mirrors) and test harnesses; no OBS or
@@ -52,6 +61,7 @@
 //! `MissingCredentials`, reads included.
 
 use crate::error::{ErrorKind, GeectlError};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -145,6 +155,167 @@ impl Credentials {
             Credentials::None | Credentials::Bearer { .. } | Credentials::SshKey { .. } => None,
         }
     }
+}
+
+/// The credential scope a resolution effectively read: the
+/// plain variables, or one instance alias's variables. The
+/// scope is the resolver's selection, not the caller's guess:
+/// a matching alias carrying anything wins wholesale, the
+/// plain scope serves the configured default, and another
+/// instance's credentials are never forwarded (see
+/// [`resolve_obs_for_url`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CredentialScope {
+    /// The plain variables (`GEECTL_OBS_*`, `GEECTL_GITEA_*`,
+    /// `GEECTL_SCM_*` without an alias suffix).
+    Plain,
+    /// One instance alias's variables
+    /// (`GEECTL_OBS_*_<ALIAS>` and friends), the alias as
+    /// written in the config's `[instances]` table.
+    Alias(String),
+}
+
+impl CredentialScope {
+    /// The instance alias, when this is an alias scope.
+    pub fn alias(&self) -> Option<&str> {
+        match self {
+            CredentialScope::Plain => None,
+            CredentialScope::Alias(alias) => Some(alias),
+        }
+    }
+
+    /// Whether this is the plain-variable scope.
+    pub fn is_plain(&self) -> bool {
+        matches!(self, CredentialScope::Plain)
+    }
+}
+
+/// The credential form that won resolution. Within one OBS
+/// scope the precedence is Signature, then Bearer, then
+/// Basic, and a password beside an SSH key is refused rather
+/// than described as either form; the Gitea and SCM forms
+/// are the single forms their resolvers read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CredentialForm {
+    /// OBS username + SSH key (HTTP Signature, preferred).
+    ObsSignature,
+    /// OBS API token (Bearer).
+    ObsBearer,
+    /// OBS username/password (Basic, fallback only).
+    ObsBasic,
+    /// Gitea API token (Bearer).
+    GiteaBearer,
+    /// Gitea SSH private key, for git operations.
+    GiteaSshKey,
+    /// SCM personal access token.
+    ScmToken,
+}
+
+impl CredentialForm {
+    /// The stable name of the form, for a consumer's
+    /// fingerprint or status reference: naming the form
+    /// never names a secret.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CredentialForm::ObsSignature => "obs-signature",
+            CredentialForm::ObsBearer => "obs-bearer",
+            CredentialForm::ObsBasic => "obs-basic",
+            CredentialForm::GiteaBearer => "gitea-bearer",
+            CredentialForm::GiteaSshKey => "gitea-ssh-key",
+            CredentialForm::ScmToken => "scm-token",
+        }
+    }
+}
+
+/// A resolved credential described without its secret: the
+/// effective scope, the winning form, and the variable(s)
+/// that supplied it. A consumer that must select, pass
+/// through, mount, or fingerprint exactly the credential
+/// geectl resolves — and no shadowed scope's or losing
+/// form's — reads this instead of mirroring the precedence
+/// rules.
+///
+/// No field carries a secret value, and none carries the
+/// username value: `Debug` and the serialized form are safe
+/// to log and to fingerprint. Resolution validates the
+/// winning credential exactly as the credential resolvers
+/// do (a set-but-blank or malformed winning value fails
+/// closed, a missing one is `MissingCredentials` on the
+/// strict entry points), so a descriptor never describes a
+/// credential the resolver would refuse.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ResolvedCredential {
+    /// The scope the winning credential was read from.
+    pub effective_scope: CredentialScope,
+    /// The form that won precedence in that scope.
+    pub winning_form: CredentialForm,
+    /// The variable that supplied the secret or key: the
+    /// value variable (`GEECTL_OBS_PASSWORD`), the file
+    /// variable (`GEECTL_OBS_PASSWORD_FILE`), or the SSH-key
+    /// variable (`GEECTL_OBS_SSH_KEY`), in the effective
+    /// scope's spelling.
+    pub source_var: String,
+    /// The username variable beside [`Self::source_var`],
+    /// for the forms that carry a username (OBS Signature
+    /// and Basic); `None` for token and git-key forms.
+    pub username_var: Option<String>,
+    /// The file the winning credential lives in, when the
+    /// source is file-backed: a secret file named by a
+    /// `_FILE` variable, or an SSH key file. `None` when
+    /// the secret is the source variable's own value, and
+    /// for a Signature credential naming an agent-held key
+    /// by fingerprint (see [`Self::key_fingerprint`]).
+    pub file_path: Option<PathBuf>,
+    /// The `SHA256:` fingerprint naming an agent-held key,
+    /// for a Signature credential with no key file. A
+    /// fingerprint is a public-key identifier, not a secret.
+    pub key_fingerprint: Option<String>,
+}
+
+impl ResolvedCredential {
+    /// Every variable that supplied the winning credential,
+    /// the username variable first when the form carries
+    /// one: the exact set a passthrough may expose, never a
+    /// losing form's or a shadowed scope's variable.
+    pub fn source_vars(&self) -> Vec<&str> {
+        let mut vars: Vec<&str> = self.username_var.as_deref().into_iter().collect();
+        vars.push(&self.source_var);
+        vars
+    }
+}
+
+/// One resolution's credential and its descriptor, paired
+/// internally so the two cannot diverge: the descriptor is
+/// built where the winning form is selected, in the same
+/// pass that validates the secret. `None` is the
+/// nothing-configured sentinel beside
+/// [`Credentials::None`], judged by the strict and optional
+/// wrappers; it never reaches a caller.
+type ResolvedPair = (Credentials, Option<ResolvedCredential>);
+
+/// The nothing-configured sentinel pair.
+fn no_credential() -> ResolvedPair {
+    (Credentials::None, None)
+}
+
+/// Judge a paired resolution strictly: the credential and
+/// its descriptor, or the caller's `MissingCredentials`
+/// refusal when nothing is configured.
+fn strict_resolved(
+    pair: ResolvedPair,
+    missing: GeectlError,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+    match pair {
+        (Credentials::None, None) => Err(missing),
+        (credentials, Some(descriptor)) => Ok((credentials, descriptor)),
+        _ => unreachable!("a resolved credential always carries its descriptor"),
+    }
+}
+
+/// Judge a paired resolution optionally: the descriptor, or
+/// `None` when nothing is configured at all.
+fn optional_descriptor(pair: ResolvedPair) -> Option<ResolvedCredential> {
+    pair.1
 }
 
 /// Supplies credentials to the HTTP client. Implementations read from
@@ -762,6 +933,57 @@ fn read_secret_file(path: &Path, read_file: FileReader<'_>) -> Result<String, Ge
     })
 }
 
+/// One secret read from its source: the value, the variable
+/// that supplied it, and the file it lives in when the
+/// source is a `_FILE` variable. The descriptor fields come
+/// from the same selection that reads the value, so a
+/// descriptor can never name a source the resolver did not
+/// read.
+struct SecretSource {
+    value: String,
+    source_var: String,
+    file_path: Option<PathBuf>,
+}
+
+/// Select and read one secret from its value variable or
+/// its file variable: exactly one may be set, both set is a
+/// `ConfigError` (the source must be unambiguous), neither
+/// set is `None`. The value is not validated here — each
+/// form validates its own, naming [`SecretSource::source_var`]
+/// on failure.
+fn resolve_secret_source(
+    value_var: &str,
+    file_var: &str,
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<SecretSource>, GeectlError> {
+    let value = vars(value_var);
+    let file = vars(file_var);
+    if value.is_some() && file.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("both {value_var} and {file_var} are set; set exactly one"),
+        ));
+    }
+    if let Some(value) = value {
+        return Ok(Some(SecretSource {
+            value,
+            source_var: value_var.to_string(),
+            file_path: None,
+        }));
+    }
+    if let Some(file) = file {
+        let path = PathBuf::from(&file);
+        let value = read_secret_file(&path, read_file)?;
+        return Ok(Some(SecretSource {
+            value,
+            source_var: file_var.to_string(),
+            file_path: Some(path),
+        }));
+    }
+    Ok(None)
+}
+
 /// The refusal for an SSH key and a password source set in one
 /// OBS scope: SSH Signature auth is preferred, and a configured
 /// password beside it is refused rather than silently preferred,
@@ -853,14 +1075,34 @@ pub fn resolve_obs_basic(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
-    resolve_obs_basic_with(
+    Ok(resolve_obs_basic_with(
+        &CredentialScope::Plain,
         OBS_USERNAME_VAR,
         OBS_PASSWORD_VAR,
         OBS_PASSWORD_FILE_VAR,
         OBS_SSH_KEY_VAR,
         vars,
         read_file,
-    )
+    )?
+    .0)
+}
+
+/// The descriptor of the plain-scope OBS Basic credential
+/// [`resolve_obs_basic`] resolves: `None` when nothing is
+/// configured, the same refusals otherwise.
+pub fn resolve_obs_basic_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_obs_basic_with(
+        &CredentialScope::Plain,
+        OBS_USERNAME_VAR,
+        OBS_PASSWORD_VAR,
+        OBS_PASSWORD_FILE_VAR,
+        OBS_SSH_KEY_VAR,
+        vars,
+        read_file,
+    )?))
 }
 
 /// The same resolution as [`resolve_obs_basic`], but from the named
@@ -868,14 +1110,17 @@ pub fn resolve_obs_basic(
 /// alias names (`GEECTL_OBS_USERNAME_<ALIAS>` and friends) for one
 /// other instance. The error messages name the variables actually
 /// read, so an alias misconfiguration points at the alias names.
+/// `scope` is the effective scope those variables belong to,
+/// carried into the descriptor.
 fn resolve_obs_basic_with(
+    scope: &CredentialScope,
     username_var: &str,
     password_var: &str,
     password_file_var: &str,
     ssh_key_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     let username = vars(username_var);
     let password = vars(password_var);
     let password_file = vars(password_file_var);
@@ -897,22 +1142,9 @@ fn resolve_obs_basic_with(
             ),
         ));
     }
-    if password.is_some() && password_file.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("both {password_var} and {password_file_var} are set; set exactly one"),
-        ));
-    }
-    let password_from_file = password_file.is_some();
-    let password = if let Some(password) = password {
-        Some(password)
-    } else if let Some(file) = password_file {
-        Some(read_secret_file(Path::new(&file), read_file)?)
-    } else {
-        None
-    };
+    let password = resolve_secret_source(password_var, password_file_var, vars, read_file)?;
     match (username, password) {
-        (None, None) => Ok(Credentials::None),
+        (None, None) => Ok(no_credential()),
         (Some(username), Some(password)) => {
             // Each field names its own source on failure: a bad
             // password must not be attributed to the username
@@ -920,14 +1152,17 @@ fn resolve_obs_basic_with(
             // the environment, and vice versa).
             let username =
                 validate_basic_username(&username).map_err(|e| config_error(username_var, e))?;
-            let password_source = if password_from_file {
-                password_file_var
-            } else {
-                password_var
+            let descriptor = ResolvedCredential {
+                effective_scope: scope.clone(),
+                winning_form: CredentialForm::ObsBasic,
+                source_var: password.source_var.clone(),
+                username_var: Some(username_var.to_string()),
+                file_path: password.file_path.clone(),
+                key_fingerprint: None,
             };
-            let password =
-                validate_basic_password(&password).map_err(|e| config_error(password_source, e))?;
-            Ok(Credentials::Basic { username, password })
+            let password = validate_basic_password(&password.value)
+                .map_err(|e| config_error(&password.source_var, e))?;
+            Ok((Credentials::Basic { username, password }, Some(descriptor)))
         }
         (Some(_), None) => Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -957,6 +1192,27 @@ pub fn resolve_obs_bearer(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
+    Ok(resolve_obs_bearer_plain(vars, read_file)?.0)
+}
+
+/// The descriptor of the plain-scope OBS Bearer credential
+/// [`resolve_obs_bearer`] resolves: `None` when nothing is
+/// configured, the same refusals otherwise.
+pub fn resolve_obs_bearer_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_obs_bearer_plain(
+        vars, read_file,
+    )?))
+}
+
+/// The plain-scope OBS Bearer resolution both
+/// [`resolve_obs_bearer`] and its descriptor read.
+fn resolve_obs_bearer_plain(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<ResolvedPair, GeectlError> {
     // Same conflict rule as every other path: an SSH key
     // beside a password source is refused, never silently
     // ignored under a token.
@@ -969,7 +1225,13 @@ pub fn resolve_obs_bearer(
             OBS_PASSWORD_FILE_VAR,
         ));
     }
-    resolve_obs_bearer_with(OBS_APIKEY_VAR, OBS_APIKEY_FILE_VAR, vars, read_file)
+    resolve_obs_bearer_with(
+        &CredentialScope::Plain,
+        OBS_APIKEY_VAR,
+        OBS_APIKEY_FILE_VAR,
+        vars,
+        read_file,
+    )
 }
 
 /// The same resolution as [`resolve_obs_bearer`], but from the named
@@ -977,41 +1239,33 @@ pub fn resolve_obs_bearer(
 /// alias names (`GEECTL_OBS_APIKEY_<ALIAS>` and friends) for one
 /// other instance. The error messages name the variables actually
 /// read, so an alias misconfiguration points at the alias names.
+/// `scope` is the effective scope those variables belong to,
+/// carried into the descriptor.
 fn resolve_obs_bearer_with(
+    scope: &CredentialScope,
     apikey_var: &str,
     apikey_file_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
-    let token = vars(apikey_var);
-    let token_file = vars(apikey_file_var);
-    if token.is_some() && token_file.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("both {apikey_var} and {apikey_file_var} are set; set exactly one"),
-        ));
-    }
-    let token_from_file = token_file.is_some();
-    let token = if let Some(token) = token {
-        Some(token)
-    } else if let Some(file) = token_file {
-        Some(read_secret_file(Path::new(&file), read_file)?)
-    } else {
-        None
-    };
+) -> Result<ResolvedPair, GeectlError> {
+    let token = resolve_secret_source(apikey_var, apikey_file_var, vars, read_file)?;
     match token {
-        None => Ok(Credentials::None),
+        None => Ok(no_credential()),
         Some(token) => {
-            // Each field names its own source on failure: a bad token
+            // The token names its own source on failure: a bad token
             // must not be attributed to the env variable when it came
             // from the file (or vice versa).
-            let token_source = if token_from_file {
-                apikey_file_var
-            } else {
-                apikey_var
+            let descriptor = ResolvedCredential {
+                effective_scope: scope.clone(),
+                winning_form: CredentialForm::ObsBearer,
+                source_var: token.source_var.clone(),
+                username_var: None,
+                file_path: token.file_path.clone(),
+                key_fingerprint: None,
             };
-            let token = validate_bearer_token(&token).map_err(|e| config_error(token_source, e))?;
-            Ok(Credentials::Bearer { token })
+            let token = validate_bearer_token(&token.value)
+                .map_err(|e| config_error(&token.source_var, e))?;
+            Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
     }
 }
@@ -1124,20 +1378,21 @@ fn validate_signature_key_file(
 /// Resolve OBS Signature credentials from the named variables:
 /// the username plus the SSH key (a key file path, or a
 /// `SHA256:` fingerprint naming an agent-held key). Returns
-/// [`Credentials::None`] when neither is set. A half-configured
+/// the nothing-configured sentinel when neither is set. A half-configured
 /// pair is a `ConfigError`, like the Basic pair: silently
 /// dropping half the credential would fail later with a
 /// confusing auth error.
 fn resolve_obs_signature_with(
+    scope: &CredentialScope,
     username_var: &str,
     ssh_key_var: &str,
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     let username = vars(username_var);
     let ssh_key = vars(ssh_key_var);
     match (username, ssh_key) {
-        (None, None) => Ok(Credentials::None),
+        (None, None) => Ok(no_credential()),
         (Some(username), Some(ssh_key)) => {
             let username = validate_signature_username(&username)
                 .map_err(|e| config_error(username_var, e))?;
@@ -1161,7 +1416,19 @@ fn resolve_obs_signature_with(
                 validate_signature_key_file(Path::new(ssh_key.trim()), open_file)
                     .map_err(|e| config_error(ssh_key_var, e))?
             };
-            Ok(Credentials::Signature { username, key })
+            let (file_path, key_fingerprint) = match &key {
+                SignatureKey::File(path) => (Some(path.clone()), None),
+                SignatureKey::Fingerprint(fingerprint) => (None, Some(fingerprint.clone())),
+            };
+            let descriptor = ResolvedCredential {
+                effective_scope: scope.clone(),
+                winning_form: CredentialForm::ObsSignature,
+                source_var: ssh_key_var.to_string(),
+                username_var: Some(username_var.to_string()),
+                file_path,
+                key_fingerprint,
+            };
+            Ok((Credentials::Signature { username, key }, Some(descriptor)))
         }
         (Some(_), None) => Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -1624,11 +1891,57 @@ pub fn resolve_obs_basic_for_url(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file, open_file)?
-    {
-        Credentials::None => Err(missing_obs_credentials(url, default_url, instances, true)),
-        credentials => Ok(credentials),
-    }
+    Ok(resolve_obs_basic_for_url_with_descriptor(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .0)
+}
+
+/// The descriptor of the Basic credential
+/// [`resolve_obs_basic_for_url`] resolves for one API URL,
+/// strictly: the effective scope and the Basic source
+/// variables, no secret. `MissingCredentials` when nothing
+/// is configured, like the credential form.
+pub fn resolve_obs_basic_for_url_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(resolve_obs_basic_for_url_with_descriptor(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .1)
+}
+
+/// The Basic credential for one API URL paired with its
+/// descriptor, from the one resolution: a caller that both
+/// uses the credential and selects or fingerprints it never
+/// resolves twice and cannot see the two disagree.
+pub fn resolve_obs_basic_for_url_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+    strict_resolved(
+        resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file, open_file)?,
+        missing_obs_credentials(url, default_url, instances, true),
+    )
 }
 
 /// The optional form of [`resolve_obs_basic_for_url`]: `None`
@@ -1648,15 +1961,37 @@ pub fn resolve_obs_basic_for_url_optional(
 ) -> Result<Option<Credentials>, GeectlError> {
     match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file, open_file)?
     {
-        Credentials::None => Ok(None),
-        credentials => Ok(Some(credentials)),
+        (Credentials::None, _) => Ok(None),
+        (credentials, _) => Ok(Some(credentials)),
     }
+}
+
+/// The optional descriptor form of
+/// [`resolve_obs_basic_for_url_descriptor`]: `None` when
+/// nothing is configured at all, the same fail-closed
+/// refusals otherwise.
+pub fn resolve_obs_basic_for_url_optional_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_obs_basic_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?))
 }
 
 /// Resolve OBS Basic credentials for one API URL: the
 /// shared selection/resolution in Basic-only mode (see
-/// [`select_obs_scope`]). `Credentials::None` is the inner
-/// sentinel the strict/optional wrappers judge.
+/// [`select_obs_scope`]). The nothing-configured sentinel
+/// is the inner result the strict/optional wrappers judge.
 fn resolve_obs_basic_for_url_inner(
     url: &str,
     default_url: &str,
@@ -1664,7 +1999,7 @@ fn resolve_obs_basic_for_url_inner(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     resolve_obs_url_mode(
         url,
         default_url,
@@ -1679,6 +2014,7 @@ fn resolve_obs_basic_for_url_inner(
 /// The credential variable names of one OBS scope: the plain
 /// variables, or one instance alias's.
 struct ObsScopeVars {
+    effective_scope: CredentialScope,
     apikey: String,
     apikey_file: String,
     username: String,
@@ -1690,6 +2026,7 @@ struct ObsScopeVars {
 impl ObsScopeVars {
     fn plain() -> Self {
         ObsScopeVars {
+            effective_scope: CredentialScope::Plain,
             apikey: OBS_APIKEY_VAR.to_string(),
             apikey_file: OBS_APIKEY_FILE_VAR.to_string(),
             username: OBS_USERNAME_VAR.to_string(),
@@ -1703,6 +2040,7 @@ impl ObsScopeVars {
         let (username, password, password_file, apikey, apikey_file, ssh_key) =
             obs_alias_vars(alias);
         ObsScopeVars {
+            effective_scope: CredentialScope::Alias(alias.to_string()),
             apikey,
             apikey_file,
             username,
@@ -1910,9 +2248,9 @@ impl ObsScopeSelection {
 }
 
 /// Resolve one selected scope in one mode — the single
-/// resolution rule. `Credentials::None` is the inner
-/// sentinel for "nothing configured" that the strict and
-/// optional wrappers judge; it never reaches a caller.
+/// resolution rule. The nothing-configured sentinel is
+/// the inner result the strict and optional wrappers
+/// judge; it never reaches a caller.
 fn resolve_obs_selection(
     selection: ObsScopeSelection,
     url: &str,
@@ -1920,7 +2258,7 @@ fn resolve_obs_selection(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     match selection {
         ObsScopeSelection::Scope {
             scope,
@@ -1952,7 +2290,7 @@ fn resolve_obs_selection(
                 read_file,
                 open_file,
             ) {
-                Ok(Credentials::None) => Ok(Credentials::None),
+                Ok((Credentials::None, _)) => Ok(no_credential()),
                 Ok(_) => Err(GeectlError::new(
                     ErrorKind::CredentialsNotForwarded,
                     format!(
@@ -1977,7 +2315,7 @@ fn resolve_obs_url_mode(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     let selection = select_obs_scope(url, default_url, instances, mode, vars)?;
     resolve_obs_selection(selection, url, mode, vars, read_file, open_file)
 }
@@ -1998,7 +2336,7 @@ fn resolve_obs_scope_mode(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     if vars(&scope.ssh_key).is_some()
         && (vars(&scope.password).is_some() || vars(&scope.password_file).is_some())
     {
@@ -2024,6 +2362,7 @@ fn resolve_obs_scope_mode(
             ));
         }
         return resolve_obs_basic_with(
+            &scope.effective_scope,
             &scope.username,
             &scope.password,
             &scope.password_file,
@@ -2033,13 +2372,26 @@ fn resolve_obs_scope_mode(
         );
     }
     if vars(&scope.ssh_key).is_some() {
-        return resolve_obs_signature_with(&scope.username, &scope.ssh_key, vars, open_file);
+        return resolve_obs_signature_with(
+            &scope.effective_scope,
+            &scope.username,
+            &scope.ssh_key,
+            vars,
+            open_file,
+        );
     }
     if vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some() {
-        return resolve_obs_bearer_with(&scope.apikey, &scope.apikey_file, vars, read_file);
+        return resolve_obs_bearer_with(
+            &scope.effective_scope,
+            &scope.apikey,
+            &scope.apikey_file,
+            vars,
+            read_file,
+        );
     }
     if vars(&scope.password).is_some() || vars(&scope.password_file).is_some() {
         return resolve_obs_basic_with(
+            &scope.effective_scope,
             &scope.username,
             &scope.password,
             &scope.password_file,
@@ -2057,7 +2409,7 @@ fn resolve_obs_scope_mode(
             ),
         ));
     }
-    Ok(Credentials::None)
+    Ok(no_credential())
 }
 
 /// Resolve OBS credentials strictly for one named instance —
@@ -2086,26 +2438,86 @@ pub fn resolve_obs_for_instance(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
+    Ok(resolve_obs_for_instance_with_descriptor(
+        alias,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .0)
+}
+
+/// The descriptor of the credential
+/// [`resolve_obs_for_instance`] resolves for one named
+/// instance, strictly: the alias scope, the winning form,
+/// and its source variables, no secret.
+/// `MissingCredentials` when the alias carries nothing,
+/// like the credential form.
+pub fn resolve_obs_for_instance_descriptor(
+    alias: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(resolve_obs_for_instance_with_descriptor(
+        alias,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .1)
+}
+
+/// The credential for one named instance paired with its
+/// descriptor, from the one resolution.
+pub fn resolve_obs_for_instance_with_descriptor(
+    alias: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
     let scope = ObsScopeVars::alias(alias);
+    strict_resolved(
+        resolve_obs_for_instance_inner(alias, default_url, instances, vars, read_file, open_file)?,
+        GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "no credentials configured for instance {alias:?}; set {}",
+                scope.hint(ObsCredentialMode::General)
+            ),
+        ),
+    )
+}
+
+/// The `--instance` inner resolution: the shared
+/// selection/resolution strictly from the alias scope. The
+/// nothing-configured sentinel is the inner result the
+/// strict/optional wrappers judge.
+fn resolve_obs_for_instance_inner(
+    alias: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<ResolvedPair, GeectlError> {
     let selection = ObsScopeSelection::for_instance(alias, default_url, instances)?;
-    let scoped = resolve_obs_selection(
+    resolve_obs_selection(
         selection,
         url_for_alias(instances, alias)?,
         ObsCredentialMode::General,
         vars,
         read_file,
         open_file,
-    )?;
-    match scoped {
-        Credentials::None => Err(GeectlError::new(
-            ErrorKind::MissingCredentials,
-            format!(
-                "no credentials configured for instance {alias:?}; set {}",
-                scope.hint(ObsCredentialMode::General)
-            ),
-        )),
-        creds => Ok(creds),
-    }
+    )
 }
 
 /// Resolve OBS credentials strictly for one named instance,
@@ -2128,18 +2540,33 @@ pub fn resolve_obs_for_instance_optional(
     // cross-scope refusal still fires first — the plain
     // scope names this instance, so its refused pair is
     // not "not configured".
-    let selection = ObsScopeSelection::for_instance(alias, default_url, instances)?;
-    match resolve_obs_selection(
-        selection,
-        url_for_alias(instances, alias)?,
-        ObsCredentialMode::General,
+    match resolve_obs_for_instance_inner(alias, default_url, instances, vars, read_file, open_file)?
+    {
+        (Credentials::None, _) => Ok(None),
+        (credentials, _) => Ok(Some(credentials)),
+    }
+}
+
+/// The optional descriptor form of
+/// [`resolve_obs_for_instance_descriptor`]: `None` when the
+/// alias carries nothing, the same fail-closed refusals
+/// otherwise.
+pub fn resolve_obs_for_instance_optional_descriptor(
+    alias: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_obs_for_instance_inner(
+        alias,
+        default_url,
+        instances,
         vars,
         read_file,
         open_file,
-    )? {
-        Credentials::None => Ok(None),
-        creds => Ok(Some(creds)),
-    }
+    )?))
 }
 
 /// Whether any credential variable is set for one named instance —
@@ -2169,10 +2596,64 @@ pub fn resolve_obs_for_url(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file, open_file)? {
-        Credentials::None => Err(missing_obs_credentials(url, default_url, instances, false)),
-        credentials => Ok(credentials),
-    }
+    Ok(resolve_obs_for_url_with_descriptor(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .0)
+}
+
+/// The descriptor of the credential
+/// [`resolve_obs_for_url`] resolves for one API URL,
+/// strictly: the effective scope (a matching alias
+/// carrying anything wins wholesale, else the plain scope
+/// for the configured default), the winning form
+/// (Signature, then Bearer, then Basic; a password beside
+/// an SSH key is refused), and its source variables and
+/// file path — no secret values. This is the entry point a
+/// consumer selects, passes through, mounts, or
+/// fingerprints by, instead of mirroring the precedence
+/// rules. `MissingCredentials` when nothing is configured,
+/// like the credential form.
+pub fn resolve_obs_for_url_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(resolve_obs_for_url_with_descriptor(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .1)
+}
+
+/// The credential for one API URL paired with its
+/// descriptor, from the one resolution: a caller that both
+/// uses the credential and selects or fingerprints it never
+/// resolves twice and cannot see the two disagree.
+pub fn resolve_obs_for_url_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+    strict_resolved(
+        resolve_obs_for_url_inner(url, default_url, instances, vars, read_file, open_file)?,
+        missing_obs_credentials(url, default_url, instances, false),
+    )
 }
 
 /// The optional form of [`resolve_obs_for_url`]: `None` when
@@ -2191,9 +2672,31 @@ pub fn resolve_obs_for_url_optional(
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
     match resolve_obs_for_url_inner(url, default_url, instances, vars, read_file, open_file)? {
-        Credentials::None => Ok(None),
-        credentials => Ok(Some(credentials)),
+        (Credentials::None, _) => Ok(None),
+        (credentials, _) => Ok(Some(credentials)),
     }
+}
+
+/// The optional descriptor form of
+/// [`resolve_obs_for_url_descriptor`]: `None` when nothing
+/// is configured at all, the same fail-closed refusals
+/// otherwise.
+pub fn resolve_obs_for_url_optional_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_obs_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?))
 }
 
 /// Resolve OBS credentials for one API URL: the shared
@@ -2206,7 +2709,7 @@ fn resolve_obs_for_url_inner(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     resolve_obs_url_mode(
         url,
         default_url,
@@ -2227,13 +2730,14 @@ fn resolve_obs_plain(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    resolve_obs_scope_mode(
+    Ok(resolve_obs_scope_mode(
         &ObsScopeVars::plain(),
         ObsCredentialMode::General,
         vars,
         read_file,
         open_file,
-    )
+    )?
+    .0)
 }
 
 /// Resolve OBS credentials for one call: the single rule every
@@ -2265,10 +2769,76 @@ pub fn resolve_for_call(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
+    Ok(resolve_for_call_with_descriptor(
+        url,
+        default_url,
+        instance,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .0)
+}
+
+/// The descriptor of the credential [`resolve_for_call`]
+/// resolves for one call: with `--instance` the flagged
+/// alias's scope, without it the per-URL effective scope —
+/// the one dispatch, described without its secret.
+pub fn resolve_for_call_descriptor(
+    url: &str,
+    default_url: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(resolve_for_call_with_descriptor(
+        url,
+        default_url,
+        instance,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?
+    .1)
+}
+
+/// The credential for one call paired with its descriptor,
+/// from the one resolution.
+pub fn resolve_for_call_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
     dispatch_for_call(
         instance,
-        |alias| resolve_obs_for_instance(alias, default_url, instances, vars, read_file, open_file),
-        || resolve_obs_for_url(url, default_url, instances, vars, read_file, open_file),
+        |alias| {
+            resolve_obs_for_instance_with_descriptor(
+                alias,
+                default_url,
+                instances,
+                vars,
+                read_file,
+                open_file,
+            )
+        },
+        || {
+            resolve_obs_for_url_with_descriptor(
+                url,
+                default_url,
+                instances,
+                vars,
+                read_file,
+                open_file,
+            )
+        },
     )
 }
 
@@ -3331,6 +3901,136 @@ impl EnvObsAuth {
             instance,
             |alias| Self::credentials_for_instance(alias, default_url, instances),
             || Self::credentials_for_url(url, default_url, instances),
+        )
+    }
+
+    /// The descriptor of the OBS credential for one API URL
+    /// from the process environment, strictly: the effective
+    /// scope, winning form, and source variables of
+    /// [`Self::credentials_for_url`], no secret. See
+    /// [`resolve_obs_for_url_descriptor`].
+    pub fn descriptor_for_url(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_url(url, default_url, instances)?.1)
+    }
+
+    /// The OBS credential for one API URL paired with its
+    /// descriptor, from one environment snapshot and one
+    /// resolution.
+    pub fn credentials_and_descriptor_for_url(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        let env = Self::snapshot_for_url(url, instances)?;
+        resolve_obs_for_url_with_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The optional descriptor form of
+    /// [`Self::descriptor_for_url`]: `None` when nothing is
+    /// configured at all.
+    pub fn descriptor_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let env = Self::snapshot_for_url(url, instances)?;
+        resolve_obs_for_url_optional_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The descriptor of the OBS credential strictly for one
+    /// named instance from the process environment — the
+    /// `--instance` path, described without its secret. See
+    /// [`resolve_obs_for_instance_descriptor`].
+    pub fn descriptor_for_instance(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_instance(alias, default_url, instances)?.1)
+    }
+
+    /// The OBS credential strictly for one named instance
+    /// paired with its descriptor, from one environment
+    /// snapshot and one resolution.
+    pub fn credentials_and_descriptor_for_instance(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
+        resolve_obs_for_instance_with_descriptor(
+            alias,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The optional descriptor form of
+    /// [`Self::descriptor_for_instance`]: `None` when the
+    /// alias carries nothing.
+    pub fn descriptor_for_instance_optional(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
+        resolve_obs_for_instance_optional_descriptor(
+            alias,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The descriptor of the OBS credential for one call
+    /// from the process environment: the one
+    /// mode-independent dispatch of
+    /// [`Self::credentials_for_call`], described without its
+    /// secret.
+    pub fn descriptor_for_call(
+        url: &str,
+        default_url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_call(url, default_url, instance, instances)?.1)
+    }
+
+    /// The OBS credential for one call paired with its
+    /// descriptor, from one resolution.
+    pub fn credentials_and_descriptor_for_call(
+        url: &str,
+        default_url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        dispatch_for_call(
+            instance,
+            |alias| Self::credentials_and_descriptor_for_instance(alias, default_url, instances),
+            || Self::credentials_and_descriptor_for_url(url, default_url, instances),
         )
     }
 }
@@ -7307,6 +8007,406 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("missing"));
         assert!(err.context.contains("example"));
+    }
+
+    // --- Resolved-credential descriptor tests ---
+
+    fn obs_descriptor(
+        map: &HashMap<String, String>,
+        secret_files: &HashMap<PathBuf, String>,
+        key_files: &HashMap<PathBuf, String>,
+    ) -> Result<ResolvedCredential, GeectlError> {
+        resolve_obs_for_url_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(map),
+            &reader(secret_files),
+            &opener(key_files, Some(0o100600)),
+        )
+    }
+
+    #[test]
+    fn obs_descriptor_precedence_table_names_winning_form_only() {
+        // (env, secret files, key files, form, source var,
+        // username var, file path, fingerprint)
+        type Row = (
+            Vec<(&'static str, &'static str)>,
+            Vec<(&'static str, &'static str)>,
+            Vec<(&'static str, &'static str)>,
+            CredentialForm,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                    (OBS_APIKEY_VAR, "losing-token"),
+                ],
+                vec![],
+                vec![],
+                CredentialForm::ObsSignature,
+                OBS_SSH_KEY_VAR,
+                Some(OBS_USERNAME_VAR),
+                None,
+                Some(TEST_FINGERPRINT),
+            ),
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+                    (OBS_APIKEY_FILE_VAR, "/run/secrets/losing-token"),
+                ],
+                vec![("/run/secrets/losing-token", "losing-token")],
+                vec![(
+                    "/run/secrets/obs-key",
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----",
+                )],
+                CredentialForm::ObsSignature,
+                OBS_SSH_KEY_VAR,
+                Some(OBS_USERNAME_VAR),
+                Some("/run/secrets/obs-key"),
+                None,
+            ),
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_VAR, "losing-password"),
+                    (OBS_APIKEY_VAR, "winning-token"),
+                ],
+                vec![],
+                vec![],
+                CredentialForm::ObsBearer,
+                OBS_APIKEY_VAR,
+                None,
+                None,
+                None,
+            ),
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_VAR, "losing-password"),
+                    (OBS_APIKEY_FILE_VAR, "/run/secrets/obs-token"),
+                ],
+                vec![("/run/secrets/obs-token", "winning-token")],
+                vec![],
+                CredentialForm::ObsBearer,
+                OBS_APIKEY_FILE_VAR,
+                None,
+                Some("/run/secrets/obs-token"),
+                None,
+            ),
+            (
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                vec![],
+                vec![],
+                CredentialForm::ObsBasic,
+                OBS_PASSWORD_VAR,
+                Some(OBS_USERNAME_VAR),
+                None,
+                None,
+            ),
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_FILE_VAR, "/run/secrets/obs-password"),
+                ],
+                vec![("/run/secrets/obs-password", "pw")],
+                vec![],
+                CredentialForm::ObsBasic,
+                OBS_PASSWORD_FILE_VAR,
+                Some(OBS_USERNAME_VAR),
+                Some("/run/secrets/obs-password"),
+                None,
+            ),
+        ];
+        for (env, secret, key, form, source, username_var, file_path, fingerprint) in rows {
+            let descriptor = obs_descriptor(&vars(&env), &files(&secret), &files(&key)).unwrap();
+            assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+            assert_eq!(descriptor.winning_form, form);
+            assert_eq!(descriptor.source_var, source);
+            assert_eq!(descriptor.username_var.as_deref(), username_var);
+            assert_eq!(
+                descriptor.file_path.as_deref(),
+                file_path.map(Path::new),
+                "{descriptor:?}"
+            );
+            assert_eq!(descriptor.key_fingerprint.as_deref(), fingerprint);
+            // Winning form only: the source list is the username
+            // variable (when the form carries one) plus the one
+            // winning source variable, never a losing form's.
+            let mut expected: Vec<&str> = username_var.into_iter().collect();
+            expected.push(source);
+            assert_eq!(descriptor.source_vars(), expected);
+            let rendered = format!("{descriptor:?}");
+            assert!(!rendered.contains("losing-"), "{rendered}");
+            assert!(!rendered.contains("winning-"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn obs_descriptor_alias_scope_shadows_plain_and_plain_serves_default() {
+        let table = instances(&[("example", "https://api.opensuse.org")]);
+        // Any alias variable set selects the alias scope
+        // wholesale, even when the alias URL is also the
+        // default and the plain scope carries a credential.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "plain-user"),
+            (OBS_PASSWORD_VAR, "plain-pw"),
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+        ]);
+        let descriptor = resolve_obs_for_url_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor.effective_scope,
+            CredentialScope::Alias("example".to_string())
+        );
+        assert_eq!(descriptor.winning_form, CredentialForm::ObsBearer);
+        assert_eq!(descriptor.source_var, "GEECTL_OBS_APIKEY_EXAMPLE");
+        assert_eq!(descriptor.username_var, None);
+
+        // The alias scope empty and its URL also the default:
+        // the plain scope is the effective scope.
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
+        let descriptor = resolve_obs_for_url_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form, CredentialForm::ObsBasic);
+
+        // The --instance and per-call entry points select the
+        // same alias scope.
+        let map = vars(&[
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+            ("GEECTL_OBS_PASSWORD_FILE_EXAMPLE", "/run/secrets/alias-pw"),
+        ]);
+        let secret = files(&[("/run/secrets/alias-pw", "pw")]);
+        for descriptor in [
+            resolve_obs_for_instance_descriptor(
+                "example",
+                "https://api.opensuse.org",
+                &table,
+                &lookup(&map),
+                &reader(&secret),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap(),
+            resolve_for_call_descriptor(
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                Some("example"),
+                &table,
+                &lookup(&map),
+                &reader(&secret),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(
+                descriptor.effective_scope,
+                CredentialScope::Alias("example".to_string())
+            );
+            assert_eq!(descriptor.source_var, "GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+            assert_eq!(
+                descriptor.username_var.as_deref(),
+                Some("GEECTL_OBS_USERNAME_EXAMPLE")
+            );
+            assert_eq!(
+                descriptor.file_path.as_deref(),
+                Some(Path::new("/run/secrets/alias-pw"))
+            );
+        }
+    }
+
+    #[test]
+    fn obs_descriptor_missing_blank_and_conflicting_credentials_fail_closed() {
+        let empty = vars(&[]);
+        let err = obs_descriptor(&empty, &empty_files(), &empty_files()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let none = resolve_obs_for_url_optional_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&empty),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert_eq!(none, None);
+
+        // Set but blank is a misconfiguration, not absence: it
+        // fails closed as ConfigError and never falls through
+        // to a lower-precedence form.
+        for env in [
+            vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "")],
+            vec![
+                (OBS_APIKEY_VAR, "  "),
+                (OBS_USERNAME_VAR, "alice"),
+                (OBS_PASSWORD_VAR, "pw"),
+            ],
+            vec![(OBS_USERNAME_VAR, ""), (OBS_SSH_KEY_VAR, TEST_FINGERPRINT)],
+        ] {
+            let err = obs_descriptor(&vars(&env), &empty_files(), &empty_files()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{env:?}");
+        }
+
+        // A password beside an SSH key is refused, never
+        // described as either form.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            (OBS_PASSWORD_VAR, "pw"),
+        ]);
+        let err = obs_descriptor(&map, &empty_files(), &empty_files()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+
+        // Credentials for the default are never described for
+        // another instance.
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
+        let err = resolve_obs_for_url_descriptor(
+            "https://obs.example.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
+    }
+
+    #[test]
+    fn obs_basic_descriptor_and_paired_resolution_agree_with_credentials() {
+        // Basic-only mode describes the Basic pair even when a
+        // Bearer token outranks it in general mode, and
+        // refuses an SSH key instead of describing Signature.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "pw"),
+            (OBS_APIKEY_VAR, "tok"),
+        ]);
+        let descriptor = resolve_obs_basic_for_url_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert_eq!(descriptor.winning_form, CredentialForm::ObsBasic);
+        assert_eq!(descriptor.source_var, OBS_PASSWORD_VAR);
+
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_basic_for_url_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+
+        // The paired entry point returns the credential and
+        // the descriptor of that same resolution.
+        let map = vars(&[(OBS_APIKEY_FILE_VAR, "/run/secrets/obs-token")]);
+        let secret = files(&[("/run/secrets/obs-token", "paired-token-secret")]);
+        let (credentials, descriptor) = resolve_obs_for_url_with_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&map),
+            &reader(&secret),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(descriptor.winning_form, CredentialForm::ObsBearer);
+        assert_eq!(descriptor.source_var, OBS_APIKEY_FILE_VAR);
+        assert_eq!(
+            descriptor.file_path.as_deref(),
+            Some(Path::new("/run/secrets/obs-token"))
+        );
+    }
+
+    #[test]
+    fn descriptor_debug_and_serialization_carry_no_secret() {
+        // Distinctive secret values in every form: neither the
+        // Debug rendering nor the serialized form may carry
+        // one, nor the username value.
+        type Case = (
+            Vec<(&'static str, &'static str)>,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice-distinctive"),
+                    (OBS_PASSWORD_VAR, "basic-secret-distinctive"),
+                ],
+                vec![],
+                "basic-secret-distinctive",
+            ),
+            (
+                vec![
+                    (OBS_USERNAME_VAR, "alice-distinctive"),
+                    (OBS_PASSWORD_FILE_VAR, "/run/secrets/pw"),
+                ],
+                vec![("/run/secrets/pw", "file-secret-distinctive")],
+                "file-secret-distinctive",
+            ),
+            (
+                vec![(OBS_APIKEY_VAR, "bearer-secret-distinctive")],
+                vec![],
+                "bearer-secret-distinctive",
+            ),
+        ];
+        for (env, secret, value) in cases {
+            let descriptor = obs_descriptor(&vars(&env), &files(&secret), &empty_files()).unwrap();
+            let debug = format!("{descriptor:?}");
+            let json = serde_json::to_string(&descriptor).unwrap();
+            for rendered in [&debug, &json] {
+                assert!(!rendered.contains(value), "{rendered}");
+                assert!(!rendered.contains("alice-distinctive"), "{rendered}");
+            }
+            // The serialized form round-trips to the same
+            // descriptor: it is the whole value, no hidden field.
+            let back: ResolvedCredential = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, descriptor);
+        }
+        // Exact rendering of one descriptor, so a new field
+        // cannot leak unnoticed.
+        let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
+        let descriptor = obs_descriptor(&map, &empty_files(), &empty_files()).unwrap();
+        assert_eq!(
+            format!("{descriptor:?}"),
+            "ResolvedCredential { effective_scope: Plain, winning_form: ObsBearer, \
+             source_var: \"GEECTL_OBS_APIKEY\", username_var: None, file_path: None, \
+             key_fingerprint: None }"
+        );
     }
 
     #[test]
