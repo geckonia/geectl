@@ -1059,7 +1059,7 @@ fn render_config_import_oscrc_text(payload: &serde_json::Value) -> String {
             import["password_var"].as_str().unwrap_or("")
         ));
         lines.push(format!(
-            "or: export {}=... (an SSH key instead of the password)",
+            "or: export {}=... (an SSH key instead of the password, only on instances supporting Signature auth; it does not work against api.opensuse.org)",
             import["ssh_key_var"].as_str().unwrap_or("")
         ));
     }
@@ -2189,6 +2189,14 @@ pass = fake-password-9ZQ4
         );
         assert!(
             text.contains("set: export GEECTL_OBS_USERNAME_API_SUSE_DE=otheruser"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "or: export GEECTL_OBS_SSH_KEY_OPENSUSE=... (an SSH key instead of \
+                 the password, only on instances supporting Signature auth; it \
+                 does not work against api.opensuse.org)"
+            ),
             "{text}"
         );
     }

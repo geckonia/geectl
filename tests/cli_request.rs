@@ -2050,7 +2050,7 @@ fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
         value["error"]["context"]
             .as_str()
             .unwrap_or("")
-            .contains("no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"),
+            .contains("no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

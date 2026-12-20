@@ -48,11 +48,25 @@ local = "http://127.0.0.1:3001"
 ```sh
 GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_PASSWORD_EXAMPLE=...
 GEECTL_OBS_USERNAME_LOCAL=... GEECTL_OBS_PASSWORD_FILE_LOCAL=/run/secrets/local-password
-GEECTL_OBS_APIKEY_EXAMPLE=...   # a token instead of the pair
-GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_SSH_KEY_EXAMPLE=~/.ssh/id_ed25519   # or an SSH key
+GEECTL_OBS_APIKEY_EXAMPLE=...   # token: instances supporting Bearer only, rejected by api.opensuse.org
+GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_SSH_KEY_EXAMPLE=~/.ssh/id_ed25519   # SSH key: Signature-challenging instances only, not api.opensuse.org
 ```
 
-A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_PASSWORD_<ALIAS>` (or `GEECTL_OBS_SSH_KEY_<ALIAS>`) yourself. `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
+A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_PASSWORD_<ALIAS>` yourself (`GEECTL_OBS_SSH_KEY_<ALIAS>` only on Signature-supporting instances, not api.opensuse.org). `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
+
+**Against api.opensuse.org, neither the API key nor the SSH key
+works today.** Basic (username + password) is the only working
+OBS credential there. `GEECTL_OBS_APIKEY` is sent as
+`Authorization: Bearer`, which api.opensuse.org rejects: OBS
+tokens are trigger-scoped only, not a general API credential.
+`GEECTL_OBS_SSH_KEY` speaks HTTP Signature auth as osc does,
+but api.opensuse.org never offers a `Signature` challenge and
+has no SSH-key registry to register a public key with, so the
+credential is refused. Both forms exist for OBS instances that
+do support them (an instance challenging `Signature`, with the
+public key registered server-side); SSH keys registered on
+src.opensuse.org authenticate git/Gitea operations there, not
+the OBS API.
 
 The plain `GEECTL_OBS_APIKEY` (or `..._APIKEY_FILE`),
 `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` (or

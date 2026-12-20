@@ -19,11 +19,13 @@
 //! (see the design doc and `crate::config`).
 //!
 //! Credential types covered:
-//! - OBS: API token (Bearer), username/password (Basic auth), or
+//! - OBS: username/password (Basic auth) — the only form
+//!   api.opensuse.org accepts. API token (Bearer) and
 //!   username + SSH key (Signature auth, see
-//!   `crate::signature_auth`). The server accepts Basic and
-//!   Signature; a configured token is sent as
-//!   `Authorization: Bearer <token>` and the server rejects it.
+//!   `crate::signature_auth`) serve instances supporting them:
+//!   api.opensuse.org rejects Bearer (OBS tokens are
+//!   trigger-scoped only), never offers a Signature challenge,
+//!   and has no SSH-key registry.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
 //!
 //! Precedence within one OBS scope: a configured token takes
@@ -330,7 +332,7 @@ pub const OBS_APIKEY_FILE_VAR: &str = "GEECTL_OBS_APIKEY_FILE";
 /// it; a configured password takes precedence over it.
 pub const OBS_SSH_KEY_VAR: &str = "GEECTL_OBS_SSH_KEY";
 /// The credential-source hint appended to errors that need OBS credentials.
-pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)";
+pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)";
 /// Environment variable holding the Gitea API token (Bearer). Set
 /// exactly one of this and [`GITEA_TOKEN_FILE_VAR`].
 pub const GITEA_TOKEN_VAR: &str = "GEECTL_GITEA_TOKEN";
@@ -1318,6 +1320,28 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String, S
     )
 }
 
+/// The credential variables to set for one matched instance
+/// alias, as guidance: username/password first, Bearer/Signature
+/// qualified as instance-dependent — neither works against
+/// api.opensuse.org. Every matched-alias diagnostic renders
+/// this one hint, so the ordering and qualification cannot
+/// diverge between paths. Guidance order only: credential
+/// resolution precedence is `resolve_obs_scope`'s and unchanged.
+fn obs_alias_credentials_hint(
+    username_var: &str,
+    password_var: &str,
+    password_file_var: &str,
+    apikey_var: &str,
+    apikey_file_var: &str,
+    ssh_key_var: &str,
+) -> String {
+    format!(
+        "{username_var} and {password_var} (or {password_file_var}); \
+         ({apikey_var} (or {apikey_file_var}) or {username_var} and \
+         {ssh_key_var} only on instances supporting them)"
+    )
+}
+
 /// The `MissingCredentials` refusal for an OBS URL with nothing
 /// configured anywhere, naming what to set: the matching alias's
 /// variables (plus the plain variables when the URL is also the
@@ -1348,8 +1372,13 @@ fn missing_obs_credentials(
         let alias_vars = if basic_only {
             format!("{username_var} and {password_var} (or {password_file_var})")
         } else {
-            format!(
-                "{apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var}), or {username_var} and {ssh_key_var}"
+            obs_alias_credentials_hint(
+                &username_var,
+                &password_var,
+                &password_file_var,
+                &apikey_var,
+                &apikey_file_var,
+                &ssh_key_var,
             )
         };
         let default_suffix = if same_api_url(url, default_url).unwrap_or(false) {
@@ -1375,7 +1404,7 @@ fn missing_obs_credentials(
     let alias_vars = if basic_only {
         "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
     } else {
-        "GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS>"
+        "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> only on instances supporting them)"
     };
     GeectlError::new(
         ErrorKind::MissingCredentials,
@@ -1665,8 +1694,8 @@ pub fn resolve_obs_for_instance(
         Credentials::None => Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
-                "no credentials configured for instance {alias:?}; set {}, or {} and {}, or {} and {}",
-                scope.apikey, scope.username, scope.password, scope.username, scope.ssh_key
+                "no credentials configured for instance {alias:?}; set {} and {} ({} or {} and {} only on instances supporting them)",
+                scope.username, scope.password, scope.apikey, scope.username, scope.ssh_key
             ),
         )),
         creds => Ok(creds),
@@ -1792,7 +1821,15 @@ fn resolve_obs_for_url_inner(
         return resolve_obs_unmatched_url(
             url,
             &format!(
-                "instance alias '{alias}' matches this URL — set {apikey_var} (or {apikey_file_var}), or {username_var} and {password_var} (or {password_file_var}), or {username_var} and {ssh_key_var}"
+                "instance alias '{alias}' matches this URL — set {}",
+                obs_alias_credentials_hint(
+                    &username_var,
+                    &password_var,
+                    &password_file_var,
+                    &apikey_var,
+                    &apikey_file_var,
+                    &ssh_key_var,
+                )
             ),
             vars,
             read_file,
@@ -1809,7 +1846,7 @@ fn resolve_obs_for_url_inner(
     resolve_obs_unmatched_url(
         url,
         &format!(
-            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> for that alias"
+            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> only on instances supporting them) for that alias"
         ),
         vars,
         read_file,
@@ -3323,7 +3360,7 @@ mod tests {
         // unbracketed URL and share its credentials.
         for bad in ["https://[example.org]", "https://[example.org]:443"] {
             let err = same_api_url(bad, "https://example.org").unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
         // The lenient fallback stays open for its one intended
         // case: a host carrying a control character still splits,
@@ -3346,7 +3383,7 @@ mod tests {
             "https://\\example.org",
         ] {
             let err = same_api_url(bad, "https://example.org").unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
         // A backslash after the authority is path text, not the
         // authority: the host still compares, and the path is not
@@ -3430,8 +3467,8 @@ mod tests {
             "https://api.opensuse.org:",
         ] {
             let err = same_api_url(bad, "https://api.opensuse.org").unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");
-            assert!(!err.context.contains("secret"), "{bad}");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.context.contains("secret"));
         }
     }
 
@@ -4271,11 +4308,7 @@ mod tests {
         // context starts with it (config_error formats
         // "{source}: ..."). A whitespace-only token is rejected by
         // validate_bearer_token.
-        assert!(
-            err.context.starts_with(GITEA_TOKEN_FILE_VAR),
-            "{}",
-            err.context
-        );
+        assert!(err.context.starts_with(GITEA_TOKEN_FILE_VAR));
     }
 
     #[test]
@@ -4287,11 +4320,7 @@ mod tests {
         let err =
             resolve_gitea_ssh_key(&lookup(&map), &opener(&files, Some(0o120777))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains("not a regular file"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("not a regular file"));
     }
 
     #[test]
@@ -4302,8 +4331,8 @@ mod tests {
         let files = files(&[(SSH_KEY_PATH, SSH_KEY_PEM)]);
         let err =
             resolve_gitea_ssh_key(&lookup(&map), &opener(&files, Some(0o100644))).unwrap_err();
-        assert!(err.context.contains("mode 644"), "{}", err.context);
-        assert!(!err.context.contains("100644"), "{}", err.context);
+        assert!(err.context.contains("mode 644"));
+        assert!(!err.context.contains("100644"));
     }
 
     #[test]
@@ -4376,9 +4405,9 @@ mod tests {
             let text = err.to_string();
             assert!(
                 text.contains("readable by group or other") && text.contains("chmod 600"),
-                "mode {mode:o}: {text}"
+                "mode {mode:o}"
             );
-            assert!(!text.contains("tok3n"), "mode {mode:o}: {text}");
+            assert!(!text.contains("tok3n"), "mode {mode:o}");
         }
         for mode in [0o600, 0o400] {
             let file = TempSecretFile::write(b"tok3n\n");
@@ -5000,9 +5029,7 @@ mod tests {
         // no_alias_guidance_example_is_valid_toml).
         assert!(
             err.context
-                .contains("myinstance = 'http://127.0.0.1\"x:3000'"),
-            "TOML example did not use the expected literal-string rendering: {}",
-            err.context
+                .contains("myinstance = 'http://127.0.0.1\"x:3000'")
         );
     }
 
@@ -5052,11 +5079,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
-            "alias guidance missing: {}",
-            err.context
-        );
+        assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
         let creds = resolve_obs_basic_for_url_optional(
             "https://api.example.org",
             "https://api.opensuse.org",
@@ -5452,6 +5475,58 @@ mod tests {
     }
 
     #[test]
+    fn obs_matched_alias_hint_puts_basic_first_and_qualifies_bearer_and_signature() {
+        // The rendered matched-alias hint, whichever path renders
+        // it: username/password first, Bearer/Signature qualified
+        // as instance-dependent (neither works against
+        // api.opensuse.org, the URL this alias points at).
+        let hint_ok = |context: &str| {
+            context.contains(
+                "set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE \
+                 (or GEECTL_OBS_PASSWORD_FILE_EXAMPLE); (GEECTL_OBS_APIKEY_EXAMPLE \
+                 (or GEECTL_OBS_APIKEY_FILE_EXAMPLE) or GEECTL_OBS_USERNAME_EXAMPLE \
+                 and GEECTL_OBS_SSH_KEY_EXAMPLE only on instances supporting them)",
+            )
+        };
+        // With the default-URL fallback: the alias matches
+        // api.opensuse.org, that URL is also the configured
+        // default, and nothing is set anywhere.
+        let map = vars(&[]);
+        let with_fallback = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances(&[("example", "https://api.opensuse.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        // Without the fallback: the alias matches
+        // api.opensuse.org, the default is another instance, and
+        // the plain credentials set for that default must not
+        // forward to it.
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "secret")]);
+        let without_fallback = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.example.org",
+            &instances(&[("example", "https://api.opensuse.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(with_fallback.kind(), ErrorKind::MissingCredentials);
+        assert_eq!(without_fallback.kind(), ErrorKind::CredentialsNotForwarded);
+        assert!(hint_ok(&with_fallback.context) && hint_ok(&without_fallback.context));
+        assert!(
+            with_fallback
+                .context
+                .contains("since this URL is also the configured default")
+        );
+        assert!(!without_fallback.context.contains("secret"));
+    }
+
+    #[test]
     fn obs_token_unmatched_url_names_the_alias_token_var() {
         let map = vars(&[(OBS_APIKEY_VAR, "plain-token")]);
         let err = resolve_obs_for_url(
@@ -5566,9 +5641,9 @@ mod tests {
     fn dotenv_line_without_equals_is_a_config_error_naming_file_and_line() {
         let err = parse_dotenv("GEECTL_A=sekrit-value\nGEECTL_B\n", Path::new(".env")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains(".env"), "{}", err.context);
-        assert!(err.context.contains("line 2"), "{}", err.context);
-        assert!(!err.context.contains("sekrit-value"), "{}", err.context);
+        assert!(err.context.contains(".env"));
+        assert!(err.context.contains("line 2"));
+        assert!(!err.context.contains("sekrit-value"));
     }
 
     #[test]
@@ -5592,7 +5667,7 @@ mod tests {
         ] {
             let err = parse_dotenv(bad, Path::new(".env")).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
-            assert!(err.context.contains("line 2"), "{}", err.context);
+            assert!(err.context.contains("line 2"));
         }
     }
 
@@ -5600,25 +5675,17 @@ mod tests {
     fn dotenv_unterminated_quote_is_a_config_error() {
         let err = parse_dotenv("GEECTL_A=\"abc\n", Path::new(".env")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains("line 1"), "{}", err.context);
-        assert!(
-            err.context.contains("unterminated quote"),
-            "{}",
-            err.context
-        );
-        assert!(!err.context.contains("abc"), "{}", err.context);
+        assert!(err.context.contains("line 1"));
+        assert!(err.context.contains("unterminated quote"));
+        assert!(!err.context.contains("abc"));
     }
 
     #[test]
     fn dotenv_text_after_a_quoted_value_is_a_config_error() {
         let err = parse_dotenv("GEECTL_A=\"v\" junk\n", Path::new(".env")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains("line 1"), "{}", err.context);
-        assert!(
-            err.context.contains("unexpected text after quoted value"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains("line 1"));
+        assert!(err.context.contains("unexpected text after quoted value"));
     }
 
     #[test]
@@ -5636,13 +5703,9 @@ mod tests {
         ] {
             let err = parse_dotenv(bad, Path::new(".env")).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
-            assert!(err.context.contains("line 1"), "{}", err.context);
-            assert!(
-                err.context.contains("invalid variable name"),
-                "{}",
-                err.context
-            );
-            assert!(!err.context.contains("sekrit"), "{}", err.context);
+            assert!(err.context.contains("line 1"));
+            assert!(err.context.contains("invalid variable name"));
+            assert!(!err.context.contains("sekrit"));
         }
     }
 
@@ -5702,21 +5765,9 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err = load_dotenv_at(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&path.display().to_string()),
-            "{}",
-            err.context
-        );
-        assert!(
-            err.context.contains("readable by group or other"),
-            "{}",
-            err.context
-        );
-        assert!(
-            !err.context.contains("https://api.opensuse.org"),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains(&path.display().to_string()));
+        assert!(err.context.contains("readable by group or other"));
+        assert!(!err.context.contains("https://api.opensuse.org"));
     }
 
     #[test]
@@ -5725,13 +5776,9 @@ mod tests {
         let path = write_dotenv(&dir, b"GEECTL_A=sekrit-value\nGEECTL_B\n");
         let err = load_dotenv_at(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&path.display().to_string()),
-            "{}",
-            err.context
-        );
-        assert!(err.context.contains("line 2"), "{}", err.context);
-        assert!(!err.context.contains("sekrit-value"), "{}", err.context);
+        assert!(err.context.contains(&path.display().to_string()));
+        assert!(err.context.contains("line 2"));
+        assert!(!err.context.contains("sekrit-value"));
     }
 
     #[test]
@@ -5743,12 +5790,8 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = load_dotenv_at(&link).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&link.display().to_string()),
-            "{}",
-            err.context
-        );
-        assert!(!err.context.contains("sekrit-value"), "{}", err.context);
+        assert!(err.context.contains(&link.display().to_string()));
+        assert!(!err.context.contains("sekrit-value"));
     }
 
     #[test]
@@ -5757,11 +5800,7 @@ mod tests {
         let path = write_dotenv(&dir, b"GEECTL_A=\xff\n");
         let err = load_dotenv_at(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&path.display().to_string()),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains(&path.display().to_string()));
     }
 
     #[test]
@@ -5769,11 +5808,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = load_dotenv_at(dir.path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&dir.path().display().to_string()),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains(&dir.path().display().to_string()));
     }
 
     #[test]
@@ -5782,11 +5817,7 @@ mod tests {
         let path = write_dotenv(&dir, &vec![b'x'; MAX_SECRET_FILE_BYTES + 1]);
         let err = load_dotenv_at(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(
-            err.context.contains(&path.display().to_string()),
-            "{}",
-            err.context
-        );
+        assert!(err.context.contains(&path.display().to_string()));
     }
 
     #[test]
@@ -5816,11 +5847,7 @@ mod tests {
         for bad in ["exportGEECTL_A=1\n", "exportGEEC_A=1\n"] {
             let err = parse_dotenv(bad, Path::new(".env")).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
-            assert!(
-                err.context.contains("invalid variable name"),
-                "{}",
-                err.context
-            );
+            assert!(err.context.contains("invalid variable name"));
         }
         // The spaced prefix stays valid.
         let map = parse_dotenv("export GEECTL_A=1\n", Path::new(".env")).unwrap();

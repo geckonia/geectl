@@ -123,9 +123,13 @@ Rationale: verification applies to every connection.
 
 OBS takes a username and password (`GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_PASSWORD`, or `GEECTL_OBS_PASSWORD_FILE` for the
-password) or a username and SSH key (`GEECTL_OBS_USERNAME` +
+password) — against api.opensuse.org that is the only working
+form: Bearer API keys are rejected (OBS tokens are
+trigger-scoped only) and SSH Signature auth is never
+challenged and has no key registry there. On instances
+supporting them, a username and SSH key (`GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_SSH_KEY`, signed with OpenSSH `ssh-keygen`, so no
-password is stored and the key is separately revocable); Gitea
+password is stored and the key is separately revocable) also works; Gitea
 takes an API token (`GEECTL_GITEA_TOKEN`, or
 `GEECTL_GITEA_TOKEN_FILE`) and, for git operations, an SSH private
 key (`GEECTL_GITEA_SSH_KEY`). The `*_FILE` form names a file whose

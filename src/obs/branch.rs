@@ -1100,7 +1100,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> for that alias — the source instance's credentials are never forwarded to the target",
+                    "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> only on instances supporting them) for that alias — the source instance's credentials are never forwarded to the target",
                     target.base,
                 ),
             ));

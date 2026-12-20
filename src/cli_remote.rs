@@ -6626,14 +6626,14 @@ fn resolve_whois_login(
                 // boundary in error.rs. The override is the whois login.
                 Credentials::Bearer { .. } => Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
+                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or, on Signature-supporting instances (not api.opensuse.org), a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
                 )),
                 // No usable HTTP credential at all: an SSH key alone
                 // cannot authenticate HTTP either.
                 _ => Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
                     format!(
-                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair or a username + SSH key, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
+                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org), or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
                     ),
                 )),
             },
@@ -9651,7 +9651,7 @@ mod tests {
             );
             assert!(
                 err.to_string()
-                    .contains("configure a username/password pair or a username + SSH key"),
+                    .contains("configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org)"),
                 "{err}"
             );
             assert!(

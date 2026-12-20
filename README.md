@@ -66,12 +66,26 @@ behind these guarantees. See
 
 ## Authentication
 
+**Against api.opensuse.org, neither the API key nor the SSH key
+works today.** Basic (username + password) is the only working
+OBS credential there. `GEECTL_OBS_APIKEY` is sent as
+`Authorization: Bearer`, which api.opensuse.org rejects: OBS
+tokens are trigger-scoped only, not a general API credential.
+`GEECTL_OBS_SSH_KEY` speaks HTTP Signature auth as osc does,
+but api.opensuse.org never offers a `Signature` challenge and
+has no SSH-key registry to register a public key with, so the
+credential is refused. Both forms exist for OBS instances that
+do support them (an instance challenging `Signature`, with the
+public key registered server-side); SSH keys registered on
+src.opensuse.org authenticate git/Gitea operations there, not
+the OBS API.
+
 Credentials come from environment variables or mounted secret files
 only — never from a config file, never prompted, never logged.
 
 | Service | Credential | Variables |
 | ------- | ---------- | --------- |
-| OBS | API token (Bearer), username + password (Basic auth), or username + SSH key (Signature auth) | `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`), or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY` |
+| OBS | username + password (Basic auth); API token (Bearer) and username + SSH key (Signature auth) only on instances supporting them — neither works against api.opensuse.org | `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`); `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`, only on instances supporting them |
 | Gitea | API token (Bearer) | `GEECTL_GITEA_TOKEN`, or `GEECTL_GITEA_TOKEN_FILE` — per instance, `GEECTL_GITEA_TOKEN_<ALIAS>` (see below) |
 | Gitea | SSH private key (git operations) | `GEECTL_GITEA_SSH_KEY` |
 
@@ -103,7 +117,8 @@ or half-configured SSH key under a token or a Basic pair.
 `GEECTL_OBS_SSH_KEY` names an SSH private key file, a public key
 file whose private half an ssh-agent holds (`SSH_AUTH_SOCK`), or
 a `SHA256:` fingerprint naming an agent-held key; the public key
-must be registered on the OBS profile. A private key file must
+must be registered server-side on an instance that challenges
+Signature auth (api.opensuse.org has no such registry). A private key file must
 be a regular file (not a symlink) with mode 0600 or stricter on
 Unix. Signing runs OpenSSH `ssh-keygen`, so an encrypted
 private key file is never prompted for — load it into an agent

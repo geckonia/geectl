@@ -2504,7 +2504,7 @@ impl<'a> LocalBuild<'a> {
             return Err(GeectlError::new(
                 ErrorKind::UntrustedProject,
                 format!(
-                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only username/password or username + SSH key credentials carry a username), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password or SSH key so the caller's own home: is recognized",
+                    "build pulls dependencies from home: project(s): {}; the caller's own home: project cannot be determined from the configured credentials (only username/password credentials carry a username on api.opensuse.org; username + SSH key only on Signature-supporting instances), so they are treated as foreign; pass --trust-all-projects to trust them, or authenticate with a username and password (or, on Signature-supporting instances, a username and SSH key) so the caller's own home: is recognized",
                     foreign.join(", ")
                 ),
             ));

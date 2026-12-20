@@ -14,7 +14,8 @@
 //! - [`http`]: the HTTP client trait with a bounded timeout, plus a ureq
 //!   implementation.
 //! - [`auth`]: the credential types and resolution — OBS user/pass
-//!   (Basic), OBS username + SSH key (Signature), Gitea token
+//!   (Basic), OBS username + SSH key (Signature, supporting instances only;
+//!   not api.opensuse.org), Gitea token
 //!   (Bearer), and the Gitea SSH key — resolved
 //!   from environment variables or mounted secret files. No
 //!   credentials are stored anywhere here; the one stored

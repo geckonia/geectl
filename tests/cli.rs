@@ -4142,7 +4142,7 @@ fn remote_list_projects_without_credentials_fails_with_auth_error() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
+        "no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"
     );
     assert!(value["error"]["message"].is_string());
     assert!(value["error"]["remediation"].is_string());
@@ -4228,7 +4228,7 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
+        "no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"
     );
 }
 
@@ -4993,7 +4993,7 @@ fn remote_set_package_meta_live_without_any_credentials_fails_with_missing_crede
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
+        "no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"
     );
     let requests: Vec<(String, String, String)> = rx.try_iter().collect();
     assert!(
@@ -5045,7 +5045,7 @@ fn remote_set_project_meta_live_without_any_credentials_fails_with_missing_crede
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
+        "no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"
     );
     let requests: Vec<(String, String, String)> = rx.try_iter().collect();
     assert!(
@@ -10297,7 +10297,7 @@ fn branch_package_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE"
+        "no credentials configured for instance \"example\"; set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE (GEECTL_OBS_APIKEY_EXAMPLE or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE only on instances supporting them)"
     );
 }
 
@@ -10337,7 +10337,7 @@ fn maintenance_branch_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
-        "no credentials configured for instance \"example\"; set GEECTL_OBS_APIKEY_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE, or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE"
+        "no credentials configured for instance \"example\"; set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE (GEECTL_OBS_APIKEY_EXAMPLE or GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE only on instances supporting them)"
     );
 }
 
@@ -15380,7 +15380,7 @@ fn build_results_without_credentials_renders_text_error() {
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Text mode renders `error:` + `remediation:` lines, not JSON.
-    assert!(stderr.contains("error: no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"));
+    assert!(stderr.contains("error: no OBS credentials configured (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)"));
     assert!(stderr.contains("remediation: configure credentials and retry"));
     assert!(serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err());
 }
