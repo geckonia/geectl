@@ -149,8 +149,9 @@ pub(crate) fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
 /// character must not pass as the file's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextDecodeError {
-    /// The bytes are not valid UTF-8 where UTF-8 is required.
-    InvalidUtf8,
+    /// The bytes are not valid UTF-8 where UTF-8 is required;
+    /// the offset of the first invalid byte.
+    InvalidUtf8 { valid_up_to: usize },
     /// A legacy-encoded input holds bytes the guessed encoding
     /// cannot decode without substituting U+FFFD.
     UndecodableLegacy,
@@ -159,10 +160,29 @@ pub(crate) enum TextDecodeError {
     UnsupportedUtf32,
 }
 
+impl TextDecodeError {
+    /// The public error kind for this refusal, so a caller
+    /// distinguishes undecodable content from an unsupported
+    /// encoding by kind, never by message text.
+    pub(crate) fn error_kind(self) -> crate::error::ErrorKind {
+        match self {
+            TextDecodeError::InvalidUtf8 { .. } | TextDecodeError::UndecodableLegacy => {
+                crate::error::ErrorKind::UndecodableContent
+            }
+            TextDecodeError::UnsupportedUtf32 => {
+                crate::error::ErrorKind::UnsupportedContentEncoding
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for TextDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TextDecodeError::InvalidUtf8 => write!(f, "is not valid UTF-8"),
+            TextDecodeError::InvalidUtf8 { valid_up_to } => write!(
+                f,
+                "is not valid UTF-8 (first invalid byte at offset {valid_up_to})"
+            ),
             TextDecodeError::UndecodableLegacy => {
                 write!(f, "has bytes no known encoding decodes")
             }
@@ -248,7 +268,9 @@ pub(crate) fn decode_package_text(file: &str, bytes: &[u8]) -> Result<String, Te
     } else {
         std::str::from_utf8(bytes)
             .map(str::to_string)
-            .map_err(|_| TextDecodeError::InvalidUtf8)
+            .map_err(|err| TextDecodeError::InvalidUtf8 {
+                valid_up_to: err.valid_up_to(),
+            })
     }
 }
 
@@ -267,7 +289,9 @@ pub(crate) fn decode_package_text_checked(
     } else {
         std::str::from_utf8(bytes)
             .map(str::to_string)
-            .map_err(|_| TextDecodeError::InvalidUtf8)
+            .map_err(|err| TextDecodeError::InvalidUtf8 {
+                valid_up_to: err.valid_up_to(),
+            })
     }
 }
 
@@ -751,6 +775,25 @@ mod tests {
     }
 
     #[test]
+    fn checked_legacy_text_transcodes_and_refuses_multi_byte_legacy() {
+        // A Shift_JIS body long enough to place transcodes; the
+        // same body with an invalid byte refuses through the
+        // per-line decode, not only the UTF-16 path.
+        let line: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea\x82\xc5\x82\xb7\n";
+        let mut bytes = Vec::new();
+        for _ in 0..40 {
+            bytes.extend_from_slice(line);
+        }
+        let text = decode_legacy_text_checked(&bytes).unwrap();
+        assert!(text.starts_with("\u{65e5}\u{672c}\u{8a9e}\u{3067}\u{3059}\n"));
+        bytes.extend_from_slice(b"\xff\n");
+        assert_eq!(
+            decode_legacy_text_checked(&bytes),
+            Err(TextDecodeError::UndecodableLegacy)
+        );
+    }
+
+    #[test]
     fn package_text_checked_refuses_a_lossy_spec() {
         // Display reads a non-UTF8 `.spec` lossy; checked refuses
         // it, and a legacy `.changes` transcodes on both.
@@ -760,7 +803,7 @@ mod tests {
         );
         assert_eq!(
             decode_package_text_checked("foo.spec", b"# bar\xff\n"),
-            Err(TextDecodeError::InvalidUtf8)
+            Err(TextDecodeError::InvalidUtf8 { valid_up_to: 5 })
         );
         assert_eq!(
             decode_package_text_checked("foo.CHANGES", b"Fix the th\xe9\n").unwrap(),
@@ -768,7 +811,17 @@ mod tests {
         );
         assert_eq!(
             decode_package_text("foo.tar.gz", b"\xff"),
-            Err(TextDecodeError::InvalidUtf8)
+            Err(TextDecodeError::InvalidUtf8 { valid_up_to: 0 })
+        );
+        // Positive checked reads: a valid `.spec` and a generic
+        // file read as their text, not only `.changes`.
+        assert_eq!(
+            decode_package_text_checked("foo.spec", b"Name: foo\n").unwrap(),
+            "Name: foo\n"
+        );
+        assert_eq!(
+            decode_package_text_checked("_service", b"<services/>\n").unwrap(),
+            "<services/>\n"
         );
     }
 

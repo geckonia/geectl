@@ -5216,8 +5216,8 @@ impl<'a> ObsClient<'a> {
 
     /// Read the file at `url` with `credentials`, decoding by
     /// suffix: a `.changes` file transcodes legacy bytes, a `.spec`
-    /// file reads lossy, any other file stays strict. Both file
-    /// reads share it, so a base file decodes the same whichever
+    /// file reads lossy, any other file stays strict. Every file
+    /// read shares it, so a base file decodes the same whichever
     /// of them fetched it.
     fn cat_text(
         &self,
@@ -5230,7 +5230,7 @@ impl<'a> ObsClient<'a> {
             // The display decode never refuses these suffixes:
             // `.changes` transcodes, `.spec` reads lossy.
             decode_package_text(file, &bytes).map_err(|error| {
-                GeectlError::new(ErrorKind::ServerError, format!("file {file} {error}"))
+                GeectlError::new(error.error_kind(), format!("file {file} {error}"))
             })
         } else {
             self.http.get_with(url, credentials)
@@ -5354,14 +5354,16 @@ impl<'a> ObsClient<'a> {
     /// whole text is read — and decode fail-closed: a `.changes`
     /// file transcodes legacy encodings to UTF-8, and every other
     /// file, a `.spec` included, must be valid UTF-8. Bytes no
-    /// known encoding decodes and a UTF-32 `.changes` file refuse
-    /// with [`ErrorKind::ServerError`] naming the file, never
+    /// known encoding decodes refuse with
+    /// [`ErrorKind::UndecodableContent`] and a UTF-32 `.changes`
+    /// file with [`ErrorKind::UnsupportedContentEncoding`],
+    /// naming the file, never
     /// text carrying a substituted U+FFFD: stricter than `cat`,
     /// whose display read lossy-decodes a `.spec`, because a
     /// validator must not validate replacement characters as
     /// content. The cap bounds the encoded bytes read; the
-    /// decoded text can be larger than the cap (a Latin-1 byte
-    /// transcodes to two UTF-8 bytes). Same validation and cap
+    /// decoded text can be larger than the cap (a legacy byte
+    /// transcodes to up to three UTF-8 bytes). Same validation and cap
     /// range as `cat_bytes_capped`; a missing file is an error,
     /// never an empty string.
     pub fn cat_capped(
@@ -5375,7 +5377,7 @@ impl<'a> ObsClient<'a> {
         let bytes = self.cat_bytes_capped(project, package, file, rev, max_bytes)?;
         decode_package_text_checked(file, &bytes).map_err(|error| {
             GeectlError::new(
-                ErrorKind::ServerError,
+                error.error_kind(),
                 format!("file {project}/{package}/{file} {error}"),
             )
         })
@@ -17637,7 +17639,8 @@ mod tests {
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
                 vec![("Range".to_string(), "bytes=0-1024".to_string())],
-                1024
+                1024,
+                true
             )]
         );
     }
@@ -17729,7 +17732,8 @@ mod tests {
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
                 vec![("Range".to_string(), format!("bytes=0-{}", bytes.len()))],
-                bytes.len()
+                bytes.len(),
+                true
             )]
         );
         assert!(http.get_bytes_calls().is_empty());
@@ -17738,7 +17742,7 @@ mod tests {
 
     #[test]
     fn cat_capped_refuses_a_file_over_the_cap_before_decoding() {
-        // One byte over the cap refuses with the typed kind, and
+        // A file over the cap refuses with the typed kind, and
         // the refusal comes from the capped read: no whole-file
         // read is made to decide it.
         let http = FakeHttp::new().with_get_bytes(
@@ -17767,7 +17771,44 @@ mod tests {
         let err = client
             .cat_capped("openSUSE:Factory", "foo", "foo.spec", None, 1024)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::UndecodableContent);
+        assert!(
+            err.to_string()
+                .contains("file openSUSE:Factory/foo/foo.spec is not valid UTF-8"),
+            "error names the file and the failure: {err}"
+        );
+    }
+
+    #[test]
+    fn cat_capped_reads_a_valid_spec_at_a_revision() {
+        // A valid UTF-8 `.spec` reads whole through the checked
+        // decode, at the requested revision, authenticated.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=2",
+            b"Name: foo\nVersion: 1.0\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .cat_capped(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo.spec",
+                    Some(RevisionSpec::Rev(2)),
+                    1024
+                )
+                .unwrap(),
+            "Name: foo\nVersion: 1.0\n"
+        );
+        assert_eq!(
+            http.get_bytes_with_headers_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=2".to_string(),
+                vec![("Range".to_string(), "bytes=0-1024".to_string())],
+                1024,
+                true
+            )]
+        );
     }
 
     #[test]
@@ -17785,9 +17826,10 @@ mod tests {
         let err = client
             .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, 1024)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedContentEncoding);
         assert!(
-            err.to_string().contains("UTF-32"),
+            err.to_string()
+                .contains("file openSUSE:Factory/foo/foo.changes is UTF-32"),
             "error names the unsupported encoding: {err}"
         );
     }
@@ -17807,7 +17849,13 @@ mod tests {
         let err = client
             .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, 1024)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::UndecodableContent);
+        assert!(
+            err.to_string().contains(
+                "file openSUSE:Factory/foo/foo.changes has bytes no known encoding decodes"
+            ),
+            "error names the file and the failure: {err}"
+        );
     }
 
     #[test]

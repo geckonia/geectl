@@ -367,7 +367,7 @@ fn package_root_tree(
 /// the filing read.
 fn decode_tree_text(name: &str, bytes: &[u8]) -> Result<String, GeectlError> {
     decode_package_text(name, bytes)
-        .map_err(|error| GeectlError::new(ErrorKind::ServerError, format!("{name:?} {error}")))
+        .map_err(|error| GeectlError::new(error.error_kind(), format!("{name:?} {error}")))
 }
 
 /// The committed side of a git-tree view for the source-URL scan:

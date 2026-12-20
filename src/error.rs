@@ -49,6 +49,18 @@ pub enum ErrorKind {
     /// asked for at most N bytes and the content holds more, so
     /// the caller raises the cap or reads the content another way.
     ContentTooLarge,
+    /// Content bytes cannot be decoded as the text they claim to
+    /// be: not valid UTF-8 where UTF-8 is required, or legacy
+    /// bytes no known encoding decodes without substitution. A
+    /// distinct, actionable state: the caller reports or repairs
+    /// the file's encoding — not a server error, and not the
+    /// caller's input.
+    UndecodableContent,
+    /// Content is in an encoding geectl does not decode (UTF-32).
+    /// Distinct from [`ErrorKind::UndecodableContent`]: the bytes
+    /// are well-formed in their encoding, so the caller converts
+    /// the file to a supported encoding instead of repairing it.
+    UnsupportedContentEncoding,
     /// The caller's input is invalid (bad package/project name, bad flag).
     InvalidInput,
     /// A flag the target backend does not support: a per-arm flag
@@ -226,6 +238,8 @@ impl ErrorKind {
             ErrorKind::ResultLimitExceeded => "result_limit_exceeded",
             ErrorKind::SearchTooBroad => "search_too_broad",
             ErrorKind::ContentTooLarge => "content_too_large",
+            ErrorKind::UndecodableContent => "undecodable_content",
+            ErrorKind::UnsupportedContentEncoding => "unsupported_content_encoding",
             ErrorKind::InvalidInput => "invalid_input",
             ErrorKind::UnsupportedFlagForBackend => "unsupported_flag_for_backend",
             ErrorKind::AlreadyExists => "already_exists",
@@ -286,6 +300,8 @@ impl ErrorKind {
                 "the search matches more results than the bounded read allows"
             }
             ErrorKind::ContentTooLarge => "the content exceeds the requested byte cap",
+            ErrorKind::UndecodableContent => "the content cannot be decoded as text",
+            ErrorKind::UnsupportedContentEncoding => "the content encoding is not supported",
             ErrorKind::InvalidInput => "the input is invalid",
             ErrorKind::UnsupportedFlagForBackend => "the flag is not supported on this backend",
             ErrorKind::AlreadyExists => "the resource already exists",
@@ -364,6 +380,10 @@ impl ErrorKind {
             ErrorKind::ContentTooLarge => {
                 "the file is larger than the requested cap; raise the cap or read the file another way"
             }
+            ErrorKind::UndecodableContent => {
+                "fix the file encoding (UTF-8, or a legacy encoding for a .changes file) and retry"
+            }
+            ErrorKind::UnsupportedContentEncoding => "convert the file to UTF-8 and retry",
             ErrorKind::InvalidInput => "fix the input and retry; see --help for the expected form",
             ErrorKind::UnsupportedFlagForBackend => {
                 "drop the flag, or scope the call to the backend that supports it"
@@ -488,6 +508,8 @@ impl ErrorKind {
             // (see the reserve test below) and 17 and 29 belonged
             // to removed kinds and are never reused.
             ErrorKind::ContentTooLarge => 54,
+            ErrorKind::UndecodableContent => 55,
+            ErrorKind::UnsupportedContentEncoding => 56,
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
@@ -544,6 +566,8 @@ impl ErrorKind {
             ErrorKind::ResultLimitExceeded,
             ErrorKind::SearchTooBroad,
             ErrorKind::ContentTooLarge,
+            ErrorKind::UndecodableContent,
+            ErrorKind::UnsupportedContentEncoding,
             ErrorKind::InvalidInput,
             ErrorKind::UnsupportedFlagForBackend,
             ErrorKind::AlreadyExists,
@@ -1244,7 +1268,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 50);
+        assert_eq!(ErrorKind::all().len(), 52);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
