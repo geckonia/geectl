@@ -4,15 +4,22 @@
 # This is the live proof for the local-build vertical (see
 # docs/local-build-design.md): the per-PR suite proves the logic with a
 # stub podman, this job proves the real engine, image, and cache end to
-# end. It gates PRs: each leg is a required status check. When a leg
-# regresses, it blocks the merge until fixed. It runs
+# end. It gates PRs: each shape is a required status check. When a
+# shape regresses, it blocks the merge until fixed. It runs
 # on every pull request, on pushes to main, weekly (Mondays 06:00 UTC,
 # the same slot as the freshness workflow and the live job), and on demand.
 #
-# The job is a matrix of container shapes (rootless, the default, and
-# privileged, the `--privileged` opt-in) on Ubuntu. Each leg provisions
-# the same local OBS instance and builds the same fixture package, so
-# a shape regression shows per leg.
+# Both container shapes (rootless, the default, and privileged, the
+# `--privileged` opt-in) run in one job on Ubuntu against one
+# provisioned instance: the shapes differ only in the build
+# container, so a second runner re-provisioning the same instance,
+# fixture, and download-on-demand payload bought nothing but a
+# second copy of the setup. Each shape still builds the same
+# fixture package with a fresh build cache, and the privileged
+# shape runs even when the rootless shape fails, so a shape
+# regression shows per shape. The per-shape required checks are
+# gate jobs below that report the shapes job's result under the
+# names the ruleset requires.
 #
 # The build runs against a local OBS instance, not api.opensuse.org:
 # the job provisions the same temporary instance the live job uses
@@ -53,23 +60,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  local-build-e2e:
-    strategy:
-      # One leg failing must not cancel the others: every leg
-      # reports, so a shape or platform regression is visible
-      # per leg instead of hidden behind a cancelled run.
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        shape: [rootless, privileged]
-        include:
-          - os: ubuntu-latest
-            compose: "docker compose"
-    runs-on: ${{ matrix.os }}
+  local-build-e2e-shapes:
+    name: local-build-e2e shapes (rootless + privileged)
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      COMPOSE: ${{ matrix.compose }}
-      GEECTL_LOCAL_BUILD_E2E_SHAPE: ${{ matrix.shape }}
+      COMPOSE: "docker compose"
     steps:
       # Pinned to the v7 tag's commit so the action cannot move under us;
       # Dependabot tracks SHA pins and proposes updates.
@@ -214,15 +210,35 @@ jobs:
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000
         run: bash tests/local_build_e2e/provision-fixture.sh
-      - name: Run the local-build end-to-end test
+      # One step per shape, same instance and fixture: the second
+      # shape reuses the provisioned instance, the resolved
+      # fixture, the download-on-demand payload, and the pulled
+      # build image, and still builds with a fresh build cache
+      # (the test's cache is a per-run temp dir). The privileged
+      # step runs even when the rootless step fails, matching the
+      # old matrix's fail-fast: false — both shapes always report.
+      # It does not run when provisioning failed and the rootless
+      # step never started (its outcome is then skipped, not
+      # success or failure): the instance it would build against
+      # is not there.
+      - name: Run the local-build end-to-end test (rootless)
+        id: rootless-e2e
         env:
           # The test skips without this marker: a missing marker here
           # would silently pass the job with no build run, so the
           # marker is the job's own proof it ran.
           GEECTL_LOCAL_BUILD_E2E: "1"
+          GEECTL_LOCAL_BUILD_E2E_SHAPE: rootless
           # The test builds against the provisioned local instance:
           # a missing URL with the marker set fails the test instead
           # of silently skipping, so a broken fixture is visible.
+          GEECTL_LIVE_URL: http://127.0.0.1:3000
+        run: cargo test --locked --test local_build_e2e
+      - name: Run the local-build end-to-end test (privileged)
+        if: ${{ !cancelled() && (steps.rootless-e2e.outcome == 'success' || steps.rootless-e2e.outcome == 'failure') }}
+        env:
+          GEECTL_LOCAL_BUILD_E2E: "1"
+          GEECTL_LOCAL_BUILD_E2E_SHAPE: privileged
           GEECTL_LIVE_URL: http://127.0.0.1:3000
         run: cargo test --locked --test local_build_e2e
       # Report the download-on-demand cache: hit or miss, and the
@@ -262,3 +278,30 @@ jobs:
           path: tests/live/dod-cache
           key: dod-full-${{ env.FIXTURE_ARCH }}-${{ steps.dod-cache-key.outputs.key-suffix }}-${{ hashFiles('tests/local_build_e2e/provision-fixture.sh', 'tests/live/docker-compose.dod-cache.yml', 'tests/live/provision.sh') }}
 
+  # Gate jobs carrying the per-shape required check names. The
+  # ruleset requires `local-build-e2e (ubuntu-latest, rootless)` and
+  # `local-build-e2e (ubuntu-latest, privileged)`; the shapes run in
+  # the single job above, so these jobs report its result under
+  # those names and fail closed on anything but success — a failed,
+  # cancelled, or skipped shapes job fails both gates.
+  local-build-e2e:
+    needs: local-build-e2e-shapes
+    if: ${{ always() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        shape: [rootless, privileged]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Report the shapes job result for this shape
+        env:
+          SHAPES_RESULT: ${{ needs.local-build-e2e-shapes.result }}
+          SHAPE: ${{ matrix.shape }}
+        run: |
+          if [ "$SHAPES_RESULT" != "success" ]; then
+            echo "local-build-e2e shapes job result: $SHAPES_RESULT (shape: $SHAPE)" >&2
+            exit 1
+          fi
+          echo "local-build-e2e $SHAPE shape passed in the shapes job"
