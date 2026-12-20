@@ -88,6 +88,50 @@ Built files are collected from `<root>/.build.packages` (RPMS/SRPMS). On failure
 The preinstall image, when the buildinfo carries one and `--preinstall-image` is set, seeds a fresh root: the image downloads into the pkg cache (streamed, magic-checked — the buildinfo digest is a synthetic image id, outside content digests), and its `.info` file downloads alongside it. Downloads and `<name> <file>` lines omit the covered dependencies, but they keep their place in the install lists, and the rpmlist carries the image lines for the engine. Any image failure drops the image and the build proceeds from plain deps. The image is fetched with a single GET, so a download-on-demand repository serves no image. A root whose init already ran skips image selection. With the flag unset, the offer is parsed and unused: the engine extracts it with bsdtar `--chroot` plus device nodes, which need root. The engine always runs as container root, so the image is always selectable.
 The engine arrives with the container: geectl installs the `build` package, `git`, and the perl modules its scripts use in the build container at the start of the operation, so the host needs only podman — no `build` script on any platform. The engine version (`rpm -q build` in the container) is recorded in every build record, so a skew is diagnosable. A failed install fails the build with `ImageUnavailable`. When the install fails because the container's repository metadata cannot be retrieved, the install re-points the image's `repo-oss` at the official openSUSE CDN base URL (`https://cdn.opensuse.org/tumbleweed/repo/oss/`) and retries once. That base URL is not one mirror: zypp derives its mirror selection from an official `opensuse.org` base URL, with the base as the authoritative source for security-critical metadata. `build.repo_oss_fallback_url` in the config file replaces the default with another validated repository base URL. An install failure with no metadata error reports as-is, with no re-point and no retry; a re-point that itself fails reports the original install's output. Only a command the exec cannot run at all propagates as a transport error. The same retry covers the service container's package installs and the spec-cleaner and curl installs. In the rootless shape the installed scripts are patched in place for the mounts bind-fallback (proc, sys, and devpts bind when the fresh mount fails), so the engine mounts inside a rootless container; a patch that does not apply fails the build before the engine runs.
 
+## Engine: buildcrab (opt-in)
+
+`--engine buildcrab` on `local-build build` (hidden flags
+`--buildcrab-binary`, `--buildcrab-distro`,
+`--buildcrab-distro-release`; config keys `build.buildcrab_binary`,
+`build.buildcrab_distro`, `build.buildcrab_distro_release`) selects
+the buildcrab engine instead of the stock `build` script. The stock
+engine stays the default; there is no config default for the engine.
+
+Delivery is an explicit pinned binary, not a linked dependency:
+`src/buildcrab.rs` pins the buildcrab commit
+(`BUILDCRAB_PINNED_SHA`), its version, and the contract version. The
+named binary is copied into the build container at
+`/usr/local/bin/buildcrab` and probed with `buildcrab info`; a
+missing, unrunnable, or version-skewed binary refuses before the
+build, never falling back to the stock engine. The pin moves by
+building the binary from the new pinned commit and bumping the SHA
+and version together.
+
+The request is the typed JSON contract (`buildcrab run
+<request.json> <verdict.json>`): backend `rpm`, the spec as recipe,
+the bind-mounted source dir, the resolved deps with their pkg-cache
+locations and buildinfo flags, the distro target as named, and the
+`changelog` capability the stock invocation always requires. The
+root layout's topdir sits under `.build.packages`, and the log path
+is the root's `.build.log`, so collection, sync, and `build-log`
+read the same files for either engine. The request, verdict, and
+info documents land in the host root (`.buildcrab-request.json`,
+`.buildcrab-verdict.json`, `.buildcrab-info.json`); the build record
+carries `engine` and the typed `buildcrab_verdict`, which is the
+surface other consumers read. A missing or invalid verdict
+synthesizes a failure verdict from geectl's own observation. Green
+is a success verdict with a complete manifest, exit code 0, and the
+RPMs present.
+
+Buildcrab claims no target: selecting the engine surfaces its
+refusal (an `unsupported` verdict naming the unclaimed distro) as
+the build failure. `--no-init`, `--preinstall-image`,
+`--privileged`, and a multibuild flavor refuse with the engine
+instead of being dropped; sccache is not resolved for it. The
+request carries no distro settings: the fetched buildconfig text
+has no contract field, and converting it to settings is the
+engine's distro-config parsing.
+
 ## Image
 
 **Default: `registry.opensuse.org/opensuse/tumbleweed:latest`.** The default target is Factory/Tumbleweed; the image is the plain Tumbleweed base; the `build` package, `git`, and the perl modules its scripts use are installed in the container at the start of the operation.

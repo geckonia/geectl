@@ -459,6 +459,20 @@ The accepted foreign `home:` projects are recorded in the build record
 (`trusted_foreign_projects`). A dry run records the flag in the plan
 without evaluating trust.
 
+`local-build build` runs the stock `build` engine by default. The
+hidden `--engine buildcrab` selects the buildcrab engine instead: the
+pinned buildcrab binary (`build.buildcrab_binary` in the config, or
+`--buildcrab-binary`) is delivered into the build container, probed
+against the pin geectl carries, and run with a typed JSON request
+naming the distro target (`build.buildcrab_distro`, or
+`--buildcrab-distro`, plus the optional release). The typed verdict
+rides in the build record (`record.engine`, `record.buildcrab_verdict`).
+Buildcrab claims no target yet, so selecting it surfaces the engine's
+refusal; a missing or skewed binary refuses before the build and never
+falls back to the stock engine. `--no-init`, `--preinstall-image`,
+`--privileged`, and a multibuild flavor refuse with the buildcrab
+engine.
+
 ## `maintenance` — maintained instances, branching, incident creation + submission
 
 - `geectl maintenance maintained-instances --package <PACKAGE>` — List the maintained instances of a package: the projects carrying the OBS:Maintained attribute that the package exists in, with where a branch would land; key flags: --attribute <ATTRIBUTE>, --update-project-attribute <UPDATE_PROJECT_ATTRIBUTE>
