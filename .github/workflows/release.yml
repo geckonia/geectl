@@ -76,7 +76,7 @@ jobs:
       # a feature branch or a stale commit never publishes, and the
       # post-release bump assumes main. Dispatch runs build only, so
       # the main-tip gate applies to tag pushes only.
-      - uses: geckonia/shared-ci-actions/check-version@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/check-version@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         id: version
         with:
           version: ${{ inputs.version }}
@@ -118,7 +118,7 @@ jobs:
       # line that moves the release toolchain. The shared
       # read-rust-version step exports RUSTUP_TOOLCHAIN so the
       # derived version outranks rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/read-rust-version@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -189,7 +189,7 @@ jobs:
       # combined SHA256SUMS. The matrix has three legs (x86_64,
       # aarch64, Windows); the exact count is asserted so a skipped
       # or cancelled leg never publishes a partial release.
-      - uses: geckonia/shared-ci-actions/release-checksums@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/release-checksums@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           expected-count: "3"
 
@@ -199,7 +199,7 @@ jobs:
       # than shipping unsigned artifacts. Every published file (the
       # tarballs, their per-asset checksums, the combined checksums)
       # gets a detached `.asc` signature; every glob must match.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/sign-artifacts@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -220,7 +220,7 @@ jobs:
       # the build jobs. The release stays untitled with
       # GitHub-generated notes; the trigger admits bare vX.Y.Z only,
       # so every tag reaching this job is a plain release.
-      - uses: geckonia/shared-ci-actions/release-publish@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/release-publish@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           token: ${{ github.token }}
           tag: ${{ github.ref_name }}
@@ -245,7 +245,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/read-rust-version@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -254,7 +254,7 @@ jobs:
       # version already on the registry (registry versions are
       # immutable, so a re-run is safe), and fails loudly on an
       # unknown registry state instead of publishing over it.
-      - uses: geckonia/shared-ci-actions/crates-publish@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/crates-publish@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           crates: geectl
           version: ${{ needs.check-version.outputs.version }}
@@ -288,12 +288,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/read-rust-version@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         id: toolchain
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/post-release-bump@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_PAT }}
           released: ${{ needs.check-version.outputs.version }}
