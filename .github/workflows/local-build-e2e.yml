@@ -54,7 +54,7 @@ permissions:
 
 # A newer pull request or main-push run cancels the superseded
 # run on the same ref. Scheduled and manual runs get a per-run
-# group where they exist, so they never cancel another run.
+# group, so they never cancel or queue behind another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}-${{

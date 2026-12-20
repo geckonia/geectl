@@ -121,11 +121,14 @@ jobs:
       # unconditionally today (explicit tripwire), charset is off by
       # default and can arrive through feature unification, and
       # Body::into_reader() transcodes non-UTF-8 charsets with it on.
-      # No toolchain or cache inputs on this and the fmt/clippy call
-      # below: the warm-up call above installed and asserted the
-      # toolchain (with rustfmt and clippy) and restored the cache,
-      # and RUSTUP_TOOLCHAIN stays exported for the whole job, so a
+      # No toolchain input on this and the fmt/clippy call below:
+      # the warm-up call above installed and asserted the toolchain
+      # (with rustfmt and clippy) and restored the cache, and
+      # RUSTUP_TOOLCHAIN stays exported for the whole job, so a
       # repeat call would only reinstall what is already in place.
+      # cache: false is explicit: the shared default is cache on,
+      # and a repeat rust-cache step in this job would restore and
+      # save a second generation.
       - uses: geckonia/shared-ci-actions/rust-checks@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
         with:
           cache: "false"

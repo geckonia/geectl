@@ -9,8 +9,7 @@ permissions:
   contents: read
 
 # A newer pull request or main-push run cancels the superseded
-# run on the same ref. Scheduled and manual runs get a per-run
-# group where they exist, so they never cancel another run.
+# run on the same ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
