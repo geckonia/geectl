@@ -700,7 +700,10 @@ impl ResolvedCredential {
     /// only from a live resolution: on a read-back
     /// descriptor it names whatever the stored form
     /// claimed, which is untrusted — re-resolve first (see
-    /// the type doc).
+    /// the type doc). For a public-key file the agent
+    /// socket variable is included whether or not the
+    /// companion private file exists — a safe superset,
+    /// since the descriptor does not probe the companion.
     pub fn passthrough_vars(&self) -> Vec<CredentialSourceVar> {
         let mut vars: Vec<CredentialSourceVar> = self.username_var.iter().cloned().collect();
         vars.push(self.source_var.clone());
