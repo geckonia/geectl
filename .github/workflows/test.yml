@@ -8,9 +8,8 @@ on:
 permissions:
   contents: read
 
-# Cancel a superseded run of the same workflow on the same ref, but only
-# for pull requests: a push to main must never cancel a running main
-# build. Matches rpmcrab's ci.yml.
+# A newer pull request or main-push run cancels the superseded
+# run on the same ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -129,6 +128,7 @@ jobs:
       # repeat call would only reinstall what is already in place.
       - uses: geckonia/shared-ci-actions/rust-checks@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
         with:
+          cache: "false"
           checks: test
           test-args: --locked
           gen-bin: geectl-gen
@@ -142,6 +142,7 @@ jobs:
       # sit idle through fmt/clippy before the live tests reach it.
       - uses: geckonia/shared-ci-actions/rust-checks@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
         with:
+          cache: "false"
           checks: fmt,clippy
           clippy-args: --all-targets --features gen --locked -- -D warnings
 
@@ -164,9 +165,9 @@ jobs:
           toolchain: beta
           components: rustfmt, clippy
           cache: "true"
-          # This leg can fail on a beta break; with main the only
-          # cache writer, a beta break would otherwise freeze the cache.
-          cache-on-failure: "true"
+          # The beta toolchain names a separate cache generation;
+          # restore it, never spend the pool saving it.
+          cache-restore-only: "true"
           checks: clippy,test
           clippy-args: --all-targets --locked -- -D warnings
           test-args: --locked
@@ -191,6 +192,8 @@ jobs:
       - uses: geckonia/shared-ci-actions/rust-checks@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # main
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
+          cache: "true"
+          cache-restore-only: "true"
           checks: check
           check-args: --all-targets --locked
 

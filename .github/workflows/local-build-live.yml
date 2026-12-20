@@ -46,13 +46,14 @@ on:
 permissions:
   contents: read
 
-# A superseded run is never cancelled: a push to main must never
-# cancel a running main build. Unlike test.yml (and
-# local-build-e2e.yml), which cancel only on pull requests, this
-# workflow has no pull-request trigger, so this is a plain false.
+# A newer main-push run cancels the superseded run on the same
+# ref. Scheduled and manual runs get a per-run group, so they
+# never cancel or queue behind another run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{
+    (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'shared' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   local-build-live:

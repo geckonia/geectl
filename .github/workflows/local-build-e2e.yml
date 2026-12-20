@@ -52,9 +52,9 @@ on:
 permissions:
   contents: read
 
-# Cancel a superseded run of the same workflow on the same ref, but only
-# for pull requests: a push to main must never cancel a running main
-# build. Matches test.yml.
+# A newer pull request or main-push run cancels the superseded
+# run on the same ref. Scheduled and manual runs get a per-run
+# group where they exist, so they never cancel another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}-${{
