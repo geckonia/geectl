@@ -318,6 +318,16 @@ fn optional_descriptor(pair: ResolvedPair) -> Option<ResolvedCredential> {
     pair.1
 }
 
+/// Judge a paired resolution optionally, keeping both
+/// halves: `None` when nothing is configured at all.
+fn optional_resolved(pair: ResolvedPair) -> Option<(Credentials, ResolvedCredential)> {
+    match pair {
+        (Credentials::None, None) => None,
+        (credentials, Some(descriptor)) => Some((credentials, descriptor)),
+        _ => unreachable!("a resolved credential always carries its descriptor"),
+    }
+}
+
 /// Supplies credentials to the HTTP client. Implementations read from
 /// environment variables or mounted secret files only — never from a
 /// config file, never from a prompt, never from `/dev/tty`.
@@ -2569,6 +2579,28 @@ pub fn resolve_obs_for_instance_optional_descriptor(
     )?))
 }
 
+/// The optional paired form of
+/// [`resolve_obs_for_instance_with_descriptor`]: `None`
+/// when the alias carries nothing, the same fail-closed
+/// refusals otherwise.
+pub fn resolve_obs_for_instance_optional_with_descriptor(
+    alias: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_obs_for_instance_inner(
+        alias,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?))
+}
+
 /// Whether any credential variable is set for one named instance —
 /// the `--instance` presence check. "Set" means exactly what the
 /// resolver means by it: the variable is present in the lookup,
@@ -2690,6 +2722,30 @@ pub fn resolve_obs_for_url_optional_descriptor(
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
     Ok(optional_descriptor(resolve_obs_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?))
+}
+
+/// The optional paired form of
+/// [`resolve_obs_for_url_with_descriptor`]: `None` when
+/// nothing is configured at all, the same fail-closed
+/// refusals otherwise. A status display reads the
+/// credential and its effective scope from the one
+/// resolution instead of re-deriving the scope.
+pub fn resolve_obs_for_url_optional_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_obs_for_url_inner(
         url,
         default_url,
         instances,
@@ -3199,6 +3255,26 @@ pub fn resolve_gitea_bearer_for_url_optional_descriptor(
     read_file: FileReader<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
     Ok(optional_descriptor(resolve_gitea_bearer_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+    )?))
+}
+
+/// The optional paired form of
+/// [`resolve_gitea_bearer_for_url_with_descriptor`]: `None`
+/// when nothing is configured at all, the same fail-closed
+/// refusals otherwise.
+pub fn resolve_gitea_bearer_for_url_optional_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_gitea_bearer_for_url_inner(
         url,
         default_url,
         instances,
@@ -4234,6 +4310,44 @@ impl EnvObsAuth {
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
         let env = Self::snapshot_for_instance(alias, default_url, instances)?;
         resolve_obs_for_instance_optional_descriptor(
+            alias,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The optional paired form of
+    /// [`Self::credentials_and_descriptor_for_url`]: `None`
+    /// when nothing is configured at all.
+    pub fn credentials_and_descriptor_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let env = Self::snapshot_for_url(url, instances)?;
+        resolve_obs_for_url_optional_with_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+            &open_secret_file_production,
+        )
+    }
+
+    /// The optional paired form of
+    /// [`Self::credentials_and_descriptor_for_instance`]:
+    /// `None` when the alias carries nothing.
+    pub fn credentials_and_descriptor_for_instance_optional(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
+        resolve_obs_for_instance_optional_with_descriptor(
             alias,
             default_url,
             instances,
