@@ -146,42 +146,27 @@ jobs:
           GITEA_PORT: "3002"
           GITEA_NETWORK: geectl-live_default
         run: bash tests/gitea/provision.sh
-      - name: Run live tests against the live instance
-        env:
-          GEECTL_LIVE_URL: http://127.0.0.1:3000
-          # The harness panics (instead of skipping) when this marker
-          # is set and the URL is missing: in this job the URL must be
-          # wired, so a silent skip would hide drift. Other jobs (and
-          # local runs) leave it unset and skip.
-          GEECTL_LIVE_REQUIRED: "true"
-        run: cargo test --locked --test live
-      - name: Run OBS live tests against the live instance
-        env:
-          GEECTL_LIVE_URL: http://127.0.0.1:3000
-          # Same marker as above: in this job the URL must be wired,
-          # so a silent skip would hide drift.
-          GEECTL_LIVE_REQUIRED: "true"
-        run: cargo test --locked --test live_obs
-      - name: Run live-gated lib tests against the live instance
-        env:
-          GEECTL_LIVE_URL: http://127.0.0.1:3000
-          # Same marker as above: in this job the URL must be wired,
-          # so a silent skip would hide drift.
-          GEECTL_LIVE_REQUIRED: "true"
-        run: cargo test --locked --lib cli_gitea
-      - name: Run cross-instance live test against both instances
+      # One multi-target invocation for the four integration
+      # binaries: cargo compiles them in parallel and, with
+      # --no-fail-fast, runs every binary even when one fails.
+      # Five serial steps each paid cargo startup and a serial
+      # compile, and a failed step skipped the rest. The env is
+      # the union of the per-binary sets: each marker is read
+      # only by its own binary (the
+      # EXPECTED and SCMSYNC markers by e2e_flow, the second URL
+      # by live_cross_instance), and every binary creates
+      # uniquely named projects and repos, so sharing one env and
+      # one instance pair changes no assertion. The Gitea URL and
+      # token come from the provision step's exports, as before.
+      - name: Run live tests against the live instances
+        id: live-tests
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000
           GEECTL_LIVE_URL_2: http://127.0.0.1:3001
-          # Same marker as above: in this job both URLs must be wired,
-          # so a silent skip would hide drift.
-          GEECTL_LIVE_REQUIRED: "true"
-        run: cargo test --locked --test live_cross_instance
-      - name: Run e2e-flow live tests against the OBS and Gitea instances
-        env:
-          GEECTL_LIVE_URL: http://127.0.0.1:3000
-          # Same marker as above: in this job the URL must be wired,
-          # so a silent skip would hide drift.
+          # The harness panics (instead of skipping) when this marker
+          # is set and the URL is missing: in this job the URLs must
+          # be wired, so a silent skip would hide drift. Other jobs
+          # (and local runs) leave it unset and skip.
           GEECTL_LIVE_REQUIRED: "true"
           # Same marker, Gitea arm: the provision step above exports
           # GEECTL_GITEA_URL, so a missing URL here means the
@@ -198,7 +183,28 @@ jobs:
           # network. Same marker discipline as the Gitea arm.
           SCMSYNC_GITEA_URL: http://geectl-gitea-live:3000
           GEECTL_SCMSYNC_EXPECTED: "1"
-        run: cargo test --locked --test e2e_flow
+        run: >-
+          cargo test --locked --no-fail-fast
+          --test live
+          --test live_obs
+          --test live_cross_instance
+          --test e2e_flow
+      # The lib step stays its own invocation: the cli_gitea filter
+      # is a libtest argument, and libtest arguments apply to every
+      # binary in a multi-target invocation, so folding it in
+      # would filter the integration binaries down to tests
+      # matching cli_gitea. It runs after a failed multi-target
+      # step so every binary reports, but not when provisioning
+      # failed and the multi-target step never started (its
+      # outcome is then skipped, not success or failure).
+      - name: Run live-gated lib tests against the live instance
+        if: ${{ !cancelled() && (steps.live-tests.outcome == 'success' || steps.live-tests.outcome == 'failure') }}
+        env:
+          GEECTL_LIVE_URL: http://127.0.0.1:3000
+          # Same marker as above: in this job the URL must be wired,
+          # so a silent skip would hide drift.
+          GEECTL_LIVE_REQUIRED: "true"
+        run: cargo test --locked --lib cli_gitea
       - name: Tear down Gitea for e2e-flow tests
         if: always()
         run: bash tests/gitea/teardown.sh
