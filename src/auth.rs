@@ -2878,7 +2878,30 @@ pub fn resolve_gitea_bearer(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
-    resolve_gitea_bearer_with(GITEA_TOKEN_VAR, GITEA_TOKEN_FILE_VAR, vars, read_file)
+    Ok(resolve_gitea_bearer_with(
+        &CredentialScope::Plain,
+        GITEA_TOKEN_VAR,
+        GITEA_TOKEN_FILE_VAR,
+        vars,
+        read_file,
+    )?
+    .0)
+}
+
+/// The descriptor of the plain-scope Gitea Bearer
+/// credential [`resolve_gitea_bearer`] resolves: `None`
+/// when nothing is configured, the same refusals otherwise.
+pub fn resolve_gitea_bearer_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_gitea_bearer_with(
+        &CredentialScope::Plain,
+        GITEA_TOKEN_VAR,
+        GITEA_TOKEN_FILE_VAR,
+        vars,
+        read_file,
+    )?))
 }
 
 /// The same resolution as [`resolve_gitea_bearer`], but from the named
@@ -2886,41 +2909,33 @@ pub fn resolve_gitea_bearer(
 /// alias names (`GEECTL_GITEA_TOKEN_<ALIAS>` and friends) for one
 /// other instance. The error messages name the variables actually
 /// read, so an alias misconfiguration points at the alias names.
+/// `scope` is the effective scope those variables belong to,
+/// carried into the descriptor.
 fn resolve_gitea_bearer_with(
+    scope: &CredentialScope,
     token_var: &str,
     token_file_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
-    let token = vars(token_var);
-    let token_file = vars(token_file_var);
-    if token.is_some() && token_file.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("both {token_var} and {token_file_var} are set; set exactly one"),
-        ));
-    }
-    let token_from_file = token_file.is_some();
-    let token = if let Some(token) = token {
-        Some(token)
-    } else if let Some(file) = token_file {
-        Some(read_secret_file(Path::new(&file), read_file)?)
-    } else {
-        None
-    };
+) -> Result<ResolvedPair, GeectlError> {
+    let token = resolve_secret_source(token_var, token_file_var, vars, read_file)?;
     match token {
-        None => Ok(Credentials::None),
+        None => Ok(no_credential()),
         Some(token) => {
-            // Each field names its own source on failure: a bad token
+            // The token names its own source on failure: a bad token
             // must not be attributed to the env variable when it came
             // from the file (or vice versa).
-            let token_source = if token_from_file {
-                token_file_var
-            } else {
-                token_var
+            let descriptor = ResolvedCredential {
+                effective_scope: scope.clone(),
+                winning_form: CredentialForm::GiteaBearer,
+                source_var: token.source_var.clone(),
+                username_var: None,
+                file_path: token.file_path.clone(),
+                key_fingerprint: None,
             };
-            let token = validate_bearer_token(&token).map_err(|e| config_error(token_source, e))?;
-            Ok(Credentials::Bearer { token })
+            let token = validate_bearer_token(&token.value)
+                .map_err(|e| config_error(&token.source_var, e))?;
+            Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
     }
 }
@@ -2937,35 +2952,45 @@ pub fn resolve_scm_token(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<String>, GeectlError> {
-    let token = vars(SCM_TOKEN_VAR);
-    let token_file = vars(SCM_TOKEN_FILE_VAR);
-    if token.is_some() && token_file.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("both {SCM_TOKEN_VAR} and {SCM_TOKEN_FILE_VAR} are set; set exactly one"),
-        ));
-    }
-    let token_from_file = token_file.is_some();
-    let token = if let Some(token) = token {
-        Some(token)
-    } else if let Some(file) = token_file {
-        Some(read_secret_file(Path::new(&file), read_file)?)
-    } else {
-        None
-    };
+    Ok(resolve_scm_token_resolved(vars, read_file)?.0)
+}
+
+/// The descriptor of the SCM token [`resolve_scm_token`]
+/// resolves: the plain scope (the SCM token has no alias
+/// form) and its source variable or file, no secret.
+/// `None` when nothing is configured, the same refusals
+/// otherwise.
+pub fn resolve_scm_token_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(resolve_scm_token_resolved(vars, read_file)?.1)
+}
+
+/// The SCM token paired with its descriptor, from the one
+/// resolution; both `None` when nothing is configured.
+fn resolve_scm_token_resolved(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<(Option<String>, Option<ResolvedCredential>), GeectlError> {
+    let token = resolve_secret_source(SCM_TOKEN_VAR, SCM_TOKEN_FILE_VAR, vars, read_file)?;
     match token {
-        None => Ok(None),
+        None => Ok((None, None)),
         Some(token) => {
             // The failure names its own source: a bad token must not
             // be attributed to the env variable when it came from
             // the file (or vice versa).
-            let token_source = if token_from_file {
-                SCM_TOKEN_FILE_VAR
-            } else {
-                SCM_TOKEN_VAR
+            let descriptor = ResolvedCredential {
+                effective_scope: CredentialScope::Plain,
+                winning_form: CredentialForm::ScmToken,
+                source_var: token.source_var.clone(),
+                username_var: None,
+                file_path: token.file_path.clone(),
+                key_fingerprint: None,
             };
-            let token = validate_scm_token(&token).map_err(|e| config_error(token_source, e))?;
-            Ok(Some(token))
+            let token =
+                validate_scm_token(&token.value).map_err(|e| config_error(&token.source_var, e))?;
+            Ok((Some(token), Some(descriptor)))
         }
     }
 }
@@ -2999,17 +3024,48 @@ pub fn resolve_gitea_for_instance(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
+    Ok(resolve_gitea_for_instance_with_descriptor(alias, instances, vars, read_file)?.0)
+}
+
+/// The descriptor of the Gitea credential
+/// [`resolve_gitea_for_instance`] resolves for one named
+/// instance, strictly: the alias scope and its token source
+/// variable or file, no secret. `MissingCredentials` when
+/// the alias carries nothing, like the credential form.
+pub fn resolve_gitea_for_instance_descriptor(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(resolve_gitea_for_instance_with_descriptor(alias, instances, vars, read_file)?.1)
+}
+
+/// The Gitea credential for one named instance paired with
+/// its descriptor, from the one resolution.
+pub fn resolve_gitea_for_instance_with_descriptor(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
     let _ = url_for_alias(instances, alias)?;
     let (token_var, token_file_var) = gitea_alias_vars(alias);
-    match resolve_gitea_bearer_with(&token_var, &token_file_var, vars, read_file)? {
-        Credentials::None => Err(GeectlError::new(
+    strict_resolved(
+        resolve_gitea_bearer_with(
+            &CredentialScope::Alias(alias.to_string()),
+            &token_var,
+            &token_file_var,
+            vars,
+            read_file,
+        )?,
+        GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
                 "no Gitea token configured for instance {alias:?}; set {token_var} or {token_file_var}"
             ),
-        )),
-        creds => Ok(creds),
-    }
+        ),
+    )
 }
 
 /// Resolve Gitea credentials strictly for one named instance,
@@ -3035,6 +3091,26 @@ pub fn resolve_gitea_for_instance_optional(
     )?))
 }
 
+/// The optional descriptor form of
+/// [`resolve_gitea_for_instance_descriptor`]: `None` when
+/// neither alias token variable is set, the same
+/// fail-closed refusals otherwise.
+pub fn resolve_gitea_for_instance_optional_descriptor(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    let _ = url_for_alias(instances, alias)?;
+    let (token_var, token_file_var) = gitea_alias_vars(alias);
+    if vars(&token_var).is_none() && vars(&token_file_var).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(resolve_gitea_for_instance_descriptor(
+        alias, instances, vars, read_file,
+    )?))
+}
+
 /// Resolve the Gitea API token for one Gitea URL, strictly:
 /// everything authenticated, reads included — when nothing is
 /// configured at all the resolution refuses with
@@ -3050,10 +3126,45 @@ pub fn resolve_gitea_bearer_for_url(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_gitea_bearer_for_url_inner(url, default_url, instances, vars, read_file)? {
-        Credentials::None => Err(missing_gitea_credentials(url, default_url, instances)),
-        credentials => Ok(credentials),
-    }
+    Ok(
+        resolve_gitea_bearer_for_url_with_descriptor(url, default_url, instances, vars, read_file)?
+            .0,
+    )
+}
+
+/// The descriptor of the Gitea credential
+/// [`resolve_gitea_bearer_for_url`] resolves for one Gitea
+/// URL, strictly: the effective scope (a matching alias
+/// carrying a token wins wholesale, else the plain scope
+/// for the configured default) and its token source
+/// variable or file — no secret. `MissingCredentials` when
+/// nothing is configured, like the credential form.
+pub fn resolve_gitea_bearer_for_url_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<ResolvedCredential, GeectlError> {
+    Ok(
+        resolve_gitea_bearer_for_url_with_descriptor(url, default_url, instances, vars, read_file)?
+            .1,
+    )
+}
+
+/// The Gitea credential for one URL paired with its
+/// descriptor, from the one resolution.
+pub fn resolve_gitea_bearer_for_url_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+    strict_resolved(
+        resolve_gitea_bearer_for_url_inner(url, default_url, instances, vars, read_file)?,
+        missing_gitea_credentials(url, default_url, instances),
+    )
 }
 
 /// The optional form of [`resolve_gitea_bearer_for_url`]: `None`
@@ -3071,9 +3182,29 @@ pub fn resolve_gitea_bearer_for_url_optional(
     read_file: FileReader<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
     match resolve_gitea_bearer_for_url_inner(url, default_url, instances, vars, read_file)? {
-        Credentials::None => Ok(None),
-        credentials => Ok(Some(credentials)),
+        (Credentials::None, _) => Ok(None),
+        (credentials, _) => Ok(Some(credentials)),
     }
+}
+
+/// The optional descriptor form of
+/// [`resolve_gitea_bearer_for_url_descriptor`]: `None` when
+/// nothing is configured at all, the same fail-closed
+/// refusals otherwise.
+pub fn resolve_gitea_bearer_for_url_optional_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(optional_descriptor(resolve_gitea_bearer_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+    )?))
 }
 
 /// Resolve the Gitea API token for one Gitea URL.
@@ -3095,26 +3226,38 @@ pub fn resolve_gitea_bearer_for_url_optional(
 ///    the `[instances]` entry to add when none does. The default's
 ///    credentials are never forwarded to another instance.
 ///
-/// When nothing is configured at all the result is
-/// [`Credentials::None`] — the inner sentinel the strict and
-/// optional wrappers above judge; it never reaches a caller.
+/// When nothing is configured at all the result is the
+/// nothing-configured sentinel the strict and optional
+/// wrappers above judge; it never reaches a caller.
 fn resolve_gitea_bearer_for_url_inner(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     if let Some(alias) = alias_for_url(url, instances)? {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         let alias_set = vars(&token_var).is_some() || vars(&token_file_var).is_some();
         if alias_set {
-            return resolve_gitea_bearer_with(&token_var, &token_file_var, vars, read_file);
+            return resolve_gitea_bearer_with(
+                &CredentialScope::Alias(alias.to_string()),
+                &token_var,
+                &token_file_var,
+                vars,
+                read_file,
+            );
         }
         // No alias variables set: the URL may still be the
         // configured default, which takes the plain variables.
         if same_api_url(url, default_url)? {
-            return resolve_gitea_bearer(vars, read_file);
+            return resolve_gitea_bearer_with(
+                &CredentialScope::Plain,
+                GITEA_TOKEN_VAR,
+                GITEA_TOKEN_FILE_VAR,
+                vars,
+                read_file,
+            );
         }
         return resolve_gitea_unmatched_url(
             url,
@@ -3126,7 +3269,13 @@ fn resolve_gitea_bearer_for_url_inner(
         );
     }
     if same_api_url(url, default_url)? {
-        return resolve_gitea_bearer(vars, read_file);
+        return resolve_gitea_bearer_with(
+            &CredentialScope::Plain,
+            GITEA_TOKEN_VAR,
+            GITEA_TOKEN_FILE_VAR,
+            vars,
+            read_file,
+        );
     }
     // The example is rendered by the TOML serializer, not
     // `Debug`: `Debug` renders control characters as `\u{...}`,
@@ -3153,9 +3302,9 @@ fn resolve_gitea_unmatched_url(
     guidance: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
+) -> Result<ResolvedPair, GeectlError> {
     match resolve_gitea_bearer(vars, read_file) {
-        Ok(Credentials::None) => Ok(Credentials::None),
+        Ok(Credentials::None) => Ok(no_credential()),
         Ok(_) => Err(GeectlError::new(
             ErrorKind::CredentialsNotForwarded,
             format!(
@@ -3271,10 +3420,44 @@ pub fn resolve_gitea_ssh_key(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
+    match resolve_gitea_ssh_key_resolved(vars, open_file)? {
+        Some((credentials, _)) => Ok(credentials),
+        None => Ok(Credentials::None),
+    }
+}
+
+/// The descriptor of the plain-scope Gitea SSH key
+/// [`resolve_gitea_ssh_key`] resolves: `None` when the
+/// variable is not set, the same refusals otherwise.
+pub fn resolve_gitea_ssh_key_descriptor(
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(resolve_gitea_ssh_key_resolved(vars, open_file)?.map(|(_, descriptor)| descriptor))
+}
+
+/// The plain-scope Gitea SSH key paired with its
+/// descriptor; `None` when the variable is not set.
+fn resolve_gitea_ssh_key_resolved(
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
     let Some(path) = vars(GITEA_SSH_KEY_VAR) else {
-        return Ok(Credentials::None);
+        return Ok(None);
     };
-    validate_gitea_ssh_key(Path::new(&path), open_file)
+    let path = PathBuf::from(path);
+    let credentials = validate_gitea_ssh_key(&path, open_file)?;
+    Ok(Some((
+        credentials,
+        ResolvedCredential {
+            effective_scope: CredentialScope::Plain,
+            winning_form: CredentialForm::GiteaSshKey,
+            source_var: GITEA_SSH_KEY_VAR.to_string(),
+            username_var: None,
+            file_path: Some(path),
+            key_fingerprint: None,
+        },
+    )))
 }
 
 /// Resolve the Gitea SSH key for one named instance — the
@@ -3294,14 +3477,69 @@ pub fn resolve_gitea_ssh_key_for_instance(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
+    Ok(
+        resolve_gitea_ssh_key_for_instance_resolved(alias, instances, vars, open_file)?
+            .map(|(credentials, _)| credentials),
+    )
+}
+
+/// The descriptor of the Gitea SSH key
+/// [`resolve_gitea_ssh_key_for_instance`] resolves for one
+/// named instance: the effective scope is the alias when
+/// its own variable is set and Plain when the plain key
+/// serves the alias, so a consumer never has to mirror the
+/// fallback rule to know which variable supplied the key.
+/// `None` when neither variable is set, the same
+/// fail-closed refusals otherwise.
+pub fn resolve_gitea_ssh_key_for_instance_descriptor(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<ResolvedCredential>, GeectlError> {
+    Ok(
+        resolve_gitea_ssh_key_for_instance_resolved(alias, instances, vars, open_file)?
+            .map(|(_, descriptor)| descriptor),
+    )
+}
+
+/// The Gitea SSH key for one named instance paired with
+/// its descriptor, from the one resolution.
+fn resolve_gitea_ssh_key_for_instance_resolved(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
     let _ = url_for_alias(instances, alias)?;
-    let path = vars(&gitea_ssh_key_alias_vars(alias))
-        .or_else(|| vars(GITEA_SSH_KEY_VAR))
-        .map(PathBuf::from);
-    let Some(path) = path else {
+    let alias_var = gitea_ssh_key_alias_vars(alias);
+    let (scope, source_var, path) = if let Some(path) = vars(&alias_var) {
+        (
+            CredentialScope::Alias(alias.to_string()),
+            alias_var,
+            PathBuf::from(path),
+        )
+    } else if let Some(path) = vars(GITEA_SSH_KEY_VAR) {
+        (
+            CredentialScope::Plain,
+            GITEA_SSH_KEY_VAR.to_string(),
+            PathBuf::from(path),
+        )
+    } else {
         return Ok(None);
     };
-    Ok(Some(validate_gitea_ssh_key(&path, open_file)?))
+    let credentials = validate_gitea_ssh_key(&path, open_file)?;
+    Ok(Some((
+        credentials,
+        ResolvedCredential {
+            effective_scope: scope,
+            winning_form: CredentialForm::GiteaSshKey,
+            source_var,
+            username_var: None,
+            file_path: Some(path),
+            key_fingerprint: None,
+        },
+    )))
 }
 
 /// The `.env` file name, looked up in the current working directory
@@ -4184,6 +4422,135 @@ impl EnvGiteaAuth {
         )
     }
 
+    /// The descriptor of the Gitea credential for one URL
+    /// from the process environment, strictly: the effective
+    /// scope and token source of
+    /// [`Self::credentials_for_url`], no secret. See
+    /// [`resolve_gitea_bearer_for_url_descriptor`].
+    pub fn descriptor_for_url(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_url(url, default_url, instances)?.1)
+    }
+
+    /// The Gitea credential for one URL paired with its
+    /// descriptor, from one environment snapshot and one
+    /// resolution.
+    pub fn credentials_and_descriptor_for_url(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        let names = Self::snapshot_names_for_url(url, instances)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_bearer_for_url_with_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// The optional descriptor form of
+    /// [`Self::descriptor_for_url`]: `None` when nothing is
+    /// configured at all.
+    pub fn descriptor_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let names = Self::snapshot_names_for_url(url, instances)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_bearer_for_url_optional_descriptor(
+            url,
+            default_url,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// The descriptor of the Gitea credential for one call
+    /// from the process environment: the one
+    /// mode-independent dispatch of
+    /// [`Self::credentials_for_call`], described without its
+    /// secret.
+    pub fn descriptor_for_call(
+        url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_call(url, instance, instances)?.1)
+    }
+
+    /// The Gitea credential for one call paired with its
+    /// descriptor, from one resolution.
+    pub fn credentials_and_descriptor_for_call(
+        url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        dispatch_for_call(
+            instance,
+            |alias| Self::credentials_and_descriptor_for_instance(alias, instances),
+            || Self::credentials_and_descriptor_for_url(url, url, instances),
+        )
+    }
+
+    /// The descriptor of the Gitea credential strictly for
+    /// one named instance from the process environment —
+    /// the `--instance` path, described without its secret.
+    /// See [`resolve_gitea_for_instance_descriptor`].
+    pub fn descriptor_for_instance(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_instance(alias, instances)?.1)
+    }
+
+    /// The Gitea credential strictly for one named instance
+    /// paired with its descriptor, from one environment
+    /// snapshot and one resolution.
+    pub fn credentials_and_descriptor_for_instance(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let names = [token_var, token_file_var];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_for_instance_with_descriptor(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// The optional descriptor form of
+    /// [`Self::descriptor_for_instance`]: `None` when neither
+    /// alias token variable is set.
+    pub fn descriptor_for_instance_optional(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let names = [token_var, token_file_var];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_for_instance_optional_descriptor(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
     /// Whether any Gitea token variable is set anywhere in the
     /// process environment — the plain variables or any configured
     /// alias's — the same absent-vs-misconfigured split as the
@@ -4238,6 +4605,39 @@ impl GiteaSshKey {
             &open_secret_file_production,
         )?
         .unwrap_or(Credentials::None))
+    }
+
+    /// The descriptor of the plain-scope Gitea SSH key from
+    /// the process environment: `None` when the variable is
+    /// not set. See [`resolve_gitea_ssh_key_descriptor`].
+    pub fn descriptor(&self) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let env = snapshot_env(&[GITEA_SSH_KEY_VAR])?;
+        resolve_gitea_ssh_key_descriptor(
+            &|name| env.get(name).cloned(),
+            &open_secret_file_production,
+        )
+    }
+
+    /// The descriptor of the Gitea SSH key for one named
+    /// instance from the process environment — the
+    /// `--instance` path, with the effective scope naming
+    /// whether the alias variable or the plain fallback
+    /// supplied the key. `None` when neither variable is
+    /// set. See
+    /// [`resolve_gitea_ssh_key_for_instance_descriptor`].
+    pub fn descriptor_for_instance(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        let alias_var = gitea_ssh_key_alias_vars(alias);
+        let names = [alias_var.as_str(), GITEA_SSH_KEY_VAR];
+        let env = snapshot_env(&names)?;
+        resolve_gitea_ssh_key_for_instance_descriptor(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &open_secret_file_production,
+        )
     }
 }
 
@@ -8407,6 +8807,288 @@ mod tests {
              source_var: \"GEECTL_OBS_APIKEY\", username_var: None, file_path: None, \
              key_fingerprint: None }"
         );
+    }
+
+    #[test]
+    fn gitea_descriptor_scope_and_source_table() {
+        const GITEA: &str = "https://src.opensuse.org";
+        const CUSTOM: &str = "https://gitea.example.org";
+        // Plain token from the environment.
+        let map = vars(&[(GITEA_TOKEN_VAR, "gitea-secret-distinctive")]);
+        let descriptor = resolve_gitea_bearer_for_url_descriptor(
+            GITEA,
+            GITEA,
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form, CredentialForm::GiteaBearer);
+        assert_eq!(descriptor.source_var, GITEA_TOKEN_VAR);
+        assert_eq!(descriptor.username_var, None);
+        assert_eq!(descriptor.file_path, None);
+        assert_eq!(descriptor.source_vars(), vec![GITEA_TOKEN_VAR]);
+        let rendered = format!("{descriptor:?}");
+        assert!(!rendered.contains("gitea-secret-distinctive"), "{rendered}");
+        let json = serde_json::to_string(&descriptor).unwrap();
+        assert!(!json.contains("gitea-secret-distinctive"), "{json}");
+
+        // Plain token from a file, paired with the credential
+        // of the same resolution.
+        let map = vars(&[(GITEA_TOKEN_FILE_VAR, "/run/secrets/gitea-token")]);
+        let secret = files(&[("/run/secrets/gitea-token", "file-token")]);
+        let (credentials, descriptor) = resolve_gitea_bearer_for_url_with_descriptor(
+            GITEA,
+            GITEA,
+            &[],
+            &lookup(&map),
+            &reader(&secret),
+        )
+        .unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(descriptor.source_var, GITEA_TOKEN_FILE_VAR);
+        assert_eq!(
+            descriptor.file_path.as_deref(),
+            Some(Path::new("/run/secrets/gitea-token"))
+        );
+
+        // A matching alias carrying a token shadows the plain
+        // scope wholesale; an empty alias on the default URL
+        // leaves the plain scope effective.
+        let table = instances(&[("example", GITEA)]);
+        let map = vars(&[
+            (GITEA_TOKEN_VAR, "plain-token"),
+            (
+                "GEECTL_GITEA_TOKEN_FILE_EXAMPLE",
+                "/run/secrets/alias-token",
+            ),
+        ]);
+        let secret = files(&[("/run/secrets/alias-token", "alias-token")]);
+        let descriptor = resolve_gitea_bearer_for_url_descriptor(
+            GITEA,
+            GITEA,
+            &table,
+            &lookup(&map),
+            &reader(&secret),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor.effective_scope,
+            CredentialScope::Alias("example".to_string())
+        );
+        assert_eq!(descriptor.source_var, "GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
+        assert_eq!(
+            descriptor.file_path.as_deref(),
+            Some(Path::new("/run/secrets/alias-token"))
+        );
+
+        let map = vars(&[(GITEA_TOKEN_VAR, "plain-token")]);
+        let descriptor = resolve_gitea_bearer_for_url_descriptor(
+            GITEA,
+            GITEA,
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+
+        // The --instance entry point describes the alias
+        // scope only, never the plain token.
+        let map = vars(&[
+            (GITEA_TOKEN_VAR, "plain-token"),
+            ("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token"),
+        ]);
+        let descriptor = resolve_gitea_for_instance_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor.effective_scope,
+            CredentialScope::Alias("example".to_string())
+        );
+        assert_eq!(descriptor.source_var, "GEECTL_GITEA_TOKEN_EXAMPLE");
+
+        // Missing, blank, and never-forwarded fail closed
+        // exactly as the credential resolution does.
+        let empty = vars(&[]);
+        let err = resolve_gitea_bearer_for_url_descriptor(
+            GITEA,
+            GITEA,
+            &[],
+            &lookup(&empty),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert_eq!(
+            resolve_gitea_bearer_for_url_optional_descriptor(
+                GITEA,
+                GITEA,
+                &[],
+                &lookup(&empty),
+                &reader(&empty_files()),
+            )
+            .unwrap(),
+            None
+        );
+        let map = vars(&[(GITEA_TOKEN_VAR, "")]);
+        let err = resolve_gitea_bearer_for_url_descriptor(
+            GITEA,
+            GITEA,
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let map = vars(&[(GITEA_TOKEN_VAR, "plain-token")]);
+        let err = resolve_gitea_bearer_for_url_descriptor(
+            CUSTOM,
+            GITEA,
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
+    }
+
+    #[test]
+    fn gitea_ssh_key_descriptor_names_the_winning_scope() {
+        let table = instances(&[("example", "https://gitea.example.org")]);
+        let key = files(&[(
+            "/run/secrets/gitea-key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----",
+        )]);
+        // The alias variable wins when set.
+        let map = vars(&[
+            (GITEA_SSH_KEY_VAR, "/run/secrets/plain-key"),
+            ("GEECTL_GITEA_SSH_KEY_EXAMPLE", "/run/secrets/gitea-key"),
+        ]);
+        let descriptor = resolve_gitea_ssh_key_for_instance_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &opener(&key, Some(0o100600)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            descriptor.effective_scope,
+            CredentialScope::Alias("example".to_string())
+        );
+        assert_eq!(descriptor.winning_form, CredentialForm::GiteaSshKey);
+        assert_eq!(descriptor.source_var, "GEECTL_GITEA_SSH_KEY_EXAMPLE");
+        assert_eq!(
+            descriptor.file_path.as_deref(),
+            Some(Path::new("/run/secrets/gitea-key"))
+        );
+
+        // An alias without its own key falls back to the
+        // plain key, and the descriptor says so: the
+        // effective scope is Plain, not the alias.
+        let map = vars(&[(GITEA_SSH_KEY_VAR, "/run/secrets/gitea-key")]);
+        let descriptor = resolve_gitea_ssh_key_for_instance_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &opener(&key, Some(0o100600)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.source_var, GITEA_SSH_KEY_VAR);
+
+        // The plain source descriptor, and absence.
+        let descriptor =
+            resolve_gitea_ssh_key_descriptor(&lookup(&map), &opener(&key, Some(0o100600)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form, CredentialForm::GiteaSshKey);
+        let empty = vars(&[]);
+        assert_eq!(
+            resolve_gitea_ssh_key_descriptor(&lookup(&empty), &opener(&key, Some(0o100600)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_gitea_ssh_key_for_instance_descriptor(
+                "example",
+                &table,
+                &lookup(&empty),
+                &opener(&key, Some(0o100600)),
+            )
+            .unwrap(),
+            None
+        );
+
+        // A set-but-misconfigured alias key fails closed,
+        // never falling back to the plain key.
+        let map = vars(&[
+            (GITEA_SSH_KEY_VAR, "/run/secrets/gitea-key"),
+            ("GEECTL_GITEA_SSH_KEY_EXAMPLE", "/run/secrets/missing-key"),
+        ]);
+        let err = resolve_gitea_ssh_key_for_instance_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &opener(&key, Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn scm_token_descriptor_names_its_source_without_the_secret() {
+        let map = vars(&[(SCM_TOKEN_VAR, "scm-secret-distinctive")]);
+        let descriptor = resolve_scm_token_descriptor(&lookup(&map), &reader(&empty_files()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form, CredentialForm::ScmToken);
+        assert_eq!(descriptor.source_var, SCM_TOKEN_VAR);
+        assert_eq!(descriptor.file_path, None);
+        for rendered in [
+            format!("{descriptor:?}"),
+            serde_json::to_string(&descriptor).unwrap(),
+        ] {
+            assert!(!rendered.contains("scm-secret-distinctive"), "{rendered}");
+        }
+
+        let map = vars(&[(SCM_TOKEN_FILE_VAR, "/run/secrets/scm-token")]);
+        let secret = files(&[("/run/secrets/scm-token", "file-token")]);
+        let descriptor = resolve_scm_token_descriptor(&lookup(&map), &reader(&secret))
+            .unwrap()
+            .unwrap();
+        assert_eq!(descriptor.source_var, SCM_TOKEN_FILE_VAR);
+        assert_eq!(
+            descriptor.file_path.as_deref(),
+            Some(Path::new("/run/secrets/scm-token"))
+        );
+
+        let empty = vars(&[]);
+        assert_eq!(
+            resolve_scm_token_descriptor(&lookup(&empty), &reader(&empty_files())).unwrap(),
+            None
+        );
+        // Both sources set, and a blank token, fail closed.
+        for env in [
+            vec![
+                (SCM_TOKEN_VAR, "tok"),
+                (SCM_TOKEN_FILE_VAR, "/run/secrets/x"),
+            ],
+            vec![(SCM_TOKEN_VAR, "  ")],
+        ] {
+            let err = resolve_scm_token_descriptor(&lookup(&vars(&env)), &reader(&empty_files()))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{env:?}");
+        }
     }
 
     #[test]
