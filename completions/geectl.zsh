@@ -8190,7 +8190,7 @@ _geectl__subcmd__help__subcmd__push_commands() {
 (( $+functions[_geectl__subcmd__help__subcmd__remote_commands] )) ||
 _geectl__subcmd__help__subcmd__remote_commands() {
     local commands; commands=(
-'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
+'cat:Print a source file to standard output. Text only\: a generic file with invalid UTF-8 refuses with the typed undecodable-content error naming the file instead of printing bytes; a \`.changes\` file transcodes legacy bytes and a \`.spec\` file reads lossy' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
 'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \
@@ -9527,7 +9527,7 @@ _geectl__subcmd__push_commands() {
 (( $+functions[_geectl__subcmd__remote_commands] )) ||
 _geectl__subcmd__remote_commands() {
     local commands; commands=(
-'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
+'cat:Print a source file to standard output. Text only\: a generic file with invalid UTF-8 refuses with the typed undecodable-content error naming the file instead of printing bytes; a \`.changes\` file transcodes legacy bytes and a \`.spec\` file reads lossy' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
 'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \
@@ -9699,7 +9699,7 @@ _geectl__subcmd__remote__subcmd__group-members_commands() {
 (( $+functions[_geectl__subcmd__remote__subcmd__help_commands] )) ||
 _geectl__subcmd__remote__subcmd__help_commands() {
     local commands; commands=(
-'cat:Print a source file to standard output. Text only\: the library reads the file as a UTF-8 string, so a binary file fails the call with a server error ("response body is not valid UTF-8") instead of printing bytes' \
+'cat:Print a source file to standard output. Text only\: a generic file with invalid UTF-8 refuses with the typed undecodable-content error naming the file instead of printing bytes; a \`.changes\` file transcodes legacy bytes and a \`.spec\` file reads lossy' \
 'download:Download a source file to a local path. The binary counterpart of \`cat\`\: the library streams the file to disk instead of reading it as a UTF-8 string, so a binary file (a source tarball) downloads instead of failing the UTF-8 check, and a file larger than the transport'\''s 100 MiB body cap downloads instead of failing. A read\: \`--live\` is ignored, like \`cat\`' \
 'list-files:List the files of a package' \
 'list-packages:List the packages of a project. An authenticated read\: a project that is not publicly visible lists as the credentials see it' \

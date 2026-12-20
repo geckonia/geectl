@@ -19300,8 +19300,25 @@ mod tests {
             })
         );
         // Plus the validator check's source and target
-        // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 10);
+        // listing reads, on top of the filing's own reads. The
+        // obsinfo byte read records with the text reads, after
+        // the source meta read it falls back from.
+        let calls = http.whole_file_get_calls();
+        assert_eq!(calls.len(), 15);
+        assert_eq!(
+            calls[3],
+            (
+                "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[4],
+            (
+                "https://api.opensuse.org/source/devel:other/foo/_scmsync.obsinfo".to_string(),
+                true
+            )
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -19955,8 +19972,25 @@ mod tests {
             })
         );
         // Plus the validator check's source and target
-        // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        // listing reads, on top of the filing's own reads. The
+        // obsinfo byte read records with the text reads, after
+        // the source meta read it falls back from.
+        let calls = http.whole_file_get_calls();
+        assert_eq!(calls.len(), 14);
+        assert_eq!(
+            calls[4],
+            (
+                "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[5],
+            (
+                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
+                true
+            )
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20012,7 +20046,7 @@ mod tests {
             })
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/devel:languages:python/gsl/_meta".to_string(),
@@ -20031,8 +20065,10 @@ mod tests {
                     "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
                     true
                 ),
-
-
+                (
+                    "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
+                    true
+                ),
                 (gsl_search_url(), true),
                 // The validator check's source and target
                 // listing reads, before the post-create sweep.
@@ -20041,7 +20077,25 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/science/gsl/gsl.changes".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/science/gsl/gsl.spec".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/gsl".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/gsl.changes"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/gsl.spec"
+                        .to_string(),
                     true
                 ),
                 (
@@ -20105,8 +20159,25 @@ mod tests {
             })
         );
         // Plus the validator check's source and target
-        // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        // listing reads, on top of the filing's own reads. The
+        // obsinfo byte read records with the text reads, after
+        // the source meta read it falls back from.
+        let calls = http.whole_file_get_calls();
+        assert_eq!(calls.len(), 14);
+        assert_eq!(
+            calls[4],
+            (
+                "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[5],
+            (
+                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
+                true
+            )
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20220,8 +20291,25 @@ mod tests {
         );
         assert!(!resolved.get());
         // Plus the validator check's source and target
-        // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        // listing reads, on top of the filing's own reads. The
+        // obsinfo byte read records with the text reads, after
+        // the source meta read it falls back from.
+        let calls = http.whole_file_get_calls();
+        assert_eq!(calls.len(), 14);
+        assert_eq!(
+            calls[4],
+            (
+                "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[5],
+            (
+                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
+                true
+            )
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -20543,8 +20631,26 @@ mod tests {
         // obsinfo, version-guard spec reads, open-request search —
         // no branch read: the pin is the expected head.
         // Plus the validator check's source and target
-        // listing reads, on top of the filing's own reads.
-        assert_eq!(http.get_calls().len(), 9);
+        // listing reads, on top of the filing's own reads. The
+        // obsinfo byte read records with the text reads, after
+        // the source meta read.
+        let calls = http.whole_file_get_calls();
+        assert_eq!(calls.len(), 14);
+        assert_eq!(
+            calls[4],
+            (
+                "https://api.opensuse.org/source/network:messaging:xmpp/dino/_meta".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[5],
+            (
+                "https://api.opensuse.org/source/network:messaging:xmpp/dino/_scmsync.obsinfo"
+                    .to_string(),
+                true
+            )
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 

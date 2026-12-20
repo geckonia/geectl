@@ -140,10 +140,11 @@ use std::time::{Duration, Instant};
 /// and the mutations that change it.
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Print a source file to standard output. Text only: the
-    /// library reads the file as a UTF-8 string, so a binary file
-    /// fails the call with a server error ("response body is not
-    /// valid UTF-8") instead of printing bytes.
+    /// Print a source file to standard output. Text only: a
+    /// generic file with invalid UTF-8 refuses with the typed
+    /// undecodable-content error naming the file instead of
+    /// printing bytes; a `.changes` file transcodes legacy
+    /// bytes and a `.spec` file reads lossy.
     Cat {
         /// The project the package lives in.
         project: String,
