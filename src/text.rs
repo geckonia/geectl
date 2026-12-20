@@ -143,22 +143,131 @@ pub(crate) fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
     TextPreamble::Plain(bytes, guessed)
 }
 
-/// Decode bytes that are valid UTF-8 or legacy-encoded text: the shared entry point for reading a server text file that may not be UTF-8 (a `.changes` file). UTF-16 decodes whole; anything else decodes per line, so a valid UTF-8 line is never rewritten by the legacy guess.
-pub(crate) fn decode_legacy_text(bytes: &[u8]) -> String {
-    match split_text_preamble(bytes) {
-        TextPreamble::Utf32(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        TextPreamble::Utf16(encoding, input) => {
-            let (decoded, _, _) = encoding.decode(input);
-            decoded.into_owned()
+/// Why a checked text decode refused the bytes. The display
+/// decode substitutes U+FFFD instead; the checked decode is for
+/// content a caller validates or writes back, where a substituted
+/// character must not pass as the file's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextDecodeError {
+    /// The bytes are not valid UTF-8 where UTF-8 is required.
+    InvalidUtf8,
+    /// A legacy-encoded input holds bytes the guessed encoding
+    /// cannot decode without substituting U+FFFD.
+    UndecodableLegacy,
+    /// A UTF-32 BOM: there is no UTF-32 decoder here, so the
+    /// bytes are refused instead of being misread as UTF-16.
+    UnsupportedUtf32,
+}
+
+impl std::fmt::Display for TextDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextDecodeError::InvalidUtf8 => write!(f, "is not valid UTF-8"),
+            TextDecodeError::UndecodableLegacy => {
+                write!(f, "has bytes no known encoding decodes")
+            }
+            TextDecodeError::UnsupportedUtf32 => {
+                write!(f, "is UTF-32, which is not supported")
+            }
         }
-        TextPreamble::Plain(bytes, guessed) => bytes
-            .split(|&byte| byte == b'\n')
-            .map(|line| match guessed {
-                Some(encoding) => decode_mixed(line, encoding).0,
-                None => String::from_utf8_lossy(line).into_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+    }
+}
+
+/// Decode bytes that are valid UTF-8 or legacy-encoded text: the shared entry point for reading a server text file that may not be UTF-8 (a `.changes` file). UTF-16 decodes whole; anything else decodes per line, so a valid UTF-8 line is never rewritten by the legacy guess. Bytes no encoding decodes substitute U+FFFD: this is the display read, and [`decode_legacy_text_checked`] is the fail-closed form.
+pub(crate) fn decode_legacy_text(bytes: &[u8]) -> String {
+    decode_legacy_text_inner(bytes).0
+}
+
+/// [`decode_legacy_text`], fail-closed: a UTF-32 input is
+/// [`TextDecodeError::UnsupportedUtf32`] and bytes the decoder
+/// would substitute U+FFFD for are
+/// [`TextDecodeError::UndecodableLegacy`], never text carrying a
+/// replacement character the file does not hold. A single-byte
+/// legacy encoding maps every byte, so a Latin-1 or
+/// Windows-1252 file always decodes; the refusal fires where the
+/// decoder itself reports the substitution (a truncated UTF-16
+/// file, an invalid multi-byte sequence).
+pub(crate) fn decode_legacy_text_checked(bytes: &[u8]) -> Result<String, TextDecodeError> {
+    let (text, error) = decode_legacy_text_inner(bytes);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(text),
+    }
+}
+
+/// The one legacy decode both forms share: the text, plus the
+/// refusal the checked form reports for the same bytes.
+fn decode_legacy_text_inner(bytes: &[u8]) -> (String, Option<TextDecodeError>) {
+    match split_text_preamble(bytes) {
+        TextPreamble::Utf32(bytes) => (
+            String::from_utf8_lossy(bytes).into_owned(),
+            Some(TextDecodeError::UnsupportedUtf32),
+        ),
+        TextPreamble::Utf16(encoding, input) => {
+            let (decoded, _, had_errors) = encoding.decode(input);
+            (
+                decoded.into_owned(),
+                had_errors.then_some(TextDecodeError::UndecodableLegacy),
+            )
+        }
+        TextPreamble::Plain(bytes, guessed) => {
+            let mut had_errors = false;
+            let text = bytes
+                .split(|&byte| byte == b'\n')
+                .map(|line| match guessed {
+                    Some(encoding) => {
+                        let (decoded, line_had_errors) = decode_mixed(line, encoding);
+                        had_errors |= line_had_errors;
+                        decoded
+                    }
+                    None => String::from_utf8_lossy(line).into_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                text,
+                had_errors.then_some(TextDecodeError::UndecodableLegacy),
+            )
+        }
+    }
+}
+
+/// Decode a package file's bytes by suffix, display form: a
+/// `.changes` file transcodes legacy bytes to UTF-8, a `.spec`
+/// file reads lossy, and any other file must be valid UTF-8.
+/// The one suffix policy every raw package-text read shares
+/// (`cat`, the expanded and authenticated reads, the diff, the
+/// git-tree view), so the same bytes read as the same text on
+/// every route. The snapshot reads are not this: they normalize
+/// `.changes` content for validation instead of carrying it raw.
+pub(crate) fn decode_package_text(file: &str, bytes: &[u8]) -> Result<String, TextDecodeError> {
+    if has_suffix_ci(file, ".changes") {
+        Ok(decode_legacy_text(bytes))
+    } else if has_suffix_ci(file, ".spec") {
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| TextDecodeError::InvalidUtf8)
+    }
+}
+
+/// [`decode_package_text`], fail-closed: a `.changes` file
+/// transcodes through [`decode_legacy_text_checked`] and every
+/// other file — a `.spec` included — must be valid UTF-8. For
+/// content a caller validates: a replacement character must not
+/// pass as the file's text, so undecodable or unsupported bytes
+/// refuse instead of reading lossy.
+pub(crate) fn decode_package_text_checked(
+    file: &str,
+    bytes: &[u8],
+) -> Result<String, TextDecodeError> {
+    if has_suffix_ci(file, ".changes") {
+        decode_legacy_text_checked(bytes)
+    } else {
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| TextDecodeError::InvalidUtf8)
     }
 }
 
@@ -602,6 +711,65 @@ mod tests {
             .flat_map(|unit| unit.to_le_bytes())
             .collect();
         assert_eq!(decode_legacy_text(&bytes), "hello\n");
+    }
+
+    #[test]
+    fn checked_legacy_text_transcodes_latin1_and_windows_1252() {
+        assert_eq!(
+            decode_legacy_text_checked(b"Fix the th\xe9\n").unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        // Windows-1252 punctuation a Latin-1 reading would leave
+        // as controls: the guess transcodes the characters held.
+        assert_eq!(
+            decode_legacy_text_checked(b"\x93quote\x94 \x80\n").unwrap(),
+            "\u{201c}quote\u{201d} \u{20ac}\n"
+        );
+    }
+
+    #[test]
+    fn checked_legacy_text_refuses_utf32_and_truncated_utf16() {
+        let mut utf32 = vec![0xFF, 0xFE, 0x00, 0x00];
+        for ch in "ab\n".chars() {
+            utf32.extend((ch as u32).to_le_bytes());
+        }
+        assert_eq!(
+            decode_legacy_text_checked(&utf32),
+            Err(TextDecodeError::UnsupportedUtf32)
+        );
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("ab\n".encode_utf16().flat_map(|unit| unit.to_le_bytes()));
+        utf16.push(0x61);
+        assert_eq!(
+            decode_legacy_text_checked(&utf16),
+            Err(TextDecodeError::UndecodableLegacy)
+        );
+        // The display form still reads both, lossy: the refusal
+        // is the checked form's alone.
+        assert!(decode_legacy_text(&utf32).contains('\u{FFFD}'));
+        assert!(decode_legacy_text(&utf16).contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn package_text_checked_refuses_a_lossy_spec() {
+        // Display reads a non-UTF8 `.spec` lossy; checked refuses
+        // it, and a legacy `.changes` transcodes on both.
+        assert_eq!(
+            decode_package_text("foo.spec", b"# bar\xff\n").unwrap(),
+            "# bar\u{fffd}\n"
+        );
+        assert_eq!(
+            decode_package_text_checked("foo.spec", b"# bar\xff\n"),
+            Err(TextDecodeError::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_package_text_checked("foo.CHANGES", b"Fix the th\xe9\n").unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        assert_eq!(
+            decode_package_text("foo.tar.gz", b"\xff"),
+            Err(TextDecodeError::InvalidUtf8)
+        );
     }
 
     #[test]

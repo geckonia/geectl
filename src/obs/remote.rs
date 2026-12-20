@@ -87,8 +87,8 @@ use crate::error::GeectlError;
 use crate::obs_name::{valid_obs_login, valid_obs_name};
 use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::spec::extract_spec_version;
-use crate::text::decode_legacy_text;
 use crate::text::has_suffix_ci;
+use crate::text::{decode_package_text, decode_package_text_checked};
 use crate::url::build_url;
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
@@ -1777,29 +1777,14 @@ pub(crate) fn unified_diff(old_path: &str, old: &str, new_path: &str, new: &str)
     out
 }
 
-/// Whether `file` is a `.changes` file: its legacy-encoded bytes
-/// transcode instead of failing the UTF-8 check (see
-/// [`ObsClient::cat`]).
-fn is_changes_file(file: &str) -> bool {
-    file.get(file.len().saturating_sub(".changes".len())..)
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".changes"))
-}
-
 /// Read a file's contents for a diff: `Some(text)` when the bytes
-/// are text, `None` when they are binary (not valid UTF-8). A
-/// `.changes` file transcodes legacy bytes instead of reading
-/// binary, as `cat` does; any other non-UTF-8 file is binary, never
-/// an error.
+/// are text, `None` when they are binary (not valid UTF-8). The
+/// shared display decode ([`decode_package_text`]): a `.changes`
+/// file transcodes legacy bytes instead of reading binary, as
+/// `cat` does, a `.spec` reads lossy like the validators read it,
+/// and any other non-UTF-8 file is binary, never an error.
 fn diff_text(filename: &str, bytes: &[u8]) -> Option<String> {
-    if is_changes_file(filename) {
-        return Some(decode_legacy_text(bytes));
-    }
-    if has_suffix_ci(filename, ".spec") {
-        // The validators read a `.spec` as lossy text: the diff
-        // shows the same text instead of binary-marking it.
-        return Some(String::from_utf8_lossy(bytes).into_owned());
-    }
-    std::str::from_utf8(bytes).ok().map(str::to_string)
+    decode_package_text(filename, bytes).ok()
 }
 
 /// One file's patch from the raw bytes each side read: `old` and
@@ -5240,12 +5225,13 @@ impl<'a> ObsClient<'a> {
         file: &str,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
-        if has_suffix_ci(file, ".changes") {
+        if has_suffix_ci(file, ".changes") || has_suffix_ci(file, ".spec") {
             let bytes = self.http.get_bytes(url, credentials)?;
-            Ok(decode_legacy_text(&bytes))
-        } else if has_suffix_ci(file, ".spec") {
-            let bytes = self.http.get_bytes(url, credentials)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            // The display decode never refuses these suffixes:
+            // `.changes` transcodes, `.spec` reads lossy.
+            decode_package_text(file, &bytes).map_err(|error| {
+                GeectlError::new(ErrorKind::ServerError, format!("file {file} {error}"))
+            })
         } else {
             self.http.get_with(url, credentials)
         }
@@ -5359,6 +5345,43 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read file `file` of package `package` in project `project`
+    /// as text with a `max_bytes` byte cap, optionally at revision
+    /// `rev`: the capped twin of [`ObsClient::cat`], for a caller
+    /// validating content it must not materialize whole. The
+    /// bytes arrive through [`ObsClient::cat_bytes_capped`] — a
+    /// ranged read bounded at the cap, so a file over the cap
+    /// refuses with [`ErrorKind::ContentTooLarge`] before its
+    /// whole text is read — and decode fail-closed: a `.changes`
+    /// file transcodes legacy encodings to UTF-8, and every other
+    /// file, a `.spec` included, must be valid UTF-8. Bytes no
+    /// known encoding decodes and a UTF-32 `.changes` file refuse
+    /// with [`ErrorKind::ServerError`] naming the file, never
+    /// text carrying a substituted U+FFFD: stricter than `cat`,
+    /// whose display read lossy-decodes a `.spec`, because a
+    /// validator must not validate replacement characters as
+    /// content. The cap bounds the encoded bytes read; the
+    /// decoded text can be larger than the cap (a Latin-1 byte
+    /// transcodes to two UTF-8 bytes). Same validation and cap
+    /// range as `cat_bytes_capped`; a missing file is an error,
+    /// never an empty string.
+    pub fn cat_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+        max_bytes: usize,
+    ) -> Result<String, GeectlError> {
+        let bytes = self.cat_bytes_capped(project, package, file, rev, max_bytes)?;
+        decode_package_text_checked(file, &bytes).map_err(|error| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("file {project}/{package}/{file} {error}"),
+            )
+        })
+    }
+
+    /// Read file `file` of package `package` in project `project`
     /// via the authenticated source endpoint
     /// (`GET /source/<project>/<package>/<file>`). Same `_project`
     /// reason as `authed_directory_listing`: the public file route
@@ -5421,19 +5444,10 @@ impl<'a> ObsClient<'a> {
             query.push(("rev", &rev_text));
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
-        if has_suffix_ci(file, ".changes") {
-            let bytes = self.http.get_bytes(&url, &self.credentials)?;
-            Ok(decode_legacy_text(&bytes))
-        } else if has_suffix_ci(file, ".spec") {
-            // The plain read lossy-decodes a `.spec` the same way:
-            // the expanded read must agree with it on the same
-            // bytes, or the validators and the diffs disagree about
-            // what the spec says.
-            let bytes = self.http.get_bytes(&url, &self.credentials)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            self.http.get_with(&url, &self.credentials)
-        }
+        // The shared decode: the expanded read agrees with the
+        // plain read on the same bytes, or the validators and the
+        // diffs disagree about what the file says.
+        self.cat_text(&url, file, &self.credentials)
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -17681,6 +17695,138 @@ mod tests {
         assert!(
             client
                 .cat_bytes_capped(
+                    "openSUSE:Factory",
+                    "foo",
+                    "foo.spec",
+                    None,
+                    crate::http::MAX_BODY_BYTES + 1
+                )
+                .is_err()
+        );
+        assert!(http.get_bytes_with_headers_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_capped_transcodes_a_legacy_changes_file_within_the_cap() {
+        // The capped text read is the bounded twin of `cat`: a
+        // legacy-encoded `.changes` file transcodes to UTF-8, and
+        // the bytes arrive through the ranged capped read only —
+        // never the whole-file byte or text read.
+        let bytes: &[u8] = b"Fix the th\xe9\n";
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            bytes,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, bytes.len())
+                .unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        assert_eq!(
+            http.get_bytes_with_headers_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                vec![("Range".to_string(), format!("bytes=0-{}", bytes.len()))],
+                bytes.len()
+            )]
+        );
+        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_capped_refuses_a_file_over_the_cap_before_decoding() {
+        // One byte over the cap refuses with the typed kind, and
+        // the refusal comes from the capped read: no whole-file
+        // read is made to decide it.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            b"Fix the th\xe9\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(http.get_bytes_with_headers_calls().len(), 1);
+        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_capped_refuses_invalid_utf8_in_a_spec() {
+        // Fail-closed, unlike the display read `cat`: a validator
+        // must not validate replacement characters as content.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+            b"Name: foo\n# bar\xff\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat_capped("openSUSE:Factory", "foo", "foo.spec", None, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn cat_capped_refuses_an_unsupported_utf32_changes_file() {
+        // A UTF-32 BOM is unsupported, never misread as UTF-16.
+        let mut bytes = vec![0xFF, 0xFE, 0x00, 0x00];
+        for ch in "ab\n".chars() {
+            bytes.extend((ch as u32).to_le_bytes());
+        }
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            &bytes,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("UTF-32"),
+            "error names the unsupported encoding: {err}"
+        );
+    }
+
+    #[test]
+    fn cat_capped_refuses_undecodable_changes_bytes() {
+        // A truncated UTF-16 `.changes` file has bytes no decoder
+        // reads cleanly: refuse instead of substituting U+FFFD.
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("ab\n".encode_utf16().flat_map(|unit| unit.to_le_bytes()));
+        bytes.push(0x61);
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            &bytes,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .cat_capped("openSUSE:Factory", "foo", "foo.changes", None, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn cat_capped_rejects_bad_inputs() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .cat_capped("openSUSE:Factory", "foo/bar", "foo.spec", None, 1024)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_capped("openSUSE:Factory", "foo", "foo.spec", None, 0)
+                .is_err()
+        );
+        assert!(
+            client
+                .cat_capped(
                     "openSUSE:Factory",
                     "foo",
                     "foo.spec",
