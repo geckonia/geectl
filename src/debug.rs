@@ -1363,7 +1363,7 @@ fn redact_json_value(
                     // credential name joins by its original:
                     // it names the value in a later leaf.
                     let joined = match &item {
-                        serde_json::Value::String(text) if empty => String::new(),
+                        serde_json::Value::String(_) if empty => String::new(),
                         serde_json::Value::String(text) => leaf_for_join(text, REDACTED),
                         _ => REDACTED.to_string(),
                     };
