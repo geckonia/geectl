@@ -439,6 +439,10 @@ pub struct BuildcrabVerdict {
     pub contract_version: u32,
     pub supported_contract_versions: ContractRange,
     pub engine_version: String,
+    /// The backend that produced the verdict. A success verdict
+    /// names the requested `rpm` backend; only a failure verdict
+    /// may name none (a stable refusal that precedes backend
+    /// dispatch), and no other backend is accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// `success` or `failure`, verbatim.
@@ -515,15 +519,20 @@ fn validate_text(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A character a diagnostic must never carry: a control
+/// character other than tab and newline. The validator refuses
+/// it in an engine diagnostic and the synthesized-verdict
+/// constructor sanitizes it out of geectl's own, so both sides
+/// of the boundary share the one predicate.
+fn is_diagnostic_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n')
+}
+
 /// Multiline text (the diagnostic): non-empty once trimmed, no
 /// control characters other than tab and newline — a diagnostic
 /// carrying a terminal escape is contract-invalid, never relayed.
 fn validate_multiline(field: &str, value: &str) -> Result<(), String> {
-    if value.trim().is_empty()
-        || value
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
-    {
+    if value.trim().is_empty() || value.chars().any(is_diagnostic_control) {
         return Err(format!(
             "{field} must be non-empty text without control characters"
         ));
@@ -686,9 +695,11 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
         return Err("verdict supported range does not contain its contract_version".to_string());
     }
     // The verdict identity is bound to the pin and the request:
-    // the exact pinned engine version and the rpm backend the
-    // request named. A verdict from another version or backend —
-    // or naming none — is not this build's verdict.
+    // the exact pinned engine version, and the rpm backend the
+    // request named. A stable refusal can precede backend
+    // dispatch, so a failure verdict may name no backend; a
+    // success verdict must name rpm, and a verdict naming
+    // another backend is not this build's verdict.
     validate_token("engine_version", &verdict.engine_version)?;
     if verdict.engine_version != BUILDCRAB_PINNED_VERSION {
         return Err(format!(
@@ -698,9 +709,10 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
     }
     match verdict.backend.as_deref() {
         Some("rpm") => {}
+        None if verdict.outcome == "failure" => {}
         other => {
             return Err(format!(
-                "verdict backend {other:?} is not the \"rpm\" backend geectl requested"
+                "verdict backend {other:?} is not the \"rpm\" backend geectl requested: only a failure verdict may name no backend"
             ));
         }
     }
@@ -1010,10 +1022,41 @@ pub fn verify_manifest(manifest: &VerdictManifest, collected: &[PathBuf]) -> Res
     Ok(())
 }
 
+/// A diagnostic geectl can record and reparse: control
+/// characters (terminal escapes, NULs — the observation can
+/// carry whatever the invalid output or the filesystem carried)
+/// become the replacement character, carriage returns become
+/// newlines, and a diagnostic with nothing readable left
+/// names that instead.
+/// Sanitizing here, at construction, keeps every synthesized
+/// verdict inside the same contract the reader enforces.
+fn sanitize_diagnostic(diagnostic: String) -> String {
+    let clean: String = diagnostic
+        .chars()
+        .map(|c| {
+            if c == '\r' {
+                '\n'
+            } else if is_diagnostic_control(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if clean.trim().is_empty() {
+        "the engine reported no usable diagnostic".to_string()
+    } else {
+        clean
+    }
+}
+
 /// The failure verdict geectl synthesizes when the engine's
-/// verdict is missing, unparsable, or schema-invalid: built from
+/// verdict is missing, unparsable, or schema-invalid, or when
+/// geectl's own observation contradicts a success verdict (the
+/// manifest reconciliation, the engine exit code): built from
 /// the pin and geectl's own observation, trusting no field from
-/// the invalid output.
+/// the invalid output. The diagnostic is sanitized so the
+/// verdict reparses as itself.
 pub fn synthesized_failure_verdict(diagnostic: String) -> BuildcrabVerdict {
     BuildcrabVerdict {
         contract_version: BUILDCRAB_CONTRACT_VERSION,
@@ -1028,7 +1071,7 @@ pub fn synthesized_failure_verdict(diagnostic: String) -> BuildcrabVerdict {
         retry: retry_none(),
         stage: "init".to_string(),
         error_kind: Some("engine".to_string()),
-        diagnostic: Some(diagnostic),
+        diagnostic: Some(sanitize_diagnostic(diagnostic)),
         manifest: VerdictManifest::default(),
         stages: Vec::new(),
         counters: Vec::new(),
@@ -1213,14 +1256,46 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
         value["engine_version"] = serde_json::json!("9.9.9");
         assert!(parse_verdict(&value.to_string()).is_err());
-        // The request names backend rpm: a verdict naming no
-        // backend, or another backend, is not this build's verdict.
+        // The request names backend rpm. A stable refusal can
+        // precede backend dispatch, so a failure verdict naming
+        // no backend is still this build's refusal; a success
+        // verdict must name rpm, and a verdict naming another
+        // backend is never this build's verdict.
         let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
         value.as_object_mut().unwrap().remove("backend");
-        assert!(parse_verdict(&value.to_string()).is_err());
+        let verdict = parse_verdict(&value.to_string()).unwrap();
+        assert!(!verdict.is_success());
+        assert_eq!(verdict.backend, None);
         let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
         value["backend"] = serde_json::json!("deb");
         assert!(parse_verdict(&value.to_string()).is_err());
+        let success = |backend: Option<&str>| {
+            let mut value = serde_json::json!({
+                "contract_version": 1,
+                "supported_contract_versions": {"min": 1, "max": 1},
+                "engine_version": BUILDCRAB_PINNED_VERSION,
+                "outcome": "success",
+                "stage": "artifacts",
+                "manifest": {"complete": true, "artifacts": [{
+                    "kind": "rpm",
+                    "path": "RPMS/foo-1.0-1.x86_64.rpm",
+                    "size_bytes": 42,
+                    "sha256": "a".repeat(64)
+                }]},
+                "stages": [
+                    {"stage": "init", "outcome": "succeeded", "duration_ms": 1},
+                    {"stage": "build", "outcome": "succeeded", "duration_ms": 2},
+                    {"stage": "artifacts", "outcome": "succeeded", "duration_ms": 1}
+                ]
+            });
+            if let Some(backend) = backend {
+                value["backend"] = serde_json::json!(backend);
+            }
+            value.to_string()
+        };
+        assert!(parse_verdict(&success(Some("rpm"))).unwrap().is_success());
+        assert!(parse_verdict(&success(None)).is_err());
+        assert!(parse_verdict(&success(Some("deb"))).is_err());
     }
 
     #[test]
@@ -1368,11 +1443,37 @@ mod tests {
 
     #[test]
     fn synthesized_verdict_is_a_valid_failure() {
-        let verdict = synthesized_failure_verdict("verdict file missing".to_string());
-        assert!(!verdict.is_success());
-        validate_verdict(&verdict).unwrap();
-        let text = serde_json::to_string(&verdict).unwrap();
-        parse_verdict(&text).unwrap();
+        // The diagnostic is geectl's own observation and can
+        // carry whatever the invalid output or the filesystem
+        // carried: terminal escapes, carriage returns, NULs, or
+        // nothing readable at all. The synthesized verdict is
+        // written to the host verdict file and the record, so it
+        // must sanitize at construction and reparse as itself.
+        for diagnostic in [
+            "verdict file missing",
+            "refused \u{1b}[31mred\r\nnext\u{0}line",
+            "   ",
+            "\u{1b}\u{7}",
+            "",
+        ] {
+            let verdict = synthesized_failure_verdict(diagnostic.to_string());
+            assert!(!verdict.is_success(), "{diagnostic:?}");
+            validate_verdict(&verdict).unwrap();
+            let text = serde_json::to_string(&verdict).unwrap();
+            assert_eq!(parse_verdict(&text).unwrap(), verdict, "{diagnostic:?}");
+            let clean = verdict.diagnostic.as_deref().unwrap();
+            assert!(!clean.trim().is_empty(), "{diagnostic:?}");
+            assert!(
+                clean
+                    .chars()
+                    .all(|c| !c.is_control() || matches!(c, '\t' | '\n')),
+                "{diagnostic:?}: {clean:?}"
+            );
+        }
+        let verdict = synthesized_failure_verdict("refused \u{1b}[31mred".to_string());
+        let clean = verdict.diagnostic.as_deref().unwrap();
+        assert!(clean.contains("refused"), "{clean:?}");
+        assert!(clean.contains("[31mred"), "{clean:?}");
     }
 
     #[test]

@@ -604,8 +604,11 @@ pub struct BuildRecord {
     /// The buildcrab verdict, when the buildcrab engine ran: the
     /// authoritative outcome a consumer (freshcrab) reads through
     /// geectl instead of speaking to the engine itself. A missing
-    /// or invalid engine verdict is recorded as the synthesized
-    /// failure verdict geectl built from its own observation.
+    /// or invalid engine verdict — and a success verdict the
+    /// manifest reconciliation or the engine exit code
+    /// contradicts — is recorded as the synthesized failure
+    /// verdict geectl built from its own observation, never as
+    /// the success it could not verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buildcrab_verdict: Option<BuildcrabVerdict>,
 }
@@ -5434,7 +5437,7 @@ impl<'a> LocalBuild<'a> {
         outcome: EngineOutcome,
         preserved_root_bytes: Option<u64>,
         clean_forced: bool,
-        buildcrab_verdict: Option<BuildcrabVerdict>,
+        mut buildcrab_verdict: Option<BuildcrabVerdict>,
     ) -> Result<BuildRecord, GeectlError> {
         // Lossy on purpose: a non-UTF-8 log must still parse (a
         // strict read would empty the log and fail a good build on
@@ -5459,24 +5462,42 @@ impl<'a> LocalBuild<'a> {
         // sha256, no unclaimed extras) — a success verdict whose
         // artifacts did not arrive as recorded is failed, never
         // green on the verdict alone.
-        let manifest_reconciled = match req.engine {
-            BuildEngine::Stock => true,
-            BuildEngine::Buildcrab => match buildcrab_verdict
+        let mut manifest_reconciled = req.engine == BuildEngine::Stock;
+        if req.engine == BuildEngine::Buildcrab
+            && let Some(verdict) = buildcrab_verdict
                 .as_ref()
                 .filter(|verdict| verdict.is_success())
-            {
-                Some(verdict) => match verify_manifest(&verdict.manifest, &rpms) {
-                    Ok(()) => true,
-                    Err(detail) => {
-                        self.debug.emit(&format!(
-                            "local-build buildcrab: manifest does not reconcile: {detail}"
-                        ));
-                        false
-                    }
-                },
-                None => false,
-            },
-        };
+        {
+            // A success verdict geectl's own observation
+            // contradicts — the manifest does not reconcile with
+            // the delivered artifacts, or the engine exited
+            // nonzero — surfaces nowhere: the synthesized failure
+            // naming every contradiction replaces it in the
+            // record (and so the render and the failure message)
+            // and in the host verdict file.
+            let mismatch = verify_manifest(&verdict.manifest, &rpms).err();
+            manifest_reconciled = mismatch.is_none();
+            let mut contradictions = Vec::new();
+            if let Some(detail) = mismatch {
+                self.debug.emit(&format!(
+                    "local-build buildcrab: manifest does not reconcile: {detail}"
+                ));
+                contradictions.push(format!(
+                    "the buildcrab success verdict manifest does not reconcile with the delivered artifacts: {detail}"
+                ));
+            }
+            if outcome.exit_code != 0 {
+                contradictions.push(format!(
+                    "the buildcrab engine exited with exit code {} despite a success verdict",
+                    outcome.exit_code
+                ));
+            }
+            if !contradictions.is_empty() {
+                let synthesized = synthesized_failure_verdict(contradictions.join("; "));
+                write_buildcrab_host_verdict(root, &synthesized);
+                buildcrab_verdict = Some(synthesized);
+            }
+        }
         let green = !outcome.timed_out
             && outcome.exit_code == 0
             && !rpms.is_empty()
@@ -6544,12 +6565,7 @@ impl BuildContainer {
         // geectl refused to trust.
         let synthesized = |diagnostic: String| {
             let verdict = synthesized_failure_verdict(diagnostic);
-            let written = serde_json::to_string_pretty(&verdict)
-                .map_err(std::io::Error::other)
-                .and_then(|text| write_atomic(&host_verdict, text.as_bytes()));
-            if written.is_err() {
-                let _ = fs::remove_file(&host_verdict);
-            }
+            write_buildcrab_host_verdict(root, &verdict);
             verdict
         };
         if let Err(e) = self.copy_out(
@@ -7723,6 +7739,23 @@ enum DownloadedDep {
 fn fresh_temp_path(parent: &Path) -> std::io::Result<PathBuf> {
     let n = STREAM_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     Ok(parent.join(format!(".geectl-stream-{}-{n}", std::process::id())))
+}
+
+/// Write a synthesized verdict to the host verdict file,
+/// replacing whatever arrived: the file beside the record always
+/// carries this build's verdict, never a stale success from a
+/// reused root, the invalid output geectl refused to trust, or a
+/// success whose manifest did not reconcile. A failed write
+/// removes the file instead of leaving the untrusted verdict in
+/// place.
+fn write_buildcrab_host_verdict(root: &Path, verdict: &BuildcrabVerdict) {
+    let host_verdict = root.join(BUILDCRAB_VERDICT);
+    let written = serde_json::to_string_pretty(verdict)
+        .map_err(std::io::Error::other)
+        .and_then(|text| write_atomic(&host_verdict, text.as_bytes()));
+    if written.is_err() {
+        let _ = fs::remove_file(&host_verdict);
+    }
 }
 
 /// Write a file via temp file + atomic rename, so a half-written
@@ -16078,11 +16111,12 @@ fi
       rootdir=$(dirname "$4")
       printf 'buildcrab log\n' > "$rootdir/.build.log"
       case "{bc_mode}" in
-        success|bad-manifest)
+        success|bad-manifest|success-exit1)
           mkdir -p "$rootdir/.mount/.build.packages/RPMS"
           printf 'fake' > "$rootdir/.mount/.build.packages/RPMS/foo-1.0-1.{arch}.rpm"
           if [ "{bc_mode}" = "bad-manifest" ]; then digest="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; else digest="b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78"; fi
           printf '%s' '{{"contract_version":1,"supported_contract_versions":{{"min":1,"max":1}},"engine_version":"{bc_version}","backend":"rpm","outcome":"success","stage":"artifacts","manifest":{{"complete":true,"artifacts":[{{"kind":"rpm","path":".build.packages/RPMS/foo-1.0-1.{arch}.rpm","size_bytes":4,"sha256":"'$digest'"}}]}},"stages":[{{"stage":"init","outcome":"succeeded","duration_ms":1}},{{"stage":"build","outcome":"succeeded","duration_ms":1}},{{"stage":"artifacts","outcome":"succeeded","duration_ms":1}}]}}' > "$4"
+          if [ "{bc_mode}" = "success-exit1" ]; then exit 1; fi
           exit 0
           ;;
         invalid)
@@ -16711,6 +16745,80 @@ exit 0
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "failed");
             assert!(record.kept_rpms.is_empty());
+            // The unreconciled success surfaces nowhere: the
+            // record (and the render and host verdict file read
+            // from it) carries the synthesized failure naming
+            // the reconciliation detail instead.
+            let verdict = record.buildcrab_verdict.expect("typed verdict in record");
+            assert_eq!(verdict.outcome, "failure");
+            assert_eq!(verdict.error_kind.as_deref(), Some("engine"));
+            let diagnostic = verdict.diagnostic.as_deref().unwrap();
+            assert!(diagnostic.contains("manifest"), "{diagnostic}");
+            assert!(
+                diagnostic.contains("did not arrive as recorded"),
+                "{diagnostic}"
+            );
+            assert!(
+                verdict
+                    .failure_summary()
+                    .contains("did not arrive as recorded"),
+                "{}",
+                verdict.failure_summary()
+            );
+            let roots = dir.path().join("cache").join("build-roots");
+            let verdict_path =
+                find_file(&roots, BUILDCRAB_VERDICT).expect("verdict file in host root");
+            let host: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+            assert_eq!(host["outcome"], "failure", "{host}");
+            assert!(
+                host["diagnostic"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not arrive as recorded"),
+                "{host}"
+            );
+        }
+
+        #[test]
+        fn buildcrab_success_verdict_with_nonzero_exit_is_not_surfaced() {
+            // The same boundary as the manifest mismatch: a
+            // success verdict the engine's own exit code
+            // contradicts is replaced by the synthesized
+            // failure, in the record and the error alike.
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.buildcrab_mode = "success-exit1";
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = buildcrab_req(dir.path(), source);
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            assert!(err.context.contains("exit code 1"), "{}", err.context);
+            assert!(err.context.contains("success verdict"), "{}", err.context);
+            let roots = dir.path().join("cache").join("build-roots");
+            let record_path = find_file(&roots, BUILD_RECORD).expect("build record written");
+            let record: BuildRecord =
+                serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+            assert_eq!(record.verdict, "failed");
+            let verdict = record.buildcrab_verdict.expect("typed verdict in record");
+            assert_eq!(verdict.outcome, "failure");
+            assert!(
+                verdict
+                    .diagnostic
+                    .as_deref()
+                    .unwrap()
+                    .contains("exit code 1"),
+                "{verdict:?}"
+            );
+            let verdict_path =
+                find_file(&roots, BUILDCRAB_VERDICT).expect("verdict file in host root");
+            let host: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+            assert_eq!(host["outcome"], "failure", "{host}");
         }
 
         #[test]
