@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-changelog-validate 1  "geectl-changelog-validate 0.4.5" 
+.TH geectl-changelog-validate 1  "geectl-changelog-validate 0.4.6" 
 .SH NAME
 geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the sixteen rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (submission\-carries\-entry, patches\-mentioned\-in\-changelog, entry\-sequence newest\-vs\-target, changes\-file\-format older entries, upstream\-releases release coverage) run against the target\*(Aqs current files. `\-\-target\-git\-ref` compares against a git ref instead, and `\-\-target\-dir` against a directory holding the target\*(Aqs files; exactly one target source. upstream\-releases fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. entry\-author\-matches\-submitter compares the newest entry\*(Aqs author with the resolved submitter identity (the `changelog identity` chain); with no identity resolved the rule is skipped with a reason. bug\-references also checks completeness when the caller supplies expected ids: every `\-\-expect\-cve` / `\-\-expect\-bug` must be mentioned in the new entries. spec\-change\-coverage checks spec\-only changes are covered by the new entries (target only); entry\-claims\-match\-diff checks the new entries\*(Aq claims against the diff (target only). Exits non\-zero naming the failing rule
 .SH SYNOPSIS
@@ -42,4 +42,4 @@ Print help
 [\fIDIR\fR] [default: .]
 The package directory (default: the current directory)
 .SH VERSION
-v0.4.5
+v0.4.6
