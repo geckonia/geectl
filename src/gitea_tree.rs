@@ -18,7 +18,7 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, GiteaTree};
-use crate::text::{decode_legacy_text, has_suffix_ci};
+use crate::text::decode_package_text;
 use crate::validators::{CommittedFiles, EffectivePackage};
 use std::collections::{HashMap, HashSet};
 
@@ -366,18 +366,8 @@ fn package_root_tree(
 /// unreachable in practice; it refuses rather than guessing, like
 /// the filing read.
 fn decode_tree_text(name: &str, bytes: &[u8]) -> Result<String, GeectlError> {
-    if has_suffix_ci(name, ".changes") {
-        Ok(decode_legacy_text(bytes))
-    } else if has_suffix_ci(name, ".spec") {
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    } else {
-        String::from_utf8(bytes.to_vec()).map_err(|err| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("{name:?} is not valid UTF-8: {err}"),
-            )
-        })
-    }
+    decode_package_text(name, bytes)
+        .map_err(|error| GeectlError::new(ErrorKind::ServerError, format!("{name:?} {error}")))
 }
 
 /// The committed side of a git-tree view for the source-URL scan:
