@@ -17,7 +17,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       # The live Gitea tests expect a provisioned instance in this
       # job: the harness fails loudly when the URL is missing here,
@@ -148,6 +148,27 @@ jobs:
           cache: "false"
           checks: fmt,clippy
           clippy-args: --all-targets --features gen --locked -- -D warnings
+      # Dependency policy as a gate in this job: licenses,
+      # advisories, sources. The shared rust-deny action installs
+      # the pinned upstream prebuilt cargo-deny binary,
+      # sha256-verified. It runs even when an earlier step failed,
+      # so a policy break reports beside the test failure.
+      - uses: geckonia/shared-ci-actions/rust-deny@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        if: ${{ !cancelled() }}
+      # The man pages and shell completions are checked in under
+      # {man,completions}; regenerate them from the clap Command
+      # and fail if the committed assets drifted. The toolchain
+      # and cache are already in place from the warm-up leg, so
+      # the shared action installs neither. Regenerate locally
+      # with `cargo run --features gen --bin geectl-gen` and
+      # commit the result.
+      - uses: geckonia/shared-ci-actions/assets-drift@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -D warnings
+        with:
+          cache: "false"
+          gen-bin: geectl-gen
 
   # Devel (beta) compiler, non-failing: an early-warning leg for upcoming
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
@@ -253,15 +274,3 @@ jobs:
           clippy-args: --all-targets --features gen --locked -- -D warnings
           test-args: --locked
 
-  # Dependency policy as a CI gate (not only the weekly freshness
-  # workflow): licenses, advisories, sources. Matches rpmcrab's
-  # rust-deny job. The shared rust-deny action installs the pinned
-  # upstream prebuilt cargo-deny binary, sha256-verified.
-  rust-deny:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-deny@0860d3aa1de7183e2bda79be973095c05d026814 # main

@@ -1,0 +1,44 @@
+---
+# One lint job for the small checks: actionlint with shellcheck,
+# typos, narration comments, and dependency review. Every check
+# runs; the job fails naming each failed check. Dependency
+# review runs on pull request events only and reports a skip on
+# push. The narration scan needs the full history, so the
+# checkout fetches it.
+name: lint
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Typos config auto-discovers from typos.toml.
+      - uses: geckonia/shared-ci-actions/lint@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        with:
+          narration-scan: both
+          narration-allowlist-file: .narration-allowlist
+          dependency-review-fail-on-severity: high
+          dependency-review-comment-summary-in-pr: on-failure
+          # Mirrors deny.toml.
+          dependency-review-allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, BSD-2-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
+          # rust-cache is CI-only; r-efi is OR-licensed with a
+          # disallowed disjunct, which dependency-review fails on.
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/r-efi'
