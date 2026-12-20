@@ -80,6 +80,11 @@
 //!   quick debug, with the shared pkg cache, per-root sccache,
 //!   and the size-capped eviction policy. The server stays the source
 //!   of truth; local is for iterating fast.
+//! - [`buildcrab`]: the buildcrab engine surface — typed engine
+//!   selection for local builds, the pinned engine identity, and
+//!   the JSON request/info/verdict contract. Stock is the default;
+//!   buildcrab is opt-in and fails closed on a missing or skewed
+//!   binary.
 //! - [`working_copy`]: the git working copy — checkout, update,
 //!   status, diff, add, rm, addremove, commit, pull, and resolve
 //!   over one OBS package or one git-backed package, through the
@@ -93,6 +98,7 @@ pub mod auth;
 pub(crate) mod auth_breaker;
 pub mod backend;
 pub mod branch_marker;
+pub mod buildcrab;
 pub mod changelog;
 pub mod checkout_record;
 pub mod cli;
