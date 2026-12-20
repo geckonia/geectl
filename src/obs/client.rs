@@ -15,9 +15,10 @@ use crate::http::HttpClient;
 /// and the remote reads (file and directory reads, history, meta,
 /// search, owners, person, link target, project diff).
 ///
-/// The client holds the HTTP client and the OBS credentials — an
-/// API token (Bearer), a username/password pair (Basic), or a
-/// username + SSH key (Signature) —
+/// The client holds the HTTP client and the OBS credentials — a
+/// username + SSH key (Signature, preferred), an API token
+/// (Bearer), or a username/password pair (Basic, fallback
+/// only) —
 /// resolved by the caller through geectl's auth surface, e.g.
 /// `EnvObsAuth`. Every remote read and the filing POST need
 /// credentials and fail loudly without them: there is no
@@ -135,10 +136,13 @@ pub(crate) fn admit_retry_delay(
 }
 
 impl<'a> ObsClient<'a> {
-    /// A client with OBS credentials. Accepts Basic credentials
-    /// (Bearer/Signature only on instances supporting them;
-    /// neither works against api.opensuse.org); no credentials and a git SSH
-    /// key cannot authenticate OBS and are refused with
+    /// A client with OBS credentials. Accepts SSH Signature
+    /// credentials (preferred; for api.opensuse.org the public
+    /// key registers in SUSE ID at id.suse.com), Basic
+    /// credentials as a fallback only, and Bearer only on
+    /// instances supporting it (api.opensuse.org rejects
+    /// Bearer); no credentials and a git SSH key cannot
+    /// authenticate OBS and are refused with
     /// `MissingCredentials`.
     pub fn with_credentials(
         http: &'a dyn HttpClient,
@@ -165,7 +169,7 @@ impl<'a> ObsClient<'a> {
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
             )),
         }
     }
@@ -212,7 +216,7 @@ impl<'a> ObsClient<'a> {
             )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
             )),
         }
     }
@@ -261,8 +265,8 @@ impl<'a> ObsClient<'a> {
         &self.credentials
     }
 
-    /// True when OBS credentials are configured: a Basic pair,
-    /// an API token, or a username + SSH key. Operations that
+    /// True when OBS credentials are configured: a username +
+    /// SSH key, an API token, or a Basic pair. Operations that
     /// need the acting username check
     /// [`Credentials::username`] themselves.
     pub(crate) fn has_auth(&self) -> bool {

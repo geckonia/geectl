@@ -22,7 +22,7 @@
 //! a call resolves through it, so a change to the resolution, or
 //! to the skipped wording, lands once, not once per command.
 
-use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, url_for_alias};
+use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ObsTarget, url_for_alias};
 use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -36,7 +36,9 @@ use crate::obs::ObsClient;
 /// keep spelling the path through here.
 pub use crate::backend::{Arm, parse_backend, unknown_value};
 
-/// The configured base URL, the config file's `[instances]`
+/// The configured base URL, the configured default URL (the
+/// plain credential scope's instance; the Gitea arm carries
+/// its base there), the config file's `[instances]`
 /// table, and the environment credentials resolution for the
 /// base: the resolution itself, unjudged — the caller decides
 /// what a failure means. `Ok(None)` is "nothing configured" on
@@ -48,6 +50,7 @@ pub use crate::backend::{Arm, parse_backend, unknown_value};
 /// misconfiguration before running the strict resolution.
 pub type ArmCredentials = (
     String,
+    String,
     Vec<(String, String)>,
     Result<Option<Credentials>, GeectlError>,
 );
@@ -56,13 +59,17 @@ pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
+    let default_url = config::obs_base_url(None, &file_config)?;
     let resolve = match instance {
         Some(_) => {
-            EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances).map(Some)
+            EnvObsAuth::credentials_for_call(&base, &default_url, instance, &file_config.instances)
+                .map(Some)
         }
-        None => EnvObsAuth::credentials_for_url_optional(&base, &base, &file_config.instances),
+        None => {
+            EnvObsAuth::credentials_for_url_optional(&base, &default_url, &file_config.instances)
+        }
     };
-    Ok((base, file_config.instances, resolve))
+    Ok((base, default_url, file_config.instances, resolve))
 }
 
 /// The strict OBS resolution, shared by every call site that
@@ -76,7 +83,7 @@ pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials
 /// validated before the resolution: an unknown alias fails as
 /// unknown-instance even when nothing is configured.
 pub fn resolve_obs(instance: Option<&str>) -> Result<(String, Credentials), GeectlError> {
-    let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
+    let (base, _, _instances, resolve) = obs_base_and_credentials(instance)?;
     let credentials = require_obs_credentials(resolve)?;
     Ok((base, credentials))
 }
@@ -108,13 +115,22 @@ fn require_obs_credentials(
 /// production history. The base is pinned to
 /// [`DEFAULT_OBS_URL`] and the credentials resolve unflagged
 /// for it (the matching alias's variables when one names the
-/// production URL, else the plain variables); without them the
+/// production URL, else the plain variables when production
+/// is also the configured default); without them the
 /// resolution fails closed with `MissingCredentials`.
 pub fn resolve_production_obs() -> Result<(String, Credentials), GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
-    let credentials =
-        EnvObsAuth::credentials_for_call(DEFAULT_OBS_URL, None, &file_config.instances)?;
+    // Pinned destination, plain scope still the configured
+    // default: with a custom default the plain credentials
+    // belong to that instance and must not forward to
+    // production; a production alias selects without a
+    // cross-instance conflict against the custom default.
+    let default_url = config::obs_base_url(None, &file_config)?;
+    let credentials = EnvObsAuth::credentials_for_target(
+        ObsTarget::pinned(DEFAULT_OBS_URL, &default_url),
+        &file_config.instances,
+    )?;
     Ok((DEFAULT_OBS_URL.to_string(), credentials))
 }
 
@@ -136,7 +152,7 @@ pub type GiteaResolution = (String, Vec<(String, String)>, Credentials);
 /// instances ride along so the caller can name the alias's
 /// variables in its own refusal.
 pub fn resolve_gitea(instance: Option<&str>) -> Result<GiteaResolution, GeectlError> {
-    let (base, instances, resolve) = gitea_base_and_credentials(instance)?;
+    let (base, _, instances, resolve) = gitea_base_and_credentials(instance)?;
     if let Some(alias) = instance {
         let _ = url_for_alias(&instances, alias)?;
     }
@@ -177,7 +193,7 @@ pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentia
         }
         None => EnvGiteaAuth::credentials_for_url_optional(&base, &base, &file_config.instances),
     };
-    Ok((base, file_config.instances, resolve))
+    Ok((base.clone(), base, file_config.instances, resolve))
 }
 
 /// Build the OBS client from the effective config and the
@@ -240,7 +256,7 @@ pub fn try_obs_client<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
+    let (base, _, _instances, resolve) = obs_base_and_credentials(instance)?;
     let Some(credentials) = resolve? else {
         // Nothing configured on the unflagged path: the absent
         // arm, skipped — never read anonymously. A flagged alias
@@ -264,7 +280,7 @@ pub fn try_obs_client_optional<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, instances, resolve) = obs_base_and_credentials(instance)?;
+    let (base, default_url, instances, resolve) = obs_base_and_credentials(instance)?;
     if let Some(alias) = instance {
         // The optional arm: a flagged alias with no OBS
         // credentials is the absent arm, not an error and
@@ -272,7 +288,7 @@ pub fn try_obs_client_optional<'a>(
         // resolver is what tells missing from malformed:
         // nothing set resolves none, a half-set alias
         // still fails closed here.
-        match EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
+        match EnvObsAuth::credentials_for_instance_optional(alias, &default_url, &instances)? {
             None => return Ok(None),
             Some(credentials) => {
                 return Ok(Some(
@@ -303,7 +319,7 @@ pub fn try_gitea_client<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<GiteaClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = gitea_base_and_credentials(instance)?;
+    let (base, _, _instances, resolve) = gitea_base_and_credentials(instance)?;
     let Some(credentials) = resolve? else {
         // Nothing configured on the unflagged path: the absent
         // arm, skipped — never read anonymously. A flagged alias
@@ -328,7 +344,7 @@ pub fn try_gitea_client_optional<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<GiteaClient<'a>>, GeectlError> {
-    let (base, instances, resolve) = gitea_base_and_credentials(instance)?;
+    let (base, _, instances, resolve) = gitea_base_and_credentials(instance)?;
     if let Some(alias) = instance {
         // The optional arm: a flagged alias with no token is the
         // absent arm, not an error and not an unauthenticated

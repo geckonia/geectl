@@ -121,15 +121,19 @@ Rationale: verification applies to every connection.
 
 ### Where credentials come from: env vars and mounted secret files
 
-OBS takes a username and password (`GEECTL_OBS_USERNAME` +
-`GEECTL_OBS_PASSWORD`, or `GEECTL_OBS_PASSWORD_FILE` for the
-password) — against api.opensuse.org that is the only working
-form: Bearer API keys are rejected (OBS tokens are
-trigger-scoped only) and SSH Signature auth is never
-challenged and has no key registry there. On instances
-supporting them, a username and SSH key (`GEECTL_OBS_USERNAME` +
+OBS takes a username and SSH key (`GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_SSH_KEY`, signed with OpenSSH `ssh-keygen`, so no
-password is stored and the key is separately revocable) also works; Gitea
+password is stored and the key is separately revocable) — the
+preferred form, including against api.opensuse.org, where the
+public key registers in SUSE ID (id.suse.com, Settings →
+Credentials → Keys), not on the OBS profile. A username and
+password (`GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD`, or
+`GEECTL_OBS_PASSWORD_FILE` for the password) is a Basic fallback
+only, refused beside an SSH key for the same instance, because
+a configured password is the lockout risk: repeated failed
+logins lock the account. Bearer API keys are rejected by
+api.opensuse.org (OBS tokens are trigger-scoped only) and serve
+instances supporting them. Gitea
 takes an API token (`GEECTL_GITEA_TOKEN`, or
 `GEECTL_GITEA_TOKEN_FILE`) and, for git operations, an SSH private
 key (`GEECTL_GITEA_SSH_KEY`). The `*_FILE` form names a file whose
@@ -224,8 +228,11 @@ single writer; locking covers concurrent writers.
 
 ### Session stores: lock every read-modify-write, surface corruption as an error
 
-The OBS session cookie is kept in memory on the HTTP client by
-default. Persisting it across processes is opt-in
+The OBS session-cookie jar is kept, demoted behind SSH: it
+caches a session established by Signature auth (preferred) or
+Basic auth (fallback only), and never substitutes for
+configuring the SSH key. The cookie is kept in memory on the
+HTTP client by default. Persisting it across processes is opt-in
 (`GEECTL_OBS_SESSION_COOKIE=1`): the lock covers every
 read-modify-write of the persisted store, the save is atomic
 (temp + fsync + rename, 0600), and a corrupt store is a

@@ -139,7 +139,7 @@ pub fn run_check(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, instances) = obs_endpoint(instance)?;
+    let (base, default_url, instances) = obs_endpoint(instance)?;
     match command {
         CheckCommand::InstallConflicts {
             project,
@@ -148,7 +148,8 @@ pub fn run_check(
             repository,
             arch,
         } => {
-            let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+            let credentials =
+                EnvObsAuth::credentials_for_call(&base, &default_url, instance, &instances)?;
             let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
                 .with_debug(debug.clone());
             // The same-package refusal runs after the gate: it
@@ -164,14 +165,16 @@ pub fn run_check(
             )
         }
         CheckCommand::SourceFiles { project, package } => {
-            let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+            let credentials =
+                EnvObsAuth::credentials_for_call(&base, &default_url, instance, &instances)?;
             let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
                 .with_debug(debug.clone());
             source_files(&client, &project, &package)
         }
         CheckCommand::SourceUrls { target, package } => match package {
             Some(package) => {
-                let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+                let credentials =
+                    EnvObsAuth::credentials_for_call(&base, &default_url, instance, &instances)?;
                 let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
                     .with_debug(debug.clone());
                 let vertical = local_build_for_check(debug, Some(&client))?;

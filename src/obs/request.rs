@@ -34,7 +34,7 @@ use super::tag_has_duplicate_attr;
 use super::{
     expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
 };
-use crate::auth::OBS_CREDENTIALS_HINT;
+use crate::auth::{OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT};
 use crate::branch_marker::parse_branch_marker;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
@@ -3364,7 +3364,9 @@ impl<'a> ObsClient<'a> {
         let Some(username) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "checking for open submit requests requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY on Signature-supporting instances; not api.opensuse.org)",
+                format!(
+                    "checking for open submit requests requires an OBS username — an API token carries no username ({OBS_BEARER_USERNAME_GUIDANCE})"
+                ),
             ));
         };
         let url = self.search_url_for_target(
@@ -5684,7 +5686,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot set a submit request's priority without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] only on instances supporting it — not api.opensuse.org)",
+                format!(
+                    "cannot set a submit request's priority without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -5738,7 +5742,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot set a submit request's incident without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] only on instances supporting it — not api.opensuse.org)",
+                format!(
+                    "cannot set a submit request's incident without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -5798,7 +5804,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot wipe a submit request without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] only on instances supporting it — not api.opensuse.org)",
+                format!(
+                    "cannot wipe a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(
@@ -5844,7 +5852,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot clone a submit request without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] only on instances supporting it — not api.opensuse.org)",
+                format!(
+                    "cannot clone a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let url = build_url(

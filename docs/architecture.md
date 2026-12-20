@@ -186,12 +186,15 @@ instance alias's variables (`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
 `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or
 `GEECTL_OBS_PASSWORD_FILE`, or `GEECTL_OBS_USERNAME` +
 `GEECTL_OBS_SSH_KEY` when the URL is the configured default.
-Against api.opensuse.org only Basic works: it never offers a
-Signature challenge, has no SSH-key registry, and rejects
-Bearer (OBS tokens are trigger-scoped only). Bearer/Signature
-forms serve instances supporting them. OBS login takes a
-username and password, or a username and SSH key on a
-Signature-challenging instance; a token login fails with a 401 (upstream
+SSH Signature is the preferred form, including against
+api.opensuse.org: there the public key registers in SUSE ID
+(id.suse.com, Settings → Credentials → Keys), not on the OBS
+profile, and the server then challenges `Signature`.
+api.opensuse.org rejects Bearer (OBS tokens are trigger-scoped
+only); Bearer serves instances supporting it, and Basic is a
+fallback only. OBS login takes a username and SSH key
+(preferred), or a username and password as a fallback; a token
+login against api.opensuse.org fails with a 401 (upstream
 https://github.com/openSUSE/open-build-service/issues/20322). Gitea Bearer token credentials come from
 `EnvGiteaAuth` the same way (per-URL, via `credentials_for_url`):
 the matching alias's variables (`GEECTL_GITEA_TOKEN_<ALIAS>`),
@@ -208,11 +211,12 @@ pair with no token set for the same instance, both secret sources
 set, or a malformed value is a `ConfigError`
 naming the source. A malformed lower-precedence credential is
 ignored when a higher-precedence one is set for the same
-instance: a malformed Basic pair under a token, and a malformed
-or half-configured SSH key under a token or a Basic pair.
-A token takes precedence over a Basic pair for
-the same instance, and a Basic pair over an SSH key: both set
-resolve to the higher-precedence credential. A 401 on it fails
+instance: a malformed token under an SSH key, and a malformed
+Basic pair under a token. An SSH key takes precedence over a
+token and a Basic pair for the same instance, and a token over
+a Basic pair: both set resolve to the higher-precedence
+credential, except a password source beside an SSH key, which
+is refused outright. A 401 on it fails
 closed — the client never falls back to the next credential —
 and a token is never printed or logged. The Gitea SSH key must
 be a PEM private key in a file mode 0600 or stricter (unix); an
@@ -575,7 +579,9 @@ uploading, repository add and remove, every `/build` read, and every
 request read and act) alike. Client construction refuses without
 credentials (`MissingCredentials`, exit 51) before any backend is
 contacted, in dry-run as in live runs. api.opensuse.org accepts
-Basic credentials only; Bearer and Signature credentials are refused there and serve supporting instances. Requests carry credentials over cleartext http only to a
+SSH Signature credentials (preferred; public key registered in
+SUSE ID at id.suse.com) and Basic credentials as a fallback only;
+Bearer is refused there and serves supporting instances. Requests carry credentials over cleartext http only to a
 loopback host (the transport guard in `http.rs`).
 
 Dry-run is the default (`DryRun::default()`): every

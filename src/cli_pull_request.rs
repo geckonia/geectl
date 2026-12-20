@@ -1066,7 +1066,7 @@ fn merge_obs_client<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
+    let (base, _, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
     let Some(credentials) = resolve? else {
         return Ok(None);
     };

@@ -19,23 +19,30 @@
 //! (see the design doc and `crate::config`).
 //!
 //! Credential types covered:
-//! - OBS: username/password (Basic auth) — the only form
-//!   api.opensuse.org accepts. API token (Bearer) and
-//!   username + SSH key (Signature auth, see
-//!   `crate::signature_auth`) serve instances supporting them:
-//!   api.opensuse.org rejects Bearer (OBS tokens are
-//!   trigger-scoped only), never offers a Signature challenge,
-//!   and has no SSH-key registry.
+//! - OBS: username + SSH key (Signature auth, see
+//!   `crate::signature_auth`) — the preferred form. For
+//!   api.opensuse.org the public key registers in SUSE ID
+//!   (id.suse.com, Settings → Credentials → Keys), not on the
+//!   OBS profile; the server then challenges `Signature` and
+//!   no password crosses the wire. Username/password (Basic
+//!   auth) is a fallback only. An API token (Bearer) serves
+//!   instances supporting it: api.opensuse.org rejects Bearer,
+//!   because OBS tokens are trigger-scoped only, not a general
+//!   API credential.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
 //!
-//! Precedence within one OBS scope: a configured token takes
-//! precedence over a username/password pair, and a pair takes
-//! precedence over a username + SSH key (the order osc applies
-//! when a password is set). A 401 on the winning credential fails
-//! closed — never a silent retry with a lower-precedence one —
-//! and a token is never printed or logged: [`Credentials`]
-//! redacts it in `Debug`, the debug channel prints no headers, and
-//! error messages name the variable, never the value.
+//! Precedence within one OBS scope: an SSH key first, then a
+//! configured token, then a username/password pair. A password
+//! source beside an SSH key in one scope is refused outright
+//! (a `ConfigError` naming the variables to unset), never
+//! silently preferred, ignored, or fallen back to: leaving a
+//! password configured beside the mandated SSH key is the
+//! lockout risk this ordering removes. A 401 on the winning
+//! credential fails closed — never a silent retry with a
+//! lower-precedence one — and a token is never printed or
+//! logged: [`Credentials`] redacts it in `Debug`, the debug
+//! channel prints no headers, and error messages name the
+//! variable, never the value.
 //!
 //! [`NoAuth`] is the only provider that supplies no credentials.
 //! It exists for the HTTP client's unauthenticated sub-reads
@@ -73,7 +80,9 @@ pub enum Credentials {
     /// (see `crate::signature_auth`): the client signs the
     /// server's `(created)` challenge with the key, and no
     /// password crosses the wire. The username is the OBS login
-    /// the public key is registered to.
+    /// the public key is registered to — for api.opensuse.org,
+    /// registered in SUSE ID (id.suse.com, Settings →
+    /// Credentials → Keys), not on the OBS profile.
     Signature { username: String, key: SignatureKey },
 }
 
@@ -309,10 +318,14 @@ pub(crate) fn validate_signature_username(username: &str) -> Result<String, Geec
     Ok(username.to_string())
 }
 
-/// Environment variable holding the OBS username (Basic auth).
+/// Environment variable holding the OBS username (SSH Signature
+/// auth, preferred, or Basic auth as a fallback).
 pub const OBS_USERNAME_VAR: &str = "GEECTL_OBS_USERNAME";
-/// Environment variable holding the OBS password (Basic auth). Set
-/// exactly one of this and [`OBS_PASSWORD_FILE_VAR`].
+/// Environment variable holding the OBS password (Basic auth, a
+/// fallback only). Set exactly one of this and
+/// [`OBS_PASSWORD_FILE_VAR`], and neither beside
+/// [`OBS_SSH_KEY_VAR`]: a password beside an SSH key in one scope
+/// is refused.
 pub const OBS_PASSWORD_VAR: &str = "GEECTL_OBS_PASSWORD";
 /// Environment variable holding the path to a file whose whole content
 /// is the OBS password. Set exactly one of this and
@@ -326,13 +339,45 @@ pub const OBS_APIKEY_VAR: &str = "GEECTL_OBS_APIKEY";
 /// [`OBS_APIKEY_VAR`].
 pub const OBS_APIKEY_FILE_VAR: &str = "GEECTL_OBS_APIKEY_FILE";
 /// Environment variable holding the OBS SSH key for Signature
-/// auth: a key file path (private key, or public key whose
-/// private half an agent holds) or a `SHA256:` fingerprint
-/// naming an agent-held key. Needs [`OBS_USERNAME_VAR`] beside
-/// it; a configured password takes precedence over it.
+/// auth, the preferred OBS credential: a key file path (private
+/// key, or public key whose private half an agent holds) or a
+/// `SHA256:` fingerprint naming an agent-held key. Needs
+/// [`OBS_USERNAME_VAR`] beside it. For api.opensuse.org the
+/// public key registers in SUSE ID (id.suse.com, Settings →
+/// Credentials → Keys), not on the OBS profile. A password
+/// source beside it in one scope is refused.
 pub const OBS_SSH_KEY_VAR: &str = "GEECTL_OBS_SSH_KEY";
 /// The credential-source hint appended to errors that need OBS credentials.
-pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]; GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY only on instances supporting them — neither works against api.opensuse.org)";
+pub const OBS_CREDENTIALS_HINT: &str = "(GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile); or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] (Basic, fallback only); GEECTL_OBS_APIKEY[_FILE] (Bearer, only on instances supporting it \u{2014} api.opensuse.org rejects Bearer, OBS tokens are trigger-scoped only))";
+/// The warning `config show` carries when the resolved OBS
+/// credential is Basic: Basic is a fallback only, and the SSH
+/// form is preferred.
+pub const OBS_BASIC_FALLBACK_WARNING: &str = "Basic auth is a fallback only; prefer SSH Signature auth (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile) and unset the password";
+/// The Basic-fallback warning for one credential scope: the
+/// plain variables, or the named alias's variables when the
+/// Basic credential resolved from that alias (`--instance`, or
+/// the alias matching the configured URL) — the warning names
+/// the variables that scope actually reads, never the plain
+/// names for an alias scope.
+pub fn obs_basic_fallback_warning(instance: Option<&str>) -> String {
+    match instance {
+        None => OBS_BASIC_FALLBACK_WARNING.to_string(),
+        Some(alias) => {
+            let (username_var, password_var, password_file_var, _, _, ssh_key_var) =
+                obs_alias_vars(alias);
+            format!(
+                "Basic auth is a fallback only; prefer SSH Signature auth ({username_var} + {ssh_key_var}; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile) and unset the password ({password_var} or {password_file_var})"
+            )
+        }
+    }
+}
+/// The guidance appended to a refusal that needs an OBS
+/// username while a Bearer token is the resolved credential:
+/// SSH Signature outranks the API key, so switching to it
+/// needs no unset; Bearer outranks Basic, so the Basic
+/// fallback does. Every such diagnostic renders this one
+/// hint, so the ordering cannot diverge between paths.
+pub const OBS_BEARER_USERNAME_GUIDANCE: &str = "set a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or the _<ALIAS>-suffixed forms for an instance alias, preferred; SSH outranks the API key, so it need not be unset first; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or unset the OBS API key first (GEECTL_OBS_APIKEY or its _<ALIAS> form) and use a username/password pair as a Basic fallback only (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or the _<ALIAS> forms; Bearer outranks Basic)";
 /// Environment variable holding the Gitea API token (Bearer). Set
 /// exactly one of this and [`GITEA_TOKEN_FILE_VAR`].
 pub const GITEA_TOKEN_VAR: &str = "GEECTL_GITEA_TOKEN";
@@ -717,12 +762,80 @@ fn read_secret_file(path: &Path, read_file: FileReader<'_>) -> Result<String, Ge
     })
 }
 
+/// The refusal for an SSH key and a password source set in one
+/// OBS scope: SSH Signature auth is preferred, and a configured
+/// password beside it is refused rather than silently preferred,
+/// ignored, or fallen back to. The message names the variables
+/// to unset, never a value.
+fn ssh_and_password_refusal(
+    ssh_key_var: &str,
+    password_var: &str,
+    password_file_var: &str,
+) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "{ssh_key_var} and a password source ({password_var} or {password_file_var}) are both set for the same OBS instance: SSH Signature auth is preferred and a configured password is refused beside it — unset {password_var} and {password_file_var} to use the SSH key, or unset {ssh_key_var} to use Basic auth as a fallback only"
+        ),
+    )
+}
+
+/// Refuse an SSH key in one scope beside a password source in
+/// the other when the matching alias URL is also the default
+/// URL: both scopes then name the same instance, so the
+/// same-instance refusal applies across scopes too, in both
+/// directions. Callers invoke this only for that overlap.
+fn refuse_cross_scope_ssh_and_password(
+    alias_scope: &ObsScopeVars,
+    vars: VarLookup<'_>,
+) -> Result<(), GeectlError> {
+    let plain = ObsScopeVars::plain();
+    // The plain scope names this instance too: its own
+    // SSH-key-plus-password pair is refused even when the
+    // alias scope would win or is empty, never silently
+    // ignored beside the alias credential.
+    if vars(&plain.ssh_key).is_some()
+        && (vars(&plain.password).is_some() || vars(&plain.password_file).is_some())
+    {
+        return Err(ssh_and_password_refusal(
+            &plain.ssh_key,
+            &plain.password,
+            &plain.password_file,
+        ));
+    }
+    let alias_password =
+        vars(&alias_scope.password).is_some() || vars(&alias_scope.password_file).is_some();
+    let plain_password = vars(&plain.password).is_some() || vars(&plain.password_file).is_some();
+    if vars(&alias_scope.ssh_key).is_some() && plain_password {
+        return Err(ssh_and_password_refusal(
+            &alias_scope.ssh_key,
+            &plain.password,
+            &plain.password_file,
+        ));
+    }
+    if vars(&plain.ssh_key).is_some() && alias_password {
+        return Err(ssh_and_password_refusal(
+            &plain.ssh_key,
+            &alias_scope.password,
+            &alias_scope.password_file,
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve OBS Basic credentials from the environment.
 ///
 /// Sources (at most one password source):
 /// - `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD`, or
 /// - `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD_FILE` (a file whose
 ///   whole content is the password).
+///
+/// Basic is a fallback only: a password source beside
+/// [`OBS_SSH_KEY_VAR`] is refused, like the operation-level
+/// resolution, instead of handing back Basic. An SSH key
+/// with no password source is refused too, naming the unset
+/// before any password: suggesting a password beside the
+/// key would contradict the refusal.
 ///
 /// Returns [`Credentials::None`] when nothing is configured: this
 /// is one credential source, not an operation resolution — the
@@ -744,6 +857,7 @@ pub fn resolve_obs_basic(
         OBS_USERNAME_VAR,
         OBS_PASSWORD_VAR,
         OBS_PASSWORD_FILE_VAR,
+        OBS_SSH_KEY_VAR,
         vars,
         read_file,
     )
@@ -758,12 +872,31 @@ fn resolve_obs_basic_with(
     username_var: &str,
     password_var: &str,
     password_file_var: &str,
+    ssh_key_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
     let username = vars(username_var);
     let password = vars(password_var);
     let password_file = vars(password_file_var);
+    if vars(ssh_key_var).is_some() && (password.is_some() || password_file.is_some()) {
+        return Err(ssh_and_password_refusal(
+            ssh_key_var,
+            password_var,
+            password_file_var,
+        ));
+    }
+    if vars(ssh_key_var).is_some() {
+        // Basic-only resolution cannot use the SSH key, and
+        // suggesting a password beside it would contradict
+        // the refusal above: name the unset first.
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{ssh_key_var} is set but no password source is ({password_var} or {password_file_var}): this resolver returns Basic only, and a password beside an SSH key is refused \u{2014} unset {ssh_key_var} before configuring a password to use Basic as a fallback only, or use the SSH key (preferred) through the general resolver"
+            ),
+        ));
+    }
     if password.is_some() && password_file.is_some() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -824,6 +957,18 @@ pub fn resolve_obs_bearer(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
+    // Same conflict rule as every other path: an SSH key
+    // beside a password source is refused, never silently
+    // ignored under a token.
+    if vars(OBS_SSH_KEY_VAR).is_some()
+        && (vars(OBS_PASSWORD_VAR).is_some() || vars(OBS_PASSWORD_FILE_VAR).is_some())
+    {
+        return Err(ssh_and_password_refusal(
+            OBS_SSH_KEY_VAR,
+            OBS_PASSWORD_VAR,
+            OBS_PASSWORD_FILE_VAR,
+        ));
+    }
     resolve_obs_bearer_with(OBS_APIKEY_VAR, OBS_APIKEY_FILE_VAR, vars, read_file)
 }
 
@@ -1306,8 +1451,7 @@ pub fn url_for_alias<'a>(
 
 /// The credential variable names for one instance alias: the alias
 /// as written in the config, uppercased (env vars are conventionally
-/// uppercase). Basic first, then the API-key pair, then the SSH
-/// key.
+/// uppercase).
 pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String, String) {
     let upper = alias.to_ascii_uppercase();
     (
@@ -1321,12 +1465,13 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String, S
 }
 
 /// The credential variables to set for one matched instance
-/// alias, as guidance: username/password first, Bearer/Signature
-/// qualified as instance-dependent — neither works against
-/// api.opensuse.org. Every matched-alias diagnostic renders
-/// this one hint, so the ordering and qualification cannot
-/// diverge between paths. Guidance order only: credential
-/// resolution precedence is `resolve_obs_scope`'s and unchanged.
+/// alias, as guidance: SSH Signature first (preferred), Basic
+/// as a fallback only, Bearer qualified as instance-dependent
+/// (api.opensuse.org rejects it). Every matched-alias
+/// diagnostic renders this one hint, so the ordering and
+/// qualification cannot diverge between paths. Guidance order
+/// only: credential resolution precedence is
+/// `resolve_obs_scope`'s.
 fn obs_alias_credentials_hint(
     username_var: &str,
     password_var: &str,
@@ -1336,9 +1481,10 @@ fn obs_alias_credentials_hint(
     ssh_key_var: &str,
 ) -> String {
     format!(
-        "{username_var} and {password_var} (or {password_file_var}); \
-         ({apikey_var} (or {apikey_file_var}) or {username_var} and \
-         {ssh_key_var} only on instances supporting them)"
+        "{username_var} and {ssh_key_var} (SSH Signature, preferred); \
+         or {username_var} and {password_var} (or {password_file_var}) \
+         (Basic, fallback only); ({apikey_var} (or {apikey_file_var}) \
+         Bearer only on instances supporting it)"
     )
 }
 
@@ -1404,7 +1550,7 @@ fn missing_obs_credentials(
     let alias_vars = if basic_only {
         "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"
     } else {
-        "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> only on instances supporting them)"
+        "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer only on instances supporting it)"
     };
     GeectlError::new(
         ErrorKind::MissingCredentials,
@@ -1460,14 +1606,26 @@ fn missing_gitea_credentials(
 /// could read anonymously with. Precedence and the
 /// never-forward rule are the inner resolution's (see
 /// `resolve_obs_basic_for_url_inner`).
+///
+/// `open_file` is the same secret-file opener the general
+/// resolver takes, even though this resolver only ever
+/// returns Basic: an unmatched destination is classified by
+/// resolving the default instance's scope in General mode
+/// (nothing configured, configured-but-never-forwarded, or
+/// malformed), and that scope may carry a file-backed SSH
+/// key whose validity decides between
+/// `CredentialsNotForwarded` and `ConfigError`. A matched
+/// scope's SSH key is refused by presence, never opened.
 pub fn resolve_obs_basic_for_url(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file)? {
+    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file, open_file)?
+    {
         Credentials::None => Err(missing_obs_credentials(url, default_url, instances, true)),
         credentials => Ok(credentials),
     }
@@ -1486,84 +1644,35 @@ pub fn resolve_obs_basic_for_url_optional(
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
-    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file)? {
+    match resolve_obs_basic_for_url_inner(url, default_url, instances, vars, read_file, open_file)?
+    {
         Credentials::None => Ok(None),
         credentials => Ok(Some(credentials)),
     }
 }
 
-/// Resolve OBS Basic credentials for one API URL.
-///
-/// Precedence, in order:
-/// 1. The matching alias's variables (`GEECTL_OBS_USERNAME_<ALIAS>`
-///    / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`, with `<ALIAS>` the
-///    alias as written in the config file's `[instances]` table,
-///    uppercased) win when any of them is set — resolved strictly
-///    from that set, with the same rules as [`resolve_obs_basic`].
-///    The alias is the one whose configured URL matches this URL
-///    under [`same_api_url`].
-/// 2. Otherwise the plain variables apply when the URL is the
-///    configured default (`default_url`, compared with
-///    [`same_api_url`]): one configured URL works exactly as before.
-/// 3. Otherwise — a different URL, credentials configured for the
-///    default, none for this URL — a `CredentialsNotForwarded` naming what to
-///    set: the alias variables when an alias matches this URL, or
-///    the `[instances]` entry to add when none does. The default's
-///    credentials are never forwarded to another instance.
-///
-/// When nothing is configured at all the result is
-/// [`Credentials::None`] — the inner sentinel the strict and
-/// optional wrappers above judge; it never reaches a caller.
+/// Resolve OBS Basic credentials for one API URL: the
+/// shared selection/resolution in Basic-only mode (see
+/// [`select_obs_scope`]). `Credentials::None` is the inner
+/// sentinel the strict/optional wrappers judge.
 fn resolve_obs_basic_for_url_inner(
     url: &str,
     default_url: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    if let Some(alias) = alias_for_url(url, instances)? {
-        let (username_var, password_var, password_file_var, _, _, _) = obs_alias_vars(alias);
-        let alias_set = vars(&username_var).is_some()
-            || vars(&password_var).is_some()
-            || vars(&password_file_var).is_some();
-        if alias_set {
-            return resolve_obs_basic_with(
-                &username_var,
-                &password_var,
-                &password_file_var,
-                vars,
-                read_file,
-            );
-        }
-        // No alias variables set: the URL may still be the
-        // configured default, which takes the plain variables.
-        if same_api_url(url, default_url)? {
-            return resolve_obs_basic(vars, read_file);
-        }
-        return resolve_unmatched_url(
-            url,
-            &format!(
-                "instance alias '{alias}' matches this URL — set {username_var} and {password_var} (or {password_file_var})"
-            ),
-            vars,
-            read_file,
-        );
-    }
-    if same_api_url(url, default_url)? {
-        return resolve_obs_basic(vars, read_file);
-    }
-    // The example is rendered by the TOML serializer, not
-    // `Debug`: `Debug` renders control characters as `\u{...}`,
-    // which TOML rejects, so the copied example would not parse.
-    let example = toml::Value::String(url.to_string());
-    resolve_unmatched_url(
+    resolve_obs_url_mode(
         url,
-        &format!(
-            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> for that alias"
-        ),
+        default_url,
+        instances,
+        ObsCredentialMode::BasicOnly,
         vars,
         read_file,
+        open_file,
     )
 }
 
@@ -1604,6 +1713,14 @@ impl ObsScopeVars {
     }
 
     fn any_set(&self, vars: VarLookup<'_>) -> bool {
+        self.names().iter().any(|name| vars(name).is_some())
+    }
+
+    /// Every variable name of this scope, in one place: the
+    /// snapshot, presence and selection rules all read this
+    /// list, so a new credential source cannot be added to
+    /// resolution and forgotten by a sibling rule.
+    fn names(&self) -> [&str; 6] {
         [
             &self.username,
             &self.password,
@@ -1612,26 +1729,312 @@ impl ObsScopeVars {
             &self.apikey_file,
             &self.ssh_key,
         ]
-        .iter()
-        .any(|name| vars(name).is_some())
+    }
+
+    /// Whether this scope carries anything the given mode
+    /// reads. Basic-only reads the username, the password
+    /// sources and the SSH key (whose presence refuses);
+    /// a Bearer token alone does not select the scope for a
+    /// Basic-only caller.
+    fn any_set_for(&self, mode: ObsCredentialMode, vars: VarLookup<'_>) -> bool {
+        match mode {
+            ObsCredentialMode::General => self.any_set(vars),
+            ObsCredentialMode::BasicOnly => [
+                &self.username,
+                &self.password,
+                &self.password_file,
+                &self.ssh_key,
+            ]
+            .iter()
+            .any(|name| vars(name).is_some()),
+        }
+    }
+
+    /// What to set in this scope, as guidance, in precedence
+    /// order. Every diagnostic naming a scope renders this,
+    /// so ordering and variable names cannot diverge.
+    fn hint(&self, mode: ObsCredentialMode) -> String {
+        match mode {
+            ObsCredentialMode::BasicOnly => format!(
+                "{} and {} (or {})",
+                self.username, self.password, self.password_file
+            ),
+            ObsCredentialMode::General => obs_alias_credentials_hint(
+                &self.username,
+                &self.password,
+                &self.password_file,
+                &self.apikey,
+                &self.apikey_file,
+                &self.ssh_key,
+            ),
+        }
     }
 }
 
-/// Resolve one scope's OBS credentials. Precedence: the token,
-/// then a Basic pair (a password source is set), then Signature
-/// (an SSH key is set) — the order osc applies when a password
-/// is set. A 401 on the winning credential fails closed; a
-/// lower-precedence credential is never fallen back to. A set
-/// higher-precedence credential short-circuits before the
-/// lower ones validate, so a half-set pair alongside a token
-/// is not an error. A username with neither a password source
-/// nor an SSH key is a `ConfigError`: half a credential.
-fn resolve_obs_scope(
-    scope: &ObsScopeVars,
+/// Which credential forms one resolution may return. The
+/// general resolver applies SSH > Bearer > Basic precedence;
+/// a Basic-only caller (a leaf whose protocol step needs a
+/// password pair) gets Basic or a refusal naming the unset
+/// that makes Basic legal — never a silent fallthrough to
+/// another scope. One mode parameter on the shared
+/// selection/resolution below, not a parallel resolver tree:
+/// the parallel trees are what let each CR round fix one
+/// path and leave its siblings contradicting it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ObsCredentialMode {
+    General,
+    BasicOnly,
+}
+
+/// The one scope a destination URL resolves credentials
+/// from, selected once by [`select_obs_scope`].
+enum ObsScopeSelection {
+    /// Resolve from this scope. `alias` is `Some` when the
+    /// scope is an instance alias's; `also_default` when that
+    /// alias's URL is also the configured default, so the
+    /// plain scope names the same instance and the
+    /// cross-scope SSH/password refusal applies.
+    Scope {
+        scope: ObsScopeVars,
+        alias: Option<String>,
+        also_default: bool,
+    },
+    /// No scope names this URL: the plain credentials belong
+    /// to the configured default and are never forwarded.
+    Unmatched { guidance: String },
+}
+
+/// Select the credential scope for one destination URL — the
+/// single selection rule every OBS resolution (general,
+/// Basic-only, strict, optional, `--instance` via
+/// [`ObsScopeSelection::for_instance`]) goes through:
+///
+/// 1. A matching alias carrying anything the mode reads
+///    wins, resolved strictly from its own variables.
+/// 2. Else the plain variables, when the URL is the
+///    configured default (`default_url` — the instance the
+///    plain scope belongs to, never the destination
+///    repeated: a pinned destination with a custom default
+///    must not inherit the custom instance's credentials).
+/// 3. Else unmatched: never forward the default's
+///    credentials, guidance names what to set.
+fn select_obs_scope(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    mode: ObsCredentialMode,
+    vars: VarLookup<'_>,
+) -> Result<ObsScopeSelection, GeectlError> {
+    let is_default = same_api_url(url, default_url).map_err(|e| {
+        GeectlError::new(
+            e.kind(),
+            format!("configured default URL is invalid: {}", e.context),
+        )
+    })?;
+    if let Some(alias) = alias_for_url(url, instances)? {
+        let scope = ObsScopeVars::alias(alias);
+        // A Bearer-only alias scope is configured for this
+        // destination: Basic-only selects it (refusal naming
+        // its Basic variables) unless it is also the
+        // default, where the plain Basic pair names the
+        // same instance and stays legal.
+        let bearer_only_alias = mode == ObsCredentialMode::BasicOnly
+            && !scope.any_set_for(mode, vars)
+            && (vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some());
+        if scope.any_set_for(mode, vars) || (bearer_only_alias && !is_default) {
+            return Ok(ObsScopeSelection::Scope {
+                scope,
+                alias: Some(alias.to_string()),
+                also_default: is_default,
+            });
+        }
+        if is_default {
+            return Ok(ObsScopeSelection::Scope {
+                scope: ObsScopeVars::plain(),
+                alias: None,
+                also_default: false,
+            });
+        }
+        return Ok(ObsScopeSelection::Unmatched {
+            guidance: format!(
+                "instance alias '{alias}' matches this URL — set {}",
+                scope.hint(mode)
+            ),
+        });
+    }
+    if is_default {
+        return Ok(ObsScopeSelection::Scope {
+            scope: ObsScopeVars::plain(),
+            alias: None,
+            also_default: false,
+        });
+    }
+    // The example is rendered by the TOML serializer, not
+    // `Debug`: `Debug` renders control characters as
+    // `\u{...}`, which TOML rejects, so the copied example
+    // would not parse.
+    let example = toml::Value::String(url.to_string());
+    let alias_hint = match mode {
+        ObsCredentialMode::BasicOnly => {
+            "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>".to_string()
+        }
+        ObsCredentialMode::General => "GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer <redacted> on instances supporting it)".to_string(),
+    };
+    Ok(ObsScopeSelection::Unmatched {
+        guidance: format!(
+            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set {alias_hint} for that alias"
+        ),
+    })
+}
+
+impl ObsScopeSelection {
+    /// The `--instance` selection: strictly the named alias's
+    /// scope, plain variables never borrowed — except the
+    /// same-instance cross-scope refusal when the alias URL
+    /// is also the configured default.
+    fn for_instance(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Self, GeectlError> {
+        let alias_url = url_for_alias(instances, alias)?;
+        Ok(ObsScopeSelection::Scope {
+            scope: ObsScopeVars::alias(alias),
+            alias: Some(alias.to_string()),
+            // A malformed alias URL cannot establish
+            // same-instance here; instance validation refuses
+            // that spelling when the instance is read.
+            also_default: same_api_url(alias_url, default_url).unwrap_or(false),
+        })
+    }
+}
+
+/// Resolve one selected scope in one mode — the single
+/// resolution rule. `Credentials::None` is the inner
+/// sentinel for "nothing configured" that the strict and
+/// optional wrappers judge; it never reaches a caller.
+fn resolve_obs_selection(
+    selection: ObsScopeSelection,
+    url: &str,
+    mode: ObsCredentialMode,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
+    match selection {
+        ObsScopeSelection::Scope {
+            scope,
+            alias,
+            also_default,
+        } => {
+            if alias.is_some() && also_default {
+                refuse_cross_scope_ssh_and_password(&scope, vars)?;
+            }
+            resolve_obs_scope_mode(&scope, mode, vars, read_file, open_file)
+        }
+        ObsScopeSelection::Unmatched { guidance } => {
+            // The plain scope is resolved only to tell
+            // "nothing configured anywhere" (the sentinel)
+            // from "configured for the default, never
+            // forwarded" and from a half-configured plain
+            // set, whose error carries the guidance too —
+            // for this URL the plain variables are not the
+            // ones to fix.
+            // Evaluated in General mode whatever the caller
+            // mode: the question is whether a credential is
+            // configured for the default instance, and a
+            // Basic-only refusal of the default's SSH key
+            // would name the wrong scope's variables to unset.
+            match resolve_obs_scope_mode(
+                &ObsScopeVars::plain(),
+                ObsCredentialMode::General,
+                vars,
+                read_file,
+                open_file,
+            ) {
+                Ok(Credentials::None) => Ok(Credentials::None),
+                Ok(_) => Err(GeectlError::new(
+                    ErrorKind::CredentialsNotForwarded,
+                    format!(
+                        "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
+                    ),
+                )),
+                Err(err) => Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!("{} — for {url}, {guidance}", err.context),
+                )),
+            }
+        }
+    }
+}
+
+/// The shared per-URL inner resolution both modes use.
+fn resolve_obs_url_mode(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    mode: ObsCredentialMode,
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Credentials, GeectlError> {
+    let selection = select_obs_scope(url, default_url, instances, mode, vars)?;
+    resolve_obs_selection(selection, url, mode, vars, read_file, open_file)
+}
+
+/// Resolve one scope's OBS credentials in one mode — the
+/// single precedence/conflict rule. General: Signature
+/// (SSH key set), then Bearer, then Basic (password source
+/// set); a password beside an SSH key is refused before
+/// either validates, in both modes. Basic-only: the SSH
+/// key refuses naming the unset before any password, else
+/// the Basic pair. A set higher-precedence credential
+/// short-circuits before lower ones validate. A username
+/// alone is half a credential, a `ConfigError` naming the
+/// scope's own variables.
+fn resolve_obs_scope_mode(
+    scope: &ObsScopeVars,
+    mode: ObsCredentialMode,
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Credentials, GeectlError> {
+    if vars(&scope.ssh_key).is_some()
+        && (vars(&scope.password).is_some() || vars(&scope.password_file).is_some())
+    {
+        return Err(ssh_and_password_refusal(
+            &scope.ssh_key,
+            &scope.password,
+            &scope.password_file,
+        ));
+    }
+    if mode == ObsCredentialMode::BasicOnly {
+        if (vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some())
+            && vars(&scope.username).is_none()
+            && vars(&scope.password).is_none()
+            && vars(&scope.password_file).is_none()
+            && vars(&scope.ssh_key).is_none()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "a Bearer token is set ({}) but this resolver returns Basic only: set {} and {} (or {}) for Basic as a fallback only, or use the token through the general resolver",
+                    scope.apikey, scope.username, scope.password, scope.password_file
+                ),
+            ));
+        }
+        return resolve_obs_basic_with(
+            &scope.username,
+            &scope.password,
+            &scope.password_file,
+            &scope.ssh_key,
+            vars,
+            read_file,
+        );
+    }
+    if vars(&scope.ssh_key).is_some() {
+        return resolve_obs_signature_with(&scope.username, &scope.ssh_key, vars, open_file);
+    }
     if vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some() {
         return resolve_obs_bearer_with(&scope.apikey, &scope.apikey_file, vars, read_file);
     }
@@ -1640,33 +2043,21 @@ fn resolve_obs_scope(
             &scope.username,
             &scope.password,
             &scope.password_file,
+            &scope.ssh_key,
             vars,
             read_file,
         );
-    }
-    if vars(&scope.ssh_key).is_some() {
-        return resolve_obs_signature_with(&scope.username, &scope.ssh_key, vars, open_file);
     }
     if vars(&scope.username).is_some() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "{} is set but no password source ({} or {}) or SSH key ({}) is",
-                scope.username, scope.password, scope.password_file, scope.ssh_key
+                "{} is set but no SSH key ({}) or password source ({} or {}) is",
+                scope.username, scope.ssh_key, scope.password, scope.password_file
             ),
         ));
     }
     Ok(Credentials::None)
-}
-
-/// The plain-variable scope: the same precedence rule from the
-/// plain variable names.
-fn resolve_obs_plain(
-    vars: VarLookup<'_>,
-    read_file: FileReader<'_>,
-    open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
-    resolve_obs_scope(&ObsScopeVars::plain(), vars, read_file, open_file)
 }
 
 /// Resolve OBS credentials strictly for one named instance —
@@ -1676,26 +2067,41 @@ fn resolve_obs_plain(
 /// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>` /
 /// `GEECTL_OBS_SSH_KEY_<ALIAS>`); the plain variables
 /// never apply here, and another instance's variables are never
-/// borrowed. A missing credential for the named instance is a
-/// `MissingCredentials` naming the variables to set — it fails closed
-/// even when nothing is configured anywhere, like
-/// [`resolve_obs_for_url`] — both refuse a missing credential.
+/// borrowed. One cross-scope check does apply: when the alias
+/// URL is also the configured default (`default_url`), the
+/// plain and alias scopes name the same instance, so an SSH
+/// key in one beside a password source in the other is
+/// refused in both directions, exactly as on the per-URL
+/// path — `--instance` is not an exception to the
+/// same-instance rule. A missing credential for the named
+/// instance is a `MissingCredentials` naming the variables to
+/// set — it fails closed even when nothing is configured
+/// anywhere, like [`resolve_obs_for_url`] — both refuse a
+/// missing credential.
 pub fn resolve_obs_for_instance(
     alias: &str,
+    default_url: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    let _ = url_for_alias(instances, alias)?;
     let scope = ObsScopeVars::alias(alias);
-    let scoped = resolve_obs_scope(&scope, vars, read_file, open_file)?;
+    let selection = ObsScopeSelection::for_instance(alias, default_url, instances)?;
+    let scoped = resolve_obs_selection(
+        selection,
+        url_for_alias(instances, alias)?,
+        ObsCredentialMode::General,
+        vars,
+        read_file,
+        open_file,
+    )?;
     match scoped {
         Credentials::None => Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
-                "no credentials configured for instance {alias:?}; set {} and {} ({} or {} and {} only on instances supporting them)",
-                scope.username, scope.password, scope.apikey, scope.username, scope.ssh_key
+                "no credentials configured for instance {alias:?}; set {}",
+                scope.hint(ObsCredentialMode::General)
             ),
         )),
         creds => Ok(creds),
@@ -1711,18 +2117,29 @@ pub fn resolve_obs_for_instance(
 /// closed, and an unknown alias fails naming the known aliases.
 pub fn resolve_obs_for_instance_optional(
     alias: &str,
+    default_url: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
-    let _ = url_for_alias(instances, alias)?;
-    if !ObsScopeVars::alias(alias).any_set(vars) {
-        return Ok(None);
+    // The shared selection/resolution: an empty alias is
+    // the sentinel (None here), but the same-instance
+    // cross-scope refusal still fires first — the plain
+    // scope names this instance, so its refused pair is
+    // not "not configured".
+    let selection = ObsScopeSelection::for_instance(alias, default_url, instances)?;
+    match resolve_obs_selection(
+        selection,
+        url_for_alias(instances, alias)?,
+        ObsCredentialMode::General,
+        vars,
+        read_file,
+        open_file,
+    )? {
+        Credentials::None => Ok(None),
+        creds => Ok(Some(creds)),
     }
-    Ok(Some(resolve_obs_for_instance(
-        alias, instances, vars, read_file, open_file,
-    )?))
 }
 
 /// Whether any credential variable is set for one named instance —
@@ -1779,19 +2196,9 @@ pub fn resolve_obs_for_url_optional(
     }
 }
 
-/// Resolve OBS credentials — an API token (Bearer), a
-/// username/password pair (Basic), or a username + SSH key
-/// (Signature) — for one API URL.
-///
-/// Precedence: the matching alias's variables (see
-/// [`same_api_url`]), else the plain variables when this URL is
-/// the configured default, else a `CredentialsNotForwarded` naming what to
-/// set. The default's credentials are never forwarded to another
-/// instance.
-///
-/// When nothing is configured at all the result is
-/// [`Credentials::None`] — the inner sentinel the strict and
-/// optional wrappers above judge; it never reaches a caller.
+/// Resolve OBS credentials for one API URL: the shared
+/// selection/resolution in General mode (see
+/// [`select_obs_scope`]).
 fn resolve_obs_for_url_inner(
     url: &str,
     default_url: &str,
@@ -1800,54 +2207,29 @@ fn resolve_obs_for_url_inner(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    if let Some(alias) = alias_for_url(url, instances)? {
-        let scope = ObsScopeVars::alias(alias);
-        if scope.any_set(vars) {
-            return resolve_obs_scope(&scope, vars, read_file, open_file);
-        }
-        let ObsScopeVars {
-            apikey: apikey_var,
-            apikey_file: apikey_file_var,
-            username: username_var,
-            password: password_var,
-            password_file: password_file_var,
-            ssh_key: ssh_key_var,
-        } = scope;
-        // No alias variables set: the URL may still be the
-        // configured default, which takes the plain variables.
-        if same_api_url(url, default_url)? {
-            return resolve_obs_plain(vars, read_file, open_file);
-        }
-        return resolve_obs_unmatched_url(
-            url,
-            &format!(
-                "instance alias '{alias}' matches this URL — set {}",
-                obs_alias_credentials_hint(
-                    &username_var,
-                    &password_var,
-                    &password_file_var,
-                    &apikey_var,
-                    &apikey_file_var,
-                    &ssh_key_var,
-                )
-            ),
-            vars,
-            read_file,
-            open_file,
-        );
-    }
-    if same_api_url(url, default_url)? {
-        return resolve_obs_plain(vars, read_file, open_file);
-    }
-    // The example is rendered by the TOML serializer, not
-    // `Debug`: `Debug` renders control characters as `\u{...}`,
-    // which TOML rejects, so the copied example would not parse.
-    let example = toml::Value::String(url.to_string());
-    resolve_obs_unmatched_url(
+    resolve_obs_url_mode(
         url,
-        &format!(
-            "no instance alias matches it; add an [instances] entry for it in the config file (e.g. [instances] myinstance = {example}) and set GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> only on instances supporting them) for that alias"
-        ),
+        default_url,
+        instances,
+        ObsCredentialMode::General,
+        vars,
+        read_file,
+        open_file,
+    )
+}
+
+/// The plain-variable scope in General mode. Test-facing
+/// shorthand for the one scope rule; production paths go
+/// through selection.
+#[cfg(test)]
+fn resolve_obs_plain(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Credentials, GeectlError> {
+    resolve_obs_scope_mode(
+        &ObsScopeVars::plain(),
+        ObsCredentialMode::General,
         vars,
         read_file,
         open_file,
@@ -1862,18 +2244,21 @@ fn resolve_obs_for_url_inner(
 /// (see [`resolve_obs_for_instance`]): a missing credential fails
 /// closed. Without it, the per-URL resolution (see
 /// [`resolve_obs_for_url`]): the matching alias's variables when
-/// one matches, else the plain variables for the call's URL —
-/// `url` is both the call URL and its own default here, so the
-/// plain variables belong to it. Absent credentials refuse with
+/// one matches, else the plain variables when the call's URL
+/// is the configured default (`default_url`), which the plain
+/// variables belong to. Absent credentials refuse with
 /// `MissingCredentials` on both paths — everything
 /// authenticated, reads included; half-configured
 /// or malformed credentials are a `ConfigError` — in both modes,
 /// so no group needs its own dry-run leniency branch — unless a
 /// token is set for the same scope, in which case a half-configured
-/// Basic pair is ignored. Precedence within a scope is token,
-/// then Basic, then Signature (see `resolve_obs_scope`).
+/// Basic pair is ignored, or an SSH key is set, in which case a
+/// malformed token is ignored and a password source beside the
+/// key is refused. Precedence within a scope is Signature,
+/// then token, then Basic (see `resolve_obs_scope`).
 pub fn resolve_for_call(
     url: &str,
+    default_url: &str,
     instance: Option<&str>,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
@@ -1882,8 +2267,8 @@ pub fn resolve_for_call(
 ) -> Result<Credentials, GeectlError> {
     dispatch_for_call(
         instance,
-        |alias| resolve_obs_for_instance(alias, instances, vars, read_file, open_file),
-        || resolve_obs_for_url(url, url, instances, vars, read_file, open_file),
+        |alias| resolve_obs_for_instance(alias, default_url, instances, vars, read_file, open_file),
+        || resolve_obs_for_url(url, default_url, instances, vars, read_file, open_file),
     )
 }
 
@@ -1905,68 +2290,6 @@ pub fn dispatch_for_call<T>(
     match instance {
         Some(alias) => for_instance(alias),
         None => for_url(),
-    }
-}
-
-/// The fallback when neither alias nor plain variables apply to
-/// this URL: `None` when nothing is configured at all, else a
-/// `CredentialsNotForwarded` naming what to set (`guidance` — the alias
-/// variables when an alias matches, the `[instances]` entry to add
-/// when none does). The plain credentials, when configured, belong
-/// to the default instance and are never forwarded.
-fn resolve_obs_unmatched_url(
-    url: &str,
-    guidance: &str,
-    vars: VarLookup<'_>,
-    read_file: FileReader<'_>,
-    open_file: SecretFileOpener<'_>,
-) -> Result<Credentials, GeectlError> {
-    match resolve_obs_plain(vars, read_file, open_file) {
-        Ok(Credentials::None) => Ok(Credentials::None),
-        Ok(_) => Err(GeectlError::new(
-            ErrorKind::CredentialsNotForwarded,
-            format!(
-                "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
-            ),
-        )),
-        // A half-configured or malformed plain credential
-        // errors about the plain variables — but for a different
-        // URL those are not the ones to fix, so the error carries
-        // the guidance too.
-        Err(err) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("{} — for {url}, {guidance}", err.context),
-        )),
-    }
-}
-
-/// The fallback when neither alias nor plain variables apply to
-/// this URL: `None` when nothing is configured at all, else a
-/// `CredentialsNotForwarded` naming what to set (`guidance` — the alias
-/// variables when an alias matches, the `[instances]` entry to add
-/// when none does). The plain pair, when configured, belongs to
-/// the default instance and is never forwarded.
-fn resolve_unmatched_url(
-    url: &str,
-    guidance: &str,
-    vars: VarLookup<'_>,
-    read_file: FileReader<'_>,
-) -> Result<Credentials, GeectlError> {
-    match resolve_obs_basic(vars, read_file) {
-        Ok(Credentials::None) => Ok(Credentials::None),
-        Ok(_) => Err(GeectlError::new(
-            ErrorKind::CredentialsNotForwarded,
-            format!(
-                "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
-            ),
-        )),
-        // A half-configured plain pair errors about the plain
-        // variables — but for a different URL those are not the ones
-        // to fix, so the error carries the guidance too.
-        Err(err) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("{} — for {url}, {guidance}", err.context),
-        )),
     }
 }
 
@@ -2736,6 +3059,33 @@ pub(crate) fn snapshot_env(names: &[&str]) -> Result<HashMap<String, String>, Ge
     Ok(merge_snapshot(names, &real, &dotenv))
 }
 
+/// One OBS credential destination: the URL credentials will
+/// be sent to, and the configured default URL the plain
+/// variable scope belongs to. Two bare `&str`s swapped
+/// silently — a pinned production destination passed as
+/// both selected a custom default's plain credentials for
+/// production. [`ObsTarget::pinned`] names both roles at
+/// the call site: a fixed destination, plain scope still
+/// the configured default, so a custom default's
+/// credentials are never forwarded to it.
+#[derive(Clone, Copy, Debug)]
+pub struct ObsTarget<'a> {
+    destination: &'a str,
+    plain_scope_url: &'a str,
+}
+
+impl<'a> ObsTarget<'a> {
+    pub fn pinned(destination: &'a str, configured_default_url: &'a str) -> Self {
+        ObsTarget {
+            destination,
+            plain_scope_url: configured_default_url,
+        }
+    }
+    pub fn destination(&self) -> &'a str {
+        self.destination
+    }
+}
+
 /// OBS credentials from the process environment. See
 /// [`resolve_obs_for_url`] for the variables and the rules.
 pub struct EnvObsAuth;
@@ -2763,6 +3113,15 @@ impl EnvObsAuth {
             &read_secret_file_production,
             &open_secret_file_production,
         )
+    }
+
+    /// OBS credentials for one typed [`ObsTarget`], whose
+    /// constructor names the destination and plain-scope roles.
+    pub fn credentials_for_target(
+        target: ObsTarget<'_>,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        Self::credentials_for_url(target.destination, target.plain_scope_url, instances)
     }
 
     /// The optional form of [`Self::credentials_for_url`]: `None` when
@@ -2793,29 +3152,47 @@ impl EnvObsAuth {
         url: &str,
         instances: &[(String, String)],
     ) -> Result<HashMap<String, String>, GeectlError> {
-        let mut names: Vec<String> = vec![
-            OBS_USERNAME_VAR.to_string(),
-            OBS_PASSWORD_VAR.to_string(),
-            OBS_PASSWORD_FILE_VAR.to_string(),
-            OBS_APIKEY_VAR.to_string(),
-            OBS_APIKEY_FILE_VAR.to_string(),
-            OBS_SSH_KEY_VAR.to_string(),
-        ];
+        let mut names: Vec<String> = ObsScopeVars::plain()
+            .names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
         if let Some(alias) = alias_for_url(url, instances)? {
-            let (
-                username_var,
-                password_var,
-                password_file_var,
-                apikey_var,
-                apikey_file_var,
-                ssh_key_var,
-            ) = obs_alias_vars(alias);
-            names.push(username_var);
-            names.push(password_var);
-            names.push(password_file_var);
-            names.push(apikey_var);
-            names.push(apikey_file_var);
-            names.push(ssh_key_var);
+            names.extend(
+                ObsScopeVars::alias(alias)
+                    .names()
+                    .iter()
+                    .map(|n| n.to_string()),
+            );
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        snapshot_env(&refs)
+    }
+
+    /// One environment snapshot for an instance resolution: the
+    /// alias variables plus the plain ones, so the same-instance
+    /// cross-scope check (alias URL also the configured default)
+    /// reads one consistent view alongside the alias scope.
+    fn snapshot_for_instance(
+        alias: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+        // Plain variables only when the alias URL is also
+        // the configured default (the cross-scope check
+        // reads them); otherwise plain is never read, and a
+        // malformed plain variable must not fail an
+        // unrelated instance resolution.
+        let mut names: Vec<String> = ObsScopeVars::alias(alias)
+            .names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let also_default = url_for_alias(instances, alias)
+            .map(|url| same_api_url(url, default_url).unwrap_or(false))
+            .unwrap_or(false);
+        if also_default {
+            names.extend(ObsScopeVars::plain().names().iter().map(|n| n.to_string()));
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         snapshot_env(&refs)
@@ -2824,33 +3201,18 @@ impl EnvObsAuth {
     /// OBS credentials strictly for one named instance from the
     /// process environment — the `--instance` path. See
     /// [`resolve_obs_for_instance`]: only the alias's own variables
-    /// resolve, and a missing credential fails closed. The alias
-    /// variables are snapshotted so resolution sees one consistent
-    /// view of the environment.
+    /// resolve (the plain scope only feeds the same-instance
+    /// cross-scope check when the alias URL is `default_url`),
+    /// and a missing credential fails closed.
     pub fn credentials_for_instance(
         alias: &str,
+        default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
-        let (
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ) = obs_alias_vars(alias);
-        let names = [
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ];
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
         resolve_obs_for_instance(
             alias,
+            default_url,
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
@@ -2868,28 +3230,13 @@ impl EnvObsAuth {
     /// naming the known aliases.
     pub fn credentials_for_instance_optional(
         alias: &str,
+        default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Option<Credentials>, GeectlError> {
-        let (
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ) = obs_alias_vars(alias);
-        let names = [
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ];
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
         resolve_obs_for_instance_optional(
             alias,
+            default_url,
             instances,
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
@@ -2976,13 +3323,14 @@ impl EnvObsAuth {
     /// resolution sees one consistent view of the environment.
     pub fn credentials_for_call(
         url: &str,
+        default_url: &str,
         instance: Option<&str>,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
         dispatch_for_call(
             instance,
-            |alias| Self::credentials_for_instance(alias, instances),
-            || Self::credentials_for_url(url, url, instances),
+            |alias| Self::credentials_for_instance(alias, default_url, instances),
+            || Self::credentials_for_url(url, default_url, instances),
         )
     }
 }
@@ -3330,6 +3678,479 @@ mod tests {
 
     fn empty_files() -> HashMap<PathBuf, String> {
         HashMap::new()
+    }
+
+    /// The resolution matrix: every entry path (per-URL
+    /// general, per-URL Basic-only, `--instance`, optional)
+    /// over the same credential sets must agree on scope
+    /// selection, precedence and conflict refusal. Each row
+    /// is (name, destination, configured default, instances,
+    /// env, expected general outcome, expected Basic-only
+    /// outcome) where an outcome is a credential kind or an
+    /// error kind. Leaf fixes kept passing their own row
+    /// while a sibling path contradicted it; this table is
+    /// the contract all paths share.
+    #[test]
+    fn obs_resolution_matrix_agrees_across_paths() {
+        const PROD: &str = "https://api.opensuse.org";
+        const CUSTOM: &str = "https://obs.example.org";
+        // (name, url, default, instances, env, general, basic-only)
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static str,
+            Vec<(String, String)>,
+            Vec<(&'static str, &'static str)>,
+            &'static str,
+            &'static str,
+        );
+        let prod_alias = instances(&[("prod", PROD)]);
+        let custom_alias = instances(&[("example", CUSTOM)]);
+        let rows: Vec<Row> = vec![
+            (
+                "plain ssh",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "plain ssh+bearer",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                    (OBS_APIKEY_VAR, "tok"),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "plain bearer+basic",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_VAR, "pw"),
+                    (OBS_APIKEY_VAR, "tok"),
+                ],
+                "bearer",
+                "basic",
+            ),
+            (
+                "plain basic",
+                PROD,
+                PROD,
+                vec![],
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "basic",
+                "basic",
+            ),
+            (
+                "plain ssh+password conflict",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                    (OBS_PASSWORD_VAR, "pw"),
+                ],
+                "config",
+                "config",
+            ),
+            (
+                "plain username only",
+                PROD,
+                PROD,
+                vec![],
+                vec![(OBS_USERNAME_VAR, "alice")],
+                "config",
+                "config",
+            ),
+            ("nothing", PROD, PROD, vec![], vec![], "missing", "missing"),
+            // Pinned production, custom default: plain belongs
+            // to custom, never forwarded to production.
+            (
+                "pinned prod, plain basic is custom's",
+                PROD,
+                CUSTOM,
+                vec![],
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            (
+                "pinned prod, plain ssh is custom's",
+                PROD,
+                CUSTOM,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                ],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            (
+                "pinned prod, prod alias ssh, plain password custom's",
+                PROD,
+                CUSTOM,
+                prod_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_PROD", "alice"),
+                    ("GEECTL_OBS_SSH_KEY_PROD", TEST_FINGERPRINT),
+                    (OBS_USERNAME_VAR, "bob"),
+                    (OBS_PASSWORD_VAR, "pw"),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "pinned prod, prod alias empty, plain basic custom's",
+                PROD,
+                CUSTOM,
+                prod_alias.clone(),
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            // Alias also default: cross-scope conflict both ways.
+            (
+                "alias=default ssh, plain password",
+                PROD,
+                PROD,
+                prod_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_PROD", "alice"),
+                    ("GEECTL_OBS_SSH_KEY_PROD", TEST_FINGERPRINT),
+                    (OBS_PASSWORD_VAR, "pw"),
+                ],
+                "config",
+                "config",
+            ),
+            (
+                "alias=default password, plain ssh",
+                PROD,
+                PROD,
+                prod_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_PROD", "alice"),
+                    ("GEECTL_OBS_PASSWORD_PROD", "pw"),
+                    (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+                ],
+                "config",
+                "config",
+            ),
+            (
+                "alias=default empty, plain basic",
+                PROD,
+                PROD,
+                prod_alias.clone(),
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "basic",
+                "basic",
+            ),
+            (
+                "alias=default bearer only, plain basic",
+                PROD,
+                PROD,
+                prod_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_APIKEY_PROD", "tok"),
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_VAR, "pw"),
+                ],
+                "bearer",
+                "basic",
+            ),
+            // Alias not default.
+            (
+                "alias ssh",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                    ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "alias empty, plain basic not forwarded",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            (
+                "alias username only",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![("GEECTL_OBS_USERNAME_EXAMPLE", "alice")],
+                "config",
+                "config",
+            ),
+            (
+                "no alias, other url, plain basic",
+                CUSTOM,
+                PROD,
+                vec![],
+                vec![(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            // File-backed SSH keys: the fingerprint rows above
+            // never open a file, so they cannot see a resolver
+            // classifying an unmatched destination without a
+            // real opener. The matrix opener serves this key
+            // file to every path.
+            (
+                "plain ssh file",
+                PROD,
+                PROD,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "pinned prod, plain ssh file is custom's",
+                PROD,
+                CUSTOM,
+                vec![],
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+                ],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+            (
+                "alias ssh file",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![
+                    ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                    ("GEECTL_OBS_SSH_KEY_EXAMPLE", "/run/secrets/obs-key"),
+                ],
+                "signature",
+                "config",
+            ),
+            (
+                "alias empty, plain ssh file not forwarded",
+                CUSTOM,
+                PROD,
+                custom_alias.clone(),
+                vec![
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+                ],
+                "not-forwarded",
+                "not-forwarded",
+            ),
+        ];
+        fn outcome(result: &Result<Credentials, GeectlError>) -> &'static str {
+            match result {
+                Ok(Credentials::Signature { .. }) => "signature",
+                Ok(Credentials::Bearer { .. }) => "bearer",
+                Ok(Credentials::Basic { .. }) => "basic",
+                Ok(_) => "other-ok",
+                Err(e) => match e.kind() {
+                    ErrorKind::MissingCredentials => "missing",
+                    ErrorKind::CredentialsNotForwarded => "not-forwarded",
+                    ErrorKind::ConfigError => "config",
+                    _ => "other-err",
+                },
+            }
+        }
+        let key_files = files(&[("/run/secrets/obs-key", TEST_PRIVATE_KEY)]);
+        for (name, url, default, inst, env, general, basic) in &rows {
+            let map = vars(env);
+            let got = resolve_obs_for_url(
+                url,
+                default,
+                inst,
+                &lookup(&map),
+                &reader(&key_files),
+                &opener(&key_files, Some(0o100600)),
+            );
+            assert_eq!(outcome(&got), *general, "general: {name}: {got:?}");
+            let got = resolve_obs_basic_for_url(
+                url,
+                default,
+                inst,
+                &lookup(&map),
+                &reader(&key_files),
+                &opener(&key_files, Some(0o100600)),
+            );
+            assert_eq!(outcome(&got), *basic, "basic-only: {name}: {got:?}");
+            // Optional forms agree: missing <-> None, else same.
+            let opt = resolve_obs_for_url_optional(
+                url,
+                default,
+                inst,
+                &lookup(&map),
+                &reader(&key_files),
+                &opener(&key_files, Some(0o100600)),
+            );
+            match (*general, &opt) {
+                ("missing", Ok(None)) => {}
+                (_, Ok(Some(creds))) => {
+                    assert_eq!(outcome(&Ok(creds.clone())), *general, "optional: {name}")
+                }
+                (_, Err(e)) => assert_eq!(
+                    outcome(&Err::<Credentials, _>(e.clone())),
+                    *general,
+                    "optional: {name}"
+                ),
+                _ => panic!("optional: {name}: {opt:?}"),
+            }
+            // Basic-only optional agrees with Basic-only strict.
+            let bopt = resolve_obs_basic_for_url_optional(
+                url,
+                default,
+                inst,
+                &lookup(&map),
+                &reader(&key_files),
+                &opener(&key_files, Some(0o100600)),
+            );
+            match (*basic, &bopt) {
+                ("missing", Ok(None)) => {}
+                (_, Ok(Some(creds))) => assert_eq!(
+                    outcome(&Ok(creds.clone())),
+                    *basic,
+                    "basic optional: {name}"
+                ),
+                (_, Err(e)) => assert_eq!(
+                    outcome(&Err::<Credentials, _>(e.clone())),
+                    *basic,
+                    "basic optional: {name}"
+                ),
+                _ => panic!("basic optional: {name}: {bopt:?}"),
+            }
+            // --instance strict/optional on the matching alias
+            // agree with the general per-URL outcome whenever
+            // an alias matches the destination.
+            if let Ok(Some(alias)) = alias_for_url(url, inst) {
+                let strict = resolve_obs_for_instance(
+                    alias,
+                    default,
+                    inst,
+                    &lookup(&map),
+                    &reader(&key_files),
+                    &opener(&key_files, Some(0o100600)),
+                );
+                // Alias-empty rows resolve plain per-URL but
+                // refuse per-instance: the one documented
+                // divergence, pinned as missing there.
+                let alias_empty = !ObsScopeVars::alias(alias).any_set(&lookup(&map));
+                if alias_empty {
+                    assert_eq!(outcome(&strict), "missing", "instance empty: {name}");
+                } else {
+                    assert_eq!(outcome(&strict), *general, "instance: {name}");
+                }
+                let iopt = resolve_obs_for_instance_optional(
+                    alias,
+                    default,
+                    inst,
+                    &lookup(&map),
+                    &reader(&key_files),
+                    &opener(&key_files, Some(0o100600)),
+                );
+                match (&strict, &iopt) {
+                    (Ok(creds), Ok(Some(got))) => assert_eq!(
+                        outcome(&Ok(got.clone())),
+                        outcome(&Ok(creds.clone())),
+                        "instance optional: {name}"
+                    ),
+                    (Err(_), Ok(None)) => assert!(alias_empty, "instance optional none: {name}"),
+                    (Err(e), Err(got)) => {
+                        assert_eq!(got.kind(), e.kind(), "instance optional: {name}")
+                    }
+                    _ => panic!("instance optional: {name}: {iopt:?} vs {strict:?}"),
+                }
+            }
+        }
+    }
+
+    /// A file-backed SSH key configured for a custom default
+    /// is a configured credential for that instance: asking a
+    /// Basic-only resolver for an unmatched production URL
+    /// refuses to forward it (`CredentialsNotForwarded`), it
+    /// does not report the valid key as unreadable. The
+    /// fingerprint form cannot see this — it opens no file —
+    /// so the key here is a path the opener must validate.
+    /// A malformed or missing key file stays a `ConfigError`
+    /// in both forms: classification validates, it does not
+    /// guess from presence.
+    #[test]
+    fn obs_basic_only_unmatched_file_backed_ssh_key_is_not_forwarded() {
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+        ]);
+        // (key files served by the opener, expected kind)
+        for (key_files, expected) in [
+            (
+                files(&[("/run/secrets/obs-key", TEST_PRIVATE_KEY)]),
+                ErrorKind::CredentialsNotForwarded,
+            ),
+            (
+                files(&[("/run/secrets/obs-key", "not a key\n")]),
+                ErrorKind::ConfigError,
+            ),
+            (empty_files(), ErrorKind::ConfigError),
+        ] {
+            let err = resolve_obs_basic_for_url(
+                "https://api.opensuse.org",
+                "https://obs.example.org",
+                &[],
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&key_files, Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), expected, "strict: {err:?}");
+            let err = resolve_obs_basic_for_url_optional(
+                "https://api.opensuse.org",
+                "https://obs.example.org",
+                &[],
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&key_files, Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), expected, "optional: {err:?}");
+            // The general resolver classifies the same input
+            // the same way.
+            let err = resolve_obs_for_url(
+                "https://api.opensuse.org",
+                "https://obs.example.org",
+                &[],
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&key_files, Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), expected, "general: {err:?}");
+        }
     }
 
     #[test]
@@ -4740,12 +5561,57 @@ mod tests {
     }
 
     #[test]
-    fn obs_precedence_is_token_then_basic_then_signature() {
-        // A password wins over an SSH key, as in osc.
+    fn obs_precedence_is_signature_then_token_then_basic() {
+        // SSH Signature is the mandated form: a password source
+        // beside an SSH key in one scope is refused, never
+        // silently preferred or fallen back to. The refusal names
+        // the variables to unset and never the password value.
         let map = vars(&[
             (OBS_USERNAME_VAR, "alice"),
             (OBS_PASSWORD_VAR, "s3cr3t"),
             (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR), "{}", err.context);
+        assert!(err.context.contains(OBS_PASSWORD_VAR), "{}", err.context);
+        assert!(
+            err.context.contains(OBS_PASSWORD_FILE_VAR),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("unset"), "{}", err.context);
+        assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+        // The password-file form beside an SSH key refuses the
+        // same way, before the file is read.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_FILE_VAR, "/run/secrets/obs-password"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(OBS_PASSWORD_FILE_VAR),
+            "{}",
+            err.context
+        );
+        // An SSH key wins over an API token: a malformed token
+        // under a valid SSH key is ignored, not validated.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            (OBS_APIKEY_VAR, "   \n"),
         ]);
         let creds = resolve_obs_plain(
             &lookup(&map),
@@ -4753,12 +5619,26 @@ mod tests {
             &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
-        assert!(matches!(creds, Credentials::Basic { .. }));
-        // An API key wins over both, and a half-configured SSH
-        // key under it is not validated.
+        assert!(matches!(creds, Credentials::Signature { .. }));
+        // A half-configured SSH key is not short-circuited by a
+        // token: SSH is resolved first and fails closed.
         let map = vars(&[
             (OBS_APIKEY_VAR, "token-value"),
             (OBS_SSH_KEY_VAR, "/nonexistent/key"),
+        ]);
+        let err = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // Without an SSH key, a token still wins over a Basic
+        // pair, and Basic alone still resolves as the fallback.
+        let map = vars(&[
+            (OBS_APIKEY_VAR, "token-value"),
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
         ]);
         let creds = resolve_obs_plain(
             &lookup(&map),
@@ -4767,6 +5647,374 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { .. }));
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "s3cr3t")]);
+        let creds = resolve_obs_plain(
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Basic { .. }));
+    }
+
+    #[test]
+    fn obs_ssh_and_password_refused_in_alias_and_basic_only_scopes() {
+        // The refusal is scope-complete: one alias's SSH key
+        // beside that alias's password refuses naming the alias
+        // variables, and the Basic-only resolvers refuse the same
+        // both-set scope instead of handing back Basic.
+        let instances = instances(&[("example", "https://api.example.org")]);
+        let map = vars(&[
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+            ("GEECTL_OBS_PASSWORD_EXAMPLE", "s3cr3t"),
+            ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_for_instance(
+            "example",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_SSH_KEY_EXAMPLE"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("GEECTL_OBS_PASSWORD_EXAMPLE"),
+            "{}",
+            err.context
+        );
+        assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+        let err = resolve_obs_basic_for_url(
+            "https://api.example.org",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_SSH_KEY_EXAMPLE"),
+            "{}",
+            err.context
+        );
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_basic(&lookup(&map), &reader(&empty_files())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR), "{}", err.context);
+        assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+    }
+
+    #[test]
+    fn obs_basic_only_alias_ssh_key_never_falls_back_to_plain_basic() {
+        // An alias with only its SSH key set is a configured
+        // alias scope: the Basic-only resolver must not fall
+        // through to the plain Basic pair for the same URL, or
+        // the password crosses the wire despite the SSH key
+        // configured for that instance.
+        let instances = instances(&[("example", "https://api.opensuse.org")]);
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+            ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_basic_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        // The alias is also the default, so this is the
+        // cross-scope same-instance refusal, in both forms.
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let err = resolve_obs_basic_for_url_optional(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn obs_basic_only_ssh_key_without_password_names_unset_first() {
+        // Basic-only resolution with an SSH key set and no
+        // password source: the diagnostic must not suggest
+        // adding a password beside the key (that is refused);
+        // it tells the caller to unset the key first. Both
+        // strict and optional forms, alias and plain scopes,
+        // with and without a username, and no plain password
+        // anywhere (a plain password would exit through the
+        // cross-scope guard instead).
+        let instances = instances(&[("example", "https://api.example.org")]);
+        for map in [
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+            ]),
+            vars(&[("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT)]),
+        ] {
+            let err = resolve_obs_basic_for_url(
+                "https://api.example.org",
+                "https://api.opensuse.org",
+                &instances,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(
+                err.context
+                    .contains("unset GEECTL_OBS_SSH_KEY_EXAMPLE before configuring a password"),
+                "{}",
+                err.context
+            );
+            let err = resolve_obs_basic_for_url_optional(
+                "https://api.example.org",
+                "https://api.opensuse.org",
+                &instances,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(
+                err.context
+                    .contains("unset GEECTL_OBS_SSH_KEY_EXAMPLE before configuring a password"),
+                "{}",
+                err.context
+            );
+        }
+        for map in [
+            vars(&[
+                (OBS_USERNAME_VAR, "alice"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+            vars(&[(OBS_SSH_KEY_VAR, TEST_FINGERPRINT)]),
+        ] {
+            let err = resolve_obs_basic(&lookup(&map), &reader(&empty_files())).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(
+                err.context
+                    .contains("unset GEECTL_OBS_SSH_KEY before configuring a password"),
+                "{}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn obs_cross_scope_ssh_and_password_refused_when_alias_is_default() {
+        // The alias URL is also the default URL, so the alias
+        // and plain scopes name the same instance: an SSH key
+        // in one scope beside a password source in the other
+        // is refused in both directions and both resolvers,
+        // never silently preferred or ignored.
+        let instances = instances(&[("example", "https://api.opensuse.org")]);
+        for map in [
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_PASSWORD_EXAMPLE", "s3cr3t"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+                (OBS_PASSWORD_VAR, "s3cr3t"),
+            ]),
+        ] {
+            let err = resolve_obs_for_url(
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                &instances,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+            let err = resolve_obs_basic_for_url(
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                &instances,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn instance_flag_cross_scope_ssh_and_password_refused_when_alias_is_default() {
+        // `--instance` is not an exception to the same-instance
+        // rule: when the alias URL is also the configured
+        // default, an SSH key in one scope beside a password
+        // source in the other is refused in both directions
+        // and both forms, never silently preferred or ignored.
+        let table = instances(&[("example", "https://api.opensuse.org")]);
+        for map in [
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_PASSWORD_EXAMPLE", "s3cr3t"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_SSH_KEY_EXAMPLE", TEST_FINGERPRINT),
+                (OBS_PASSWORD_VAR, "s3cr3t"),
+            ]),
+            vars(&[
+                ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                ("GEECTL_OBS_PASSWORD_FILE_EXAMPLE", "/run/secrets/pw"),
+                (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+            ]),
+        ] {
+            let err = resolve_obs_for_instance(
+                "example",
+                "https://api.opensuse.org",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+            assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+            let err = resolve_obs_for_instance_optional(
+                "example",
+                "https://api.opensuse.org",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        }
+        // A different default: the plain scope names another
+        // instance, so the alias Basic pair resolves and the
+        // plain SSH key is neither borrowed nor a conflict.
+        let map = vars(&[
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+            ("GEECTL_OBS_PASSWORD_EXAMPLE", "s3cr3t"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let creds = resolve_obs_for_instance(
+            "example",
+            "https://obs.example.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Basic { .. }));
+    }
+
+    #[test]
+    fn plain_ssh_and_password_refused_under_alias_bearer_and_empty_alias() {
+        // Alias URL = default: the plain scope names the same
+        // instance, so its SSH-key-plus-password pair is
+        // refused even when the alias Bearer would win, and
+        // an empty alias does not read as not configured.
+        let table = instances(&[("example", "https://api.opensuse.org")]);
+        let map = vars(&[
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        assert!(err.context.contains(OBS_SSH_KEY_VAR), "{}", err.context);
+        let err = resolve_obs_for_instance(
+            "example",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_VAR, "s3cr3t"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let err = resolve_obs_for_instance_optional(
+            "example",
+            "https://api.opensuse.org",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError, "{}", err.context);
+        assert!(!err.context.contains("s3cr3t"), "{}", err.context);
+    }
+
+    #[test]
+    fn obs_basic_fallback_warning_names_the_resolved_scope() {
+        // The plain scope keeps the plain names; an alias
+        // scope names the alias variables it actually reads,
+        // never the unsuffixed ones.
+        assert_eq!(obs_basic_fallback_warning(None), OBS_BASIC_FALLBACK_WARNING);
+        let warning = obs_basic_fallback_warning(Some("example"));
+        assert!(
+            warning.contains("GEECTL_OBS_USERNAME_EXAMPLE + GEECTL_OBS_SSH_KEY_EXAMPLE"),
+            "{warning}"
+        );
+        assert!(warning.contains("GEECTL_OBS_PASSWORD_EXAMPLE"), "{warning}");
+        assert!(!warning.contains("GEECTL_OBS_SSH_KEY;"), "{warning}");
+        assert!(!warning.contains("(GEECTL_OBS_USERNAME +"), "{warning}");
+    }
+
+    #[test]
+    fn obs_bearer_username_guidance_orders_the_unset_by_precedence() {
+        // SSH outranks the API key (no unset first); Bearer
+        // outranks Basic (unset first). The guidance must not
+        // tell a caller to unset the key before SSH.
+        assert!(OBS_BEARER_USERNAME_GUIDANCE.contains("SSH outranks the API key"));
+        assert!(
+            OBS_BEARER_USERNAME_GUIDANCE.contains("unset the OBS API key first (GEECTL_OBS_APIKEY")
+        );
+        assert!(!OBS_BEARER_USERNAME_GUIDANCE.contains("unset the OBS API key first, then"));
+        // Alias-scope Bearer users get the suffixed forms, not
+        // only plain names their alias never reads.
+        assert!(OBS_BEARER_USERNAME_GUIDANCE.contains("_<ALIAS>"));
     }
 
     #[test]
@@ -4910,6 +6158,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(
@@ -4930,6 +6179,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(
@@ -4944,6 +6194,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Basic { .. }));
@@ -4961,6 +6212,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -4989,6 +6241,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -5020,6 +6273,7 @@ mod tests {
             &instances(&[]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -5050,6 +6304,7 @@ mod tests {
                 &instances(&[]),
                 &lookup(&map),
                 &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
@@ -5076,6 +6331,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -5086,6 +6342,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(creds.is_none());
@@ -5126,6 +6383,7 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::MissingCredentials, "url {url}");
         }
         let err = resolve_for_call(
+            "https://api.opensuse.org",
             "https://api.opensuse.org",
             None,
             &instances(&[]),
@@ -5178,6 +6436,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -5196,6 +6455,7 @@ mod tests {
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -5225,6 +6485,7 @@ mod tests {
             &instances(&[("target", "http://127.0.0.1:3001")]),
             &lookup(&map),
             &reader(&files),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(
@@ -5254,6 +6515,7 @@ mod tests {
             &table,
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -5263,6 +6525,7 @@ mod tests {
             &table,
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(creds.is_none());
@@ -5273,6 +6536,7 @@ mod tests {
             &table,
             &lookup(&map),
             &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
         assert!(
@@ -5475,17 +6739,20 @@ mod tests {
     }
 
     #[test]
-    fn obs_matched_alias_hint_puts_basic_first_and_qualifies_bearer_and_signature() {
+    fn obs_matched_alias_hint_puts_ssh_first_and_qualifies_basic_and_bearer() {
         // The rendered matched-alias hint, whichever path renders
-        // it: username/password first, Bearer/Signature qualified
-        // as instance-dependent (neither works against
-        // api.opensuse.org, the URL this alias points at).
+        // it: SSH Signature first (preferred), Basic as a
+        // fallback only, Bearer qualified as instance-dependent
+        // (api.opensuse.org, the URL this alias points at,
+        // rejects it).
         let hint_ok = |context: &str| {
             context.contains(
-                "set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_PASSWORD_EXAMPLE \
-                 (or GEECTL_OBS_PASSWORD_FILE_EXAMPLE); (GEECTL_OBS_APIKEY_EXAMPLE \
-                 (or GEECTL_OBS_APIKEY_FILE_EXAMPLE) or GEECTL_OBS_USERNAME_EXAMPLE \
-                 and GEECTL_OBS_SSH_KEY_EXAMPLE only on instances supporting them)",
+                "set GEECTL_OBS_USERNAME_EXAMPLE and GEECTL_OBS_SSH_KEY_EXAMPLE \
+                 (SSH Signature, preferred); or GEECTL_OBS_USERNAME_EXAMPLE and \
+                 GEECTL_OBS_PASSWORD_EXAMPLE (or GEECTL_OBS_PASSWORD_FILE_EXAMPLE) \
+                 (Basic, fallback only); (GEECTL_OBS_APIKEY_EXAMPLE \
+                 (or GEECTL_OBS_APIKEY_FILE_EXAMPLE) Bearer only on instances \
+                 supporting it)",
             )
         };
         // With the default-URL fallback: the alias matches
@@ -5875,6 +7142,7 @@ mod tests {
         let map = vars(&[("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token")]);
         let creds = resolve_obs_for_instance(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -5893,6 +7161,7 @@ mod tests {
         ]);
         let creds = resolve_obs_for_instance(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -5914,6 +7183,7 @@ mod tests {
         ]);
         let err = resolve_obs_for_instance(
             "example",
+            "https://api.opensuse.org",
             &instances(&[
                 ("example", "https://api.example.org"),
                 ("other", "https://other.example.org"),
@@ -5937,6 +7207,7 @@ mod tests {
         let map = vars(&[]);
         let err = resolve_obs_for_instance(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -5957,6 +7228,7 @@ mod tests {
         let map = vars(&[(OBS_APIKEY_VAR, "plain-token")]);
         let creds = resolve_obs_for_instance_optional(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -5971,6 +7243,7 @@ mod tests {
         let map = vars(&[("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token")]);
         let creds = resolve_obs_for_instance_optional(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -5990,6 +7263,7 @@ mod tests {
         ]);
         let creds = resolve_obs_for_instance_optional(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -6007,6 +7281,7 @@ mod tests {
         let map = vars(&[("GEECTL_OBS_USERNAME_EXAMPLE", "alice")]);
         let err = resolve_obs_for_instance_optional(
             "example",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),
@@ -6022,6 +7297,7 @@ mod tests {
         let map = vars(&[]);
         let err = resolve_obs_for_instance(
             "missing",
+            "https://api.opensuse.org",
             &instances(&[("example", "https://api.example.org")]),
             &lookup(&map),
             &reader(&empty_files()),

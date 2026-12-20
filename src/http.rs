@@ -1761,7 +1761,7 @@ impl UreqClient {
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org for OBS); a git SSH key alone cannot authenticate it",
+                "HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer for OBS); a git SSH key alone cannot authenticate it",
             )),
         }
     }

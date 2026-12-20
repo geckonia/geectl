@@ -1315,11 +1315,12 @@ fn obs_identity(
         return identity_from_obs_client(client);
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let (base, default_url, instances) = crate::cli_remote::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(None);
     }
-    let credentials = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+    let credentials =
+        crate::auth::EnvObsAuth::credentials_for_call(&base, &default_url, instance, &instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     identity_from_obs_client(&client)
@@ -1395,24 +1396,33 @@ pub fn show_identity(
 /// not configured and fall through to git. A half-set alias
 /// errors either way.
 fn obs_username_available(instance: Option<&str>) -> Result<bool, GeectlError> {
-    let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let (base, default_url, instances) = crate::cli_remote::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(false);
     }
     let resolved = crate::auth::dispatch_for_call(
         instance,
         |alias| {
-            match crate::auth::EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
+            match crate::auth::EnvObsAuth::credentials_for_instance_optional(
+                alias,
+                &default_url,
+                &instances,
+            )? {
                 Some(creds) => Ok(creds),
                 // The anywhere gate above already ran, so
                 // something is configured somewhere: an alias
                 // with no token is a misconfiguration here, not
                 // an absence. Resolve strictly so the error names
                 // the alias variables, like `generate` does.
-                None => crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances),
+                None => crate::auth::EnvObsAuth::credentials_for_call(
+                    &base,
+                    &default_url,
+                    instance,
+                    &instances,
+                ),
             }
         },
-        || crate::auth::EnvObsAuth::credentials_for_url(&base, &base, &instances),
+        || crate::auth::EnvObsAuth::credentials_for_url(&base, &default_url, &instances),
     )?;
     Ok(resolved.username().is_some())
 }
@@ -2162,7 +2172,7 @@ mod tests {
         let err = resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
             Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate it",
+                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
             ))
         })
         .unwrap_err();

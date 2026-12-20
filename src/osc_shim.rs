@@ -1950,7 +1950,9 @@ pub fn resolve_incident_target(
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
-    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
+    let default_url = config::obs_base_url(None, &file_config)?;
+    let credentials =
+        EnvObsAuth::credentials_for_call(&base, &default_url, instance, &file_config.instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     client.maintenance_project(None)
@@ -1967,14 +1969,18 @@ pub fn resolve_authenticated_login(instance: Option<&str>) -> Result<Option<Stri
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
+    let default_url = config::obs_base_url(None, &file_config)?;
     // No network call: an unflagged absence reads as no login,
     // while a flagged alias with no credentials still fails
     // closed naming its variables.
     let credentials = match instance {
         Some(_) => {
-            EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances).map(Some)?
+            EnvObsAuth::credentials_for_call(&base, &default_url, instance, &file_config.instances)
+                .map(Some)?
         }
-        None => EnvObsAuth::credentials_for_url_optional(&base, &base, &file_config.instances)?,
+        None => {
+            EnvObsAuth::credentials_for_url_optional(&base, &default_url, &file_config.instances)?
+        }
     };
     Ok(credentials
         .as_ref()

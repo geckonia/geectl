@@ -114,11 +114,14 @@ pub struct Cli {
     /// flagged alias's URL replaces the configured URL and
     /// credentials resolve only from the flagged instance's own
     /// variables (`GEECTL_OBS_USERNAME_<ALIAS>` /
-    /// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`; the
-    /// `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` and
-    /// `GEECTL_OBS_SSH_KEY_<ALIAS>` forms only on instances
-    /// supporting them — neither works against
-    /// api.opensuse.org); another instance's
+    /// `GEECTL_OBS_SSH_KEY_<ALIAS>`, SSH Signature, preferred —
+    /// for api.opensuse.org register the public key in SUSE ID
+    /// at id.suse.com, not on the OBS profile; or
+    /// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>` as a Basic fallback
+    /// only, never beside the SSH key; the
+    /// `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` Bearer form only on
+    /// instances supporting it — api.opensuse.org rejects
+    /// Bearer); another instance's
     /// variables are never borrowed, and a missing credential for
     /// the flagged instance fails the call. For Gitea, the host is
     /// unaffected, but every Gitea call authenticates with the
@@ -411,10 +414,13 @@ pub enum ConfigCommand {
     /// geectl never reads it at runtime — and writes only the alias
     /// to apiurl mappings into the config `[instances]` table: every
     /// section carrying a username, one named instance each. The
-    /// password is never stored and never printed: set it with the
-    /// printed `GEECTL_OBS_PASSWORD_<ALIAS>` variable yourself
-    /// (`GEECTL_OBS_SSH_KEY_<ALIAS>` only on instances supporting
-    /// Signature auth; it does not work against api.opensuse.org). The
+    /// password is never stored and never printed: set the
+    /// printed `GEECTL_OBS_SSH_KEY_<ALIAS>` variable yourself
+    /// (SSH Signature, preferred; for api.opensuse.org register
+    /// the public key in SUSE ID at id.suse.com, Settings →
+    /// Credentials → Keys, not on the OBS profile), or the
+    /// printed `GEECTL_OBS_PASSWORD_<ALIAS>` variable as a Basic
+    /// fallback only, never beside the SSH key. The
     /// username is not written into the config either: it stays in
     /// the environment as `GEECTL_OBS_USERNAME_<ALIAS>`.
     /// Dry-run is the default (only the plan is printed); `--live`

@@ -310,7 +310,7 @@ fn gate_working_copy<'a>(
     pr_preflight_rev: Option<Option<&str>>,
 ) -> Result<WorkingCopyGate<'a>, GeectlError> {
     let wc = open_working_copy(live, None)?;
-    let (obs_base, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
+    let (obs_base, _, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
     let obs_base = ObsClient::normalize_base(&obs_base)?;
     // A checkout recorded under another instance refuses here,
     // before any client exists; the library re-checks the same
@@ -516,7 +516,7 @@ pub fn adopt(
         None => current_dir()?,
     };
     if recursive {
-        let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+        let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
         let obs_base = ObsClient::normalize_base(&obs_base)?;
         let report = working_copy::adopt_recursive(
             Some(&client),
@@ -1011,7 +1011,7 @@ pub fn checkout_pr(
     // so the transport credential stays lenient here; the OBS
     // base only names the instance the record is associated
     // with, and needs no OBS credentials.
-    let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+    let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
@@ -1811,7 +1811,7 @@ pub fn import_srcpkg(
     let client = obs_client(&http, &endpoints, debug)?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
-    let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+    let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
     let obs_base = ObsClient::normalize_base(&obs_base)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let dir = current_dir()?;

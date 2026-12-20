@@ -66,26 +66,30 @@ behind these guarantees. See
 
 ## Authentication
 
-**Against api.opensuse.org, neither the API key nor the SSH key
-works today.** Basic (username + password) is the only working
-OBS credential there. `GEECTL_OBS_APIKEY` is sent as
-`Authorization: Bearer`, which api.opensuse.org rejects: OBS
-tokens are trigger-scoped only, not a general API credential.
-`GEECTL_OBS_SSH_KEY` speaks HTTP Signature auth as osc does,
-but api.opensuse.org never offers a `Signature` challenge and
-has no SSH-key registry to register a public key with, so the
-credential is refused. Both forms exist for OBS instances that
-do support them (an instance challenging `Signature`, with the
-public key registered server-side); SSH keys registered on
-src.opensuse.org authenticate git/Gitea operations there, not
-the OBS API.
+**SSH Signature auth is the preferred OBS credential, including
+against api.opensuse.org.** Set `GEECTL_OBS_USERNAME` +
+`GEECTL_OBS_SSH_KEY`: geectl signs the server's `Signature`
+challenge as osc does, and no password crosses the wire. For
+api.opensuse.org, register the public key in SUSE ID at
+id.suse.com under Settings → Credentials → Keys — not on the OBS
+profile, and not on src.opensuse.org (keys registered there
+authenticate git/Gitea operations, not the OBS API). Other
+instances register the public key server-side as that instance
+requires. Basic (username + password) is a fallback only: a
+password source beside an SSH key for the same instance is
+refused, so unset the password when the key is configured, and
+`config show` warns when Basic is the resolved credential.
+`GEECTL_OBS_APIKEY` is sent as `Authorization: Bearer`, which
+api.opensuse.org still rejects: OBS tokens are trigger-scoped
+only, not a general API credential; Bearer serves instances
+supporting it.
 
 Credentials come from environment variables or mounted secret files
 only — never from a config file, never prompted, never logged.
 
 | Service | Credential | Variables |
 | ------- | ---------- | --------- |
-| OBS | username + password (Basic auth); API token (Bearer) and username + SSH key (Signature auth) only on instances supporting them — neither works against api.opensuse.org | `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`); `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE`, or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`, only on instances supporting them |
+| OBS | username + SSH key (Signature auth, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile); username + password (Basic auth, fallback only, never beside the SSH key); API token (Bearer) only on instances supporting it — api.opensuse.org rejects Bearer | `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`; or `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_PASSWORD_FILE`) as a fallback only; `GEECTL_OBS_APIKEY` or `GEECTL_OBS_APIKEY_FILE` only on instances supporting Bearer |
 | Gitea | API token (Bearer) | `GEECTL_GITEA_TOKEN`, or `GEECTL_GITEA_TOKEN_FILE` — per instance, `GEECTL_GITEA_TOKEN_<ALIAS>` (see below) |
 | Gitea | SSH private key (git operations) | `GEECTL_GITEA_SSH_KEY` |
 
@@ -104,21 +108,25 @@ token header for a git transport). Setting both a variable and its `_FILE`
 form is an error, as is a half-configured pair with no token set
 for the same instance. For a Basic pair, both cases apply only when
 no token is set, since a set token short-circuits Basic validation.
-A token takes precedence over a Basic pair for the same instance,
-and a Basic pair over an SSH key: both set resolve to the
-higher-precedence credential, and a 401 on it fails closed
-instead of falling back to the next one. A malformed value fails at
-startup as a config error naming the variable, never the value —
-except a malformed lower-precedence credential, which is
-ignored when a higher-precedence one is set for the same
-instance: a malformed Basic pair under a token, and a malformed
-or half-configured SSH key under a token or a Basic pair.
+An SSH key takes precedence over a token and a Basic pair for the
+same instance, and a token over a Basic pair; a password source
+beside an SSH key is refused outright, never silently preferred,
+ignored, or fallen back to — unset the password to use the key,
+or unset the key to use Basic as a fallback only. A 401 on the
+winning credential fails closed instead of falling back to the
+next one. A malformed value fails at startup as a config error
+naming the variable, never the value — except a malformed
+lower-precedence credential, which is ignored when a
+higher-precedence one is set for the same instance: a malformed
+token under an SSH key, and a malformed Basic pair under a token.
 
 `GEECTL_OBS_SSH_KEY` names an SSH private key file, a public key
 file whose private half an ssh-agent holds (`SSH_AUTH_SOCK`), or
 a `SHA256:` fingerprint naming an agent-held key; the public key
 must be registered server-side on an instance that challenges
-Signature auth (api.opensuse.org has no such registry). A private key file must
+Signature auth — for api.opensuse.org, in SUSE ID at id.suse.com
+under Settings → Credentials → Keys, not on the OBS profile. A
+private key file must
 be a regular file (not a symlink) with mode 0600 or stricter on
 Unix. Signing runs OpenSSH `ssh-keygen`, so an encrypted
 private key file is never prompted for — load it into an agent
@@ -136,10 +144,13 @@ anonymously — is refused with an authentication error: the
 credential was never presented, so the answer cannot be the
 authenticated view.
 
-An OBS session cookie from a Basic- or Signature-authenticated
-response is reused instead of the `Authorization` header for the
-same origin and login within one process, and dropped with one
-credential retry on a 401. Persisting it across processes is opt-in with
+The session-cookie jar is kept, demoted behind SSH: an OBS
+session cookie from a Signature-authenticated (preferred) or
+Basic-authenticated (fallback only) response is reused instead
+of the `Authorization` header for the same origin and login
+within one process, and dropped with one credential retry on a
+401. The cookie caches a session the credential established; it
+never substitutes for configuring the SSH key. Persisting it across processes is opt-in with
 `GEECTL_OBS_SESSION_COOKIE=1` (a 0600 file per origin and login
 under `$XDG_STATE_HOME/geectl/session-cookies/`); the password
 itself is never stored.
@@ -184,9 +195,9 @@ and exit before the file is loaded, so they never fail on it.
 their source as `environment` in `config show`. No parent directory is
 searched, and `.env.*` files are not loaded.
 
-OBS does not issue personal API tokens yet; the client accepts one so
-it works when the server ships it — until then a token login fails
-with a 401.
+api.opensuse.org does not issue personal API tokens yet; the client
+accepts one for instances supporting Bearer — against
+api.opensuse.org a token login fails with a 401.
 
 Credentials are stored per API URL: a second instance gets one line in
 the config file's `[instances]` table (alias → URL) and its own
@@ -206,7 +217,9 @@ The config file (`$XDG_CONFIG_HOME/geectl/config.toml`, default
 `~/.config/geectl/config.toml`) holds endpoint URLs only (`obs_url`,
 `gitea_url`). A credential-shaped key in it is a refusal to run.
 `config show` prints the effective URLs with their source and the
-credential status (username only for Basic auth, never a secret value);
+credential status (username only for Basic auth, never a secret
+value; a Basic resolution carries a fallback-only warning naming
+the preferred SSH form);
 `config init` writes the template and refuses to overwrite.
 
 There is no keyring backend: it needs a platform secret service, which

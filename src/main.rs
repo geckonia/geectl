@@ -11,8 +11,8 @@
 #![allow(clippy::disallowed_methods)]
 use clap::Parser;
 use geectl::auth::{
-    AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,
-    load_dotenv, obs_alias_vars, same_api_url,
+    AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, alias_for_url,
+    dispatch_for_call, load_dotenv, obs_alias_vars, obs_basic_fallback_warning, same_api_url,
 };
 use geectl::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
 use geectl::config;
@@ -364,17 +364,18 @@ fn startup_line(argv: &[String]) -> String {
 /// the channel is stricter than `config show`.
 fn obs_auth_kind(
     url: &str,
+    default_url: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> &'static str {
     let resolved = dispatch_for_call(
         instance,
         |alias| {
-            EnvObsAuth::credentials_for_instance_optional(alias, instances)
+            EnvObsAuth::credentials_for_instance_optional(alias, default_url, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
         || {
-            EnvObsAuth::credentials_for_url_optional(url, url, instances)
+            EnvObsAuth::credentials_for_url_optional(url, default_url, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
     );
@@ -446,11 +447,12 @@ fn debug_config_line(instance: Option<&str>) -> Option<String> {
     // then the built-in default — `gitea_base_url(...)`
     // resolves the effective config itself).
     let obs_url = config::obs_base_url(instance, &file_config).ok()?;
+    let default_obs_url = config::obs_base_url(None, &file_config).ok()?;
     let gitea_url = config::gitea_base_url(&file_config).ok()?;
     Some(format!(
         "config: obs {} (auth: {}), gitea {} (auth: {})",
         geectl::debug::url_host_normalized(&obs_url),
-        obs_auth_kind(&obs_url, &file_config.instances, instance),
+        obs_auth_kind(&obs_url, &default_obs_url, &file_config.instances, instance),
         geectl::debug::url_host_normalized(&gitea_url),
         gitea_auth_kind(&gitea_url, &file_config.instances, instance)
     ))
@@ -602,7 +604,12 @@ fn config_show_payload(
         "build_repo_oss_fallback_url": build_repo_oss_fallback_url,
         "build_repo_oss_fallback_url_source": build_repo_oss_fallback_url_source,
         "instances": instances_json,
-        "obs_auth": obs_auth_status(&obs_url, &effective.config.instances, instance),
+        "obs_auth": obs_auth_status(
+            &obs_url,
+            effective.config.obs_url.as_deref().unwrap_or(OBS_API_BASE),
+            &effective.config.instances,
+            instance,
+        ),
         "gitea_auth": gitea_auth,
         // With `--instance`, the flagged alias's key variable wins
         // when set, else the plain key — the key is a
@@ -625,20 +632,44 @@ fn config_show_payload(
 /// use, instead of the plain variables only.
 fn obs_auth_status(
     url: &str,
+    default_url: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> serde_json::Value {
-    credentials_status(dispatch_for_call(
+    let resolved = dispatch_for_call(
         instance,
         |alias| {
-            EnvObsAuth::credentials_for_instance_optional(alias, instances)
+            EnvObsAuth::credentials_for_instance_optional(alias, default_url, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
         || {
-            EnvObsAuth::credentials_for_url_optional(url, url, instances)
+            EnvObsAuth::credentials_for_url_optional(url, default_url, instances)
                 .map(|creds| creds.unwrap_or(Credentials::None))
         },
-    ))
+    );
+    // Basic is a fallback only: the status carries the warning
+    // naming the preferred SSH form, so a password-only setup
+    // is visible wherever `config show` is read. The warning
+    // names the scope the Basic credential resolved from: the
+    // flagged alias, else the alias matching this URL when it
+    // carries variables, else the plain scope — an explicit
+    // instance reads alias variables only, so recommending
+    // the unsuffixed names there would misdirect.
+    let warning_scope = match instance {
+        Some(alias) => Some(alias),
+        None => alias_for_url(url, instances)
+            .ok()
+            .flatten()
+            .filter(|alias| EnvObsAuth::obs_instance_has_any_credential(alias).unwrap_or(false)),
+    };
+    match resolved {
+        Ok(Credentials::Basic { username, .. }) => json!({
+            "status": "configured",
+            "username": username,
+            "warning": obs_basic_fallback_warning(warning_scope),
+        }),
+        other => credentials_status(other),
+    }
 }
 
 /// The credential status as JSON for an already-resolved result:
@@ -761,9 +792,13 @@ fn render_instances_text(instances: &serde_json::Value) -> String {
 }
 
 fn render_auth_text(auth: &serde_json::Value) -> String {
+    let warning = auth["warning"]
+        .as_str()
+        .map(|warning| format!("; warning: {warning}"))
+        .unwrap_or_default();
     match auth["status"].as_str().unwrap_or("") {
         "configured" => {
-            if let (Some(user), Some(key)) = (
+            let base = if let (Some(user), Some(key)) = (
                 auth.get("username").and_then(|v| v.as_str()),
                 auth.get("key").and_then(|v| v.as_str()),
             ) {
@@ -774,7 +809,8 @@ fn render_auth_text(auth: &serde_json::Value) -> String {
                 format!("configured ({path})")
             } else {
                 "configured".to_string()
-            }
+            };
+            format!("{base}{warning}")
         }
         "error" => format!("error: {}", auth["message"].as_str().unwrap_or("")),
         _ => "not_configured".to_string(),
@@ -1055,12 +1091,12 @@ fn render_config_import_oscrc_text(payload: &serde_json::Value) -> String {
             import["set_username"].as_str().unwrap_or("")
         ));
         lines.push(format!(
-            "set: export {}=... (set this yourself; geectl never stores the password)",
-            import["password_var"].as_str().unwrap_or("")
+            "set: export {}=... (an SSH key, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile)",
+            import["ssh_key_var"].as_str().unwrap_or("")
         ));
         lines.push(format!(
-            "or: export {}=... (an SSH key instead of the password, only on instances supporting Signature auth; it does not work against api.opensuse.org)",
-            import["ssh_key_var"].as_str().unwrap_or("")
+            "or: export {}=... (a password as a Basic fallback only; set this yourself, geectl never stores the password, and never set it beside the SSH key)",
+            import["password_var"].as_str().unwrap_or("")
         ));
     }
     lines.join("\n")
@@ -1876,6 +1912,34 @@ mod tests {
     }
 
     #[test]
+    fn render_auth_text_carries_the_basic_fallback_warning() {
+        // `config show` warns when the resolved OBS credential
+        // is Basic: a fallback only, SSH Signature preferred.
+        let auth = json!({
+            "status": "configured",
+            "username": "alice",
+            "warning": obs_basic_fallback_warning(Some("example")),
+        });
+        let text = render_auth_text(&auth);
+        assert!(text.contains("configured (username alice)"), "{text}");
+        assert!(
+            text.contains("warning: Basic auth is a fallback only"),
+            "{text}"
+        );
+        assert!(text.contains("id.suse.com"), "{text}");
+        // An alias scope names the alias variables, never the
+        // unsuffixed plain names the explicit instance does
+        // not read.
+        assert!(
+            text.contains("GEECTL_OBS_USERNAME_EXAMPLE + GEECTL_OBS_SSH_KEY_EXAMPLE"),
+            "{text}"
+        );
+        // A status without a warning renders unchanged.
+        let auth = json!({"status": "configured", "username": "alice"});
+        assert_eq!(render_auth_text(&auth), "configured (username alice)");
+    }
+
+    #[test]
     fn text_error_renders_message_context_and_remediation() {
         // Unified rendering (the request group owns write_error):
         // the context names the failure when present, else the kind's
@@ -2193,9 +2257,16 @@ pass = fake-password-9ZQ4
         );
         assert!(
             text.contains(
-                "or: export GEECTL_OBS_SSH_KEY_OPENSUSE=... (an SSH key instead of \
-                 the password, only on instances supporting Signature auth; it \
-                 does not work against api.opensuse.org)"
+                "set: export GEECTL_OBS_SSH_KEY_OPENSUSE=... (an SSH key, preferred; \
+                 for api.opensuse.org register the public key in SUSE ID at \
+                 id.suse.com"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "or: export GEECTL_OBS_PASSWORD_OPENSUSE=... (a password as a Basic \
+                 fallback only"
             ),
             "{text}"
         );
