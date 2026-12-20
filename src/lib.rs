@@ -24,8 +24,12 @@
 //!   descriptor (effective scope, winning form, source
 //!   variables with their origins, file path, SSH key kind
 //!   and agent dependency, no secret values) instead of
-//!   mirroring the precedence rules. No credentials are stored anywhere
-//!   here; the one stored session token is the OBS session
+//!   mirroring the precedence rules. A descriptor read
+//!   back from storage is untrusted — a report/fingerprint,
+//!   not an authorization to pass through or mount;
+//!   re-resolve live first (see `auth::ResolvedCredential`).
+//!   No credentials are stored anywhere here; the one
+//!   stored session token is the OBS session
 //!   cookie, persisted only on opt-in (see `session_cookie`). A
 //!   credential rejected with 401 trips a persisted circuit
 //!   breaker keyed by a salted fingerprint, never the secret

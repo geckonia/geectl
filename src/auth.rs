@@ -53,7 +53,10 @@
 //! values — from the `*_descriptor` entry points below,
 //! instead of mirroring the precedence rules. The descriptor
 //! is built in the same pass that resolves the credential,
-//! so the two cannot diverge.
+//! so the two cannot diverge. A descriptor read back from
+//! storage is untrusted — a report/fingerprint, not an
+//! authorization to pass through or mount: see
+//! [`ResolvedCredential`].
 //!
 //! [`NoAuth`] is the only provider that supplies no credentials.
 //! It exists for the HTTP client's unauthenticated sub-reads
@@ -257,10 +260,10 @@ impl CredentialForm {
 /// reads the value: a `.env`-only credential is absent from
 /// the process environment, and exposing exactly the named
 /// variables from there passes nothing. The origin is
-/// recorded per variable, so the descriptor is sufficient
-/// for passthrough and fingerprinting without mirroring the
-/// merge: process-environment and `.env` supplies of the
-/// same variable fingerprint differently.
+/// recorded per variable, so a live descriptor is
+/// sufficient for passthrough and fingerprinting without
+/// mirroring the merge: process-environment and `.env`
+/// supplies of the same variable fingerprint differently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialVarOrigin {
@@ -294,7 +297,12 @@ impl CredentialVarOrigin {
 /// credential, with the origin its value was read from.
 /// The name is a credential variable name (or
 /// [`SSH_AGENT_SOCKET_VAR`] in a passthrough list), never a
-/// value.
+/// value. A standalone value read back from storage is
+/// untrusted the same way a read-back
+/// [`ResolvedCredential`] is: read-back accepts any
+/// credential-shaped name, so a stored passthrough list
+/// authorizes nothing — re-resolve live and expose the
+/// fresh resolution's variables.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct CredentialSourceVar {
     #[serde(rename = "name")]
@@ -324,10 +332,13 @@ impl<'de> Deserialize<'de> for CredentialSourceVar {
     where
         D: serde::Deserializer<'de>,
     {
-        // Read-back validation: a stored descriptor is later
-        // trusted for passthrough, so a source variable must
-        // at least be a credential-shaped name (the exact
+        // Read-back shape validation only: a source variable
+        // must at least be a credential-shaped name (the exact
         // form/scope match is ResolvedCredential's check).
+        // This does not make a stored variable trusted for
+        // passthrough — any `GEECTL_*` name or the agent
+        // socket variable passes; see ResolvedCredential's
+        // trust boundary.
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Shadow {
@@ -374,16 +385,27 @@ fn is_credential_var_name(name: &str) -> bool {
 pub const SSH_AGENT_SOCKET_VAR: &str = "SSH_AUTH_SOCK";
 
 /// Which SSH key a key-carrying credential names, and so
-/// what signing additionally needs: a private-key file
-/// signs alone, a public-key file needs the agent (or the
-/// private half beside it), and a fingerprint names an
-/// agent-held key outright. A descriptor that did not
-/// distinguish these would send a consumer mounting exactly
-/// the named file to a signing failure it cannot diagnose.
+/// what signing additionally needs: an unencrypted
+/// private-key file signs alone, a public-key file needs
+/// the agent (or the private half beside it), and a
+/// fingerprint names an agent-held key outright. A
+/// descriptor that did not distinguish these would send a
+/// consumer mounting exactly the named file to a signing
+/// failure it cannot diagnose. The kind does not
+/// distinguish an encrypted private-key file or a
+/// security-key (`sk-*`) handle file from an unencrypted
+/// private key: all three are [`Self::PrivateKeyFile`],
+/// and signing with the first two additionally needs the
+/// passphrase or the security-key device (geectl itself
+/// cannot sign with an encrypted key file — it never
+/// prompts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SshKeyKind {
-    /// A private-key file: mounting the file is sufficient.
+    /// A private-key file: mounting the file names the
+    /// key. An encrypted file or a security-key handle
+    /// still needs its passphrase or device to sign (see
+    /// the enum doc).
     PrivateKeyFile,
     /// A public-key file: the private half lives in an
     /// agent (reached via [`SSH_AGENT_SOCKET_VAR`]) or
@@ -440,14 +462,48 @@ const RESOLVED_CREDENTIAL_VERSION: u32 = 1;
 /// strict entry points), so a descriptor never describes a
 /// credential the resolver would refuse.
 ///
-/// The fields are private and read-back is validating: a
-/// stored descriptor whose form, scope, source variables,
-/// file path, fingerprint, or key kind no resolver could
-/// have produced is refused by `Deserialize`, so a forged
-/// or corrupted descriptor cannot steer a passthrough or
-/// mount at an unrelated variable or file. The serialized
-/// field and variant names are pinned, and a `version`
-/// field versions the format.
+/// The fields are private and read-back is validating,
+/// but only for shape: a stored descriptor whose form,
+/// scope, source variables, file path, fingerprint, or
+/// key kind are inconsistent with each other — a
+/// combination no resolver produces — is refused by
+/// `Deserialize`. Shape validation cannot tell a genuine
+/// descriptor from a consistent forgery: another instance
+/// alias's variables, or an arbitrary absolute file path
+/// in place of the secret file, are exactly the shape a
+/// resolver produces for that alias or file, so they read
+/// back accepted. The serialized field and variant names
+/// are pinned, and a `version` field versions the format.
+///
+/// # Trust boundary
+///
+/// A descriptor from a live resolution — returned by a
+/// `*_descriptor` / `*_with_descriptor` entry point in
+/// this process — describes the credential that resolution
+/// just validated, and its passthrough set and file path
+/// are the ones to expose or mount. A descriptor read
+/// back from storage (deserialized, however it was stored)
+/// is **untrusted**: it is a report and a fingerprint,
+/// not an authorization. Never pass through or mount what
+/// a read-back descriptor names. Before exposing or
+/// mounting anything, re-resolve live for the same
+/// destination and act on the fresh descriptor; compare
+/// the stored one against it only to detect that the
+/// supply changed:
+///
+/// ```text
+/// // stored: read back from disk — report/fingerprint only
+/// let live =
+///     EnvObsAuth::descriptor_for_url(url, default_url, instances)?;
+/// if live != stored { /* the credential supply changed */ }
+/// expose(live.passthrough_vars()); // never stored's
+/// mount(live.file_path());         // never stored's
+/// ```
+///
+/// The same boundary covers a standalone
+/// [`CredentialSourceVar`] read back on its own: any
+/// credential-shaped name passes its read-back check, so a
+/// stored passthrough list authorizes nothing either.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ResolvedCredential {
     #[serde(rename = "version")]
@@ -504,15 +560,20 @@ impl ResolvedCredential {
     /// placeholders: the `Env*` entry points resolve from
     /// one snapshot, so the origin map is that same
     /// snapshot's — the descriptor cannot name an origin
-    /// the resolution did not read from.
+    /// the resolution did not read from. Every variable the
+    /// descriptor names was read from that snapshot, so its
+    /// origin is present by construction; a missing name is
+    /// a wiring bug and fails closed instead of silently
+    /// leaving [`CredentialVarOrigin::CallerSupplied`] on an
+    /// `Env*` descriptor.
     fn stamp_origins(&mut self, origins: &HashMap<String, CredentialVarOrigin>) {
-        if let Some(origin) = origins.get(&self.source_var.name) {
-            self.source_var.origin = *origin;
-        }
-        if let Some(username_var) = &mut self.username_var
-            && let Some(origin) = origins.get(&username_var.name)
-        {
-            username_var.origin = *origin;
+        self.source_var.origin = *origins
+            .get(&self.source_var.name)
+            .expect("descriptor source variable was read from the stamped snapshot");
+        if let Some(username_var) = &mut self.username_var {
+            username_var.origin = *origins
+                .get(&username_var.name)
+                .expect("descriptor username variable was read from the stamped snapshot");
         }
     }
 
@@ -560,11 +621,18 @@ impl ResolvedCredential {
 
     /// The file the winning credential lives in, when the
     /// source is file-backed: a secret file named by a
-    /// `_FILE` variable, or an SSH key file. Always
-    /// absolute. `None` when the secret is the source
-    /// variable's own value, and for a Signature credential
-    /// naming an agent-held key by fingerprint (see
-    /// [`Self::key_fingerprint`]).
+    /// `_FILE` variable, or an SSH key file, absolutized at
+    /// resolution (no symlink resolution); only a working
+    /// directory that cannot be read leaves the configured
+    /// relative spelling. `None` when the secret is the
+    /// source variable's own value, and for a Signature
+    /// credential naming an agent-held key by fingerprint
+    /// (see [`Self::key_fingerprint`]). Mount this only
+    /// from a live resolution — a read-back descriptor's
+    /// path is untrusted (see the type doc). A path that is
+    /// not valid UTF-8 cannot be serialized in a text
+    /// format (JSON serialization fails rather than
+    /// lossy-converting), so such a descriptor is live-only.
     pub fn file_path(&self) -> Option<&Path> {
         self.file_path.as_deref()
     }
@@ -595,13 +663,14 @@ impl ResolvedCredential {
     }
 
     /// The private-key path beside a public-key file
-    /// (`id_ed25519.pub` → `id_ed25519`), when the key kind
-    /// is [`SshKeyKind::PublicKeyFile`] and the file name
-    /// carries the `.pub` suffix: signing uses the agent or
-    /// this companion file, so a mount that must work
-    /// without the agent mounts both. The companion may not
-    /// exist — the agent may be the private half's only
-    /// home.
+    /// (`id_ed25519.pub` → `id_ed25519`; a certificate file
+    /// `id_ed25519-cert.pub` → `id_ed25519` too), when the
+    /// key kind is [`SshKeyKind::PublicKeyFile`] and the
+    /// file name carries the `.pub` suffix: signing uses
+    /// the agent or this companion file, so a mount that
+    /// must work without the agent mounts both. The
+    /// companion may not exist — the agent may be the
+    /// private half's only home.
     pub fn companion_private_key_path(&self) -> Option<PathBuf> {
         if self.key_kind != Some(SshKeyKind::PublicKeyFile) {
             return None;
@@ -609,6 +678,12 @@ impl ResolvedCredential {
         let path = self.file_path.as_ref()?;
         let name = path.file_name()?.to_str()?;
         let stem = name.strip_suffix(".pub").filter(|stem| !stem.is_empty())?;
+        // A certificate file sits beside the private key it
+        // certifies: `id_ed25519-cert.pub` → `id_ed25519`.
+        let stem = stem
+            .strip_suffix("-cert")
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or(stem);
         Some(path.with_file_name(stem))
     }
 
@@ -621,7 +696,11 @@ impl ResolvedCredential {
     /// origin is [`CredentialVarOrigin::Dotenv`] is not in
     /// the process environment: the passthrough
     /// materializes it from the `.env` value, it does not
-    /// forward it from the environment.
+    /// forward it from the environment. Expose this set
+    /// only from a live resolution: on a read-back
+    /// descriptor it names whatever the stored form
+    /// claimed, which is untrusted — re-resolve first (see
+    /// the type doc).
     pub fn passthrough_vars(&self) -> Vec<CredentialSourceVar> {
         let mut vars: Vec<CredentialSourceVar> = self.username_var.iter().cloned().collect();
         vars.push(self.source_var.clone());
@@ -636,7 +715,8 @@ impl ResolvedCredential {
 
     /// The names of [`Self::passthrough_vars`]: the exact
     /// set a passthrough may expose, never a losing form's
-    /// or a shadowed scope's variable.
+    /// or a shadowed scope's variable. Live resolution
+    /// only, like [`Self::passthrough_vars`].
     pub fn source_vars(&self) -> Vec<&str> {
         let mut vars: Vec<&str> = self.username_var().into_iter().collect();
         vars.push(self.source_var());
@@ -646,11 +726,14 @@ impl ResolvedCredential {
         vars
     }
 
-    /// Validate a read-back descriptor: every field must be
-    /// one a resolver could have produced for this form and
-    /// scope, so a stored descriptor cannot be forged into
-    /// naming an unrelated variable or file for passthrough
-    /// or mount.
+    /// Validate a read-back descriptor's shape: the fields
+    /// must be consistent with this form and scope, the
+    /// combination a resolver produces. This rejects
+    /// inconsistent forgeries only — a consistent forgery
+    /// (another alias's variables, an arbitrary absolute
+    /// file path) is indistinguishable from a genuine
+    /// descriptor, so read-back stays untrusted for
+    /// passthrough and mount (see the type doc).
     fn validate(&self) -> Result<(), String> {
         if self.version != RESOLVED_CREDENTIAL_VERSION {
             return Err(format!(
@@ -781,15 +864,20 @@ impl ResolvedCredential {
         {
             return Err("key fingerprint is not a SHA256: fingerprint".to_string());
         }
-        if let Some(path) = &self.file_path {
-            let text = path
-                .to_str()
-                .ok_or_else(|| "descriptor file path is not valid UTF-8".to_string())?;
-            if text.is_empty() || has_control_chars(text) || !path.is_absolute() {
-                return Err(format!(
-                    "descriptor file path {text:?} is not an absolute path"
-                ));
-            }
+        if let Some(path) = &self.file_path
+            && (path.as_os_str().is_empty() || !path.is_absolute())
+        {
+            // Only absoluteness is shape-checked: control
+            // characters and non-UTF-8 bytes are legal in a
+            // file name and a resolver can produce such a
+            // path, so read-back must not refuse the shape
+            // (a format that cannot carry a non-UTF-8 path
+            // fails at serialization time instead). Shape
+            // validation is not authorization either way
+            // (see the type doc).
+            return Err(format!(
+                "descriptor file path {path:?} is not an absolute path"
+            ));
         }
         Ok(())
     }
@@ -1892,10 +1980,10 @@ fn is_sha256_fingerprint(value: &str) -> bool {
 /// `ssh-keygen` finds it at signing time). Anything else is a
 /// `ConfigError` naming the path. The classification is
 /// returned beside the key so the descriptor describes
-/// which kind won — private file signs alone, public file
-/// needs the agent or the companion private file — instead
-/// of leaving a consumer to re-read and re-classify the
-/// file.
+/// which kind won — an unencrypted private file signs
+/// alone, a public file needs the agent or the companion
+/// private file — instead of leaving a consumer to
+/// re-read and re-classify the file.
 fn validate_signature_key_file(
     path: &Path,
     open_file: SecretFileOpener<'_>,
@@ -10054,10 +10142,11 @@ mod tests {
 
     #[test]
     fn descriptor_read_back_rejects_forged_inconsistent_fields() {
-        // A stored descriptor is later trusted for passthrough
-        // and mount: read-back must refuse a form/scope/source
-        // combination no resolver produces, instead of handing
-        // back an arbitrary variable and file to expose.
+        // Read-back shape validation refuses a form/scope/
+        // source combination no resolver produces. It does
+        // not make a stored descriptor trusted: a consistent
+        // forgery reads back (next test), so passthrough and
+        // mount must re-resolve live.
         let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
         let valid = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&empty_files()))
             .unwrap()
@@ -10116,8 +10205,8 @@ mod tests {
         }
 
         // A file-backed descriptor forged to a relative path
-        // or to no file is refused; the genuine one (always
-        // absolute) reads back.
+        // or to no file is refused; the genuine one
+        // (absolutized at resolution) reads back.
         let map = vars(&[(OBS_APIKEY_FILE_VAR, "/run/secrets/token")]);
         let secret = files(&[("/run/secrets/token", "tok")]);
         let valid = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&secret))
@@ -10164,6 +10253,102 @@ mod tests {
                 serde_json::from_value::<ResolvedCredential>(forged).is_err(),
                 "{name} must be refused on read-back"
             );
+        }
+    }
+
+    #[test]
+    fn descriptor_read_back_accepts_consistent_forgery_so_it_is_untrusted() {
+        // Shape validation cannot distinguish a consistent
+        // forgery from a genuine descriptor: another alias's
+        // variables and an arbitrary absolute file path are
+        // exactly what a resolver produces for that alias or
+        // file. Both read back accepted, passthrough set and
+        // file path naming the forged targets — which is why
+        // a read-back descriptor is a report/fingerprint,
+        // never an authorization to pass through or mount,
+        // and consumers re-resolve live first.
+        let forged_file: ResolvedCredential = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "effective_scope": "plain",
+            "winning_form": "obs-basic",
+            "source_var": {"name": "GEECTL_OBS_PASSWORD_FILE", "origin": "process-env"},
+            "username_var": {"name": "GEECTL_OBS_USERNAME", "origin": "process-env"},
+            "file_path": "/etc/shadow",
+            "key_fingerprint": null,
+            "key_kind": null,
+        }))
+        .unwrap();
+        assert_eq!(forged_file.file_path(), Some(Path::new("/etc/shadow")));
+
+        let forged_alias: ResolvedCredential = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "effective_scope": {"alias": "other"},
+            "winning_form": "obs-basic",
+            "source_var": {"name": "GEECTL_OBS_PASSWORD_OTHER", "origin": "dotenv"},
+            "username_var": {"name": "GEECTL_OBS_USERNAME_OTHER", "origin": "dotenv"},
+            "file_path": null,
+            "key_fingerprint": null,
+            "key_kind": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            forged_alias.source_vars(),
+            vec!["GEECTL_OBS_USERNAME_OTHER", "GEECTL_OBS_PASSWORD_OTHER"]
+        );
+
+        // A standalone source variable read back on its own
+        // is equally forgeable: any credential-shaped name
+        // (or the agent socket variable) passes.
+        for name in ["GEECTL_OBS_PASSWORD_OTHER", SSH_AGENT_SOCKET_VAR] {
+            let var: CredentialSourceVar = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "origin": "process-env",
+            }))
+            .unwrap();
+            assert_eq!(var.name(), name);
+        }
+    }
+
+    #[test]
+    fn descriptor_file_path_round_trips_control_chars() {
+        // A secret file whose name carries a control
+        // character is legal and a resolver can describe it;
+        // the descriptor must round-trip its own
+        // serialization instead of failing its read-back.
+        let descriptor = ResolvedCredential::new(
+            CredentialScope::Plain,
+            CredentialForm::ObsBasic,
+            OBS_PASSWORD_FILE_VAR.to_string(),
+            Some(OBS_USERNAME_VAR.to_string()),
+            Some(PathBuf::from("/run/secrets/pass\nword")),
+            None,
+            None,
+        );
+        let back: ResolvedCredential =
+            serde_json::from_str(&serde_json::to_string(&descriptor).unwrap()).unwrap();
+        assert_eq!(back, descriptor);
+
+        // A non-UTF-8 path (a non-UTF-8 working directory
+        // absolutized onto a relative source) cannot be
+        // serialized in a text format: JSON serialization
+        // fails closed rather than lossy-converting, so
+        // such a descriptor is live-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(
+                b"/run/secrets/pass\xffword".to_vec(),
+            ));
+            let descriptor = ResolvedCredential::new(
+                CredentialScope::Plain,
+                CredentialForm::ObsBasic,
+                OBS_PASSWORD_FILE_VAR.to_string(),
+                Some(OBS_USERNAME_VAR.to_string()),
+                Some(path),
+                None,
+                None,
+            );
+            assert!(serde_json::to_string(&descriptor).is_err());
         }
     }
 
@@ -10340,6 +10525,23 @@ mod tests {
         assert_eq!(passthrough[2].name(), SSH_AGENT_SOCKET_VAR);
         assert_eq!(passthrough[2].origin(), CredentialVarOrigin::ProcessEnv);
         assert_eq!(descriptor.key_fingerprint(), None);
+
+        // A certificate public-key file's companion is the
+        // private key it certifies, not the `-cert` stem.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key-cert.pub"),
+        ]);
+        let key = files(&[(
+            "/run/secrets/obs-key-cert.pub",
+            "ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@example",
+        )]);
+        let descriptor = obs_descriptor(&map, &empty_files(), &key).unwrap();
+        assert_eq!(descriptor.key_kind(), Some(SshKeyKind::PublicKeyFile));
+        assert_eq!(
+            descriptor.companion_private_key_path().as_deref(),
+            Some(Path::new("/run/secrets/obs-key"))
+        );
 
         // Agent fingerprint: no file, the fingerprint and
         // the agent dependency described.
