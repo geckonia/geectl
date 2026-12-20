@@ -47,7 +47,9 @@
 //! A consumer that must select, pass through, mount, or
 //! fingerprint exactly the credential resolution picks reads
 //! a [`ResolvedCredential`] descriptor — effective scope,
-//! winning form, source variable(s), file path, no secret
+//! winning form, source variable(s) with their origins
+//! (process environment vs the opt-in `.env` file), file
+//! path, SSH key kind and agent dependency, no secret
 //! values — from the `*_descriptor` entry points below,
 //! instead of mirroring the precedence rules. The descriptor
 //! is built in the same pass that resolves the credential,
@@ -164,7 +166,13 @@ impl Credentials {
 /// plain scope serves the configured default, and another
 /// instance's credentials are never forwarded (see
 /// [`resolve_obs_for_url`]).
+///
+/// The serialized spelling (`plain` / `{"alias": "..."}`) is
+/// a stable contract, pinned by explicit serde names: a
+/// stored descriptor stays readable across renames of the
+/// Rust variants.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CredentialScope {
     /// The plain variables (`GEECTL_OBS_*`, `GEECTL_GITEA_*`,
     /// `GEECTL_SCM_*` without an alias suffix).
@@ -188,6 +196,17 @@ impl CredentialScope {
     pub fn is_plain(&self) -> bool {
         matches!(self, CredentialScope::Plain)
     }
+
+    /// The env-var suffix this scope's variables carry: empty
+    /// for the plain scope, `_<ALIAS>` (uppercased) for an
+    /// alias scope — the one spelling every variable name in
+    /// a descriptor is checked against.
+    fn var_suffix(&self) -> String {
+        match self {
+            CredentialScope::Plain => String::new(),
+            CredentialScope::Alias(alias) => format!("_{}", alias.to_ascii_uppercase()),
+        }
+    }
 }
 
 /// The credential form that won resolution. Within one OBS
@@ -195,7 +214,11 @@ impl CredentialScope {
 /// Basic, and a password beside an SSH key is refused rather
 /// than described as either form; the Gitea and SCM forms
 /// are the single forms their resolvers read.
+///
+/// The serialized spelling is the [`Self::as_str`] name,
+/// pinned by explicit serde names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CredentialForm {
     /// OBS username + SSH key (HTTP Signature, preferred).
     ObsSignature,
@@ -227,13 +250,186 @@ impl CredentialForm {
     }
 }
 
+/// Where one descriptor variable's value came from. The
+/// `Env*` entry points resolve from a snapshot that merges
+/// the opt-in `.env` file under the process environment, so
+/// a variable name alone does not say where a passthrough
+/// reads the value: a `.env`-only credential is absent from
+/// the process environment, and exposing exactly the named
+/// variables from there passes nothing. The origin is
+/// recorded per variable, so the descriptor is sufficient
+/// for passthrough and fingerprinting without mirroring the
+/// merge: process-environment and `.env` supplies of the
+/// same variable fingerprint differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialVarOrigin {
+    /// The real process environment.
+    ProcessEnv,
+    /// The opt-in `.env` file (`GEECTL_DOTENV=1`), filling a
+    /// name the process environment leaves unset.
+    Dotenv,
+    /// A caller-supplied [`VarLookup`]: the plain `resolve_*`
+    /// entry points resolve from the caller's own lookup, so
+    /// the origin is the caller's to know — the descriptor
+    /// records that honestly instead of guessing process
+    /// environment. The `Env*` entry points always record
+    /// [`Self::ProcessEnv`] or [`Self::Dotenv`].
+    CallerSupplied,
+}
+
+impl CredentialVarOrigin {
+    /// The stable name of the origin, matching the
+    /// serialized spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CredentialVarOrigin::ProcessEnv => "process-env",
+            CredentialVarOrigin::Dotenv => "dotenv",
+            CredentialVarOrigin::CallerSupplied => "caller-supplied",
+        }
+    }
+}
+
+/// One variable that supplied part of the winning
+/// credential, with the origin its value was read from.
+/// The name is a credential variable name (or
+/// [`SSH_AGENT_SOCKET_VAR`] in a passthrough list), never a
+/// value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct CredentialSourceVar {
+    #[serde(rename = "name")]
+    name: String,
+    #[serde(rename = "origin")]
+    origin: CredentialVarOrigin,
+}
+
+impl CredentialSourceVar {
+    fn new(name: String, origin: CredentialVarOrigin) -> Self {
+        CredentialSourceVar { name, origin }
+    }
+
+    /// The variable name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Where the variable's value was read from.
+    pub fn origin(&self) -> CredentialVarOrigin {
+        self.origin
+    }
+}
+
+impl<'de> Deserialize<'de> for CredentialSourceVar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Read-back validation: a stored descriptor is later
+        // trusted for passthrough, so a source variable must
+        // at least be a credential-shaped name (the exact
+        // form/scope match is ResolvedCredential's check).
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Shadow {
+            name: String,
+            origin: CredentialVarOrigin,
+        }
+        let shadow = Shadow::deserialize(deserializer)?;
+        if !is_credential_var_name(&shadow.name) {
+            return Err(serde::de::Error::custom(format!(
+                "not a credential variable name: {:?}",
+                shadow.name
+            )));
+        }
+        Ok(CredentialSourceVar {
+            name: shadow.name,
+            origin: shadow.origin,
+        })
+    }
+}
+
+/// Whether `name` is shaped like a variable a descriptor
+/// may name: a `GEECTL_*` credential variable, or the SSH
+/// agent socket variable a passthrough list carries.
+fn is_credential_var_name(name: &str) -> bool {
+    if name == SSH_AGENT_SOCKET_VAR {
+        return true;
+    }
+    name.strip_prefix("GEECTL_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+/// The environment variable naming the SSH agent socket.
+/// Signing with an agent-held key (a fingerprint, or a
+/// public-key file whose private half the agent holds)
+/// reaches the agent through this variable, so it is part
+/// of the passthrough set for those forms — see
+/// [`ResolvedCredential::agent_socket_var`]. It is read
+/// from the process environment by the signing child; the
+/// `.env` merge never supplies it.
+pub const SSH_AGENT_SOCKET_VAR: &str = "SSH_AUTH_SOCK";
+
+/// Which SSH key a key-carrying credential names, and so
+/// what signing additionally needs: a private-key file
+/// signs alone, a public-key file needs the agent (or the
+/// private half beside it), and a fingerprint names an
+/// agent-held key outright. A descriptor that did not
+/// distinguish these would send a consumer mounting exactly
+/// the named file to a signing failure it cannot diagnose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshKeyKind {
+    /// A private-key file: mounting the file is sufficient.
+    PrivateKeyFile,
+    /// A public-key file: the private half lives in an
+    /// agent (reached via [`SSH_AGENT_SOCKET_VAR`]) or
+    /// beside the public file (see
+    /// [`ResolvedCredential::companion_private_key_path`]).
+    PublicKeyFile,
+    /// An agent-held key named by its `SHA256:` fingerprint:
+    /// no file, signing reaches the agent via
+    /// [`SSH_AGENT_SOCKET_VAR`].
+    AgentFingerprint,
+}
+
+impl SshKeyKind {
+    /// The stable name of the kind, matching the serialized
+    /// spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SshKeyKind::PrivateKeyFile => "private-key-file",
+            SshKeyKind::PublicKeyFile => "public-key-file",
+            SshKeyKind::AgentFingerprint => "agent-fingerprint",
+        }
+    }
+
+    /// Whether signing with this kind reaches an SSH agent
+    /// and so depends on [`SSH_AGENT_SOCKET_VAR`].
+    pub fn needs_agent(&self) -> bool {
+        matches!(
+            self,
+            SshKeyKind::PublicKeyFile | SshKeyKind::AgentFingerprint
+        )
+    }
+}
+
+/// The serialized descriptor format version this build
+/// writes and reads. A stored descriptor of any other
+/// version is refused on read-back rather than silently
+/// reinterpreted.
+const RESOLVED_CREDENTIAL_VERSION: u32 = 1;
+
 /// A resolved credential described without its secret: the
 /// effective scope, the winning form, and the variable(s)
-/// that supplied it. A consumer that must select, pass
-/// through, mount, or fingerprint exactly the credential
-/// geectl resolves — and no shadowed scope's or losing
-/// form's — reads this instead of mirroring the precedence
-/// rules.
+/// that supplied it, each with its origin. A consumer that
+/// must select, pass through, mount, or fingerprint exactly
+/// the credential geectl resolves — and no shadowed scope's
+/// or losing form's — reads this instead of mirroring the
+/// precedence rules.
 ///
 /// No field carries a secret value, and none carries the
 /// username value: `Debug` and the serialized form are safe
@@ -243,45 +439,405 @@ impl CredentialForm {
 /// closed, a missing one is `MissingCredentials` on the
 /// strict entry points), so a descriptor never describes a
 /// credential the resolver would refuse.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// The fields are private and read-back is validating: a
+/// stored descriptor whose form, scope, source variables,
+/// file path, fingerprint, or key kind no resolver could
+/// have produced is refused by `Deserialize`, so a forged
+/// or corrupted descriptor cannot steer a passthrough or
+/// mount at an unrelated variable or file. The serialized
+/// field and variant names are pinned, and a `version`
+/// field versions the format.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct ResolvedCredential {
+    #[serde(rename = "version")]
+    version: u32,
+    #[serde(rename = "effective_scope")]
+    effective_scope: CredentialScope,
+    #[serde(rename = "winning_form")]
+    winning_form: CredentialForm,
+    #[serde(rename = "source_var")]
+    source_var: CredentialSourceVar,
+    #[serde(rename = "username_var")]
+    username_var: Option<CredentialSourceVar>,
+    #[serde(rename = "file_path")]
+    file_path: Option<PathBuf>,
+    #[serde(rename = "key_fingerprint")]
+    key_fingerprint: Option<String>,
+    #[serde(rename = "key_kind")]
+    key_kind: Option<SshKeyKind>,
+}
+
+impl ResolvedCredential {
+    /// Build the descriptor of one resolution. Internal:
+    /// only the resolvers construct descriptors, in the same
+    /// pass that validates the credential. Origins start as
+    /// [`CredentialVarOrigin::CallerSupplied`]; the `Env*`
+    /// entry points stamp the snapshot origins over them.
+    /// A relative `file_path` is absolutized against the
+    /// current directory, so mounting or fingerprinting it
+    /// from another directory names the same file the
+    /// resolver read.
+    fn new(
+        effective_scope: CredentialScope,
+        winning_form: CredentialForm,
+        source_var: String,
+        username_var: Option<String>,
+        file_path: Option<PathBuf>,
+        key_fingerprint: Option<String>,
+        key_kind: Option<SshKeyKind>,
+    ) -> Self {
+        ResolvedCredential {
+            version: RESOLVED_CREDENTIAL_VERSION,
+            effective_scope,
+            winning_form,
+            source_var: CredentialSourceVar::new(source_var, CredentialVarOrigin::CallerSupplied),
+            username_var: username_var
+                .map(|name| CredentialSourceVar::new(name, CredentialVarOrigin::CallerSupplied)),
+            file_path: file_path.map(|path| absolutize(&path)),
+            key_fingerprint,
+            key_kind,
+        }
+    }
+
+    /// Stamp the snapshot origins over the caller-supplied
+    /// placeholders: the `Env*` entry points resolve from
+    /// one snapshot, so the origin map is that same
+    /// snapshot's — the descriptor cannot name an origin
+    /// the resolution did not read from.
+    fn stamp_origins(&mut self, origins: &HashMap<String, CredentialVarOrigin>) {
+        if let Some(origin) = origins.get(&self.source_var.name) {
+            self.source_var.origin = *origin;
+        }
+        if let Some(username_var) = &mut self.username_var
+            && let Some(origin) = origins.get(&username_var.name)
+        {
+            username_var.origin = *origin;
+        }
+    }
+
+    /// The descriptor format version.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
     /// The scope the winning credential was read from.
-    pub effective_scope: CredentialScope,
+    pub fn effective_scope(&self) -> &CredentialScope {
+        &self.effective_scope
+    }
+
     /// The form that won precedence in that scope.
-    pub winning_form: CredentialForm,
+    pub fn winning_form(&self) -> CredentialForm {
+        self.winning_form
+    }
+
     /// The variable that supplied the secret or key: the
     /// value variable (`GEECTL_OBS_PASSWORD`), the file
     /// variable (`GEECTL_OBS_PASSWORD_FILE`), or the SSH-key
     /// variable (`GEECTL_OBS_SSH_KEY`), in the effective
     /// scope's spelling.
-    pub source_var: String,
+    pub fn source_var(&self) -> &str {
+        &self.source_var.name
+    }
+
+    /// Where [`Self::source_var`]'s value was read from.
+    pub fn source_var_origin(&self) -> CredentialVarOrigin {
+        self.source_var.origin
+    }
+
     /// The username variable beside [`Self::source_var`],
     /// for the forms that carry a username (OBS Signature
     /// and Basic); `None` for token and git-key forms.
-    pub username_var: Option<String>,
+    pub fn username_var(&self) -> Option<&str> {
+        self.username_var.as_ref().map(|var| var.name.as_str())
+    }
+
+    /// Where [`Self::username_var`]'s value was read from,
+    /// when the form carries a username.
+    pub fn username_var_origin(&self) -> Option<CredentialVarOrigin> {
+        self.username_var.as_ref().map(|var| var.origin)
+    }
+
     /// The file the winning credential lives in, when the
     /// source is file-backed: a secret file named by a
-    /// `_FILE` variable, or an SSH key file. `None` when
-    /// the secret is the source variable's own value, and
-    /// for a Signature credential naming an agent-held key
-    /// by fingerprint (see [`Self::key_fingerprint`]).
-    pub file_path: Option<PathBuf>,
+    /// `_FILE` variable, or an SSH key file. Always
+    /// absolute. `None` when the secret is the source
+    /// variable's own value, and for a Signature credential
+    /// naming an agent-held key by fingerprint (see
+    /// [`Self::key_fingerprint`]).
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+
     /// The `SHA256:` fingerprint naming an agent-held key,
     /// for a Signature credential with no key file. A
     /// fingerprint is a public-key identifier, not a secret.
-    pub key_fingerprint: Option<String>,
-}
+    pub fn key_fingerprint(&self) -> Option<&str> {
+        self.key_fingerprint.as_deref()
+    }
 
-impl ResolvedCredential {
-    /// Every variable that supplied the winning credential,
-    /// the username variable first when the form carries
-    /// one: the exact set a passthrough may expose, never a
-    /// losing form's or a shadowed scope's variable.
-    pub fn source_vars(&self) -> Vec<&str> {
-        let mut vars: Vec<&str> = self.username_var.as_deref().into_iter().collect();
-        vars.push(&self.source_var);
+    /// Which SSH key the credential names, for the
+    /// key-carrying forms (OBS Signature, Gitea SSH key);
+    /// `None` for password and token forms.
+    pub fn key_kind(&self) -> Option<SshKeyKind> {
+        self.key_kind
+    }
+
+    /// The agent socket variable signing depends on, when
+    /// the key kind reaches an agent (a public-key file or
+    /// an agent fingerprint): [`SSH_AGENT_SOCKET_VAR`],
+    /// read from the process environment. `None` when the
+    /// credential signs or authenticates without an agent.
+    pub fn agent_socket_var(&self) -> Option<&'static str> {
+        self.key_kind
+            .filter(|kind| kind.needs_agent())
+            .map(|_| SSH_AGENT_SOCKET_VAR)
+    }
+
+    /// The private-key path beside a public-key file
+    /// (`id_ed25519.pub` → `id_ed25519`), when the key kind
+    /// is [`SshKeyKind::PublicKeyFile`] and the file name
+    /// carries the `.pub` suffix: signing uses the agent or
+    /// this companion file, so a mount that must work
+    /// without the agent mounts both. The companion may not
+    /// exist — the agent may be the private half's only
+    /// home.
+    pub fn companion_private_key_path(&self) -> Option<PathBuf> {
+        if self.key_kind != Some(SshKeyKind::PublicKeyFile) {
+            return None;
+        }
+        let path = self.file_path.as_ref()?;
+        let name = path.file_name()?.to_str()?;
+        let stem = name.strip_suffix(".pub").filter(|stem| !stem.is_empty())?;
+        Some(path.with_file_name(stem))
+    }
+
+    /// Every variable a passthrough may expose for this
+    /// credential, with origins: the username variable
+    /// first when the form carries one, then the source
+    /// variable, then the agent socket variable when
+    /// signing depends on the agent. Never a losing form's
+    /// or a shadowed scope's variable. A variable whose
+    /// origin is [`CredentialVarOrigin::Dotenv`] is not in
+    /// the process environment: the passthrough
+    /// materializes it from the `.env` value, it does not
+    /// forward it from the environment.
+    pub fn passthrough_vars(&self) -> Vec<CredentialSourceVar> {
+        let mut vars: Vec<CredentialSourceVar> = self.username_var.iter().cloned().collect();
+        vars.push(self.source_var.clone());
+        if let Some(agent_var) = self.agent_socket_var() {
+            vars.push(CredentialSourceVar::new(
+                agent_var.to_string(),
+                CredentialVarOrigin::ProcessEnv,
+            ));
+        }
         vars
     }
+
+    /// The names of [`Self::passthrough_vars`]: the exact
+    /// set a passthrough may expose, never a losing form's
+    /// or a shadowed scope's variable.
+    pub fn source_vars(&self) -> Vec<&str> {
+        let mut vars: Vec<&str> = self.username_var().into_iter().collect();
+        vars.push(self.source_var());
+        if let Some(agent_var) = self.agent_socket_var() {
+            vars.push(agent_var);
+        }
+        vars
+    }
+
+    /// Validate a read-back descriptor: every field must be
+    /// one a resolver could have produced for this form and
+    /// scope, so a stored descriptor cannot be forged into
+    /// naming an unrelated variable or file for passthrough
+    /// or mount.
+    fn validate(&self) -> Result<(), String> {
+        if self.version != RESOLVED_CREDENTIAL_VERSION {
+            return Err(format!(
+                "unsupported resolved-credential descriptor version {}",
+                self.version
+            ));
+        }
+        if let CredentialScope::Alias(alias) = &self.effective_scope
+            && (alias.is_empty()
+                || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || alias.eq_ignore_ascii_case("file"))
+        {
+            return Err(format!("invalid credential scope alias {alias:?}"));
+        }
+        let suffix = self.effective_scope.var_suffix();
+        let named = |base: &str| format!("{base}{suffix}");
+        // The shape a resolver produces for this form: the
+        // expected username var, the allowed source vars
+        // with whether each is file-backed, and the allowed
+        // key kinds.
+        struct Shape {
+            username: Option<String>,
+            sources: Vec<(String, bool)>,
+            key_kinds: &'static [Option<SshKeyKind>],
+        }
+        let shape = match self.winning_form {
+            CredentialForm::ObsSignature => Shape {
+                username: Some(named(OBS_USERNAME_VAR)),
+                sources: vec![(named(OBS_SSH_KEY_VAR), false)],
+                key_kinds: &[
+                    Some(SshKeyKind::PrivateKeyFile),
+                    Some(SshKeyKind::PublicKeyFile),
+                    Some(SshKeyKind::AgentFingerprint),
+                ],
+            },
+            CredentialForm::ObsBearer => Shape {
+                username: None,
+                sources: vec![
+                    (named(OBS_APIKEY_VAR), false),
+                    (named(OBS_APIKEY_FILE_VAR), true),
+                ],
+                key_kinds: &[None],
+            },
+            CredentialForm::ObsBasic => Shape {
+                username: Some(named(OBS_USERNAME_VAR)),
+                sources: vec![
+                    (named(OBS_PASSWORD_VAR), false),
+                    (named(OBS_PASSWORD_FILE_VAR), true),
+                ],
+                key_kinds: &[None],
+            },
+            CredentialForm::GiteaBearer => Shape {
+                username: None,
+                sources: vec![
+                    (named(GITEA_TOKEN_VAR), false),
+                    (named(GITEA_TOKEN_FILE_VAR), true),
+                ],
+                key_kinds: &[None],
+            },
+            CredentialForm::GiteaSshKey => Shape {
+                username: None,
+                sources: vec![(named(GITEA_SSH_KEY_VAR), false)],
+                key_kinds: &[Some(SshKeyKind::PrivateKeyFile)],
+            },
+            CredentialForm::ScmToken => {
+                if !self.effective_scope.is_plain() {
+                    return Err("the SCM token has no alias scope".to_string());
+                }
+                Shape {
+                    username: None,
+                    sources: vec![
+                        (SCM_TOKEN_VAR.to_string(), false),
+                        (SCM_TOKEN_FILE_VAR.to_string(), true),
+                    ],
+                    key_kinds: &[None],
+                }
+            }
+        };
+        if self.username_var() != shape.username.as_deref() {
+            return Err(format!(
+                "username variable {:?} does not match form {} in this scope",
+                self.username_var(),
+                self.winning_form.as_str()
+            ));
+        }
+        let Some((_, file_backed)) = shape
+            .sources
+            .iter()
+            .find(|(name, _)| name == self.source_var())
+        else {
+            return Err(format!(
+                "source variable {:?} does not match form {} in this scope",
+                self.source_var(),
+                self.winning_form.as_str()
+            ));
+        };
+        if !shape.key_kinds.contains(&self.key_kind) {
+            return Err(format!(
+                "key kind {:?} does not match form {}",
+                self.key_kind.map(|kind| kind.as_str()),
+                self.winning_form.as_str()
+            ));
+        }
+        // The file/fingerprint shape each form produces: a
+        // `_FILE` source and a key file carry a path, a
+        // value source carries none, and only an agent
+        // fingerprint carries a fingerprint (and no file).
+        let (want_file, want_fingerprint) = match self.key_kind {
+            Some(SshKeyKind::AgentFingerprint) => (false, true),
+            Some(_) => (true, false),
+            None => (*file_backed, false),
+        };
+        if self.file_path.is_some() != want_file {
+            return Err(format!(
+                "file path presence does not match form {} source {:?}",
+                self.winning_form.as_str(),
+                self.source_var()
+            ));
+        }
+        if self.key_fingerprint.is_some() != want_fingerprint {
+            return Err(format!(
+                "key fingerprint presence does not match form {}",
+                self.winning_form.as_str()
+            ));
+        }
+        if let Some(fingerprint) = &self.key_fingerprint
+            && !is_sha256_fingerprint(fingerprint)
+        {
+            return Err("key fingerprint is not a SHA256: fingerprint".to_string());
+        }
+        if let Some(path) = &self.file_path {
+            let text = path
+                .to_str()
+                .ok_or_else(|| "descriptor file path is not valid UTF-8".to_string())?;
+            if text.is_empty() || has_control_chars(text) || !path.is_absolute() {
+                return Err(format!(
+                    "descriptor file path {text:?} is not an absolute path"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for ResolvedCredential {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Shadow {
+            version: u32,
+            effective_scope: CredentialScope,
+            winning_form: CredentialForm,
+            source_var: CredentialSourceVar,
+            username_var: Option<CredentialSourceVar>,
+            file_path: Option<PathBuf>,
+            key_fingerprint: Option<String>,
+            key_kind: Option<SshKeyKind>,
+        }
+        let shadow = Shadow::deserialize(deserializer)?;
+        let descriptor = ResolvedCredential {
+            version: shadow.version,
+            effective_scope: shadow.effective_scope,
+            winning_form: shadow.winning_form,
+            source_var: shadow.source_var,
+            username_var: shadow.username_var,
+            file_path: shadow.file_path,
+            key_fingerprint: shadow.key_fingerprint,
+            key_kind: shadow.key_kind,
+        };
+        descriptor.validate().map_err(serde::de::Error::custom)?;
+        Ok(descriptor)
+    }
+}
+
+/// Absolutize `path` against the current directory without
+/// touching the filesystem (no symlink resolution: the
+/// described file is the configured one, not its target).
+/// A path that cannot be absolutized — the working
+/// directory is gone — is kept as configured; a relative
+/// credential file in a deleted directory fails to read
+/// before it is ever described, so this is a fallback, not
+/// a spelling a descriptor normally carries.
+fn absolutize(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// One resolution's credential and its descriptor, paired
@@ -1115,6 +1671,24 @@ pub fn resolve_obs_basic_descriptor(
     )?))
 }
 
+/// The plain-scope OBS Basic credential paired with its
+/// descriptor, from the one resolution; `None` when nothing
+/// is configured, the same refusals otherwise.
+pub fn resolve_obs_basic_with_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_obs_basic_with(
+        &CredentialScope::Plain,
+        OBS_USERNAME_VAR,
+        OBS_PASSWORD_VAR,
+        OBS_PASSWORD_FILE_VAR,
+        OBS_SSH_KEY_VAR,
+        vars,
+        read_file,
+    )?))
+}
+
 /// The same resolution as [`resolve_obs_basic`], but from the named
 /// variables: the plain names for the configured instance, the
 /// alias names (`GEECTL_OBS_USERNAME_<ALIAS>` and friends) for one
@@ -1162,14 +1736,15 @@ fn resolve_obs_basic_with(
             // the environment, and vice versa).
             let username =
                 validate_basic_username(&username).map_err(|e| config_error(username_var, e))?;
-            let descriptor = ResolvedCredential {
-                effective_scope: scope.clone(),
-                winning_form: CredentialForm::ObsBasic,
-                source_var: password.source_var.clone(),
-                username_var: Some(username_var.to_string()),
-                file_path: password.file_path.clone(),
-                key_fingerprint: None,
-            };
+            let descriptor = ResolvedCredential::new(
+                scope.clone(),
+                CredentialForm::ObsBasic,
+                password.source_var.clone(),
+                Some(username_var.to_string()),
+                password.file_path.clone(),
+                None,
+                None,
+            );
             let password = validate_basic_password(&password.value)
                 .map_err(|e| config_error(&password.source_var, e))?;
             Ok((Credentials::Basic { username, password }, Some(descriptor)))
@@ -1213,6 +1788,18 @@ pub fn resolve_obs_bearer_descriptor(
     read_file: FileReader<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
     Ok(optional_descriptor(resolve_obs_bearer_plain(
+        vars, read_file,
+    )?))
+}
+
+/// The plain-scope OBS Bearer credential paired with its
+/// descriptor, from the one resolution; `None` when nothing
+/// is configured, the same refusals otherwise.
+pub fn resolve_obs_bearer_with_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_obs_bearer_plain(
         vars, read_file,
     )?))
 }
@@ -1265,14 +1852,15 @@ fn resolve_obs_bearer_with(
             // The token names its own source on failure: a bad token
             // must not be attributed to the env variable when it came
             // from the file (or vice versa).
-            let descriptor = ResolvedCredential {
-                effective_scope: scope.clone(),
-                winning_form: CredentialForm::ObsBearer,
-                source_var: token.source_var.clone(),
-                username_var: None,
-                file_path: token.file_path.clone(),
-                key_fingerprint: None,
-            };
+            let descriptor = ResolvedCredential::new(
+                scope.clone(),
+                CredentialForm::ObsBearer,
+                token.source_var.clone(),
+                None,
+                token.file_path.clone(),
+                None,
+                None,
+            );
             let token = validate_bearer_token(&token.value)
                 .map_err(|e| config_error(&token.source_var, e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
@@ -1302,11 +1890,16 @@ fn is_sha256_fingerprint(value: &str) -> bool {
 /// misconfiguration) or an OpenSSH public key line (the
 /// private half then lives in an agent, or beside it, and
 /// `ssh-keygen` finds it at signing time). Anything else is a
-/// `ConfigError` naming the path.
+/// `ConfigError` naming the path. The classification is
+/// returned beside the key so the descriptor describes
+/// which kind won — private file signs alone, public file
+/// needs the agent or the companion private file — instead
+/// of leaving a consumer to re-read and re-classify the
+/// file.
 fn validate_signature_key_file(
     path: &Path,
     open_file: SecretFileOpener<'_>,
-) -> Result<SignatureKey, GeectlError> {
+) -> Result<(SignatureKey, SshKeyKind), GeectlError> {
     let (mode, content) = open_file(path).map_err(|e| {
         GeectlError::new(
             ErrorKind::ConfigError,
@@ -1343,7 +1936,10 @@ fn validate_signature_key_file(
                 ),
             ));
         }
-        return Ok(SignatureKey::File(path.to_path_buf()));
+        return Ok((
+            SignatureKey::File(path.to_path_buf()),
+            SshKeyKind::PrivateKeyFile,
+        ));
     }
     // A public key line: `<type> <base64> [comment]`, the
     // authorized_keys form. The type names are the OpenSSH key
@@ -1374,7 +1970,10 @@ fn validate_signature_key_file(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
     if is_public {
-        return Ok(SignatureKey::File(path.to_path_buf()));
+        return Ok((
+            SignatureKey::File(path.to_path_buf()),
+            SshKeyKind::PublicKeyFile,
+        ));
     }
     Err(GeectlError::new(
         ErrorKind::ConfigError,
@@ -1406,8 +2005,11 @@ fn resolve_obs_signature_with(
         (Some(username), Some(ssh_key)) => {
             let username = validate_signature_username(&username)
                 .map_err(|e| config_error(username_var, e))?;
-            let key = if is_sha256_fingerprint(ssh_key.trim()) {
-                SignatureKey::Fingerprint(ssh_key.trim().to_string())
+            let (key, key_kind) = if is_sha256_fingerprint(ssh_key.trim()) {
+                (
+                    SignatureKey::Fingerprint(ssh_key.trim().to_string()),
+                    SshKeyKind::AgentFingerprint,
+                )
             } else if ssh_key.trim().starts_with("SHA256:") {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
@@ -1430,14 +2032,15 @@ fn resolve_obs_signature_with(
                 SignatureKey::File(path) => (Some(path.clone()), None),
                 SignatureKey::Fingerprint(fingerprint) => (None, Some(fingerprint.clone())),
             };
-            let descriptor = ResolvedCredential {
-                effective_scope: scope.clone(),
-                winning_form: CredentialForm::ObsSignature,
-                source_var: ssh_key_var.to_string(),
-                username_var: Some(username_var.to_string()),
+            let descriptor = ResolvedCredential::new(
+                scope.clone(),
+                CredentialForm::ObsSignature,
+                ssh_key_var.to_string(),
+                Some(username_var.to_string()),
                 file_path,
                 key_fingerprint,
-            };
+                Some(key_kind),
+            );
             Ok((Credentials::Signature { username, key }, Some(descriptor)))
         }
         (Some(_), None) => Err(GeectlError::new(
@@ -1989,6 +2592,28 @@ pub fn resolve_obs_basic_for_url_optional_descriptor(
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
     Ok(optional_descriptor(resolve_obs_basic_for_url_inner(
+        url,
+        default_url,
+        instances,
+        vars,
+        read_file,
+        open_file,
+    )?))
+}
+
+/// The optional paired form of
+/// [`resolve_obs_basic_for_url_with_descriptor`]: `None`
+/// when nothing is configured at all, the same fail-closed
+/// refusals otherwise.
+pub fn resolve_obs_basic_for_url_optional_with_descriptor(
+    url: &str,
+    default_url: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_obs_basic_for_url_inner(
         url,
         default_url,
         instances,
@@ -2960,6 +3585,22 @@ pub fn resolve_gitea_bearer_descriptor(
     )?))
 }
 
+/// The plain-scope Gitea Bearer credential paired with its
+/// descriptor, from the one resolution; `None` when nothing
+/// is configured, the same refusals otherwise.
+pub fn resolve_gitea_bearer_with_descriptor(
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_gitea_bearer_with(
+        &CredentialScope::Plain,
+        GITEA_TOKEN_VAR,
+        GITEA_TOKEN_FILE_VAR,
+        vars,
+        read_file,
+    )?))
+}
+
 /// The same resolution as [`resolve_gitea_bearer`], but from the named
 /// variables: the plain names for the configured instance, the
 /// alias names (`GEECTL_GITEA_TOKEN_<ALIAS>` and friends) for one
@@ -2981,14 +3622,15 @@ fn resolve_gitea_bearer_with(
             // The token names its own source on failure: a bad token
             // must not be attributed to the env variable when it came
             // from the file (or vice versa).
-            let descriptor = ResolvedCredential {
-                effective_scope: scope.clone(),
-                winning_form: CredentialForm::GiteaBearer,
-                source_var: token.source_var.clone(),
-                username_var: None,
-                file_path: token.file_path.clone(),
-                key_fingerprint: None,
-            };
+            let descriptor = ResolvedCredential::new(
+                scope.clone(),
+                CredentialForm::GiteaBearer,
+                token.source_var.clone(),
+                None,
+                token.file_path.clone(),
+                None,
+                None,
+            );
             let token = validate_bearer_token(&token.value)
                 .map_err(|e| config_error(&token.source_var, e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
@@ -3008,7 +3650,7 @@ pub fn resolve_scm_token(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<String>, GeectlError> {
-    Ok(resolve_scm_token_resolved(vars, read_file)?.0)
+    Ok(resolve_scm_token_with_descriptor(vars, read_file)?.0)
 }
 
 /// The descriptor of the SCM token [`resolve_scm_token`]
@@ -3020,12 +3662,12 @@ pub fn resolve_scm_token_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
-    Ok(resolve_scm_token_resolved(vars, read_file)?.1)
+    Ok(resolve_scm_token_with_descriptor(vars, read_file)?.1)
 }
 
 /// The SCM token paired with its descriptor, from the one
 /// resolution; both `None` when nothing is configured.
-fn resolve_scm_token_resolved(
+pub fn resolve_scm_token_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<(Option<String>, Option<ResolvedCredential>), GeectlError> {
@@ -3036,14 +3678,15 @@ fn resolve_scm_token_resolved(
             // The failure names its own source: a bad token must not
             // be attributed to the env variable when it came from
             // the file (or vice versa).
-            let descriptor = ResolvedCredential {
-                effective_scope: CredentialScope::Plain,
-                winning_form: CredentialForm::ScmToken,
-                source_var: token.source_var.clone(),
-                username_var: None,
-                file_path: token.file_path.clone(),
-                key_fingerprint: None,
-            };
+            let descriptor = ResolvedCredential::new(
+                CredentialScope::Plain,
+                CredentialForm::ScmToken,
+                token.source_var.clone(),
+                None,
+                token.file_path.clone(),
+                None,
+                None,
+            );
             let token =
                 validate_scm_token(&token.value).map_err(|e| config_error(&token.source_var, e))?;
             Ok((Some(token), Some(descriptor)))
@@ -3105,22 +3748,36 @@ pub fn resolve_gitea_for_instance_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
-    let _ = url_for_alias(instances, alias)?;
     let (token_var, token_file_var) = gitea_alias_vars(alias);
     strict_resolved(
-        resolve_gitea_bearer_with(
-            &CredentialScope::Alias(alias.to_string()),
-            &token_var,
-            &token_file_var,
-            vars,
-            read_file,
-        )?,
+        resolve_gitea_for_instance_inner(alias, instances, vars, read_file)?,
         GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
                 "no Gitea token configured for instance {alias:?}; set {token_var} or {token_file_var}"
             ),
         ),
+    )
+}
+
+/// The `--instance` Gitea inner resolution: strictly the
+/// alias's own variables. The nothing-configured sentinel
+/// is the inner result the strict and optional wrappers
+/// judge; it never reaches a caller.
+fn resolve_gitea_for_instance_inner(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<ResolvedPair, GeectlError> {
+    let _ = url_for_alias(instances, alias)?;
+    let (token_var, token_file_var) = gitea_alias_vars(alias);
+    resolve_gitea_bearer_with(
+        &CredentialScope::Alias(alias.to_string()),
+        &token_var,
+        &token_file_var,
+        vars,
+        read_file,
     )
 }
 
@@ -3137,14 +3794,10 @@ pub fn resolve_gitea_for_instance_optional(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
-    let _ = url_for_alias(instances, alias)?;
-    let (token_var, token_file_var) = gitea_alias_vars(alias);
-    if vars(&token_var).is_none() && vars(&token_file_var).is_none() {
-        return Ok(None);
+    match resolve_gitea_for_instance_inner(alias, instances, vars, read_file)? {
+        (Credentials::None, _) => Ok(None),
+        (credentials, _) => Ok(Some(credentials)),
     }
-    Ok(Some(resolve_gitea_for_instance(
-        alias, instances, vars, read_file,
-    )?))
 }
 
 /// The optional descriptor form of
@@ -3157,12 +3810,22 @@ pub fn resolve_gitea_for_instance_optional_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
-    let _ = url_for_alias(instances, alias)?;
-    let (token_var, token_file_var) = gitea_alias_vars(alias);
-    if vars(&token_var).is_none() && vars(&token_file_var).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(resolve_gitea_for_instance_descriptor(
+    Ok(optional_descriptor(resolve_gitea_for_instance_inner(
+        alias, instances, vars, read_file,
+    )?))
+}
+
+/// The optional paired form of
+/// [`resolve_gitea_for_instance_with_descriptor`]: `None`
+/// when neither alias token variable is set, the same
+/// fail-closed refusals otherwise.
+pub fn resolve_gitea_for_instance_optional_with_descriptor(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+    Ok(optional_resolved(resolve_gitea_for_instance_inner(
         alias, instances, vars, read_file,
     )?))
 }
@@ -3496,7 +4159,7 @@ pub fn resolve_gitea_ssh_key(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    match resolve_gitea_ssh_key_resolved(vars, open_file)? {
+    match resolve_gitea_ssh_key_with_descriptor(vars, open_file)? {
         Some((credentials, _)) => Ok(credentials),
         None => Ok(Credentials::None),
     }
@@ -3509,12 +4172,13 @@ pub fn resolve_gitea_ssh_key_descriptor(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
-    Ok(resolve_gitea_ssh_key_resolved(vars, open_file)?.map(|(_, descriptor)| descriptor))
+    Ok(resolve_gitea_ssh_key_with_descriptor(vars, open_file)?.map(|(_, descriptor)| descriptor))
 }
 
 /// The plain-scope Gitea SSH key paired with its
-/// descriptor; `None` when the variable is not set.
-fn resolve_gitea_ssh_key_resolved(
+/// descriptor, from the one resolution; `None` when the
+/// variable is not set, the same refusals otherwise.
+pub fn resolve_gitea_ssh_key_with_descriptor(
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
@@ -3525,14 +4189,15 @@ fn resolve_gitea_ssh_key_resolved(
     let credentials = validate_gitea_ssh_key(&path, open_file)?;
     Ok(Some((
         credentials,
-        ResolvedCredential {
-            effective_scope: CredentialScope::Plain,
-            winning_form: CredentialForm::GiteaSshKey,
-            source_var: GITEA_SSH_KEY_VAR.to_string(),
-            username_var: None,
-            file_path: Some(path),
-            key_fingerprint: None,
-        },
+        ResolvedCredential::new(
+            CredentialScope::Plain,
+            CredentialForm::GiteaSshKey,
+            GITEA_SSH_KEY_VAR.to_string(),
+            None,
+            Some(path),
+            None,
+            Some(SshKeyKind::PrivateKeyFile),
+        ),
     )))
 }
 
@@ -3554,7 +4219,7 @@ pub fn resolve_gitea_ssh_key_for_instance(
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<Credentials>, GeectlError> {
     Ok(
-        resolve_gitea_ssh_key_for_instance_resolved(alias, instances, vars, open_file)?
+        resolve_gitea_ssh_key_for_instance_with_descriptor(alias, instances, vars, open_file)?
             .map(|(credentials, _)| credentials),
     )
 }
@@ -3574,14 +4239,16 @@ pub fn resolve_gitea_ssh_key_for_instance_descriptor(
     open_file: SecretFileOpener<'_>,
 ) -> Result<Option<ResolvedCredential>, GeectlError> {
     Ok(
-        resolve_gitea_ssh_key_for_instance_resolved(alias, instances, vars, open_file)?
+        resolve_gitea_ssh_key_for_instance_with_descriptor(alias, instances, vars, open_file)?
             .map(|(_, descriptor)| descriptor),
     )
 }
 
 /// The Gitea SSH key for one named instance paired with
-/// its descriptor, from the one resolution.
-fn resolve_gitea_ssh_key_for_instance_resolved(
+/// its descriptor, from the one resolution; `None` when
+/// neither variable is set, the same fail-closed refusals
+/// otherwise.
+pub fn resolve_gitea_ssh_key_for_instance_with_descriptor(
     alias: &str,
     instances: &[(String, String)],
     vars: VarLookup<'_>,
@@ -3607,14 +4274,15 @@ fn resolve_gitea_ssh_key_for_instance_resolved(
     let credentials = validate_gitea_ssh_key(&path, open_file)?;
     Ok(Some((
         credentials,
-        ResolvedCredential {
-            effective_scope: scope,
-            winning_form: CredentialForm::GiteaSshKey,
+        ResolvedCredential::new(
+            scope,
+            CredentialForm::GiteaSshKey,
             source_var,
-            username_var: None,
-            file_path: Some(path),
-            key_fingerprint: None,
-        },
+            None,
+            Some(path),
+            None,
+            Some(SshKeyKind::PrivateKeyFile),
+        ),
     )))
 }
 
@@ -3892,19 +4560,71 @@ fn load_dotenv_uncached() -> Result<Option<HashMap<String, String>>, GeectlError
 /// Merge one environment snapshot: the real process environment
 /// wins, and the `.env` file fills only the names the environment
 /// leaves unset. Pure, for tests: the process environment is not
-/// touched here.
+/// touched here. Test-only: production snapshots keep origins
+/// (see `merge_snapshot_with_origins`).
+#[cfg(test)]
 pub(crate) fn merge_snapshot(
     names: &[&str],
     real: &HashMap<String, String>,
     dotenv: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    merge_snapshot_with_origins(names, real, dotenv).values
+}
+
+/// One environment snapshot with the origin of every value:
+/// the merged values resolution reads, and whether each came
+/// from the process environment or the `.env` file. The
+/// descriptor entry points stamp these origins into the
+/// descriptor from the same snapshot that resolved the
+/// credential, so a `.env`-supplied variable is never
+/// described as process-environment passthrough.
+struct EnvSnapshot {
+    values: HashMap<String, String>,
+    origins: HashMap<String, CredentialVarOrigin>,
+}
+
+impl EnvSnapshot {
+    /// Stamp this snapshot's origins into a paired
+    /// resolution's descriptor.
+    fn stamped(
+        &self,
+        pair: (Credentials, ResolvedCredential),
+    ) -> (Credentials, ResolvedCredential) {
+        let (credentials, mut descriptor) = pair;
+        descriptor.stamp_origins(&self.origins);
+        (credentials, descriptor)
+    }
+
+    /// Stamp this snapshot's origins into an optional paired
+    /// resolution's descriptor.
+    fn stamped_optional(
+        &self,
+        pair: Option<(Credentials, ResolvedCredential)>,
+    ) -> Option<(Credentials, ResolvedCredential)> {
+        pair.map(|pair| self.stamped(pair))
+    }
+}
+
+/// Merge one environment snapshot keeping origins: the real
+/// process environment wins, and the `.env` file fills only
+/// the names the environment leaves unset. Pure, for tests.
+fn merge_snapshot_with_origins(
+    names: &[&str],
+    real: &HashMap<String, String>,
+    dotenv: &HashMap<String, String>,
+) -> EnvSnapshot {
+    let mut values = HashMap::new();
+    let mut origins = HashMap::new();
     for name in names {
-        if let Some(value) = real.get(*name).or_else(|| dotenv.get(*name)) {
-            map.insert(name.to_string(), value.clone());
+        if let Some(value) = real.get(*name) {
+            values.insert(name.to_string(), value.clone());
+            origins.insert(name.to_string(), CredentialVarOrigin::ProcessEnv);
+        } else if let Some(value) = dotenv.get(*name) {
+            values.insert(name.to_string(), value.clone());
+            origins.insert(name.to_string(), CredentialVarOrigin::Dotenv);
         }
     }
-    map
+    EnvSnapshot { values, origins }
 }
 
 /// Read the named environment variables once, into a map, merging
@@ -3930,6 +4650,12 @@ pub(crate) fn merge_snapshot(
 /// (see the `VarLookup` closures in the providers, and
 /// `crate::config`).
 pub(crate) fn snapshot_env(names: &[&str]) -> Result<HashMap<String, String>, GeectlError> {
+    Ok(snapshot_env_with_origins(names)?.values)
+}
+
+/// [`snapshot_env`] keeping each value's origin, for the
+/// descriptor entry points.
+fn snapshot_env_with_origins(names: &[&str]) -> Result<EnvSnapshot, GeectlError> {
     let mut real = HashMap::new();
     for name in names {
         if let Some(value) = crate::env::var_os(name) {
@@ -3940,7 +4666,7 @@ pub(crate) fn snapshot_env(names: &[&str]) -> Result<HashMap<String, String>, Ge
         }
     }
     let dotenv = load_dotenv()?.unwrap_or_default();
-    Ok(merge_snapshot(names, &real, &dotenv))
+    Ok(merge_snapshot_with_origins(names, &real, &dotenv))
 }
 
 /// One OBS credential destination: the URL credentials will
@@ -3968,6 +4694,12 @@ impl<'a> ObsTarget<'a> {
     pub fn destination(&self) -> &'a str {
         self.destination
     }
+
+    /// The configured default URL the plain variable scope
+    /// belongs to.
+    pub fn plain_scope_url(&self) -> &'a str {
+        self.plain_scope_url
+    }
 }
 
 /// OBS credentials from the process environment. See
@@ -3993,7 +4725,7 @@ impl EnvObsAuth {
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
         )
@@ -4023,7 +4755,7 @@ impl EnvObsAuth {
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
         )
@@ -4035,7 +4767,7 @@ impl EnvObsAuth {
     fn snapshot_for_url(
         url: &str,
         instances: &[(String, String)],
-    ) -> Result<HashMap<String, String>, GeectlError> {
+    ) -> Result<EnvSnapshot, GeectlError> {
         let mut names: Vec<String> = ObsScopeVars::plain()
             .names()
             .iter()
@@ -4050,7 +4782,7 @@ impl EnvObsAuth {
             );
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        snapshot_env(&refs)
+        snapshot_env_with_origins(&refs)
     }
 
     /// One environment snapshot for an instance resolution: the
@@ -4061,7 +4793,7 @@ impl EnvObsAuth {
         alias: &str,
         default_url: &str,
         instances: &[(String, String)],
-    ) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+    ) -> Result<EnvSnapshot, GeectlError> {
         // Plain variables only when the alias URL is also
         // the configured default (the cross-scope check
         // reads them); otherwise plain is never read, and a
@@ -4079,7 +4811,7 @@ impl EnvObsAuth {
             names.extend(ObsScopeVars::plain().names().iter().map(|n| n.to_string()));
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        snapshot_env(&refs)
+        snapshot_env_with_origins(&refs)
     }
 
     /// OBS credentials strictly for one named instance from the
@@ -4098,7 +4830,7 @@ impl EnvObsAuth {
             alias,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
         )
@@ -4122,7 +4854,7 @@ impl EnvObsAuth {
             alias,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
         )
@@ -4152,8 +4884,10 @@ impl EnvObsAuth {
             ssh_key_var,
         ];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        Ok(obs_instance_vars_set(alias, &|name| env.get(name).cloned()))
+        let env = snapshot_env_with_origins(&refs)?;
+        Ok(obs_instance_vars_set(alias, &|name| {
+            env.values.get(name).cloned()
+        }))
     }
 
     /// Whether any OBS credential variable is set anywhere in the
@@ -4240,13 +4974,40 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let env = Self::snapshot_for_url(url, instances)?;
-        resolve_obs_for_url_with_descriptor(
+        Ok(env.stamped(resolve_obs_for_url_with_descriptor(
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
+        )?))
+    }
+
+    /// The descriptor of the OBS credential for one typed
+    /// [`ObsTarget`] from the process environment, strictly:
+    /// the descriptor counterpart of
+    /// [`Self::credentials_for_target`], so a pinned
+    /// destination's consumer never re-derives the
+    /// plain-scope role to describe it.
+    pub fn descriptor_for_target(
+        target: ObsTarget<'_>,
+        instances: &[(String, String)],
+    ) -> Result<ResolvedCredential, GeectlError> {
+        Ok(Self::credentials_and_descriptor_for_target(target, instances)?.1)
+    }
+
+    /// The OBS credential for one typed [`ObsTarget`] paired
+    /// with its descriptor, from one environment snapshot
+    /// and one resolution.
+    pub fn credentials_and_descriptor_for_target(
+        target: ObsTarget<'_>,
+        instances: &[(String, String)],
+    ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
+        Self::credentials_and_descriptor_for_url(
+            target.destination,
+            target.plain_scope_url,
+            instances,
         )
     }
 
@@ -4258,14 +5019,9 @@ impl EnvObsAuth {
         default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
-        let env = Self::snapshot_for_url(url, instances)?;
-        resolve_obs_for_url_optional_descriptor(
-            url,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
-            &open_secret_file_production,
+        Ok(
+            Self::credentials_and_descriptor_for_url_optional(url, default_url, instances)?
+                .map(|(_, descriptor)| descriptor),
         )
     }
 
@@ -4290,14 +5046,14 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let env = Self::snapshot_for_instance(alias, default_url, instances)?;
-        resolve_obs_for_instance_with_descriptor(
+        Ok(env.stamped(resolve_obs_for_instance_with_descriptor(
             alias,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
             &open_secret_file_production,
-        )
+        )?))
     }
 
     /// The optional descriptor form of
@@ -4308,14 +5064,9 @@ impl EnvObsAuth {
         default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
-        let env = Self::snapshot_for_instance(alias, default_url, instances)?;
-        resolve_obs_for_instance_optional_descriptor(
-            alias,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
-            &open_secret_file_production,
+        Ok(
+            Self::credentials_and_descriptor_for_instance_optional(alias, default_url, instances)?
+                .map(|(_, descriptor)| descriptor),
         )
     }
 
@@ -4328,13 +5079,15 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = Self::snapshot_for_url(url, instances)?;
-        resolve_obs_for_url_optional_with_descriptor(
-            url,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
-            &open_secret_file_production,
+        Ok(
+            env.stamped_optional(resolve_obs_for_url_optional_with_descriptor(
+                url,
+                default_url,
+                instances,
+                &|name| env.values.get(name).cloned(),
+                &read_secret_file_production,
+                &open_secret_file_production,
+            )?),
         )
     }
 
@@ -4347,13 +5100,15 @@ impl EnvObsAuth {
         instances: &[(String, String)],
     ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let env = Self::snapshot_for_instance(alias, default_url, instances)?;
-        resolve_obs_for_instance_optional_with_descriptor(
-            alias,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
-            &open_secret_file_production,
+        Ok(
+            env.stamped_optional(resolve_obs_for_instance_optional_with_descriptor(
+                alias,
+                default_url,
+                instances,
+                &|name| env.values.get(name).cloned(),
+                &read_secret_file_production,
+                &open_secret_file_production,
+            )?),
         )
     }
 
@@ -4393,12 +5148,37 @@ pub struct EnvGiteaAuth;
 
 impl AuthProvider for EnvGiteaAuth {
     fn credentials(&self) -> Result<Credentials, GeectlError> {
-        let env = snapshot_env(&[GITEA_TOKEN_VAR, GITEA_TOKEN_FILE_VAR])?;
-        resolve_gitea_bearer(&|name| env.get(name).cloned(), &read_secret_file_production)
+        let env = snapshot_env_with_origins(&[GITEA_TOKEN_VAR, GITEA_TOKEN_FILE_VAR])?;
+        resolve_gitea_bearer(
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+        )
     }
 }
 
 impl EnvGiteaAuth {
+    /// The descriptor of the plain-scope Gitea credential
+    /// from the process environment: `None` when nothing is
+    /// configured. See [`resolve_gitea_bearer_descriptor`].
+    pub fn descriptor(&self) -> Result<Option<ResolvedCredential>, GeectlError> {
+        Ok(self
+            .credentials_and_descriptor()?
+            .map(|(_, descriptor)| descriptor))
+    }
+
+    /// The plain-scope Gitea credential paired with its
+    /// descriptor, from one environment snapshot and one
+    /// resolution; `None` when nothing is configured.
+    pub fn credentials_and_descriptor(
+        &self,
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let env = snapshot_env_with_origins(&[GITEA_TOKEN_VAR, GITEA_TOKEN_FILE_VAR])?;
+        Ok(env.stamped_optional(resolve_gitea_bearer_with_descriptor(
+            &|name| env.values.get(name).cloned(),
+            &read_secret_file_production,
+        )?))
+    }
+
     /// The environment variable names a Gitea URL resolution reads:
     /// the plain token variables, plus the alias token variables
     /// when an alias matches the URL. Shared by
@@ -4438,12 +5218,12 @@ impl EnvGiteaAuth {
     ) -> Result<Credentials, GeectlError> {
         let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = snapshot_env_with_origins(&refs)?;
         resolve_gitea_bearer_for_url(
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
         )
     }
@@ -4461,12 +5241,12 @@ impl EnvGiteaAuth {
     ) -> Result<Option<Credentials>, GeectlError> {
         let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = snapshot_env_with_origins(&refs)?;
         resolve_gitea_bearer_for_url_optional(
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
         )
     }
@@ -4503,11 +5283,11 @@ impl EnvGiteaAuth {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         let names = [token_var, token_file_var];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = snapshot_env_with_origins(&refs)?;
         resolve_gitea_for_instance(
             alias,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
         )
     }
@@ -4527,11 +5307,11 @@ impl EnvGiteaAuth {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         let names = [token_var, token_file_var];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
+        let env = snapshot_env_with_origins(&refs)?;
         resolve_gitea_for_instance_optional(
             alias,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
         )
     }
@@ -4559,13 +5339,35 @@ impl EnvGiteaAuth {
     ) -> Result<(Credentials, ResolvedCredential), GeectlError> {
         let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        resolve_gitea_bearer_for_url_with_descriptor(
+        let env = snapshot_env_with_origins(&refs)?;
+        Ok(env.stamped(resolve_gitea_bearer_for_url_with_descriptor(
             url,
             default_url,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
+        )?))
+    }
+
+    /// The optional paired form of
+    /// [`Self::credentials_and_descriptor_for_url`]: `None`
+    /// when nothing is configured at all.
+    pub fn credentials_and_descriptor_for_url_optional(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let names = Self::snapshot_names_for_url(url, instances)?;
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env_with_origins(&refs)?;
+        Ok(
+            env.stamped_optional(resolve_gitea_bearer_for_url_optional_with_descriptor(
+                url,
+                default_url,
+                instances,
+                &|name| env.values.get(name).cloned(),
+                &read_secret_file_production,
+            )?),
         )
     }
 
@@ -4577,15 +5379,9 @@ impl EnvGiteaAuth {
         default_url: &str,
         instances: &[(String, String)],
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
-        let names = Self::snapshot_names_for_url(url, instances)?;
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        resolve_gitea_bearer_for_url_optional_descriptor(
-            url,
-            default_url,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
+        Ok(
+            Self::credentials_and_descriptor_for_url_optional(url, default_url, instances)?
+                .map(|(_, descriptor)| descriptor),
         )
     }
 
@@ -4637,12 +5433,33 @@ impl EnvGiteaAuth {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         let names = [token_var, token_file_var];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        resolve_gitea_for_instance_with_descriptor(
+        let env = snapshot_env_with_origins(&refs)?;
+        Ok(env.stamped(resolve_gitea_for_instance_with_descriptor(
             alias,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &read_secret_file_production,
+        )?))
+    }
+
+    /// The optional paired form of
+    /// [`Self::credentials_and_descriptor_for_instance`]:
+    /// `None` when neither alias token variable is set.
+    pub fn credentials_and_descriptor_for_instance_optional(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let names = [token_var, token_file_var];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env_with_origins(&refs)?;
+        Ok(
+            env.stamped_optional(resolve_gitea_for_instance_optional_with_descriptor(
+                alias,
+                instances,
+                &|name| env.values.get(name).cloned(),
+                &read_secret_file_production,
+            )?),
         )
     }
 
@@ -4653,15 +5470,9 @@ impl EnvGiteaAuth {
         alias: &str,
         instances: &[(String, String)],
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
-        let (token_var, token_file_var) = gitea_alias_vars(alias);
-        let names = [token_var, token_file_var];
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let env = snapshot_env(&refs)?;
-        resolve_gitea_for_instance_optional_descriptor(
-            alias,
-            instances,
-            &|name| env.get(name).cloned(),
-            &read_secret_file_production,
+        Ok(
+            Self::credentials_and_descriptor_for_instance_optional(alias, instances)?
+                .map(|(_, descriptor)| descriptor),
         )
     }
 
@@ -4692,8 +5503,11 @@ pub struct GiteaSshKey;
 
 impl AuthProvider for GiteaSshKey {
     fn credentials(&self) -> Result<Credentials, GeectlError> {
-        let env = snapshot_env(&[GITEA_SSH_KEY_VAR])?;
-        resolve_gitea_ssh_key(&|name| env.get(name).cloned(), &open_secret_file_production)
+        let env = snapshot_env_with_origins(&[GITEA_SSH_KEY_VAR])?;
+        resolve_gitea_ssh_key(
+            &|name| env.values.get(name).cloned(),
+            &open_secret_file_production,
+        )
     }
 }
 impl GiteaSshKey {
@@ -4711,11 +5525,11 @@ impl GiteaSshKey {
     ) -> Result<Credentials, GeectlError> {
         let alias_var = gitea_ssh_key_alias_vars(alias);
         let names = [alias_var.as_str(), GITEA_SSH_KEY_VAR];
-        let env = snapshot_env(&names)?;
+        let env = snapshot_env_with_origins(&names)?;
         Ok(resolve_gitea_ssh_key_for_instance(
             alias,
             instances,
-            &|name| env.get(name).cloned(),
+            &|name| env.values.get(name).cloned(),
             &open_secret_file_production,
         )?
         .unwrap_or(Credentials::None))
@@ -4725,11 +5539,22 @@ impl GiteaSshKey {
     /// the process environment: `None` when the variable is
     /// not set. See [`resolve_gitea_ssh_key_descriptor`].
     pub fn descriptor(&self) -> Result<Option<ResolvedCredential>, GeectlError> {
-        let env = snapshot_env(&[GITEA_SSH_KEY_VAR])?;
-        resolve_gitea_ssh_key_descriptor(
-            &|name| env.get(name).cloned(),
+        Ok(self
+            .credentials_and_descriptor()?
+            .map(|(_, descriptor)| descriptor))
+    }
+
+    /// The plain-scope Gitea SSH key paired with its
+    /// descriptor, from one environment snapshot and one
+    /// resolution; `None` when the variable is not set.
+    pub fn credentials_and_descriptor(
+        &self,
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
+        let env = snapshot_env_with_origins(&[GITEA_SSH_KEY_VAR])?;
+        Ok(env.stamped_optional(resolve_gitea_ssh_key_with_descriptor(
+            &|name| env.values.get(name).cloned(),
             &open_secret_file_production,
-        )
+        )?))
     }
 
     /// The descriptor of the Gitea SSH key for one named
@@ -4743,14 +5568,29 @@ impl GiteaSshKey {
         alias: &str,
         instances: &[(String, String)],
     ) -> Result<Option<ResolvedCredential>, GeectlError> {
+        Ok(
+            Self::credentials_and_descriptor_for_instance(alias, instances)?
+                .map(|(_, descriptor)| descriptor),
+        )
+    }
+
+    /// The Gitea SSH key for one named instance paired with
+    /// its descriptor, from one environment snapshot and one
+    /// resolution; `None` when neither variable is set.
+    pub fn credentials_and_descriptor_for_instance(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError> {
         let alias_var = gitea_ssh_key_alias_vars(alias);
         let names = [alias_var.as_str(), GITEA_SSH_KEY_VAR];
-        let env = snapshot_env(&names)?;
-        resolve_gitea_ssh_key_for_instance_descriptor(
-            alias,
-            instances,
-            &|name| env.get(name).cloned(),
-            &open_secret_file_production,
+        let env = snapshot_env_with_origins(&names)?;
+        Ok(
+            env.stamped_optional(resolve_gitea_ssh_key_for_instance_with_descriptor(
+                alias,
+                instances,
+                &|name| env.values.get(name).cloned(),
+                &open_secret_file_production,
+            )?),
         )
     }
 }
@@ -8640,21 +9480,26 @@ mod tests {
         ];
         for (env, secret, key, form, source, username_var, file_path, fingerprint) in rows {
             let descriptor = obs_descriptor(&vars(&env), &files(&secret), &files(&key)).unwrap();
-            assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-            assert_eq!(descriptor.winning_form, form);
-            assert_eq!(descriptor.source_var, source);
-            assert_eq!(descriptor.username_var.as_deref(), username_var);
+            assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+            assert_eq!(descriptor.winning_form(), form);
+            assert_eq!(descriptor.source_var(), source);
+            assert_eq!(descriptor.username_var(), username_var);
             assert_eq!(
-                descriptor.file_path.as_deref(),
+                descriptor.file_path(),
                 file_path.map(Path::new),
                 "{descriptor:?}"
             );
-            assert_eq!(descriptor.key_fingerprint.as_deref(), fingerprint);
+            assert_eq!(descriptor.key_fingerprint(), fingerprint);
             // Winning form only: the source list is the username
             // variable (when the form carries one) plus the one
-            // winning source variable, never a losing form's.
+            // winning source variable, never a losing form's,
+            // plus the agent socket variable when signing
+            // depends on the agent (the fingerprint row).
             let mut expected: Vec<&str> = username_var.into_iter().collect();
             expected.push(source);
+            if fingerprint.is_some() {
+                expected.push(SSH_AGENT_SOCKET_VAR);
+            }
             assert_eq!(descriptor.source_vars(), expected);
             let rendered = format!("{descriptor:?}");
             assert!(!rendered.contains("losing-"), "{rendered}");
@@ -8683,12 +9528,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            descriptor.effective_scope,
-            CredentialScope::Alias("example".to_string())
+            descriptor.effective_scope(),
+            &CredentialScope::Alias("example".to_string())
         );
-        assert_eq!(descriptor.winning_form, CredentialForm::ObsBearer);
-        assert_eq!(descriptor.source_var, "GEECTL_OBS_APIKEY_EXAMPLE");
-        assert_eq!(descriptor.username_var, None);
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBearer);
+        assert_eq!(descriptor.source_var(), "GEECTL_OBS_APIKEY_EXAMPLE");
+        assert_eq!(descriptor.username_var(), None);
 
         // The alias scope empty and its URL also the default:
         // the plain scope is the effective scope.
@@ -8702,8 +9547,8 @@ mod tests {
             &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-        assert_eq!(descriptor.winning_form, CredentialForm::ObsBasic);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBasic);
 
         // The --instance and per-call entry points select the
         // same alias scope.
@@ -8734,16 +9579,16 @@ mod tests {
             .unwrap(),
         ] {
             assert_eq!(
-                descriptor.effective_scope,
-                CredentialScope::Alias("example".to_string())
+                descriptor.effective_scope(),
+                &CredentialScope::Alias("example".to_string())
             );
-            assert_eq!(descriptor.source_var, "GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+            assert_eq!(descriptor.source_var(), "GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
             assert_eq!(
-                descriptor.username_var.as_deref(),
+                descriptor.username_var(),
                 Some("GEECTL_OBS_USERNAME_EXAMPLE")
             );
             assert_eq!(
-                descriptor.file_path.as_deref(),
+                descriptor.file_path(),
                 Some(Path::new("/run/secrets/alias-pw"))
             );
         }
@@ -8825,8 +9670,8 @@ mod tests {
             &opener(&empty_files(), Some(0o100600)),
         )
         .unwrap();
-        assert_eq!(descriptor.winning_form, CredentialForm::ObsBasic);
-        assert_eq!(descriptor.source_var, OBS_PASSWORD_VAR);
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBasic);
+        assert_eq!(descriptor.source_var(), OBS_PASSWORD_VAR);
 
         let map = vars(&[
             (OBS_USERNAME_VAR, "alice"),
@@ -8857,10 +9702,10 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(credentials, Credentials::Bearer { .. }));
-        assert_eq!(descriptor.winning_form, CredentialForm::ObsBearer);
-        assert_eq!(descriptor.source_var, OBS_APIKEY_FILE_VAR);
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBearer);
+        assert_eq!(descriptor.source_var(), OBS_APIKEY_FILE_VAR);
         assert_eq!(
-            descriptor.file_path.as_deref(),
+            descriptor.file_path(),
             Some(Path::new("/run/secrets/obs-token"))
         );
     }
@@ -8917,9 +9762,11 @@ mod tests {
         let descriptor = obs_descriptor(&map, &empty_files(), &empty_files()).unwrap();
         assert_eq!(
             format!("{descriptor:?}"),
-            "ResolvedCredential { effective_scope: Plain, winning_form: ObsBearer, \
-             source_var: \"GEECTL_OBS_APIKEY\", username_var: None, file_path: None, \
-             key_fingerprint: None }"
+            "ResolvedCredential { version: 1, effective_scope: Plain, \
+             winning_form: ObsBearer, source_var: CredentialSourceVar { \
+             name: \"GEECTL_OBS_APIKEY\", origin: CallerSupplied }, \
+             username_var: None, file_path: None, key_fingerprint: None, \
+             key_kind: None }"
         );
     }
 
@@ -8937,11 +9784,11 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-        assert_eq!(descriptor.winning_form, CredentialForm::GiteaBearer);
-        assert_eq!(descriptor.source_var, GITEA_TOKEN_VAR);
-        assert_eq!(descriptor.username_var, None);
-        assert_eq!(descriptor.file_path, None);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form(), CredentialForm::GiteaBearer);
+        assert_eq!(descriptor.source_var(), GITEA_TOKEN_VAR);
+        assert_eq!(descriptor.username_var(), None);
+        assert_eq!(descriptor.file_path(), None);
         assert_eq!(descriptor.source_vars(), vec![GITEA_TOKEN_VAR]);
         let rendered = format!("{descriptor:?}");
         assert!(!rendered.contains("gitea-secret-distinctive"), "{rendered}");
@@ -8961,9 +9808,9 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(credentials, Credentials::Bearer { .. }));
-        assert_eq!(descriptor.source_var, GITEA_TOKEN_FILE_VAR);
+        assert_eq!(descriptor.source_var(), GITEA_TOKEN_FILE_VAR);
         assert_eq!(
-            descriptor.file_path.as_deref(),
+            descriptor.file_path(),
             Some(Path::new("/run/secrets/gitea-token"))
         );
 
@@ -8988,12 +9835,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            descriptor.effective_scope,
-            CredentialScope::Alias("example".to_string())
+            descriptor.effective_scope(),
+            &CredentialScope::Alias("example".to_string())
         );
-        assert_eq!(descriptor.source_var, "GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
+        assert_eq!(descriptor.source_var(), "GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
         assert_eq!(
-            descriptor.file_path.as_deref(),
+            descriptor.file_path(),
             Some(Path::new("/run/secrets/alias-token"))
         );
 
@@ -9006,7 +9853,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
 
         // The --instance entry point describes the alias
         // scope only, never the plain token.
@@ -9022,10 +9869,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            descriptor.effective_scope,
-            CredentialScope::Alias("example".to_string())
+            descriptor.effective_scope(),
+            &CredentialScope::Alias("example".to_string())
         );
-        assert_eq!(descriptor.source_var, "GEECTL_GITEA_TOKEN_EXAMPLE");
+        assert_eq!(descriptor.source_var(), "GEECTL_GITEA_TOKEN_EXAMPLE");
 
         // Missing, blank, and never-forwarded fail closed
         // exactly as the credential resolution does.
@@ -9093,13 +9940,13 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            descriptor.effective_scope,
-            CredentialScope::Alias("example".to_string())
+            descriptor.effective_scope(),
+            &CredentialScope::Alias("example".to_string())
         );
-        assert_eq!(descriptor.winning_form, CredentialForm::GiteaSshKey);
-        assert_eq!(descriptor.source_var, "GEECTL_GITEA_SSH_KEY_EXAMPLE");
+        assert_eq!(descriptor.winning_form(), CredentialForm::GiteaSshKey);
+        assert_eq!(descriptor.source_var(), "GEECTL_GITEA_SSH_KEY_EXAMPLE");
         assert_eq!(
-            descriptor.file_path.as_deref(),
+            descriptor.file_path(),
             Some(Path::new("/run/secrets/gitea-key"))
         );
 
@@ -9115,16 +9962,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-        assert_eq!(descriptor.source_var, GITEA_SSH_KEY_VAR);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+        assert_eq!(descriptor.source_var(), GITEA_SSH_KEY_VAR);
 
         // The plain source descriptor, and absence.
         let descriptor =
             resolve_gitea_ssh_key_descriptor(&lookup(&map), &opener(&key, Some(0o100600)))
                 .unwrap()
                 .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-        assert_eq!(descriptor.winning_form, CredentialForm::GiteaSshKey);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form(), CredentialForm::GiteaSshKey);
         let empty = vars(&[]);
         assert_eq!(
             resolve_gitea_ssh_key_descriptor(&lookup(&empty), &opener(&key, Some(0o100600)))
@@ -9164,10 +10011,10 @@ mod tests {
         let descriptor = resolve_scm_token_descriptor(&lookup(&map), &reader(&empty_files()))
             .unwrap()
             .unwrap();
-        assert_eq!(descriptor.effective_scope, CredentialScope::Plain);
-        assert_eq!(descriptor.winning_form, CredentialForm::ScmToken);
-        assert_eq!(descriptor.source_var, SCM_TOKEN_VAR);
-        assert_eq!(descriptor.file_path, None);
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+        assert_eq!(descriptor.winning_form(), CredentialForm::ScmToken);
+        assert_eq!(descriptor.source_var(), SCM_TOKEN_VAR);
+        assert_eq!(descriptor.file_path(), None);
         for rendered in [
             format!("{descriptor:?}"),
             serde_json::to_string(&descriptor).unwrap(),
@@ -9180,9 +10027,9 @@ mod tests {
         let descriptor = resolve_scm_token_descriptor(&lookup(&map), &reader(&secret))
             .unwrap()
             .unwrap();
-        assert_eq!(descriptor.source_var, SCM_TOKEN_FILE_VAR);
+        assert_eq!(descriptor.source_var(), SCM_TOKEN_FILE_VAR);
         assert_eq!(
-            descriptor.file_path.as_deref(),
+            descriptor.file_path(),
             Some(Path::new("/run/secrets/scm-token"))
         );
 
@@ -9203,6 +10050,511 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError, "{env:?}");
         }
+    }
+
+    #[test]
+    fn descriptor_read_back_rejects_forged_inconsistent_fields() {
+        // A stored descriptor is later trusted for passthrough
+        // and mount: read-back must refuse a form/scope/source
+        // combination no resolver produces, instead of handing
+        // back an arbitrary variable and file to expose.
+        let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
+        let valid = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&empty_files()))
+            .unwrap()
+            .unwrap();
+        let valid_json = serde_json::to_value(&valid).unwrap();
+        // The unmutated form reads back.
+        let back: ResolvedCredential = serde_json::from_value(valid_json.clone()).unwrap();
+        assert_eq!(back, valid);
+
+        let mutations: Vec<(&str, serde_json::Value)> = {
+            let mut rows: Vec<(&str, serde_json::Value)> = Vec::new();
+            let mut add = |name: &'static str, mutate: &dyn Fn(&mut serde_json::Value)| {
+                let mut value = valid_json.clone();
+                mutate(&mut value);
+                rows.push((name, value));
+            };
+            add("arbitrary source var", &|v| {
+                v["source_var"]["name"] = "AWS_SECRET_ACCESS_KEY".into()
+            });
+            add("other form's source var", &|v| {
+                v["source_var"]["name"] = "GEECTL_OBS_PASSWORD".into()
+            });
+            add("alias source var in plain scope", &|v| {
+                v["source_var"]["name"] = "GEECTL_OBS_APIKEY_EXAMPLE".into()
+            });
+            add(
+                "username on a token form",
+                &|v| {
+                    v["username_var"] =
+                        serde_json::json!({"name": "GEECTL_OBS_USERNAME", "origin": "process-env"})
+                },
+            );
+            add("file on a value source", &|v| {
+                v["file_path"] = "/etc/shadow".into()
+            });
+            add("fingerprint on a token form", &|v| {
+                v["key_fingerprint"] = TEST_FINGERPRINT.into()
+            });
+            add("key kind on a token form", &|v| {
+                v["key_kind"] = "private-key-file".into()
+            });
+            add("unknown version", &|v| v["version"] = 2.into());
+            add("unknown field", &|v| v["extra"] = true.into());
+            add("reserved alias", &|v| {
+                v["effective_scope"] = serde_json::json!({"alias": "file"});
+                v["source_var"]["name"] = "GEECTL_OBS_APIKEY_FILE".into();
+                v["file_path"] = "/run/secrets/token".into();
+            });
+            rows
+        };
+        for (name, forged) in mutations {
+            assert!(
+                serde_json::from_value::<ResolvedCredential>(forged).is_err(),
+                "{name} must be refused on read-back"
+            );
+        }
+
+        // A file-backed descriptor forged to a relative path
+        // or to no file is refused; the genuine one (always
+        // absolute) reads back.
+        let map = vars(&[(OBS_APIKEY_FILE_VAR, "/run/secrets/token")]);
+        let secret = files(&[("/run/secrets/token", "tok")]);
+        let valid = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&secret))
+            .unwrap()
+            .unwrap();
+        let valid_json = serde_json::to_value(&valid).unwrap();
+        let back: ResolvedCredential = serde_json::from_value(valid_json.clone()).unwrap();
+        assert_eq!(back, valid);
+        for (name, mutate) in [
+            ("relative file path", "/run/secrets/token"),
+            ("missing file path", ""),
+        ] {
+            let mut forged = valid_json.clone();
+            if mutate.is_empty() {
+                forged["file_path"] = serde_json::Value::Null;
+            } else {
+                forged["file_path"] = "secrets/token".into();
+            }
+            assert!(
+                serde_json::from_value::<ResolvedCredential>(forged).is_err(),
+                "{name} must be refused on read-back"
+            );
+        }
+
+        // A Signature descriptor forged across key kinds:
+        // fingerprint kind with a file, private kind with a
+        // fingerprint, and a malformed fingerprint.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let valid = obs_descriptor(&map, &empty_files(), &empty_files()).unwrap();
+        let valid_json = serde_json::to_value(&valid).unwrap();
+        let back: ResolvedCredential = serde_json::from_value(valid_json.clone()).unwrap();
+        assert_eq!(back, valid);
+        for name in ["file beside fingerprint", "private kind", "bad fingerprint"] {
+            let mut forged = valid_json.clone();
+            match name {
+                "file beside fingerprint" => forged["file_path"] = "/etc/shadow".into(),
+                "private kind" => forged["key_kind"] = "private-key-file".into(),
+                _ => forged["key_fingerprint"] = "SHA256:not-a-fingerprint".into(),
+            }
+            assert!(
+                serde_json::from_value::<ResolvedCredential>(forged).is_err(),
+                "{name} must be refused on read-back"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_file_path_is_absolute_for_relative_source() {
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_PASSWORD_FILE_VAR, "secrets/obs-password"),
+        ]);
+        let secret = files(&[("secrets/obs-password", "pw")]);
+        let descriptor = obs_descriptor(&map, &secret, &empty_files()).unwrap();
+        assert!(
+            descriptor.file_path().is_some_and(Path::is_absolute),
+            "{descriptor:?}"
+        );
+    }
+
+    #[test]
+    fn descriptor_origins_distinguish_process_env_from_dotenv() {
+        // The snapshot merge records where each value came
+        // from: the process environment wins, `.env` fills
+        // only unset names, and the descriptor stamped from
+        // that snapshot carries the origins — a `.env`-only
+        // credential is not described as process-environment
+        // passthrough, and the two supplies fingerprint
+        // differently.
+        let real = vars(&[(OBS_USERNAME_VAR, "alice")]);
+        let dotenv = vars(&[
+            (OBS_USERNAME_VAR, "dotenv-alice"),
+            (OBS_PASSWORD_VAR, "dotenv-pw"),
+        ]);
+        let snapshot =
+            merge_snapshot_with_origins(&[OBS_USERNAME_VAR, OBS_PASSWORD_VAR], &real, &dotenv);
+        assert_eq!(snapshot.values[OBS_USERNAME_VAR], "alice");
+        assert_eq!(
+            snapshot.origins[OBS_USERNAME_VAR],
+            CredentialVarOrigin::ProcessEnv
+        );
+        assert_eq!(
+            snapshot.origins[OBS_PASSWORD_VAR],
+            CredentialVarOrigin::Dotenv
+        );
+
+        let (credentials, descriptor) = snapshot.stamped(
+            resolve_obs_basic_with_descriptor(&lookup(&snapshot.values), &reader(&empty_files()))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(matches!(credentials, Credentials::Basic { .. }));
+        assert_eq!(
+            descriptor.username_var_origin(),
+            Some(CredentialVarOrigin::ProcessEnv)
+        );
+        assert_eq!(descriptor.source_var_origin(), CredentialVarOrigin::Dotenv);
+        let passthrough = descriptor.passthrough_vars();
+        assert_eq!(passthrough.len(), 2);
+        assert_eq!(passthrough[0].name(), OBS_USERNAME_VAR);
+        assert_eq!(passthrough[0].origin(), CredentialVarOrigin::ProcessEnv);
+        assert_eq!(passthrough[1].name(), OBS_PASSWORD_VAR);
+        assert_eq!(passthrough[1].origin(), CredentialVarOrigin::Dotenv);
+
+        // The same variables supplied by the process
+        // environment alone describe — and serialize —
+        // differently from the `.env` supply.
+        let env_only = merge_snapshot_with_origins(
+            &[OBS_USERNAME_VAR, OBS_PASSWORD_VAR],
+            &vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]),
+            &vars(&[]),
+        );
+        let (_, env_descriptor) = env_only.stamped(
+            resolve_obs_basic_with_descriptor(&lookup(&env_only.values), &reader(&empty_files()))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_ne!(descriptor, env_descriptor);
+        assert_ne!(
+            serde_json::to_string(&descriptor).unwrap(),
+            serde_json::to_string(&env_descriptor).unwrap()
+        );
+
+        // The plain resolve_* entry points resolve from the
+        // caller's lookup and record that origin honestly.
+        let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
+        let descriptor = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&empty_files()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            descriptor.source_var_origin(),
+            CredentialVarOrigin::CallerSupplied
+        );
+    }
+
+    #[test]
+    fn env_descriptor_stamps_process_env_origin_and_target_mirrors_url() {
+        // The Env* entry points stamp snapshot origins: a
+        // process-environment credential reads ProcessEnv,
+        // and the typed-target forms describe the same
+        // resolution as the per-URL forms.
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _user = RestoreVar::remove(OBS_USERNAME_VAR);
+        let _pass = RestoreVar::remove(OBS_PASSWORD_VAR);
+        let _pass_file = RestoreVar::remove(OBS_PASSWORD_FILE_VAR);
+        let _key_file = RestoreVar::remove(OBS_APIKEY_FILE_VAR);
+        let _ssh = RestoreVar::remove(OBS_SSH_KEY_VAR);
+        let _key = RestoreVar::set(OBS_APIKEY_VAR, "env-token");
+        let descriptor = EnvObsAuth::descriptor_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(descriptor.source_var(), OBS_APIKEY_VAR);
+        assert_eq!(
+            descriptor.source_var_origin(),
+            CredentialVarOrigin::ProcessEnv
+        );
+        let target = ObsTarget::pinned("https://api.opensuse.org", "https://api.opensuse.org");
+        assert_eq!(target.plain_scope_url(), "https://api.opensuse.org");
+        assert_eq!(
+            EnvObsAuth::descriptor_for_target(target, &[]).unwrap(),
+            descriptor
+        );
+        let (credentials, paired) =
+            EnvObsAuth::credentials_and_descriptor_for_target(target, &[]).unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(paired, descriptor);
+    }
+
+    #[test]
+    fn signature_descriptor_describes_key_kind_and_agent_dependency() {
+        // Private-key file: signs alone, no agent variable
+        // in the passthrough set, no companion.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key"),
+        ]);
+        let key = files(&[(
+            "/run/secrets/obs-key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----",
+        )]);
+        let descriptor = obs_descriptor(&map, &empty_files(), &key).unwrap();
+        assert_eq!(descriptor.key_kind(), Some(SshKeyKind::PrivateKeyFile));
+        assert_eq!(descriptor.agent_socket_var(), None);
+        assert_eq!(descriptor.companion_private_key_path(), None);
+        assert_eq!(
+            descriptor.source_vars(),
+            vec![OBS_USERNAME_VAR, OBS_SSH_KEY_VAR]
+        );
+
+        // Public-key file: the private half is in the agent
+        // or beside it — the descriptor names the kind, the
+        // agent socket variable in the passthrough set, and
+        // the companion private path.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, "/run/secrets/obs-key.pub"),
+        ]);
+        let key = files(&[(
+            "/run/secrets/obs-key.pub",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@example",
+        )]);
+        let descriptor = obs_descriptor(&map, &empty_files(), &key).unwrap();
+        assert_eq!(descriptor.key_kind(), Some(SshKeyKind::PublicKeyFile));
+        assert_eq!(descriptor.agent_socket_var(), Some(SSH_AGENT_SOCKET_VAR));
+        assert_eq!(
+            descriptor.companion_private_key_path().as_deref(),
+            Some(Path::new("/run/secrets/obs-key"))
+        );
+        assert_eq!(
+            descriptor.source_vars(),
+            vec![OBS_USERNAME_VAR, OBS_SSH_KEY_VAR, SSH_AGENT_SOCKET_VAR]
+        );
+        let passthrough = descriptor.passthrough_vars();
+        assert_eq!(passthrough[2].name(), SSH_AGENT_SOCKET_VAR);
+        assert_eq!(passthrough[2].origin(), CredentialVarOrigin::ProcessEnv);
+        assert_eq!(descriptor.key_fingerprint(), None);
+
+        // Agent fingerprint: no file, the fingerprint and
+        // the agent dependency described.
+        let map = vars(&[
+            (OBS_USERNAME_VAR, "alice"),
+            (OBS_SSH_KEY_VAR, TEST_FINGERPRINT),
+        ]);
+        let descriptor = obs_descriptor(&map, &empty_files(), &empty_files()).unwrap();
+        assert_eq!(descriptor.key_kind(), Some(SshKeyKind::AgentFingerprint));
+        assert_eq!(descriptor.agent_socket_var(), Some(SSH_AGENT_SOCKET_VAR));
+        assert_eq!(descriptor.file_path(), None);
+        assert_eq!(descriptor.key_fingerprint(), Some(TEST_FINGERPRINT));
+        assert_eq!(
+            descriptor.source_vars(),
+            vec![OBS_USERNAME_VAR, OBS_SSH_KEY_VAR, SSH_AGENT_SOCKET_VAR]
+        );
+
+        // The Gitea SSH key is a private-key file.
+        let map = vars(&[(GITEA_SSH_KEY_VAR, "/run/secrets/gitea-key")]);
+        let key = files(&[(
+            "/run/secrets/gitea-key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----",
+        )]);
+        let descriptor =
+            resolve_gitea_ssh_key_descriptor(&lookup(&map), &opener(&key, Some(0o100600)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(descriptor.key_kind(), Some(SshKeyKind::PrivateKeyFile));
+        assert_eq!(descriptor.agent_socket_var(), None);
+    }
+
+    #[test]
+    fn descriptor_entry_points_mirror_every_resolver() {
+        // Paired plain-source forms: credential and
+        // descriptor from the one resolution, `None` when
+        // nothing is configured.
+        let empty = vars(&[]);
+        assert_eq!(
+            resolve_obs_basic_with_descriptor(&lookup(&empty), &reader(&empty_files()))
+                .unwrap()
+                .map(|(_, d)| d),
+            None
+        );
+        assert_eq!(
+            resolve_obs_bearer_with_descriptor(&lookup(&empty), &reader(&empty_files()))
+                .unwrap()
+                .map(|(_, d)| d),
+            None
+        );
+        assert_eq!(
+            resolve_gitea_bearer_with_descriptor(&lookup(&empty), &reader(&empty_files()))
+                .unwrap()
+                .map(|(_, d)| d),
+            None
+        );
+        assert_eq!(
+            resolve_scm_token_with_descriptor(&lookup(&empty), &reader(&empty_files())).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_gitea_ssh_key_with_descriptor(
+                &lookup(&empty),
+                &opener(&empty_files(), Some(0o100600))
+            )
+            .unwrap()
+            .map(|(_, d)| d),
+            None
+        );
+
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
+        let (credentials, descriptor) =
+            resolve_obs_basic_with_descriptor(&lookup(&map), &reader(&empty_files()))
+                .unwrap()
+                .unwrap();
+        assert!(matches!(credentials, Credentials::Basic { .. }));
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBasic);
+
+        let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
+        let (credentials, descriptor) =
+            resolve_obs_bearer_with_descriptor(&lookup(&map), &reader(&empty_files()))
+                .unwrap()
+                .unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBearer);
+
+        let map = vars(&[(GITEA_TOKEN_VAR, "tok")]);
+        let (credentials, descriptor) =
+            resolve_gitea_bearer_with_descriptor(&lookup(&map), &reader(&empty_files()))
+                .unwrap()
+                .unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(descriptor.winning_form(), CredentialForm::GiteaBearer);
+
+        let map = vars(&[(SCM_TOKEN_VAR, "tok")]);
+        let (token, descriptor) =
+            resolve_scm_token_with_descriptor(&lookup(&map), &reader(&empty_files())).unwrap();
+        assert_eq!(token.as_deref(), Some("tok"));
+        assert_eq!(descriptor.unwrap().winning_form(), CredentialForm::ScmToken);
+
+        let table = instances(&[("example", "https://gitea.example.org")]);
+        let key = files(&[(
+            "/run/secrets/gitea-key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----",
+        )]);
+        let map = vars(&[(GITEA_SSH_KEY_VAR, "/run/secrets/gitea-key")]);
+        let (credentials, descriptor) =
+            resolve_gitea_ssh_key_with_descriptor(&lookup(&map), &opener(&key, Some(0o100600)))
+                .unwrap()
+                .unwrap();
+        assert!(matches!(credentials, Credentials::SshKey { .. }));
+        assert_eq!(descriptor.winning_form(), CredentialForm::GiteaSshKey);
+        let (credentials, descriptor) = resolve_gitea_ssh_key_for_instance_with_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &opener(&key, Some(0o100600)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(credentials, Credentials::SshKey { .. }));
+        assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
+
+        // Optional paired Basic-only and Gitea instance
+        // forms: `None` when nothing is configured, the
+        // pair otherwise, from the one resolution.
+        assert_eq!(
+            resolve_obs_basic_for_url_optional_with_descriptor(
+                "https://api.opensuse.org",
+                "https://api.opensuse.org",
+                &[],
+                &lookup(&empty),
+                &reader(&empty_files()),
+                &opener(&empty_files(), Some(0o100600)),
+            )
+            .unwrap()
+            .map(|(_, d)| d),
+            None
+        );
+        let map = vars(&[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pw")]);
+        let (credentials, descriptor) = resolve_obs_basic_for_url_optional_with_descriptor(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &[],
+            &lookup(&map),
+            &reader(&empty_files()),
+            &opener(&empty_files(), Some(0o100600)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(credentials, Credentials::Basic { .. }));
+        assert_eq!(descriptor.winning_form(), CredentialForm::ObsBasic);
+
+        assert_eq!(
+            resolve_gitea_for_instance_optional_with_descriptor(
+                "example",
+                &table,
+                &lookup(&empty),
+                &reader(&empty_files()),
+            )
+            .unwrap()
+            .map(|(_, d)| d),
+            None
+        );
+        let map = vars(&[("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")]);
+        let (credentials, descriptor) = resolve_gitea_for_instance_optional_with_descriptor(
+            "example",
+            &table,
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(credentials, Credentials::Bearer { .. }));
+        assert_eq!(
+            descriptor.effective_scope(),
+            &CredentialScope::Alias("example".to_string())
+        );
+        // The optional credential and descriptor forms agree
+        // with the paired form.
+        assert!(matches!(
+            resolve_gitea_for_instance_optional(
+                "example",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files())
+            )
+            .unwrap(),
+            Some(Credentials::Bearer { .. })
+        ));
+        assert_eq!(
+            resolve_gitea_for_instance_optional_descriptor(
+                "example",
+                &table,
+                &lookup(&map),
+                &reader(&empty_files()),
+            )
+            .unwrap(),
+            Some(descriptor)
+        );
+    }
+
+    #[test]
+    fn descriptor_serialized_spelling_is_stable_and_versioned() {
+        let map = vars(&[(OBS_APIKEY_VAR, "tok")]);
+        let descriptor = resolve_obs_bearer_descriptor(&lookup(&map), &reader(&empty_files()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(descriptor.version(), 1);
+        assert_eq!(
+            serde_json::to_string(&descriptor).unwrap(),
+            r#"{"version":1,"effective_scope":"plain","winning_form":"obs-bearer","source_var":{"name":"GEECTL_OBS_APIKEY","origin":"caller-supplied"},"username_var":null,"file_path":null,"key_fingerprint":null,"key_kind":null}"#
+        );
+        let back: ResolvedCredential =
+            serde_json::from_str(&serde_json::to_string(&descriptor).unwrap()).unwrap();
+        assert_eq!(back, descriptor);
     }
 
     #[test]

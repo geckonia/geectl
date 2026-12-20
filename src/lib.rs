@@ -22,7 +22,8 @@
 //!   through, mount, or fingerprint exactly the credential
 //!   resolution picks reads its `auth::ResolvedCredential`
 //!   descriptor (effective scope, winning form, source
-//!   variables, file path, no secret values) instead of
+//!   variables with their origins, file path, SSH key kind
+//!   and agent dependency, no secret values) instead of
 //!   mirroring the precedence rules. No credentials are stored anywhere
 //!   here; the one stored session token is the OBS session
 //!   cookie, persisted only on opt-in (see `session_cookie`). A
