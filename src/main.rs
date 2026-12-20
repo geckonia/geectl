@@ -662,7 +662,7 @@ fn obs_auth_status(
         Ok(Some((Credentials::Basic { username, .. }, descriptor))) => json!({
             "status": "configured",
             "username": username,
-            "warning": obs_basic_fallback_warning(descriptor.effective_scope.alias()),
+            "warning": obs_basic_fallback_warning(descriptor.effective_scope().alias()),
         }),
         Ok(Some((credentials, _))) => credentials_status(Ok(credentials)),
         Ok(None) => credentials_status(Ok(Credentials::None)),
