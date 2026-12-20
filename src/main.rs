@@ -527,6 +527,24 @@ fn config_show_payload(
                 "default",
             ),
         };
+    // The buildcrab engine keys have no default: unset reads as
+    // null with source `default`, and selecting the engine
+    // without them refuses at build time.
+    let (build_buildcrab_binary, build_buildcrab_binary_source) =
+        match &effective.config.build_buildcrab_binary {
+            Some(binary) => (json!(binary), "config"),
+            None => (json!(null), "default"),
+        };
+    let (build_buildcrab_distro, build_buildcrab_distro_source) =
+        match &effective.config.build_buildcrab_distro {
+            Some(distro) => (json!(distro), "config"),
+            None => (json!(null), "default"),
+        };
+    let (build_buildcrab_distro_release, build_buildcrab_distro_release_source) =
+        match &effective.config.build_buildcrab_distro_release {
+            Some(release) => (json!(release), "config"),
+            None => (json!(null), "default"),
+        };
     // `--instance` names the OBS URL and its source: the
     // flagged alias's URL with source `flag`, else the effective
     // URL with its own source.
@@ -603,6 +621,12 @@ fn config_show_payload(
         "build_selinux_relabel_source": build_selinux_relabel_source,
         "build_repo_oss_fallback_url": build_repo_oss_fallback_url,
         "build_repo_oss_fallback_url_source": build_repo_oss_fallback_url_source,
+        "build_buildcrab_binary": build_buildcrab_binary,
+        "build_buildcrab_binary_source": build_buildcrab_binary_source,
+        "build_buildcrab_distro": build_buildcrab_distro,
+        "build_buildcrab_distro_source": build_buildcrab_distro_source,
+        "build_buildcrab_distro_release": build_buildcrab_distro_release,
+        "build_buildcrab_distro_release_source": build_buildcrab_distro_release_source,
         "instances": instances_json,
         "obs_auth": obs_auth_status(
             &obs_url,
@@ -759,6 +783,29 @@ fn render_config_show_text(payload: &serde_json::Value) -> String {
                 .as_str()
                 .unwrap_or(""),
             payload["build_repo_oss_fallback_url_source"]
+                .as_str()
+                .unwrap_or("")
+        ),
+        format!(
+            "build_buildcrab_binary: {} ({})",
+            payload["build_buildcrab_binary"].as_str().unwrap_or("-"),
+            payload["build_buildcrab_binary_source"]
+                .as_str()
+                .unwrap_or("")
+        ),
+        format!(
+            "build_buildcrab_distro: {} ({})",
+            payload["build_buildcrab_distro"].as_str().unwrap_or("-"),
+            payload["build_buildcrab_distro_source"]
+                .as_str()
+                .unwrap_or("")
+        ),
+        format!(
+            "build_buildcrab_distro_release: {} ({})",
+            payload["build_buildcrab_distro_release"]
+                .as_str()
+                .unwrap_or("-"),
+            payload["build_buildcrab_distro_release_source"]
                 .as_str()
                 .unwrap_or("")
         ),
