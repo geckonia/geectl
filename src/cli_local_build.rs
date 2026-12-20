@@ -1164,7 +1164,14 @@ fn render_build(record: &BuildRecord) -> String {
             lines.push(format!("engine-kind: {}", record.engine.name()));
         }
         if let Some(verdict) = &record.buildcrab_verdict {
-            lines.push(format!("buildcrab-verdict: {}", verdict.failure_summary()));
+            if verdict.is_success() {
+                lines.push(format!(
+                    "buildcrab-verdict: success ({} artifacts)",
+                    verdict.manifest.artifacts.len()
+                ));
+            } else {
+                lines.push(format!("buildcrab-verdict: {}", verdict.failure_summary()));
+            }
         }
         if record.root_reused {
             lines.push(format!("root: {} (reused)", record.root_path.display()));
