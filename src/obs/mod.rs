@@ -95,11 +95,14 @@
 //!   uses [`SrPayload::without_cleanup`]: accept with cleanup would
 //!   delete the devel package.
 //!
-//! Credentials come from geectl's auth surface (`EnvObsAuth`: Basic via `GEECTL_OBS_USERNAME` +
-//! `GEECTL_OBS_PASSWORD` or `GEECTL_OBS_PASSWORD_FILE`, or
-//! on instances supporting them, an OBS API token (Bearer)
-//! or Signature via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`
-//! — neither works against api.opensuse.org). Every remote operation needs
+//! Credentials come from geectl's auth surface (`EnvObsAuth`:
+//! Signature via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_SSH_KEY`,
+//! preferred — for api.opensuse.org the public key registers
+//! in SUSE ID at id.suse.com, not on the OBS profile — or
+//! Basic via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or
+//! `GEECTL_OBS_PASSWORD_FILE` as a fallback only, or an OBS API
+//! token (Bearer) on instances supporting it; api.opensuse.org
+//! rejects Bearer). Every remote operation needs
 //! credentials (see Credentials in `docs/architecture.md`): client
 //! construction refuses without them, before any backend is
 //! contacted. No credential

@@ -9,12 +9,15 @@
 //! `Authorization: Signature keyId="<login>",algorithm="ssh",headers="(created)",created=<unix time>,signature="<base64 SSHSIG>"`.
 //! The public key must be registered server-side on an
 //! instance that challenges Signature auth; no password
-//! crosses the wire. api.opensuse.org does not: it never
-//! offers a Signature challenge and has no SSH-key registry,
-//! so this credential does not work there — Basic is the only
-//! working OBS credential against it. SSH keys registered on
+//! crosses the wire. This is the preferred OBS credential,
+//! including against api.opensuse.org: there the public key
+//! registers in SUSE ID (id.suse.com, Settings → Credentials
+//! → Keys), not on the OBS profile, and the server then
+//! offers the `Signature` challenge. SSH keys registered on
 //! src.opensuse.org authenticate git/Gitea operations, not
-//! the OBS API.
+//! the OBS API. Basic auth is a fallback only, and a password
+//! source beside an SSH key in one scope is refused (see
+//! `crate::auth`).
 //!
 //! Signing goes through OpenSSH's `ssh-keygen`, the same tool osc
 //! uses: it covers every key type the server accepts (Ed25519,

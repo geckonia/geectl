@@ -712,8 +712,8 @@ pub fn run_build(
     // two-configs guard is the exception: it stays loud. Every
     // other command resolves the endpoint up front.
     let local_only = matches!(command, BuildCommand::CheckSonames { .. });
-    let (base, instances) = if local_only {
-        (String::new(), Vec::new())
+    let (base, default_url, instances) = if local_only {
+        (String::new(), String::new(), Vec::new())
     } else {
         obs_endpoint(instance)?
     };
@@ -751,7 +751,15 @@ pub fn run_build(
     {
         let query = query.clone().into_query(oldstate.clone());
         return results_all_instances(
-            &http, debug, &base, &instances, project, &query, &header, instance,
+            &http,
+            debug,
+            &base,
+            &default_url,
+            &instances,
+            project,
+            &query,
+            &header,
+            instance,
         );
     }
     // Credentials resolve once, before the command runs (see
@@ -759,7 +767,7 @@ pub fn run_build(
     // malformed set fails fast here, and a missing credential fails
     // closed before any backend is contacted — in dry-run as in
     // live runs.
-    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+    let credentials = EnvObsAuth::credentials_for_call(&base, &default_url, instance, &instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     // The build-log coordinates resolve after the client: a pasted
@@ -2431,13 +2439,17 @@ fn write_downloaded(output: &PathBuf, bytes: &[u8]) -> Result<(), GeectlError> {
 /// table, for credential resolution (see
 /// [`auth::dispatch_for_call`]). Credentials are NOT resolved here:
 /// they resolve once in `run_build`, the same in dry-run and live.
-pub(crate) fn obs_endpoint(
-    instance: Option<&str>,
-) -> Result<(String, Vec<(String, String)>), GeectlError> {
+/// The OBS endpoint triple: the call's base URL, the
+/// configured default URL (the plain credential scope's
+/// instance), and the `[instances]` table.
+pub(crate) type ObsEndpoint = (String, String, Vec<(String, String)>);
+
+pub(crate) fn obs_endpoint(instance: Option<&str>) -> Result<ObsEndpoint, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     Ok((
         config::obs_base_url(instance, &file_config)?,
+        config::obs_base_url(None, &file_config)?,
         file_config.instances,
     ))
 }
@@ -2761,10 +2773,12 @@ fn merged_endpoints(
 /// reports its own failure unchanged. Shared by `results
 /// --all-instances` and the build-link comment, so the two reads
 /// never drift apart.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_results_across_instances(
     http: &UreqClient,
     debug: &Debug,
     base: &str,
+    default_url: &str,
     instances: &[(String, String)],
     project: &str,
     query: &ResultsQuery,
@@ -2790,8 +2804,8 @@ pub(crate) fn read_results_across_instances(
         // guard — any other endpoint resolves per URL as before.
         let credentials = dispatch_for_call(
             instance.filter(|_| same_api_url(url, base).unwrap_or(false)),
-            |alias| EnvObsAuth::credentials_for_instance(alias, instances),
-            || EnvObsAuth::credentials_for_url(url, base, instances),
+            |alias| EnvObsAuth::credentials_for_instance(alias, default_url, instances),
+            || EnvObsAuth::credentials_for_url(url, default_url, instances),
         )?;
         let client =
             ObsClient::with_base_and_credentials(http, url, credentials)?.with_debug(debug.clone());
@@ -2837,14 +2851,23 @@ fn results_all_instances(
     http: &UreqClient,
     debug: &Debug,
     base: &str,
+    default_url: &str,
     instances: &[(String, String)],
     project: &str,
     query: &ResultsQuery,
     header: &str,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let outcomes =
-        read_results_across_instances(http, debug, base, instances, project, query, instance)?;
+    let outcomes = read_results_across_instances(
+        http,
+        debug,
+        base,
+        default_url,
+        instances,
+        project,
+        query,
+        instance,
+    )?;
     Ok((
         merged_results_payload(project, &outcomes),
         with_header(header, render_merged_results_text(&outcomes)),

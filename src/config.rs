@@ -445,7 +445,9 @@ pub fn obs_endpoint(
     file_config: &Config,
 ) -> Result<(String, Credentials), GeectlError> {
     let base = obs_base_url(instance, file_config)?;
-    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
+    let default_url = obs_base_url(None, file_config)?;
+    let credentials =
+        EnvObsAuth::credentials_for_call(&base, &default_url, instance, &file_config.instances)?;
     Ok((base, credentials))
 }
 
@@ -1230,13 +1232,17 @@ fn credential_env_hint(key: &str) -> String {
         return format!("{GITEA_TOKEN_VAR} (or {GITEA_TOKEN_FILE_VAR})");
     }
     if key.contains("obs") {
-        return format!("{OBS_USERNAME_VAR} + {OBS_PASSWORD_VAR} (or {OBS_PASSWORD_FILE_VAR})");
+        return format!(
+            "{OBS_USERNAME_VAR} + {OBS_SSH_KEY_VAR} (preferred), or {OBS_USERNAME_VAR} + {OBS_PASSWORD_VAR} (or {OBS_PASSWORD_FILE_VAR}) as a Basic fallback only"
+        );
     }
     if key.contains("token") || key.contains("api_key") || key.contains("apikey") {
         return format!("{GITEA_TOKEN_VAR} (or {GITEA_TOKEN_FILE_VAR})");
     }
     if key.contains("password") || key.contains("passwd") || key.contains("pass") {
-        return format!("{OBS_USERNAME_VAR} + {OBS_PASSWORD_VAR} (or {OBS_PASSWORD_FILE_VAR})");
+        return format!(
+            "{OBS_USERNAME_VAR} + {OBS_SSH_KEY_VAR} (preferred), or {OBS_USERNAME_VAR} + {OBS_PASSWORD_VAR} (or {OBS_PASSWORD_FILE_VAR}) as a Basic fallback only"
+        );
     }
     format!("the {OBS_USERNAME_VAR} / {GITEA_TOKEN_VAR} environment variables")
 }
@@ -1248,13 +1254,16 @@ pub const CONFIG_TEMPLATE: &str = r#"# geectl configuration — endpoint URLs, t
 #
 # Credentials are NEVER stored here. Pass them via the environment
 # (or mounted secret files):
-#   OBS:   GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD
-#          (or GEECTL_OBS_PASSWORD_FILE) — the only form
-#          api.opensuse.org accepts. GEECTL_OBS_APIKEY[_FILE]
-#          (Bearer) and GEECTL_OBS_USERNAME +
-#          GEECTL_OBS_SSH_KEY (Signature) work only on
-#          instances supporting them; neither works against
-#          api.opensuse.org.
+#   OBS:   GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY
+#          (SSH Signature, preferred; for api.opensuse.org
+#          register the public key in SUSE ID at id.suse.com,
+#          Settings → Credentials → Keys, not on the OBS
+#          profile). GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD
+#          (or GEECTL_OBS_PASSWORD_FILE) is a Basic fallback
+#          only, never beside the SSH key.
+#          GEECTL_OBS_APIKEY[_FILE] (Bearer) works only on
+#          instances supporting it; api.opensuse.org rejects
+#          Bearer (OBS tokens are trigger-scoped only).
 #   Gitea: GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)
 #          GEECTL_GITEA_SSH_KEY for git operations over SSH
 #          (or GEECTL_GITEA_SSH_KEY_<ALIAS> for one instance)

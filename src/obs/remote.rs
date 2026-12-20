@@ -80,7 +80,7 @@ use super::valid_entity_refs;
 use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
-use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::auth::{Credentials, OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT};
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -4843,7 +4843,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 format!(
-                    "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org), or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
+                    "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only, or configure a Bearer token and set the file-list user — for the selected credential scope, an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"
                 ),
             ));
         }
@@ -4877,14 +4877,14 @@ impl<'a> ObsClient<'a> {
                 return Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
                     format!(
-                        "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org), or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
+                        "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only, or configure a Bearer token and set the file-list user — for the selected credential scope, an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"
                     ),
                 ));
             }
             Credentials::SshKey { .. } => {
                 return Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    "cannot commit a file list with a git SSH key: OBS HTTP accepts Basic credentials (Bearer and SSH Signature only on instances supporting them; neither works against api.opensuse.org); a git SSH key alone cannot authenticate an HTTP request",
+                    "cannot commit a file list with a git SSH key: OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate an HTTP request",
                 ));
             }
         };
@@ -4899,7 +4899,9 @@ impl<'a> ObsClient<'a> {
             (None, None) => {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or, on Signature-supporting instances (not api.opensuse.org), a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
+                    format!(
+                        "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or {OBS_BEARER_USERNAME_GUIDANCE}"
+                    ),
                 ));
             }
         };
@@ -9265,7 +9267,9 @@ impl<'a> ObsClient<'a> {
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "creating a token requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY on Signature-supporting instances; not api.opensuse.org)",
+                format!(
+                    "creating a token requires an OBS username — an API token carries no username ({OBS_BEARER_USERNAME_GUIDANCE})"
+                ),
             ));
         };
         let mut query: Vec<(&str, &str)> =
@@ -9310,7 +9314,9 @@ impl<'a> ObsClient<'a> {
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "listing tokens requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY on Signature-supporting instances; not api.opensuse.org)",
+                format!(
+                    "listing tokens requires an OBS username — an API token carries no username ({OBS_BEARER_USERNAME_GUIDANCE})"
+                ),
             ));
         };
         let url = build_url(&self.base, &["person", login, "token"], &[]);
@@ -9345,7 +9351,9 @@ impl<'a> ObsClient<'a> {
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "deleting a token requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE, or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY on Signature-supporting instances; not api.opensuse.org)",
+                format!(
+                    "deleting a token requires an OBS username — an API token carries no username ({OBS_BEARER_USERNAME_GUIDANCE})"
+                ),
             ));
         };
         let url = build_url(
@@ -15101,7 +15109,12 @@ mod tests {
         assert!(err.to_string().contains("username"), "{err}");
         assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
         assert!(
-            err.to_string().contains("unset the OBS API key first"),
+            err.to_string().contains("SSH outranks the API key"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("unset the OBS API key first (GEECTL_OBS_APIKEY"),
             "{err}"
         );
         assert!(

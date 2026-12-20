@@ -536,7 +536,7 @@ pub fn run_gitea(
     // non-production host, or a non-bare --web-base override,
     // fails as InvalidInput once credentials resolve.
     let build_comment_link = if let GiteaCommand::BuildComment(args) = &command {
-        let (base, _) = crate::cli_build::obs_endpoint(instance)?;
+        let (base, _, _) = crate::cli_build::obs_endpoint(instance)?;
         Some(package_show_url(
             &args.project,
             &args.package,
@@ -652,7 +652,7 @@ pub fn run_gitea(
                     ),
                 ));
             }
-            let (base, instances) = crate::cli_build::obs_endpoint(instance)?;
+            let (base, default_url, instances) = crate::cli_build::obs_endpoint(instance)?;
             // Formed after the client build above, so an invalid
             // --web-base fails as InvalidInput once credentials
             // resolve.
@@ -666,6 +666,7 @@ pub fn run_gitea(
                 &http,
                 debug,
                 &base,
+                &default_url,
                 &instances,
                 &args.project,
                 &query,

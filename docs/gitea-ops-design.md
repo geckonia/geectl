@@ -258,7 +258,7 @@ threading; `None` on Gitea).
 `by_user`, `by_group`, `by_project`, or `by_package`, plus the comment),
 over `POST /request/{id}?cmd=changereviewstate` with the comment as the
 POST body. `approve` and `request_changes` act on the review asked of the
-acting user by default — the username from the OBS Basic credentials — and
+acting user by default — the username from the username-carrying OBS credentials (SSH Signature preferred, Basic fallback only) — and
 take the same `--user`, `--group`, `--project`, and `--package` target
 flags as `request add-review` for a review asked of a group, project, or
 package. The target flags address OBS reviews; a Gitea review is by the

@@ -13,17 +13,17 @@
 //!   entry generator with upstream NEWS extraction.
 //! - [`http`]: the HTTP client trait with a bounded timeout, plus a ureq
 //!   implementation.
-//! - [`auth`]: the credential types and resolution — OBS user/pass
-//!   (Basic), OBS username + SSH key (Signature, supporting instances only;
-//!   not api.opensuse.org), Gitea token
-//!   (Bearer), and the Gitea SSH key — resolved
-//!   from environment variables or mounted secret files. No
-//!   credentials are stored anywhere here; the one stored
-//!   session token is the OBS session cookie, persisted only
-//!   on opt-in (see `session_cookie`). A credential rejected
-//!   with 401 trips a persisted circuit breaker keyed by a
-//!   salted fingerprint, never the secret (see
-//!   `auth_breaker`).
+//! - [`auth`]: the credential types and resolution — OBS username
+//!   and SSH key (Signature, preferred; for api.opensuse.org the
+//!   public key registers in SUSE ID at id.suse.com), OBS
+//!   user/pass (Basic, fallback only), Gitea token (Bearer), and
+//!   the Gitea SSH key — resolved from environment variables or
+//!   mounted secret files. No credentials are stored anywhere
+//!   here; the one stored session token is the OBS session
+//!   cookie, persisted only on opt-in (see `session_cookie`). A
+//!   credential rejected with 401 trips a persisted circuit
+//!   breaker keyed by a salted fingerprint, never the secret
+//!   (see `auth_breaker`).
 //! - [`config`]: the XDG config file (endpoint URLs only, never
 //!   credentials) and the secure-write primitive.
 //! - [`cli`]: the clap CLI definition for every command group — the shipped

@@ -404,6 +404,7 @@ pub fn run_local_build(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
+    let default_url = config::obs_base_url(None, &file_config)?;
     // Credentials resolve strictly and eagerly for the leaves
     // that read from the server (see `auth::dispatch_for_call`):
     // a half-configured, conflicting, or malformed set fails fast
@@ -428,7 +429,12 @@ pub fn run_local_build(
             ObsClient::with_base_and_credentials(
                 &http,
                 &obs_url,
-                EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
+                EnvObsAuth::credentials_for_call(
+                    &obs_url,
+                    &default_url,
+                    instance,
+                    &file_config.instances,
+                )?,
             )?
             .with_debug(debug.clone()),
         )
@@ -2413,15 +2419,25 @@ mod tests {
         let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let _plain_ssh_key = RestoreVar::remove("GEECTL_OBS_SSH_KEY");
         let instances: Vec<(String, String)> = vec![];
-        let err = EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances)
-            .unwrap_err();
+        let err = EnvObsAuth::credentials_for_call(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            None,
+            &instances,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let http = FakeHttp::new();
         assert!(http.get_calls().is_empty());
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _plain_pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
-        match EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances)
-            .unwrap()
+        match EnvObsAuth::credentials_for_call(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            None,
+            &instances,
+        )
+        .unwrap()
         {
             Credentials::Basic { .. } => {}
             other => panic!("configured credentials resolve to basic auth, got {other:?}"),

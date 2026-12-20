@@ -21,8 +21,8 @@
 //! the renderer, not a gap — see the per-handler notes.
 //!
 //! Credentials in dry-run: this group fails fast on a half-configured
-//! credential (`GEECTL_OBS_USERNAME` with no password source or SSH
-//! key, or vice versa) before any work, in dry-run too — a dry run that cannot
+//! credential (`GEECTL_OBS_USERNAME` with no SSH key or password
+//! source, or vice versa) before any work, in dry-run too — a dry run that cannot
 //! be performed live is not a useful preview. An unconfigured pair
 //! resolves to `None` and the operations fail closed themselves when
 //! they need credentials. How the other groups handle a half-configured
@@ -241,11 +241,14 @@ pub struct CopyPackageArgs {
     /// configured one. The target's credentials come from the
     /// instance alias matching that URL in the config file's
     /// `[instances]` table
-    /// (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`;
-    /// `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` or
-    /// `GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`
-    /// only on instances supporting them — neither works against
-    /// api.opensuse.org;
+    /// (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`,
+    /// SSH Signature, preferred — for api.opensuse.org register
+    /// the public key in SUSE ID at id.suse.com, not on the OBS
+    /// profile; or `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>` as a
+    /// Basic fallback only, never beside the SSH key;
+    /// `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>` Bearer only on
+    /// instances supporting it — api.opensuse.org rejects
+    /// Bearer;
     /// see `auth::resolve_obs_for_url`) and the copy fails
     /// clearly when none are configured — the source instance's
     /// credentials are never forwarded to the target. The copy is
@@ -510,19 +513,23 @@ fn target_client<'a>(
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     // The source instance is the flagged one when `--instance` is
-    // set: the refusal compares `--to-api-url` against it, and the
-    // target resolves against it as the default.
-    let default_url = config::obs_base_url(instance, &file_config)?;
+    // set: the refusal compares `--to-api-url` against it. The
+    // target credentials resolve against the configured default
+    // (the plain scope's instance), so the same-instance
+    // SSH-key/password refusal fires when the target is the
+    // default under an alias.
+    let source_url = config::obs_base_url(instance, &file_config)?;
+    let default_url = config::obs_base_url(None, &file_config)?;
     // `--to-api-url` means another instance: pointing it at the
     // configured instance would silently take the degraded
     // client-side copy (no server copy, `--keep-link`/`--comment`
     // refused) instead of the same-instance server copy. Refuse it
     // with the fix — in dry-run too, before any read.
-    if same_api_url(api_url, &default_url)? {
+    if same_api_url(api_url, &source_url)? {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "--to-api-url points at the configured instance ({default_url}); omit --to-api-url for a same-instance copy"
+                "--to-api-url points at the configured instance ({source_url}); omit --to-api-url for a same-instance copy"
             ),
         ));
     }

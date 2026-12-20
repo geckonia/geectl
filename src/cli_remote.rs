@@ -83,8 +83,9 @@
 //! The JSON payload remains the complete record in every case.
 
 use crate::auth::{
-    Credentials, EnvGiteaAuth, FileReader, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
-    VarLookup, dispatch_for_call, read_secret_file_production, resolve_scm_token, snapshot_env,
+    Credentials, EnvGiteaAuth, FileReader, OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT,
+    SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR, VarLookup, dispatch_for_call, read_secret_file_production,
+    resolve_scm_token, snapshot_env,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
@@ -1342,7 +1343,7 @@ pub fn run_remote(
     // remote group touches OBS, so none builds its own. The
     // instances table is read once here for the arms that need it.
     let client = obs_client(&http, debug, instance)?;
-    let (_, instances) = obs_endpoint(instance)?;
+    let (_, _, instances) = obs_endpoint(instance)?;
     match command {
         RemoteCommand::Cat {
             project,
@@ -3152,11 +3153,12 @@ fn gitea_client_for_scmsync<'a>(
 /// error at resolution.
 pub(crate) fn obs_endpoint(
     instance: Option<&str>,
-) -> Result<(String, Vec<(String, String)>), GeectlError> {
+) -> Result<crate::cli_build::ObsEndpoint, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     Ok((
         config::obs_base_url(instance, &file_config)?,
+        config::obs_base_url(None, &file_config)?,
         file_config.instances,
     ))
 }
@@ -6608,10 +6610,10 @@ fn package_meta_json(meta: &PackageMeta) -> Value {
 /// token authenticates but names no user, so the missing input
 /// is the login and the refusal stays `ConfigError` per the
 /// `MissingCredentials` boundary in error.rs; with no usable
-/// credential at all the refusal is `MissingCredentials`. An API
-/// key set for the selected credential scope takes precedence
-/// over a Basic pair, and a Basic pair over an SSH key, so a
-/// set key wins until it is unset.
+/// credential at all the refusal is `MissingCredentials`. An
+/// SSH key set for the selected credential scope takes
+/// precedence over an API key and a Basic pair, and a password
+/// beside an SSH key is refused.
 fn resolve_whois_login(
     login: &Option<String>,
     credentials: &Credentials,
@@ -6627,14 +6629,16 @@ fn resolve_whois_login(
                 // boundary in error.rs. The override is the whois login.
                 Credentials::Bearer { .. } => Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE) or, on Signature-supporting instances (not api.opensuse.org), a username + SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
+                    format!(
+                        "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or {OBS_BEARER_USERNAME_GUIDANCE}"
+                    ),
                 )),
                 // No usable HTTP credential at all: an SSH key alone
                 // cannot authenticate HTTP either.
                 _ => Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
                     format!(
-                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org), or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"
+                        "remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"
                     ),
                 )),
             },
@@ -9623,7 +9627,12 @@ mod tests {
         assert!(err.to_string().contains("[LOGIN]"), "{err}");
         assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
         assert!(
-            err.to_string().contains("unset the OBS API key first"),
+            err.to_string().contains("SSH outranks the API key"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("unset the OBS API key first (GEECTL_OBS_APIKEY"),
             "{err}"
         );
         assert!(
@@ -9647,12 +9656,12 @@ mod tests {
             assert!(err.to_string().contains("GEECTL_OBS_APIKEY"), "{err}");
             assert!(
                 err.to_string()
-                    .contains("an API key takes precedence over a Basic pair, and a Basic pair over an SSH key"),
+                    .contains("an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"),
                 "{err}"
             );
             assert!(
                 err.to_string()
-                    .contains("configure a username/password pair (or a username + SSH key on Signature-supporting instances; not api.opensuse.org)"),
+                    .contains("configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only"),
                 "{err}"
             );
             assert!(

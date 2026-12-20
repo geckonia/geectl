@@ -46,35 +46,39 @@ local = "http://127.0.0.1:3001"
 ```
 
 ```sh
-GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_PASSWORD_EXAMPLE=...
-GEECTL_OBS_USERNAME_LOCAL=... GEECTL_OBS_PASSWORD_FILE_LOCAL=/run/secrets/local-password
+GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_SSH_KEY_EXAMPLE=~/.ssh/id_ed25519   # SSH key: preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys
+GEECTL_OBS_USERNAME_LOCAL=... GEECTL_OBS_PASSWORD_FILE_LOCAL=/run/secrets/local-password   # Basic: fallback only, never beside an SSH key
 GEECTL_OBS_APIKEY_EXAMPLE=...   # token: instances supporting Bearer only, rejected by api.opensuse.org
-GEECTL_OBS_USERNAME_EXAMPLE=... GEECTL_OBS_SSH_KEY_EXAMPLE=~/.ssh/id_ed25519   # SSH key: Signature-challenging instances only, not api.opensuse.org
 ```
 
-A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_PASSWORD_<ALIAS>` yourself (`GEECTL_OBS_SSH_KEY_<ALIAS>` only on Signature-supporting instances, not api.opensuse.org). `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
+A one-time migration from osc: `geectl config import-oscrc` reads `~/.config/osc/oscrc` once, on explicit request, and writes only the alias to apiurl mappings into `[instances]` — every section carrying a username, one named instance each; geectl never reads oscrc at runtime and never stores the password — set `GEECTL_OBS_SSH_KEY_<ALIAS>` yourself (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings → Credentials → Keys, not on the OBS profile), or `GEECTL_OBS_PASSWORD_<ALIAS>` as a Basic fallback only, never beside the SSH key. `--apiurl` imports just one section; `--alias` names the instance (only with `--apiurl` or a single importable section), defaulting to the section's `aliases` entry, else the apiurl host. Without `--oscrc` the file is `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`, else the legacy `~/.oscrc`.
 
-**Against api.opensuse.org, neither the API key nor the SSH key
-works today.** Basic (username + password) is the only working
-OBS credential there. `GEECTL_OBS_APIKEY` is sent as
-`Authorization: Bearer`, which api.opensuse.org rejects: OBS
-tokens are trigger-scoped only, not a general API credential.
-`GEECTL_OBS_SSH_KEY` speaks HTTP Signature auth as osc does,
-but api.opensuse.org never offers a `Signature` challenge and
-has no SSH-key registry to register a public key with, so the
-credential is refused. Both forms exist for OBS instances that
-do support them (an instance challenging `Signature`, with the
-public key registered server-side); SSH keys registered on
-src.opensuse.org authenticate git/Gitea operations there, not
-the OBS API.
+**SSH Signature auth is the preferred OBS credential, including
+against api.opensuse.org.** Set `GEECTL_OBS_USERNAME` +
+`GEECTL_OBS_SSH_KEY`: geectl signs the server's `Signature`
+challenge as osc does, and no password crosses the wire. For
+api.opensuse.org, register the public key in SUSE ID at
+id.suse.com under Settings → Credentials → Keys — not on the OBS
+profile, and not on src.opensuse.org (keys registered there
+authenticate git/Gitea operations, not the OBS API). Other
+instances register the public key server-side as that instance
+requires. Basic (username + password) is a fallback only: a
+password source beside an SSH key for the same instance is
+refused, so unset the password when the key is configured, and
+`config show` warns when Basic is the resolved credential.
+`GEECTL_OBS_APIKEY` is sent as `Authorization: Bearer`, which
+api.opensuse.org still rejects: OBS tokens are trigger-scoped
+only, not a general API credential; Bearer serves instances
+supporting it.
 
 The plain `GEECTL_OBS_APIKEY` (or `..._APIKEY_FILE`),
 `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` (or
 `..._PASSWORD_FILE`), or `GEECTL_OBS_USERNAME` /
 `GEECTL_OBS_SSH_KEY` (a key file path, or a `SHA256:`
 fingerprint naming an agent-held key) apply to the configured
-instance; a token takes precedence over a password pair, and a
-password pair over an SSH key; a call to
+instance; an SSH key takes precedence over a token and a
+password pair, a token over a password pair, and a password
+source beside an SSH key is refused; a call to
 another instance resolves the alias whose configured URL matches
 it (same scheme, host, and effective port — `https://host` and
 `https://host:443` resolve to one instance; `http://host:3000` and
@@ -115,9 +119,11 @@ resolved: every live run and every dry-run plan alike. A dry-run
 plan resolves credentials like the live run does: a missing
 credential fails closed (`MissingCredentials`, exit 51) before
 anything runs, and a half-configured or malformed one fails fast
-the same way. A token takes precedence over a Basic pair for the
-same instance: both set resolve to the token, and a 401 on the token
-fails closed instead of falling back to the password. Every remote
+the same way. An SSH key takes precedence over a token and a
+Basic pair for the same instance, and a token over a Basic pair:
+both set resolve to the higher-precedence credential, a password
+source beside an SSH key is refused outright, and a 401 on the
+winning credential fails closed instead of falling back. Every remote
 operation needs credentials: a missing credential fails closed
 at resolution, before any backend is contacted. There is no
 anonymous read, no credential-free filing preview, and no
@@ -130,14 +136,14 @@ the Gitea token: a half-configured or malformed token fails fast
 wherever it is resolved, and a missing token fails closed live and
 in dry-run alike.
 
-A Basic-authenticated OBS response can carry a session cookie
-(`openSUSE_session` on api.opensuse.org). geectl keeps it on the
-HTTP client and sends it instead of the `Authorization: Basic`
-header on the next request to the same origin for the same
-login, so the server verifies the password once per client
-instead of once per request. A 401 on a cookie-authenticated
-request drops the cookie and retries the request once with
-Basic auth; a cookie set on an authentication refusal or a
+A Basic- or Signature-authenticated OBS response can carry a
+session cookie (`openSUSE_session` on api.opensuse.org). geectl
+keeps it on the HTTP client and sends it instead of the
+`Authorization` header on the next request to the same origin
+for the same login, so the server verifies the credential once
+per client instead of once per request. A 401 on a
+cookie-authenticated request drops the cookie and retries the
+request once with the credential; a cookie set on an authentication refusal or a
 redirect is never stored. Unauthenticated and token-authenticated requests
 never send or store the cookie, and a cookie is never sent to
 another origin or for another login. Persisting the cookie
