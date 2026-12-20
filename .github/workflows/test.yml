@@ -122,10 +122,13 @@ jobs:
       # unconditionally today (explicit tripwire), charset is off by
       # default and can arrive through feature unification, and
       # Body::into_reader() transcodes non-UTF-8 charsets with it on.
+      # No toolchain or cache inputs on this and the fmt/clippy call
+      # below: the warm-up call above installed and asserted the
+      # toolchain (with rustfmt and clippy) and restored the cache,
+      # and RUSTUP_TOOLCHAIN stays exported for the whole job, so a
+      # repeat call would only reinstall what is already in place.
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
-          toolchain: ${{ steps.toolchain.outputs.value }}
-          components: rustfmt, clippy
           checks: test
           test-args: --locked
           gen-bin: geectl-gen
@@ -139,8 +142,6 @@ jobs:
       # sit idle through fmt/clippy before the live tests reach it.
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
-          toolchain: ${{ steps.toolchain.outputs.value }}
-          components: rustfmt, clippy
           checks: fmt,clippy
           clippy-args: --all-targets --features gen --locked -- -D warnings
 
