@@ -21412,7 +21412,7 @@ mod tests {
         // meta for the hint.
         assert_eq!(
             obs_http
-                .get_calls()
+                .whole_file_get_calls()
                 .iter()
                 .map(|(url, _)| url.as_str())
                 .collect::<Vec<_>>(),

@@ -1642,7 +1642,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(services[4].mode, "");
         // Directory first, then the file: two authenticated reads.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (DIRECTORY_URL.to_string(), true),
                 (SERVICE_URL.to_string(), true),
@@ -1717,7 +1717,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(services[0].name, "download_url");
         // Directory first, then the file: two authed reads.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (PROJECT_DIRECTORY_URL.to_string(), true),
                 (PROJECT_SERVICE_URL.to_string(), true),
@@ -1778,7 +1778,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // The stored file is read first (authed reads: the client
         // has credentials), then the trigger posts.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (AUTHED_SERVICE_URL.to_string(), true),
@@ -1814,7 +1814,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // The stored file is read first (authed reads: the client
         // has credentials), then the trigger posts.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (AUTHED_SERVICE_URL.to_string(), true),
@@ -1883,7 +1883,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ErrorKind::NotFound
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (META_URL.to_string(), true),
@@ -1949,7 +1949,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             })
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (META_URL.to_string(), true),
@@ -2095,7 +2095,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // form too (read-only, before the dry-run guard), but
         // nothing is posted.
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (AUTHED_SERVICE_URL.to_string(), true),
@@ -2124,7 +2124,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (AUTHED_DIRECTORY_URL.to_string(), true),
                 (AUTHED_SERVICE_URL.to_string(), true),
@@ -2217,7 +2217,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         );
         assert!(dry_run.plan().is_empty());
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (DIRECTORY_URL.to_string(), true),
                 (PUBLIC_META_URL.to_string(), true),
@@ -2312,7 +2312,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ]
         );
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (DIRECTORY_URL.to_string(), true),
                 (SERVICE_URL.to_string(), true),
@@ -2373,7 +2373,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert!(client.service_state("openSUSE:Factory", "foo").is_ok());
         assert!(client.list_services("openSUSE:Factory", "foo").is_ok());
         assert_eq!(
-            http.get_calls(),
+            http.whole_file_get_calls(),
             vec![
                 (DIRECTORY_URL.to_string(), true),
                 (DIRECTORY_URL.to_string(), true),

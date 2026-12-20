@@ -200,6 +200,7 @@ pub(crate) struct FakeHttp {
     put_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     put_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     get_calls: Mutex<Vec<(String, bool)>>,
+    whole_file_get_calls: Mutex<Vec<(String, bool)>>,
     get_with_headers_calls: Mutex<Vec<HeaderCall>>,
     get_bearer_tokens: Mutex<Vec<(String, Option<String>)>>,
     get_bytes: Mutex<HashMap<String, Vec<u8>>>,
@@ -274,6 +275,7 @@ impl FakeHttp {
             put_errors: Mutex::new(HashMap::new()),
             put_error_retry_afters: Mutex::new(HashMap::new()),
             get_calls: Mutex::new(Vec::new()),
+            whole_file_get_calls: Mutex::new(Vec::new()),
             get_with_headers_calls: Mutex::new(Vec::new()),
             get_bearer_tokens: Mutex::new(Vec::new()),
             get_bytes: Mutex::new(HashMap::new()),
@@ -900,6 +902,15 @@ impl FakeHttp {
         self.get_calls.lock().unwrap().clone()
     }
 
+    /// The whole-file GET calls in call order, text and byte
+    /// reads together: a test pinning an operation's request
+    /// sequence or count asserts here, whichever read shape a
+    /// file arrives through. Capped, streamed, and mirror reads
+    /// record separately and are not included.
+    pub(crate) fn whole_file_get_calls(&self) -> Vec<(String, bool)> {
+        self.whole_file_get_calls.lock().unwrap().clone()
+    }
+
     /// The `get_with_headers` calls in order: (url, headers). A
     /// test that a JSON fetch identifies itself asserts here.
     pub(crate) fn get_with_headers_calls(&self) -> Vec<HeaderCall> {
@@ -1046,25 +1057,15 @@ impl std::io::BufRead for SilentReader {
     fn consume(&mut self, _amt: usize) {}
 }
 
-impl HttpClient for FakeHttp {
-    fn get(&self, url: &str) -> Result<String, GeectlError> {
-        self.get_with(url, &Credentials::None)
-    }
-
-    fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
-        let authed = !matches!(credentials, Credentials::None);
-        self.get_calls
-            .lock()
-            .unwrap()
-            .push((url.to_string(), authed));
-        let bearer = match credentials {
-            Credentials::Bearer { token } => Some(token.clone()),
-            _ => None,
-        };
-        self.get_bearer_tokens
-            .lock()
-            .unwrap()
-            .push((url.to_string(), bearer));
+impl FakeHttp {
+    /// The canned sequence/error answer for `url`, if one is
+    /// registered: the shared canned-response machinery every GET
+    /// shape consumes, so a fixture modelling successive answers
+    /// (a throttled poll, a sync record appearing) answers the
+    /// same whichever read shape production uses for the URL.
+    /// `None` means no sequence or canned error applies and the
+    /// caller falls back to its static canned body.
+    fn canned_get_sequence_or_error(&self, url: &str) -> Option<Result<String, GeectlError>> {
         if let Some(result) = self
             .get_signal_result_sequences
             .lock()
@@ -1072,14 +1073,14 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return match result {
+            return Some(match result {
                 Ok(body) => Ok(body),
                 Err((kind, signal)) => Err(GeectlError::new(
                     kind,
                     format!("canned GET error for {url}"),
                 )
                 .with_retry_after_signal(signal)),
-            };
+            });
         }
         if let Some(result) = self
             .get_result_sequences
@@ -1088,13 +1089,13 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return match result {
+            return Some(match result {
                 Ok(body) => Ok(body),
                 Err(kind) => Err(GeectlError::new(
                     kind,
                     format!("canned GET error for {url}"),
                 )),
-            };
+            });
         }
         if let Some(kind) = self
             .get_error_sequences
@@ -1103,13 +1104,13 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
+            return Some(Err(GeectlError::new(
                 kind,
                 format!("canned GET error for {url}"),
-            ));
+            )));
         }
         if let Some((kind, message)) = self.get_error_texts.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(kind, message));
+            return Some(Err(GeectlError::new(kind, message)));
         }
         // Status and Retry-After combine: a fixture registering
         // both models a throttled status answer, so neither map
@@ -1133,13 +1134,13 @@ impl HttpClient for FakeHttp {
             if let Some((_, signal)) = get_signal {
                 err = err.with_retry_after_signal(signal);
             }
-            return Err(err);
+            return Some(Err(err));
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(
+            return Some(Err(GeectlError::new(
                 kind,
                 format!("canned GET error for {url}"),
-            ));
+            )));
         }
         if let Some(body) = self
             .get_sequences
@@ -1148,7 +1149,37 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Ok(body);
+            return Some(Ok(body));
+        }
+        None
+    }
+}
+
+impl HttpClient for FakeHttp {
+    fn get(&self, url: &str) -> Result<String, GeectlError> {
+        self.get_with(url, &Credentials::None)
+    }
+
+    fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
+        let authed = !matches!(credentials, Credentials::None);
+        self.get_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
+        self.whole_file_get_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
+        let bearer = match credentials {
+            Credentials::Bearer { token } => Some(token.clone()),
+            _ => None,
+        };
+        self.get_bearer_tokens
+            .lock()
+            .unwrap()
+            .push((url.to_string(), bearer));
+        if let Some(result) = self.canned_get_sequence_or_error(url) {
+            return result;
         }
         self.gets.lock().unwrap().get(url).cloned().ok_or_else(|| {
             GeectlError::new(
@@ -1211,6 +1242,10 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), authed));
+        self.whole_file_get_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
         let in_flight = self.get_bytes_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.get_bytes_max_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
@@ -1236,11 +1271,12 @@ impl HttpClient for FakeHttp {
                 format!("canned GET error for {url}"),
             ));
         }
-        if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+        // A canned sequence or error for the URL answers here
+        // too: one canned response per URL, whichever GET shape
+        // reads it, so a poll fixture canned as text answers the
+        // byte read a file now arrives through.
+        if let Some(result) = self.canned_get_sequence_or_error(url) {
+            return result.map(String::into_bytes);
         }
         if let Some(bytes) = self.get_bytes.lock().unwrap().get(url).cloned() {
             return Ok(bytes);
