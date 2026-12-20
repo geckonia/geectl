@@ -114,6 +114,20 @@ pub struct Config {
     /// base URL, from which zypp derives its mirror selection;
     /// a configured value replaces that default wholesale.
     pub build_repo_oss_fallback_url: Option<String>,
+    /// The host buildcrab binary a `--engine buildcrab` local
+    /// build delivers into the container, built from the pinned
+    /// commit (see `buildcrab::BUILDCRAB_PINNED_SHA`). `None`
+    /// leaves the selection without a binary, which refuses
+    /// fail-closed instead of falling back to the stock engine.
+    pub build_buildcrab_binary: Option<String>,
+    /// The canonical distro id a `--engine buildcrab` local build
+    /// names in its request (e.g. `openSUSE:Factory`). The build
+    /// coordinates do not name a distro, so the selection refuses
+    /// without one rather than guessing from the project.
+    pub build_buildcrab_distro: Option<String>,
+    /// The canonical distro release (e.g. `16.0` for
+    /// `openSUSE:Leap`), when the distro carries one separately.
+    pub build_buildcrab_distro_release: Option<String>,
 }
 
 /// The changelog identity: the name and email a `.changes` entry
@@ -319,6 +333,25 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
     Ok(text.to_string())
 }
 
+/// A `[build]` string value trimmed, refusing an empty one: a
+/// hand-built Config must not smuggle an empty binary path or
+/// distro name past the parse path.
+fn trimmed_nonempty(value: &Option<String>, key: &str) -> Result<Option<String>, GeectlError> {
+    match value {
+        Some(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!("config file: '{key}' must not be empty"),
+                ));
+            }
+            Ok(Some(text.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
 /// The effective endpoints, output format, and local-build
 /// cache settings: env vars (`GEECTL_OBS_URL` /
 /// `GEECTL_GITEA_URL` / `GEECTL_FORMAT`) win over the config file,
@@ -399,6 +432,18 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             build_cache_cap_gib,
             build_selinux_relabel: config.build_selinux_relabel,
             build_repo_oss_fallback_url,
+            build_buildcrab_binary: trimmed_nonempty(
+                &config.build_buildcrab_binary,
+                "build.buildcrab_binary",
+            )?,
+            build_buildcrab_distro: trimmed_nonempty(
+                &config.build_buildcrab_distro,
+                "build.buildcrab_distro",
+            )?,
+            build_buildcrab_distro_release: trimmed_nonempty(
+                &config.build_buildcrab_distro_release,
+                "build.buildcrab_distro_release",
+            )?,
         },
         obs_url_source,
         gitea_url_source,
@@ -801,6 +846,9 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
                 && key != "cache_cap_gib"
                 && key != "selinux_relabel"
                 && key != "repo_oss_fallback_url"
+                && key != "buildcrab_binary"
+                && key != "buildcrab_distro"
+                && key != "buildcrab_distro_release"
             {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
@@ -871,6 +919,31 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
                 text,
                 &format!("{}: 'build.repo_oss_fallback_url'", path.display()),
             )?);
+        }
+        for (key, slot) in [
+            ("buildcrab_binary", &mut config.build_buildcrab_binary),
+            ("buildcrab_distro", &mut config.build_buildcrab_distro),
+            (
+                "buildcrab_distro_release",
+                &mut config.build_buildcrab_distro_release,
+            ),
+        ] {
+            if let Some(value) = build.get(key) {
+                let text = value.as_str().ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!("{}: 'build.{key}' must be a string", path.display()),
+                    )
+                })?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!("{}: 'build.{key}' must not be empty", path.display()),
+                    ));
+                }
+                *slot = Some(text.to_string());
+            }
         }
     }
     Ok(config)
@@ -1295,6 +1368,12 @@ gitea_url = "https://src.opensuse.org"
 # cache_dir = "/srv/geectl-cache"
 # cache_cap_gib = 20
 # repo_oss_fallback_url = "https://cdn.opensuse.org/tumbleweed/repo/oss/"
+# The buildcrab engine is opt-in per build (--engine buildcrab);
+# these name the pinned binary to deliver into the container and
+# the canonical distro target its request carries:
+# buildcrab_binary = "/usr/local/bin/buildcrab"
+# buildcrab_distro = "openSUSE:Factory"
+# buildcrab_distro_release = "16.0"
 "#;
 
 /// Write the template to `path`, refusing if the file already exists
@@ -2366,8 +2445,36 @@ mod tests {
             config.build_repo_oss_fallback_url.as_deref(),
             Some("https://mirror.example.org/tumbleweed/repo/oss/")
         );
+        // The buildcrab engine keys parse trimmed.
+        let config = parse_config(
+            "[build]\nbuildcrab_binary = \"  /opt/buildcrab  \"\nbuildcrab_distro = \"openSUSE:Leap\"\nbuildcrab_distro_release = \"16.0\"\n",
+            &config_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.build_buildcrab_binary.as_deref(),
+            Some("/opt/buildcrab")
+        );
+        assert_eq!(
+            config.build_buildcrab_distro.as_deref(),
+            Some("openSUSE:Leap")
+        );
+        assert_eq!(
+            config.build_buildcrab_distro_release.as_deref(),
+            Some("16.0")
+        );
+        // An empty buildcrab key refuses instead of reading unset.
+        let err = parse_config("[build]\nbuildcrab_distro = \"  \"\n", &config_path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("build.buildcrab_distro"),
+            "{}",
+            err.context
+        );
         // Absent table reads as defaults, like the endpoints.
         let config = parse_config("", &config_path()).unwrap();
+        assert_eq!(config.build_buildcrab_binary, None);
+        assert_eq!(config.build_buildcrab_distro, None);
         assert_eq!(config.build_cache_dir, None);
         assert_eq!(config.build_cache_cap_gib, None);
         assert_eq!(config.build_repo_oss_fallback_url, None);
@@ -2846,6 +2953,9 @@ mod tests {
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
                 build_repo_oss_fallback_url: None,
+                build_buildcrab_binary: None,
+                build_buildcrab_distro: None,
+                build_buildcrab_distro_release: None,
             };
             let err = effective_config(&config).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2861,6 +2971,9 @@ mod tests {
             build_cache_cap_gib: Some(0),
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2918,6 +3031,9 @@ mod tests {
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2933,6 +3049,9 @@ mod tests {
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(
@@ -3056,6 +3175,9 @@ mod tests {
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.format.as_deref(), Some("text"));
@@ -3077,6 +3199,9 @@ mod tests {
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -3368,6 +3493,9 @@ mod tests {
             build_cache_cap_gib: None,
             build_selinux_relabel: None,
             build_repo_oss_fallback_url: None,
+            build_buildcrab_binary: None,
+            build_buildcrab_distro: None,
+            build_buildcrab_distro_release: None,
         }
     }
 

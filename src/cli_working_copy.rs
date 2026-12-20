@@ -3409,6 +3409,9 @@ mod tests {
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
                 build_repo_oss_fallback_url: None,
+                build_buildcrab_binary: None,
+                build_buildcrab_distro: None,
+                build_buildcrab_distro_release: None,
             },
         };
         let client = obs_client(&http, &endpoints, &Debug::disabled()).unwrap();
@@ -3444,6 +3447,9 @@ mod tests {
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
                 build_repo_oss_fallback_url: None,
+                build_buildcrab_binary: None,
+                build_buildcrab_distro: None,
+                build_buildcrab_distro_release: None,
             },
         };
         let err = obs_client(&http, &endpoints, &Debug::disabled())
@@ -3481,6 +3487,9 @@ mod tests {
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
                 build_repo_oss_fallback_url: None,
+                build_buildcrab_binary: None,
+                build_buildcrab_distro: None,
+                build_buildcrab_distro_release: None,
             },
         };
         assert!(
@@ -3524,6 +3533,9 @@ mod tests {
                 build_cache_cap_gib: None,
                 build_selinux_relabel: None,
                 build_repo_oss_fallback_url: None,
+                build_buildcrab_binary: None,
+                build_buildcrab_distro: None,
+                build_buildcrab_distro_release: None,
             },
         };
         let err = obs_client(&http, &endpoints, &Debug::disabled())
