@@ -8,9 +8,9 @@ on:
 permissions:
   contents: read
 
-# Cancel a superseded run of the same workflow on the same ref, but only
-# for pull requests: a push to main must never cancel a running main
-# build. Matches test.yml.
+# A newer pull request or main-push run cancels the superseded
+# run on the same ref. Scheduled and manual runs get a per-run
+# group where they exist, so they never cancel another run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -35,14 +35,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      # Pinned to the v2 tag's commit; Dependabot tracks SHA pins and
-      # proposes updates. Plain cache (no OS-release scoping): geectl
-      # is pure Rust with no bindgen or system libraries, so the cache
-      # is not tied to a distro release the way rpmcrab's is.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
+      # The shared action runs rust-cache with the shared generation.
       # Regenerate into a scratch directory and fail if the committed
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
@@ -51,4 +44,5 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
         with:
+          cache: "true"
           gen-bin: geectl-gen
