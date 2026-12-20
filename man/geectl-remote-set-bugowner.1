@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-set-bugowner 1  "geectl-remote-set-bugowner 0.4.5" 
+.TH geectl-remote-set-bugowner 1  "geectl-remote-set-bugowner 0.4.6" 
 .SH NAME
 geectl\-remote\-set\-bugowner \- Set the bugowner of a project, or of a package when one is named, replacing every bugowner entry with the one person or group named. A mutation: dry\-run is the default (only the plan is printed, from the live meta); `\-\-live` performs the write. Replacing bugowners other than the one named also needs `\-\-force`; setting the bugowner already held, or one where none is held, needs no force
 .SH SYNOPSIS
@@ -30,4 +30,4 @@ The project whose bugowner is set
 [\fIPACKAGE\fR]
 The package whose bugowner is set; omit for the project bugowner
 .SH VERSION
-v0.4.5
+v0.4.6
