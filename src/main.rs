@@ -11,8 +11,8 @@
 #![allow(clippy::disallowed_methods)]
 use clap::Parser;
 use geectl::auth::{
-    AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, alias_for_url,
-    dispatch_for_call, load_dotenv, obs_alias_vars, obs_basic_fallback_warning, same_api_url,
+    AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,
+    load_dotenv, obs_alias_vars, obs_basic_fallback_warning, same_api_url,
 };
 use geectl::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
 use geectl::config;
@@ -636,39 +636,37 @@ fn obs_auth_status(
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> serde_json::Value {
+    // The credential paired with its descriptor, from the one
+    // resolution: the descriptor's effective scope is the
+    // scope the credential resolved from, never re-derived.
     let resolved = dispatch_for_call(
         instance,
         |alias| {
-            EnvObsAuth::credentials_for_instance_optional(alias, default_url, instances)
-                .map(|creds| creds.unwrap_or(Credentials::None))
+            EnvObsAuth::credentials_and_descriptor_for_instance_optional(
+                alias,
+                default_url,
+                instances,
+            )
         },
-        || {
-            EnvObsAuth::credentials_for_url_optional(url, default_url, instances)
-                .map(|creds| creds.unwrap_or(Credentials::None))
-        },
+        || EnvObsAuth::credentials_and_descriptor_for_url_optional(url, default_url, instances),
     );
-    // Basic is a fallback only: the status carries the warning
-    // naming the preferred SSH form, so a password-only setup
-    // is visible wherever `config show` is read. The warning
-    // names the scope the Basic credential resolved from: the
-    // flagged alias, else the alias matching this URL when it
-    // carries variables, else the plain scope — an explicit
-    // instance reads alias variables only, so recommending
-    // the unsuffixed names there would misdirect.
-    let warning_scope = match instance {
-        Some(alias) => Some(alias),
-        None => alias_for_url(url, instances)
-            .ok()
-            .flatten()
-            .filter(|alias| EnvObsAuth::obs_instance_has_any_credential(alias).unwrap_or(false)),
-    };
     match resolved {
-        Ok(Credentials::Basic { username, .. }) => json!({
+        // Basic is a fallback only: the status carries the
+        // warning naming the preferred SSH form, so a
+        // password-only setup is visible wherever
+        // `config show` is read. The warning names the
+        // descriptor's effective scope — an explicit
+        // instance reads alias variables only, so
+        // recommending the unsuffixed names there would
+        // misdirect.
+        Ok(Some((Credentials::Basic { username, .. }, descriptor))) => json!({
             "status": "configured",
             "username": username,
-            "warning": obs_basic_fallback_warning(warning_scope),
+            "warning": obs_basic_fallback_warning(descriptor.effective_scope.alias()),
         }),
-        other => credentials_status(other),
+        Ok(Some((credentials, _))) => credentials_status(Ok(credentials)),
+        Ok(None) => credentials_status(Ok(Credentials::None)),
+        Err(err) => credentials_status(Err(err)),
     }
 }
 

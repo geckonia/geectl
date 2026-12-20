@@ -18,7 +18,12 @@
 //!   public key registers in SUSE ID at id.suse.com), OBS
 //!   user/pass (Basic, fallback only), Gitea token (Bearer), and
 //!   the Gitea SSH key — resolved from environment variables or
-//!   mounted secret files. No credentials are stored anywhere
+//!   mounted secret files. A consumer that must select, pass
+//!   through, mount, or fingerprint exactly the credential
+//!   resolution picks reads its `auth::ResolvedCredential`
+//!   descriptor (effective scope, winning form, source
+//!   variables, file path, no secret values) instead of
+//!   mirroring the precedence rules. No credentials are stored anywhere
 //!   here; the one stored session token is the OBS session
 //!   cookie, persisted only on opt-in (see `session_cookie`). A
 //!   credential rejected with 401 trips a persisted circuit
