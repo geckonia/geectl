@@ -134,6 +134,7 @@ impl BuildcrabPin {
 /// reaching the engine as a different, unclaimed target.
 fn validate_canonical(field: &str, value: &str, colon: bool) -> Result<(), GeectlError> {
     let valid = !value.is_empty()
+        && value.len() <= 128
         && value.split(['.', '-', '_', '+', ':']).all(|segment| {
             !segment.is_empty() && segment.chars().all(|c| c.is_ascii_alphanumeric())
         })
@@ -500,6 +501,44 @@ fn validate_token(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Clean single-line text: non-empty once trimmed, no leading or
+/// trailing whitespace, no control characters other than tab.
+fn validate_text(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value != value.trim()
+        || value.chars().any(|c| c.is_control() && c != '\t')
+    {
+        return Err(format!(
+            "{field} must be non-empty text without control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Multiline text (the diagnostic): non-empty once trimmed, no
+/// control characters other than tab and newline — a diagnostic
+/// carrying a terminal escape is contract-invalid, never relayed.
+fn validate_multiline(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
+    {
+        return Err(format!(
+            "{field} must be non-empty text without control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// The execution modes the contract declares: a closed enum, so
+/// an unknown mode in info output is a skewed engine, not data to
+/// preserve.
+const EXECUTION_MODES: [&str; 3] = ["engine-root", "provider-owns-root", "declaration-less"];
+
+/// The known stages in execution order.
+const KNOWN_STAGES: [&str; 5] = ["init", "install", "scriptlet", "build", "artifacts"];
+
 /// Parse and validate the info output. The error names the shape
 /// problem; the caller treats any error as an engine failure and
 /// trusts no field from the invalid output.
@@ -514,10 +553,41 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
         if !ids.insert(backend.id.as_str()) {
             return Err(format!("info output repeats backend {:?}", backend.id));
         }
+        let mut capabilities = BTreeSet::new();
         for capability in &backend.capabilities {
             validate_token("capability", capability)?;
+            if !capabilities.insert(capability.as_str()) {
+                return Err(format!(
+                    "info output repeats capability {capability:?} for backend {:?}",
+                    backend.id
+                ));
+            }
         }
+        if backend.execution_modes.is_empty() {
+            return Err(format!(
+                "backend {:?} declares no execution mode",
+                backend.id
+            ));
+        }
+        let mut modes = BTreeSet::new();
+        for mode in &backend.execution_modes {
+            validate_token("execution mode", mode)?;
+            if !EXECUTION_MODES.contains(&mode.as_str()) {
+                return Err(format!(
+                    "backend {:?} declares unknown execution mode {mode:?}",
+                    backend.id
+                ));
+            }
+            if !modes.insert(mode.as_str()) {
+                return Err(format!(
+                    "info output repeats execution mode {mode:?} for backend {:?}",
+                    backend.id
+                ));
+            }
+        }
+        let mut claimed_entries = BTreeSet::new();
         for claimed in &backend.claimed {
+            validate_token("claimed format", &claimed.format)?;
             if claimed.format != backend.id {
                 return Err(format!(
                     "claimed entry format {:?} does not name backend {:?}",
@@ -529,6 +599,35 @@ pub fn parse_info(text: &str) -> Result<BuildcrabInfo, String> {
                 validate_canonical("distro release", release, false).map_err(|e| e.context)?;
             }
             validate_token("claimed mode", &claimed.mode)?;
+            if !modes.contains(claimed.mode.as_str()) {
+                return Err(format!(
+                    "claimed entry mode {:?} is not a declared execution mode of backend {:?}",
+                    claimed.mode, backend.id
+                ));
+            }
+            let mut arches = BTreeSet::new();
+            for arch in &claimed.arches {
+                validate_token("claimed arch", arch)?;
+                if !arches.insert(arch.as_str()) {
+                    return Err(format!(
+                        "claimed entry repeats arch {arch:?} for backend {:?}",
+                        backend.id
+                    ));
+                }
+            }
+            let key = (
+                claimed.format.as_str(),
+                claimed.distro.as_str(),
+                claimed.release.as_deref(),
+                claimed.arches.clone(),
+                claimed.mode.as_str(),
+            );
+            if !claimed_entries.insert(key) {
+                return Err(format!(
+                    "info output repeats a claimed entry for backend {:?}",
+                    backend.id
+                ));
+            }
         }
     }
     Ok(info)
@@ -586,13 +685,49 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
     {
         return Err("verdict supported range does not contain its contract_version".to_string());
     }
+    // The verdict identity is bound to the pin and the request:
+    // the exact pinned engine version and the rpm backend the
+    // request named. A verdict from another version or backend —
+    // or naming none — is not this build's verdict.
     validate_token("engine_version", &verdict.engine_version)?;
-    if let Some(backend) = &verdict.backend {
-        validate_token("backend", backend)?;
+    if verdict.engine_version != BUILDCRAB_PINNED_VERSION {
+        return Err(format!(
+            "verdict engine_version {} is not the pinned {BUILDCRAB_PINNED_VERSION} ({BUILDCRAB_PINNED_SHA})",
+            verdict.engine_version
+        ));
+    }
+    match verdict.backend.as_deref() {
+        Some("rpm") => {}
+        other => {
+            return Err(format!(
+                "verdict backend {other:?} is not the \"rpm\" backend geectl requested"
+            ));
+        }
     }
     validate_token("stage", &verdict.stage)?;
     if let Some(kind) = &verdict.error_kind {
         validate_token("error_kind", kind)?;
+    }
+    if !matches!(
+        verdict.retry.as_str(),
+        "none" | "retry" | "retry-other-host"
+    ) {
+        return Err(format!(
+            "verdict retry {:?} is not none, retry, or retry-other-host",
+            verdict.retry
+        ));
+    }
+    if let Some(diagnostic) = &verdict.diagnostic {
+        validate_multiline("diagnostic", diagnostic)?;
+    }
+    if let Some(log_path) = &verdict.log_path {
+        let clean = !log_path.as_os_str().is_empty()
+            && log_path
+                .to_str()
+                .is_some_and(|text| !text.chars().any(|c| c.is_control()));
+        if !clean {
+            return Err("verdict log_path must be a clean path".to_string());
+        }
     }
     // The manifest: artifact paths are root-relative and
     // component-clean, never repeated; a complete manifest names
@@ -601,6 +736,12 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
     for artifact in &verdict.manifest.artifacts {
         validate_token("artifact kind", &artifact.kind)?;
         let clean = !artifact.path.as_os_str().is_empty()
+            && artifact.path.to_str().is_some_and(|text| {
+                !text.chars().any(|c| c.is_control())
+                    && !text
+                        .split(std::path::is_separator)
+                        .any(|segment| segment == ".")
+            })
             && artifact
                 .path
                 .components()
@@ -639,6 +780,9 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
         if !stage_names.insert(stage.stage.as_str()) {
             return Err(format!("verdict repeats stage {:?}", stage.stage));
         }
+        if let Some(message) = &stage.message {
+            validate_text("stage message", message)?;
+        }
         match stage.outcome.as_str() {
             "succeeded" => {
                 if stage.message.is_some() || stage.exit_code.is_some_and(|code| code != 0) {
@@ -657,6 +801,12 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
                 }
             }
             "skipped" => {
+                if stage.message.is_none() {
+                    return Err(format!(
+                        "skipped stage {:?} carries no skip reason",
+                        stage.stage
+                    ));
+                }
                 if stage.exit_code.is_some() || stage.duration_ms != 0 {
                     return Err(format!(
                         "skipped stage {:?} carries an exit code or a duration",
@@ -671,6 +821,14 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
                 ));
             }
         }
+    }
+    let known_order: Vec<usize> = verdict
+        .stages
+        .iter()
+        .filter_map(|stage| KNOWN_STAGES.iter().position(|known| *known == stage.stage))
+        .collect();
+    if known_order.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("verdict known stages must be in execution order".to_string());
     }
     let mut counter_names = BTreeSet::new();
     for counter in &verdict.counters {
@@ -732,6 +890,11 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
                     "failure verdict manifest is the partial set, marked incomplete".to_string(),
                 );
             }
+            if !is_retry_none(&verdict.retry)
+                && !matches!(verdict.error_kind.as_deref(), Some("engine" | "caller"))
+            {
+                return Err("only engine and caller failures carry a retry hint".to_string());
+            }
             if !verdict.stages.is_empty() {
                 let failed: Vec<&VerdictStage> = verdict
                     .stages
@@ -743,6 +906,20 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
                         "failure verdict stages must record exactly the failed stage".to_string(),
                     );
                 }
+                if let Some(failed_index) = KNOWN_STAGES
+                    .iter()
+                    .position(|known| *known == verdict.stage)
+                {
+                    for stage in &verdict.stages {
+                        if let Some(index) =
+                            KNOWN_STAGES.iter().position(|known| *known == stage.stage)
+                            && index > failed_index
+                            && stage.outcome != "skipped"
+                        {
+                            return Err("stages after the failed stage must be skipped".to_string());
+                        }
+                    }
+                }
             }
         }
         other => {
@@ -750,6 +927,85 @@ fn validate_verdict(verdict: &BuildcrabVerdict) -> Result<(), String> {
                 "verdict outcome {other:?} is not success or failure"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Reconcile a complete manifest against the artifacts that
+/// actually arrived: every manifest entry matches one collected
+/// file by name, size, and SHA-256, and no collected file is left
+/// unclaimed. The sync-out flattens RPMs into the host root, so
+/// the match is by file name and digest, never by the manifest's
+/// root-relative directory. A success verdict whose manifest does
+/// not reconcile is not green: the caller records the build
+/// failed instead of trusting the verdict alone.
+pub fn verify_manifest(manifest: &VerdictManifest, collected: &[PathBuf]) -> Result<(), String> {
+    use sha2::Digest;
+    if !manifest.complete {
+        return Err("manifest is incomplete".to_string());
+    }
+    // The collected set as (name, size, sha256) triples, read once.
+    let mut delivered: Vec<(std::ffi::OsString, u64, String)> = Vec::new();
+    for path in collected {
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("collected artifact {} has no file name", path.display()))?
+            .to_os_string();
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read collected artifact {}: {e}", path.display()))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut size = 0u64;
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = std::io::Read::read(&mut file, &mut buffer)
+                .map_err(|e| format!("cannot read collected artifact {}: {e}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            hasher.update(&buffer[..read]);
+        }
+        let digest = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        delivered.push((name, size, digest));
+    }
+    for artifact in &manifest.artifacts {
+        let (Some(size), Some(sha256)) = (artifact.size_bytes, artifact.sha256.as_deref()) else {
+            return Err(format!(
+                "manifest artifact {} records no size and sha256",
+                artifact.path.display()
+            ));
+        };
+        let name = artifact.path.file_name().ok_or_else(|| {
+            format!(
+                "manifest artifact {} has no file name",
+                artifact.path.display()
+            )
+        })?;
+        let Some(index) =
+            delivered
+                .iter()
+                .position(|(delivered_name, delivered_size, delivered_sha)| {
+                    delivered_name == name
+                        && *delivered_size == size
+                        && delivered_sha.eq_ignore_ascii_case(sha256)
+                })
+        else {
+            return Err(format!(
+                "manifest artifact {} (size {size}, sha256 {sha256}) did not arrive as recorded",
+                artifact.path.display()
+            ));
+        };
+        delivered.remove(index);
+    }
+    if let Some((name, _, _)) = delivered.first() {
+        return Err(format!(
+            "collected artifact {} is not in the manifest",
+            PathBuf::from(name).display()
+        ));
     }
     Ok(())
 }
@@ -951,12 +1207,217 @@ mod tests {
     }
 
     #[test]
+    fn verdict_identity_is_bound_to_the_pin_and_the_request() {
+        // A verdict from another engine version is not the pinned
+        // engine's verdict, however well-formed.
+        let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
+        value["engine_version"] = serde_json::json!("9.9.9");
+        assert!(parse_verdict(&value.to_string()).is_err());
+        // The request names backend rpm: a verdict naming no
+        // backend, or another backend, is not this build's verdict.
+        let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
+        value.as_object_mut().unwrap().remove("backend");
+        assert!(parse_verdict(&value.to_string()).is_err());
+        let mut value: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
+        value["backend"] = serde_json::json!("deb");
+        assert!(parse_verdict(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn contract_invalid_verdict_shapes_refuse() {
+        let base: serde_json::Value = serde_json::from_str(&failure_verdict_json()).unwrap();
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        // Control characters in the diagnostic (terminal escape).
+        let mut v = base.clone();
+        v["diagnostic"] = serde_json::json!("refused \u{1b}[31mred");
+        cases.push(v);
+        // An empty diagnostic names nothing.
+        let mut v = base.clone();
+        v["diagnostic"] = serde_json::json!("   ");
+        cases.push(v);
+        // Retry is a closed enum.
+        let mut v = base.clone();
+        v["retry"] = serde_json::json!("sometimes");
+        cases.push(v);
+        // A retry hint rides only engine/caller failures.
+        let mut v = base.clone();
+        v["retry"] = serde_json::json!("retry");
+        cases.push(v);
+        // A skipped stage carries its skip reason.
+        let mut v = base.clone();
+        v["stages"] = serde_json::json!([
+            {"stage": "init", "outcome": "failed", "duration_ms": 1, "message": "refused"},
+            {"stage": "build", "outcome": "skipped"}
+        ]);
+        cases.push(v);
+        // A stage message is clean text: no control characters,
+        // no leading whitespace, never empty.
+        for message in [" refused", "refused\u{7}", ""] {
+            let mut v = base.clone();
+            v["stages"][0]["message"] = serde_json::json!(message);
+            cases.push(v);
+        }
+        // Known stages run in execution order.
+        let mut v = base.clone();
+        v["stage"] = serde_json::json!("build");
+        v["stages"] = serde_json::json!([
+            {"stage": "build", "outcome": "failed", "duration_ms": 1, "message": "boom"},
+            {"stage": "init", "outcome": "succeeded", "duration_ms": 1}
+        ]);
+        cases.push(v);
+        // Stages after the failed stage are skipped, never run.
+        let mut v = base.clone();
+        v["stages"] = serde_json::json!([
+            {"stage": "init", "outcome": "failed", "duration_ms": 1, "message": "refused"},
+            {"stage": "build", "outcome": "succeeded", "duration_ms": 1}
+        ]);
+        cases.push(v);
+        // An artifact path carries no control characters and no
+        // current-directory segment.
+        for path in ["RPMS/a\nb.rpm", "RPMS/./a.rpm", "./a.rpm"] {
+            let mut v = base.clone();
+            v["manifest"] = serde_json::json!({"complete": false, "artifacts": [
+                {"kind": "rpm", "path": path}
+            ]});
+            cases.push(v);
+        }
+        // The log path carries no control characters.
+        let mut v = base.clone();
+        v["log_path"] = serde_json::json!("/tmp/a\u{1b}b.log");
+        cases.push(v);
+        for case in cases {
+            assert!(
+                parse_verdict(&case.to_string()).is_err(),
+                "must refuse: {case}"
+            );
+        }
+        // The valid shapes still parse: a retry hint on an engine
+        // failure, a skipped stage with its reason.
+        let mut v = base.clone();
+        v["error_kind"] = serde_json::json!("engine");
+        v["retry"] = serde_json::json!("retry-other-host");
+        v["stages"] = serde_json::json!([
+            {"stage": "init", "outcome": "failed", "duration_ms": 1, "message": "refused"},
+            {"stage": "build", "outcome": "skipped", "message": "init failed"}
+        ]);
+        parse_verdict(&v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn contract_invalid_info_shapes_refuse() {
+        let base = serde_json::json!({
+            "engine_version": BUILDCRAB_PINNED_VERSION,
+            "contract_range": {"min": 1, "max": 1},
+            "backends": [{
+                "id": "rpm",
+                "capabilities": ["changelog"],
+                "execution_modes": ["engine-root"],
+                "claimed": [{
+                    "format": "rpm",
+                    "distro": "openSUSE:Factory",
+                    "arches": ["x86_64"],
+                    "mode": "engine-root"
+                }]
+            }]
+        });
+        parse_info(&base.to_string()).unwrap();
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        // Duplicate capability.
+        let mut v = base.clone();
+        v["backends"][0]["capabilities"] = serde_json::json!(["changelog", "changelog"]);
+        cases.push(v);
+        // Duplicate, unknown, and empty execution modes.
+        for modes in [
+            serde_json::json!(["engine-root", "engine-root"]),
+            serde_json::json!(["warp-drive"]),
+            serde_json::json!([]),
+            serde_json::json!(["engine root"]),
+        ] {
+            let mut v = base.clone();
+            v["backends"][0]["execution_modes"] = modes;
+            cases.push(v);
+        }
+        // Claimed arches are tokens, never repeated.
+        for arches in [
+            serde_json::json!(["x86_64", "x86_64"]),
+            serde_json::json!(["x86 64"]),
+            serde_json::json!([""]),
+        ] {
+            let mut v = base.clone();
+            v["backends"][0]["claimed"][0]["arches"] = arches;
+            cases.push(v);
+        }
+        // A claimed mode is a declared execution mode.
+        for mode in ["provider-owns-root", "warp-drive"] {
+            let mut v = base.clone();
+            v["backends"][0]["claimed"][0]["mode"] = serde_json::json!(mode);
+            cases.push(v);
+        }
+        // Claimed entries never repeat.
+        let mut v = base.clone();
+        let entry = v["backends"][0]["claimed"][0].clone();
+        v["backends"][0]["claimed"] = serde_json::json!([entry.clone(), entry]);
+        cases.push(v);
+        for case in cases {
+            assert!(
+                parse_info(&case.to_string()).is_err(),
+                "must refuse: {case}"
+            );
+        }
+    }
+
+    #[test]
     fn synthesized_verdict_is_a_valid_failure() {
         let verdict = synthesized_failure_verdict("verdict file missing".to_string());
         assert!(!verdict.is_success());
         validate_verdict(&verdict).unwrap();
         let text = serde_json::to_string(&verdict).unwrap();
         parse_verdict(&text).unwrap();
+    }
+
+    #[test]
+    fn manifest_reconciles_against_delivered_artifacts() {
+        // sha256("fake"), the delivered artifact's digest.
+        let digest = "b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78";
+        let dir =
+            crate::env::temp_dir().join(format!("geectl-manifest-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpm = dir.join("foo-1.0-1.x86_64.rpm");
+        std::fs::write(&rpm, b"fake").unwrap();
+        let manifest = |sha256: &str, size: u64| VerdictManifest {
+            complete: true,
+            artifacts: vec![VerdictArtifact {
+                kind: "rpm".to_string(),
+                path: PathBuf::from(".build.packages/RPMS/x86_64/foo-1.0-1.x86_64.rpm"),
+                size_bytes: Some(size),
+                sha256: Some(sha256.to_string()),
+            }],
+        };
+        verify_manifest(&manifest(digest, 4), std::slice::from_ref(&rpm)).unwrap();
+        // Uppercase hex is the same digest.
+        verify_manifest(
+            &manifest(&digest.to_uppercase(), 4),
+            std::slice::from_ref(&rpm),
+        )
+        .unwrap();
+        // A digest or size that does not match the delivered file,
+        // a missing artifact, and an unclaimed collected file all
+        // refuse: green requires the reconciliation.
+        assert!(
+            verify_manifest(&manifest(&"a".repeat(64), 4), std::slice::from_ref(&rpm)).is_err()
+        );
+        assert!(verify_manifest(&manifest(digest, 5), std::slice::from_ref(&rpm)).is_err());
+        assert!(verify_manifest(&manifest(digest, 4), &[]).is_err());
+        let extra = dir.join("bar-1.0-1.x86_64.rpm");
+        std::fs::write(&extra, b"fake").unwrap();
+        assert!(verify_manifest(&manifest(digest, 4), &[rpm.clone(), extra]).is_err());
+        let incomplete = VerdictManifest {
+            complete: false,
+            ..manifest(digest, 4)
+        };
+        assert!(verify_manifest(&incomplete, &[rpm]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

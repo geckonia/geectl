@@ -118,10 +118,16 @@ read the same files for either engine. The request, verdict, and
 info documents land in the host root (`.buildcrab-request.json`,
 `.buildcrab-verdict.json`, `.buildcrab-info.json`); the build record
 carries `engine` and the typed `buildcrab_verdict`, which is the
-surface other consumers read. A missing or invalid verdict
-synthesizes a failure verdict from geectl's own observation. Green
-is a success verdict with a complete manifest, exit code 0, and the
-RPMs present.
+surface other consumers read. The verdict identity is bound to the
+pin and the request (exact pinned engine version, backend ),
+and the readers refuse contract-invalid shapes instead of relaying
+them. A missing or invalid verdict synthesizes a failure verdict
+from geectl's own observation, written to the host verdict file;
+a reused root's stale audit files are cleared when an engine
+starts, so the files always belong to the last build that ran.
+Green is a success verdict with a complete manifest, exit code 0,
+and the manifest reconciled against the delivered artifacts by
+name, size, and sha256, with no unclaimed extras.
 
 Buildcrab claims no target: selecting the engine surfaces its
 refusal (an `unsupported` verdict naming the unclaimed distro) as
