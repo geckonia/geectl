@@ -421,7 +421,7 @@ pub enum RequestCommand {
         #[arg(long)]
         parent: Option<String>,
     },
-    /// File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user.
+    /// File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `--also-submit-json` to file several submit actions as ONE multi-action request under the one `--description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair's.
     File {
         #[command(flatten)]
         file: FileArgs,
@@ -747,9 +747,30 @@ pub struct FileArgs {
     /// dep with no same-named Factory package and no published
     /// binary of that name in Factory — a virtual provide, or a
     /// dep that lands with the submission — is otherwise refused
-    /// at file time.
+    /// at file time. On `file` with `--also-submit-json` the allowance is
+    /// filing-wide: it covers every pair, including a dep that
+    /// lands with a co-filed pair.
     #[arg(long)]
     allow_missing_factory_dep: Vec<String>,
+    /// One more submit pair filed in the SAME request as the
+    /// primary pair, as a JSON object:
+    /// `{"source_project":…,"source_package":…,"changes_entry":…}`
+    /// (optional `target_project`, `target_package`, `cves`,
+    /// `without_cleanup`). Repeatable. With at least one, `file`
+    /// files one multi-action request with a submit action per
+    /// pair under the one `--description` — lockstep packages
+    /// stage together instead of splitting across requests. An
+    /// omitted `target_project` resolves the recorded devel
+    /// project and package like the primary pair's (the recorded
+    /// package stands on a rename), and an omitted
+    /// `target_package` with an explicit `target_project`
+    /// defaults to the source package. Every
+    /// pair runs the same per-action checks a single submit
+    /// runs; a refusal on any pair refuses the whole filing.
+    /// `refile` refuses this flag: it supersedes one named
+    /// request with one pair.
+    #[arg(long = "also-submit-json")]
+    also_submit_json: Vec<String>,
 }
 
 /// The flags shared by `request file-maintenance-incident` and
@@ -2089,6 +2110,22 @@ fn file_request(
             if let Some(old_id) = supersede {
                 validate_request_id(old_id)?;
             }
+            // The extra pairs parse and validate locally too,
+            // before any target resolves over the network: a
+            // malformed pair refuses the whole filing up front.
+            // A refile supersedes one named request with one
+            // pair, so it refuses the extra pairs outright
+            // instead of silently dropping the supersede.
+            if supersede.is_some() && !file.also_submit_json.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "refile files one submit pair: --also-submit-json files several pairs as one request with `request file`, which supersedes the open requests for every pair's hop",
+                ));
+            }
+            let mut also_submits = Vec::new();
+            for (index, text) in file.also_submit_json.iter().enumerate() {
+                also_submits.push(parse_also_submit(index + 1, text, &file.description)?);
+            }
             // The freshness check's expected head resolves lazily,
             // live-only, after the source is found git-backed (meta
             // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run
@@ -2121,7 +2158,14 @@ fn file_request(
             // target package defaults to the source package. The
             // resolved copy renders into the payload, the JSON, and
             // the text alike.
-            let (target_project, target_package) = resolve_file_target(client, file)?;
+            let (target_project, target_package) = resolve_submit_target(
+                client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )?;
             let mut resolved = file.clone();
             resolved.target_project = Some(target_project);
             resolved.target_package = Some(target_package);
@@ -2151,6 +2195,46 @@ fn file_request(
                 .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
                 .with_gitea_client_error(gitea_error)
                 .with_allowed_missing_factory_deps(&file.allow_missing_factory_dep);
+            if !also_submits.is_empty() {
+                // Several pairs, one request: the primary pair
+                // plus every `--also-submit-json` pair file as
+                // submit actions of one multi-action request
+                // under the one description, so staging keeps
+                // lockstep packages together. Each extra pair's
+                // target resolves like the primary's, and the
+                // filing runs the same per-action guards a
+                // single submit runs; a refusal on any pair
+                // refuses the whole filing.
+                let mut actions = vec![CreateRequestAction::submit(payload, None)?];
+                for also in &also_submits {
+                    let (target_project, target_package) = resolve_submit_target(
+                        client,
+                        &also.source_project,
+                        &also.source_package,
+                        also.target_project.as_deref(),
+                        also.target_package.as_deref(),
+                        "name target_project in its --also-submit-json object",
+                    )?;
+                    let mut also_payload = SrPayload::new(
+                        &also.source_project,
+                        &also.source_package,
+                        &target_project,
+                        &target_package,
+                        &file.description,
+                        &also.changes_entry,
+                        &also.cves,
+                    )?;
+                    if also.without_cleanup {
+                        also_payload = also_payload.without_cleanup();
+                    }
+                    actions.push(CreateRequestAction::submit(also_payload, None)?);
+                }
+                let multi = CreateRequestPayload::new(&file.description, actions)?;
+                let outcome = filing.file_create_request(&multi)?;
+                return Ok(create_request_output(
+                    &dry_run, &multi, &outcome, None, live,
+                ));
+            }
             let filed_request = match supersede {
                 Some(old_id) => filing.refile(&payload, old_id)?,
                 None => filing.file(&payload)?,
@@ -2242,7 +2326,7 @@ fn file_request(
     )
 }
 
-/// Resolve the submit target for `file`: explicit flags win; an
+/// Resolve one submit pair's target for `file`: explicit values win; an
 /// omitted target package defaults to the source package, like
 /// osc; an omitted target project resolves from the recorded devel
 /// project and package of the source in openSUSE:Factory (the
@@ -2252,16 +2336,19 @@ fn file_request(
 /// one when given, else the source package — so a rename keeps its
 /// Factory name. No recorded devel refuses with the change-devel
 /// command: the target cannot be guessed.
-fn resolve_file_target(
+fn resolve_submit_target(
     client: &ObsClient,
-    file: &FileArgs,
+    source_project: &str,
+    source_package: &str,
+    target_project: Option<&str>,
+    target_package: Option<&str>,
+    explicit_hint: &str,
 ) -> Result<(String, String), GeectlError> {
-    if let Some(target_project) = &file.target_project {
-        let target_package = file
-            .target_package
-            .clone()
-            .unwrap_or_else(|| file.source_package.clone());
-        return Ok((target_project.clone(), target_package));
+    if let Some(target_project) = target_project {
+        let target_package = target_package
+            .map(str::to_string)
+            .unwrap_or_else(|| source_package.to_string());
+        return Ok((target_project.to_string(), target_package));
     }
     // The Factory package the devel record is read for: the explicit
     // target package names it, else the source package — the target
@@ -2270,27 +2357,21 @@ fn resolve_file_target(
     // the target carries. The refusal names that lookup key, not the
     // source name: on a rename the two differ, and the change-devel
     // command must target the Factory package actually looked up.
-    let factory_package = file
-        .target_package
-        .as_deref()
-        .unwrap_or(&file.source_package);
-    let Some((project, package)) = client.default_submit_target(
-        &file.source_project,
-        &file.source_package,
-        factory_package,
-    )?
+    let factory_package = target_package.unwrap_or(source_package);
+    let Some((project, package)) =
+        client.default_submit_target(source_project, source_package, factory_package)?
     else {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "no recorded devel project for openSUSE:Factory/{factory_package} for {}/{}; pass --target-project explicitly",
-                file.source_project, file.source_package
+                "no recorded devel project for openSUSE:Factory/{factory_package} for {}/{}; {explicit_hint}",
+                source_project, source_package
             ),
         )
         .with_remediation(change_devel_remediation(
             &NoRecordedDevel::new(
-                &file.source_project,
-                &file.source_package,
+                source_project,
+                source_package,
                 FACTORY_PROJECT,
                 factory_package,
             ),
@@ -2299,7 +2380,7 @@ fn resolve_file_target(
     };
     // An explicit --target-package overrides the recorded devel
     // package; otherwise the recorded pair stands.
-    let package = file.target_package.clone().unwrap_or(package);
+    let package = target_package.map(str::to_string).unwrap_or(package);
     Ok((project, package))
 }
 
@@ -2678,42 +2759,59 @@ fn file_multi_action(
             .with_gitea_client_error(gitea_error)
             .with_allowed_missing_factory_deps(allow_missing_factory_dep);
         let outcome = filing.file_create_request(&payload)?;
-        let remediations: Vec<String> = outcome
+        Ok(create_request_output(
+            &dry_run,
+            &payload,
+            &outcome,
+            accept_in_hours,
+            live,
+        ))
+    })
+}
+
+/// The (JSON, text) pair for a filed multi-action request,
+/// shared by `file-multi-action` and a multi-pair `file`: the
+/// filed payload with its plan in dry-run, the action lines,
+/// and the no-recorded-devel remediations — in the text in
+/// either mode, and in dry-run also on the plan, where the
+/// dedicated JSON field stays empty, like `file`.
+fn create_request_output(
+    dry_run: &DryRun,
+    payload: &CreateRequestPayload,
+    outcome: &CreateRequestOutcome,
+    accept_in_hours: Option<u64>,
+    live: bool,
+) -> (Value, String) {
+    let remediations: Vec<String> = outcome
+        .no_recorded_devel
+        .iter()
+        .map(|data| no_devel_remediation_line(data, live))
+        .collect();
+    let json_remediations: Vec<String> = if live {
+        outcome
             .no_recorded_devel
             .iter()
-            .map(|data| no_devel_remediation_line(data, live))
-            .collect();
-        let json_remediations: Vec<String> = if live {
-            outcome
-                .no_recorded_devel
-                .iter()
-                .map(|data| no_devel_remediation_value(data, live))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut filed = filed_payload(&outcome.id, &dry_run, |id| {
-            file_multi_action_json(id, &payload, &outcome, accept_in_hours, &json_remediations)
-        });
-        let mut text = file_multi_action_text(&payload, &outcome, accept_in_hours);
-        // The remediation rides the text in either mode, like
-        // `file`: after a live filing the devel is recorded next,
-        // in dry-run before the filing.
+            .map(|data| no_devel_remediation_value(data, live))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut filed = filed_payload(&outcome.id, dry_run, |id| {
+        file_multi_action_json(id, payload, outcome, accept_in_hours, &json_remediations)
+    });
+    let mut text = file_multi_action_text(payload, outcome, accept_in_hours);
+    for line in &remediations {
+        text.push_str(&format!("\n{line}"));
+    }
+    if !live
+        && let Value::Object(map) = &mut filed
+        && let Some(Value::Array(plan)) = map.get_mut("plan")
+    {
         for line in &remediations {
-            text.push_str(&format!("\n{line}"));
+            plan.push(Value::String(format!("[dry-run] {line}")));
         }
-        if !live
-            && let Value::Object(map) = &mut filed
-            && let Some(Value::Array(plan)) = map.get_mut("plan")
-        {
-            // In dry-run the remediation also rides the plan, like
-            // `file`: the dedicated JSON field stays empty.
-            for line in &remediations {
-                plan.push(Value::String(format!("[dry-run] {line}")));
-            }
-        }
-        Ok((filed, text))
-    })
+    }
+    (filed, text)
 }
 
 /// The filed JSON for `file-multi-action`: the filed (or
@@ -2875,6 +2973,93 @@ fn file_multi_action_text(
     text
 }
 
+/// One extra submit pair for `request file
+/// --also-submit-json`, parsed but not yet target-resolved: an
+/// omitted target project resolves like the primary pair's, so
+/// resolution waits for the client.
+#[derive(Debug)]
+struct AlsoSubmit {
+    source_project: String,
+    source_package: String,
+    target_project: Option<String>,
+    target_package: Option<String>,
+    changes_entry: String,
+    cves: Vec<CveId>,
+    without_cleanup: bool,
+}
+
+/// Parse one `--also-submit-json` object into its submit pair.
+/// Unknown fields, missing fields, and wrongly typed fields are
+/// refused naming the pair number and the field, like
+/// `--action-json`: a misspelled field must never file a
+/// different pair than the caller named. The pair carries no
+/// description of its own — the request's one `--description`
+/// covers every pair — and no source revision pin, like the
+/// primary pair.
+fn parse_also_submit(
+    index: usize,
+    text: &str,
+    description: &str,
+) -> Result<AlsoSubmit, GeectlError> {
+    let label = format!("also-submit {index}");
+    let invalid =
+        |message: String| GeectlError::new(ErrorKind::InvalidInput, format!("{label}: {message}"));
+    let value: Value = serde_json::from_str(text)
+        .map_err(|err| invalid(format!("--also-submit-json is not a JSON object: {err}")))?;
+    let Value::Object(object) = value else {
+        return Err(invalid(
+            "--also-submit-json is not a JSON object".to_string(),
+        ));
+    };
+    for key in object.keys() {
+        if ![
+            "source_project",
+            "source_package",
+            "target_project",
+            "target_package",
+            "changes_entry",
+            "cves",
+            "without_cleanup",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(invalid(format!("unknown field {key:?}")));
+        }
+    }
+    let mut cves = Vec::new();
+    for value in action_json_opt_string_array(&object, &label, "cves")? {
+        cves.push(CveId::parse(&value).map_err(|err| invalid(err.context))?);
+    }
+    let also = AlsoSubmit {
+        source_project: action_json_string(&object, &label, "source_project")?,
+        source_package: action_json_string(&object, &label, "source_package")?,
+        target_project: action_json_opt_string(&object, &label, "target_project")?,
+        target_package: action_json_opt_string(&object, &label, "target_package")?,
+        changes_entry: action_json_string(&object, &label, "changes_entry")?,
+        cves,
+        without_cleanup: action_json_opt_bool(&object, &label, "without_cleanup")?,
+    };
+    // Validate the pair's own fields now, with the source
+    // standing in for an unresolved target like the primary
+    // pair: the resolved target is validated again at
+    // construction on the filing path.
+    let _ = SrPayload::new(
+        &also.source_project,
+        &also.source_package,
+        also.target_project
+            .as_deref()
+            .unwrap_or(&also.source_project),
+        also.target_package
+            .as_deref()
+            .unwrap_or(&also.source_package),
+        description,
+        &also.changes_entry,
+        &also.cves,
+    )
+    .map_err(|err| invalid(err.context))?;
+    Ok(also)
+}
+
 /// Parse one `--action-json` object into its typed action, built
 /// with the request's one `description`. Unknown types, unknown
 /// fields, missing fields, and wrongly typed fields are refused
@@ -2885,18 +3070,15 @@ fn parse_create_request_action(
     text: &str,
     description: &str,
 ) -> Result<CreateRequestAction, GeectlError> {
-    let invalid = |message: String| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("action {index}: {message}"),
-        )
-    };
+    let label = format!("action {index}");
+    let invalid =
+        |message: String| GeectlError::new(ErrorKind::InvalidInput, format!("{label}: {message}"));
     let value: Value = serde_json::from_str(text)
         .map_err(|err| invalid(format!("--action-json is not a JSON object: {err}")))?;
     let Value::Object(object) = value else {
         return Err(invalid("--action-json is not a JSON object".to_string()));
     };
-    let action_type = action_json_string(&object, index, "type")?;
+    let action_type = action_json_string(&object, &label, "type")?;
     let check_keys = |allowed: &[&str]| -> Result<(), GeectlError> {
         for key in object.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -2920,29 +3102,29 @@ fn parse_create_request_action(
                 "without_cleanup",
                 "source_rev",
             ])?;
-            let source_package = action_json_string(&object, index, "source_package")?;
-            let target_package = action_json_opt_string(&object, index, "target_package")?
+            let source_package = action_json_string(&object, &label, "source_package")?;
+            let target_package = action_json_opt_string(&object, &label, "target_package")?
                 .unwrap_or_else(|| source_package.clone());
             let mut cves = Vec::new();
-            for value in action_json_opt_string_array(&object, index, "cves")? {
+            for value in action_json_opt_string_array(&object, &label, "cves")? {
                 cves.push(CveId::parse(&value).map_err(|err| invalid(err.context))?);
             }
             let mut payload = SrPayload::new(
-                &action_json_string(&object, index, "source_project")?,
+                &action_json_string(&object, &label, "source_project")?,
                 &source_package,
-                &action_json_string(&object, index, "target_project")?,
+                &action_json_string(&object, &label, "target_project")?,
                 &target_package,
                 description,
-                &action_json_string(&object, index, "changes_entry")?,
+                &action_json_string(&object, &label, "changes_entry")?,
                 &cves,
             )
             .map_err(|err| invalid(err.context))?;
-            if action_json_opt_bool(&object, index, "without_cleanup")? {
+            if action_json_opt_bool(&object, &label, "without_cleanup")? {
                 payload = payload.without_cleanup();
             }
             CreateRequestAction::submit(
                 payload,
-                action_json_opt_string(&object, index, "source_rev")?.as_deref(),
+                action_json_opt_string(&object, &label, "source_rev")?.as_deref(),
             )
             .map_err(|err| invalid(err.context))
         }
@@ -2954,9 +3136,9 @@ fn parse_create_request_action(
                 "repository",
                 "whole_project",
             ])?;
-            let package = action_json_opt_string(&object, index, "package")?;
-            let repository = action_json_opt_string(&object, index, "repository")?;
-            let whole_project = action_json_opt_bool(&object, index, "whole_project")?;
+            let package = action_json_opt_string(&object, &label, "package")?;
+            let repository = action_json_opt_string(&object, &label, "repository")?;
+            let whole_project = action_json_opt_bool(&object, &label, "whole_project")?;
             let target = match (package, repository, whole_project) {
                 (Some(package), None, false) => DeleteTarget::Package(package),
                 (None, Some(repository), false) => DeleteTarget::Repository(repository),
@@ -2970,7 +3152,7 @@ fn parse_create_request_action(
             };
             Ok(CreateRequestAction::Delete(
                 DeletePayload::new(
-                    &action_json_string(&object, index, "target_project")?,
+                    &action_json_string(&object, &label, "target_project")?,
                     target,
                     description,
                 )
@@ -2985,12 +3167,12 @@ fn parse_create_request_action(
                 "person",
                 "group",
             ])?;
-            let person = action_json_opt_grantee(&object, index, "person")?;
-            let group = action_json_opt_grantee(&object, index, "group")?;
+            let person = action_json_opt_grantee(&object, &label, "person")?;
+            let group = action_json_opt_grantee(&object, &label, "group")?;
             Ok(CreateRequestAction::AddRole(
                 AddRolePayload::new(
-                    &action_json_string(&object, index, "target_project")?,
-                    action_json_opt_string(&object, index, "target_package")?.as_deref(),
+                    &action_json_string(&object, &label, "target_project")?,
+                    action_json_opt_string(&object, &label, "target_package")?.as_deref(),
                     person
                         .as_ref()
                         .map(|(name, role)| (name.as_str(), role.as_str())),
@@ -3012,10 +3194,10 @@ fn parse_create_request_action(
             ])?;
             Ok(CreateRequestAction::SetBugowner(
                 SetBugownerPayload::new(
-                    &action_json_string(&object, index, "target_project")?,
-                    action_json_opt_string(&object, index, "target_package")?.as_deref(),
-                    action_json_opt_string(&object, index, "person_name")?.as_deref(),
-                    action_json_opt_string(&object, index, "group_name")?.as_deref(),
+                    &action_json_string(&object, &label, "target_project")?,
+                    action_json_opt_string(&object, &label, "target_package")?.as_deref(),
+                    action_json_opt_string(&object, &label, "person_name")?.as_deref(),
+                    action_json_opt_string(&object, &label, "group_name")?.as_deref(),
                     description,
                 )
                 .map_err(|err| invalid(err.context))?,
@@ -3031,10 +3213,10 @@ fn parse_create_request_action(
             ])?;
             Ok(CreateRequestAction::ChangeDevel(
                 ChangeDevelPayload::new(
-                    &action_json_string(&object, index, "source_project")?,
-                    &action_json_string(&object, index, "source_package")?,
-                    &action_json_string(&object, index, "target_project")?,
-                    &action_json_string(&object, index, "target_package")?,
+                    &action_json_string(&object, &label, "source_project")?,
+                    &action_json_string(&object, &label, "source_package")?,
+                    &action_json_string(&object, &label, "target_project")?,
+                    &action_json_string(&object, &label, "target_package")?,
                     description,
                 )
                 .map_err(|err| invalid(err.context))?,
@@ -3046,21 +3228,21 @@ fn parse_create_request_action(
     }
 }
 
-/// A required string field of an `--action-json` object.
+/// A required string field of an action JSON object, named by `label` in refusals.
 fn action_json_string(
     object: &serde_json::Map<String, Value>,
-    index: usize,
+    label: &str,
     field: &str,
 ) -> Result<String, GeectlError> {
     match object.get(field) {
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: field {field:?} must be a string"),
+            format!("{label}: field {field:?} must be a string"),
         )),
         None => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: missing field {field:?}"),
+            format!("{label}: missing field {field:?}"),
         )),
     }
 }
@@ -3069,7 +3251,7 @@ fn action_json_string(
 /// explicit `null` reads as absent.
 fn action_json_opt_string(
     object: &serde_json::Map<String, Value>,
-    index: usize,
+    label: &str,
     field: &str,
 ) -> Result<Option<String>, GeectlError> {
     match object.get(field) {
@@ -3077,7 +3259,7 @@ fn action_json_opt_string(
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: field {field:?} must be a string"),
+            format!("{label}: field {field:?} must be a string"),
         )),
     }
 }
@@ -3086,7 +3268,7 @@ fn action_json_opt_string(
 /// defaulting to false.
 fn action_json_opt_bool(
     object: &serde_json::Map<String, Value>,
-    index: usize,
+    label: &str,
     field: &str,
 ) -> Result<bool, GeectlError> {
     match object.get(field) {
@@ -3094,7 +3276,7 @@ fn action_json_opt_bool(
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: field {field:?} must be a boolean"),
+            format!("{label}: field {field:?} must be a boolean"),
         )),
     }
 }
@@ -3103,7 +3285,7 @@ fn action_json_opt_bool(
 /// defaulting to empty.
 fn action_json_opt_string_array(
     object: &serde_json::Map<String, Value>,
-    index: usize,
+    label: &str,
     field: &str,
 ) -> Result<Vec<String>, GeectlError> {
     match object.get(field) {
@@ -3114,13 +3296,13 @@ fn action_json_opt_string_array(
                 Value::String(value) => Ok(value.clone()),
                 _ => Err(GeectlError::new(
                     ErrorKind::InvalidInput,
-                    format!("action {index}: field {field:?} must be an array of strings"),
+                    format!("{label}: field {field:?} must be an array of strings"),
                 )),
             })
             .collect(),
         Some(_) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: field {field:?} must be an array of strings"),
+            format!("{label}: field {field:?} must be an array of strings"),
         )),
     }
 }
@@ -3129,7 +3311,7 @@ fn action_json_opt_string_array(
 /// `--action-json` add-role action.
 fn action_json_opt_grantee(
     object: &serde_json::Map<String, Value>,
-    index: usize,
+    label: &str,
     field: &str,
 ) -> Result<Option<(String, String)>, GeectlError> {
     match object.get(field) {
@@ -3139,18 +3321,18 @@ fn action_json_opt_grantee(
                 if key != "name" && key != "role" {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
-                        format!("action {index}: unknown field {key:?} in {field:?}"),
+                        format!("{label}: unknown field {key:?} in {field:?}"),
                     ));
                 }
             }
             Ok(Some((
-                action_json_string(grantee, index, "name")?,
-                action_json_string(grantee, index, "role")?,
+                action_json_string(grantee, label, "name")?,
+                action_json_string(grantee, label, "role")?,
             )))
         }
         Some(_) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("action {index}: field {field:?} must be an object with \"name\" and \"role\""),
+            format!("{label}: field {field:?} must be an object with \"name\" and \"role\""),
         )),
     }
 }
@@ -6998,6 +7180,50 @@ mod tests {
     }
 
     #[test]
+    fn parse_also_submit_reads_a_pair_with_an_omitted_target() {
+        let also = parse_also_submit(
+            1,
+            r#"{"source_project":"devel:tools","source_package":"opencode","changes_entry":"- Update to 2.6.4.\n","without_cleanup":true}"#,
+            "Update opentui and opencode",
+        )
+        .unwrap();
+        assert_eq!(also.source_project, "devel:tools");
+        assert_eq!(also.source_package, "opencode");
+        assert_eq!(also.target_project, None);
+        assert_eq!(also.target_package, None);
+        assert!(also.without_cleanup);
+        let also = parse_also_submit(
+            2,
+            r#"{"source_project":"home:alice","source_package":"foo","target_project":"openSUSE:Factory","target_package":"foo","changes_entry":"- Fix CVE-2026-12345.\n","cves":["CVE-2026-12345"]}"#,
+            "Fix foo",
+        )
+        .unwrap();
+        assert_eq!(also.target_project.as_deref(), Some("openSUSE:Factory"));
+        assert_eq!(also.cves.len(), 1);
+        assert!(!also.without_cleanup);
+    }
+
+    #[test]
+    fn parse_also_submit_refuses_unknown_missing_and_mistyped_fields() {
+        for text in [
+            // A misspelled field must not file a different pair.
+            r#"{"source_project":"home:alice","source_package":"foo","changes_entry":"- Update.\n","destination_project":"devel:tools"}"#,
+            // No description of its own: the request carries one.
+            r#"{"source_project":"home:alice","source_package":"foo","changes_entry":"- Update.\n","description":"Update foo"}"#,
+            // The changes entry is required per pair.
+            r#"{"source_project":"home:alice","source_package":"foo"}"#,
+            // A CVE the changes entry does not name.
+            r#"{"source_project":"home:alice","source_package":"foo","changes_entry":"- Update.\n","cves":["CVE-2026-12345"]}"#,
+            // Not an object at all.
+            r#"["submit"]"#,
+        ] {
+            let err = parse_also_submit(3, text, "Update foo").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{text}");
+            assert!(err.context.contains("also-submit 3"), "{}", err.context);
+        }
+    }
+
+    #[test]
     fn file_multi_action_text_names_every_action() {
         let description = "Grant alice the maintainer role on foo and set the bugowner";
         let payload = CreateRequestPayload::new(
@@ -7058,6 +7284,7 @@ mod tests {
             cve: vec!["CVE-2026-1234".to_string()],
             without_cleanup: false,
             allow_missing_factory_dep: Vec::new(),
+            also_submit_json: Vec::new(),
         }
     }
 
@@ -7820,11 +8047,12 @@ mod tests {
             cve: vec![],
             without_cleanup: false,
             allow_missing_factory_dep: vec![],
+            also_submit_json: vec![],
         }
     }
 
     #[test]
-    fn resolve_file_target_explicit_project_wins() {
+    fn resolve_submit_target_explicit_project_wins() {
         // Explicit flags win: no devel lookup happens at all, so
         // the client carries no canned response.
         let http = FakeHttp::new();
@@ -7832,26 +8060,42 @@ mod tests {
         let mut file = file_args_for_target("home:alice:branches:foo", "foo");
         file.target_project = Some("devel:languages:python".to_string());
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             ("devel:languages:python".to_string(), "foo".to_string())
         );
     }
 
     #[test]
-    fn resolve_file_target_explicit_package_wins() {
+    fn resolve_submit_target_explicit_package_wins() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file = file_args_for_target("home:alice:branches:foo", "foo");
         file.target_project = Some("devel:languages:python".to_string());
         file.target_package = Some("bar".to_string());
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             ("devel:languages:python".to_string(), "bar".to_string())
         );
     }
 
     #[test]
-    fn resolve_file_target_defaults_to_the_recorded_devel_pair() {
+    fn resolve_submit_target_defaults_to_the_recorded_devel_pair() {
         // A branch source defaults to the recorded devel project
         // and package of its package in Factory.
         let http = FakeHttp::new().with_get(
@@ -7861,7 +8105,15 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             (
                 "devel:languages:python".to_string(),
                 "python-foo".to_string()
@@ -7870,7 +8122,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_file_target_returns_factory_for_the_recorded_devel() {
+    fn resolve_submit_target_returns_factory_for_the_recorded_devel() {
         // The source IS the recorded devel project and package:
         // the target is Factory, never the source itself.
         let http = FakeHttp::new().with_get(
@@ -7880,13 +8132,21 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("devel:languages:python", "foo");
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             ("openSUSE:Factory".to_string(), "foo".to_string())
         );
     }
 
     #[test]
-    fn resolve_file_target_target_package_overrides_the_recorded_package() {
+    fn resolve_submit_target_target_package_overrides_the_recorded_package() {
         // The record is read for the explicit target package: the
         // fixture stubs Factory/bar, not Factory/foo, and the explicit
         // package still overrides the recorded one.
@@ -7898,13 +8158,21 @@ mod tests {
         let mut file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
         file.target_package = Some("bar".to_string());
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             ("devel:languages:python".to_string(), "bar".to_string())
         );
     }
 
     #[test]
-    fn resolve_file_target_reads_the_record_for_the_explicit_target_package() {
+    fn resolve_submit_target_reads_the_record_for_the_explicit_target_package() {
         // A rename keeps its Factory name: the source package is
         // `python-foo`, the Factory package is `foo`. The explicit
         // target package names the Factory package, so the record is
@@ -7919,13 +8187,21 @@ mod tests {
             file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
         assert_eq!(
-            resolve_file_target(&client, &file).unwrap(),
+            resolve_submit_target(
+                &client,
+                &file.source_project,
+                &file.source_package,
+                file.target_project.as_deref(),
+                file.target_package.as_deref(),
+                "pass --target-project explicitly",
+            )
+            .unwrap(),
             ("devel:languages:python".to_string(), "foo".to_string())
         );
     }
 
     #[test]
-    fn resolve_file_target_refuses_without_a_recorded_devel() {
+    fn resolve_submit_target_refuses_without_a_recorded_devel() {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -7937,7 +8213,15 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("home:alice:branches:foo", "foo");
-        let err = resolve_file_target(&client, &file).unwrap_err();
+        let err = resolve_submit_target(
+            &client,
+            &file.source_project,
+            &file.source_package,
+            file.target_project.as_deref(),
+            file.target_package.as_deref(),
+            "pass --target-project explicitly",
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
@@ -7962,7 +8246,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_file_target_refusal_names_the_explicit_target_package() {
+    fn resolve_submit_target_refusal_names_the_explicit_target_package() {
         // The refusal names the lookup key: the Factory package
         // actually looked up, not the source name — on a rename the
         // two differ, and the context names the Factory package.
@@ -7979,7 +8263,15 @@ mod tests {
         let mut file =
             file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
-        let err = resolve_file_target(&client, &file).unwrap_err();
+        let err = resolve_submit_target(
+            &client,
+            &file.source_project,
+            &file.source_package,
+            file.target_project.as_deref(),
+            file.target_package.as_deref(),
+            "pass --target-project explicitly",
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context

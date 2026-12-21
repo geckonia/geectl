@@ -2722,17 +2722,16 @@ impl CreateRequestAction {
                 }
                 keys
             }
-            CreateRequestAction::SetBugowner(payload) => {
-                let target = target_coords(payload.target_project(), payload.target_package());
-                let mut keys = Vec::new();
-                if let Some(name) = payload.person_name() {
-                    keys.push(format!("set_bugowner person {name} on {target}"));
-                }
-                if let Some(name) = payload.group_name() {
-                    keys.push(format!("set_bugowner group {name} on {target}"));
-                }
-                keys
-            }
+            // Keyed on the target alone, like change_devel: a
+            // bugowner is an assignment, so two set_bugowner
+            // actions on one target contradict each other — on
+            // accept the second overwrites the first. One action
+            // carries a person and a group together, so no
+            // legitimate shape needs two.
+            CreateRequestAction::SetBugowner(payload) => vec![format!(
+                "set_bugowner {}",
+                target_coords(payload.target_project(), payload.target_package())
+            )],
             CreateRequestAction::ChangeDevel(payload) => vec![format!(
                 "change_devel {}/{}",
                 payload.target_project(),
@@ -2928,6 +2927,60 @@ impl CreateRequestPayload {
                     ));
                 }
                 seen.push(key);
+            }
+        }
+        // Two submit actions landing on the same target package
+        // collide on accept, whatever their sources: refuse at
+        // construction, as a maintenance release refuses
+        // duplicate targets.
+        let mut seen_submit_targets: Vec<String> = Vec::new();
+        for action in &self.actions {
+            if let CreateRequestAction::Submit { payload, .. } = action {
+                let target = format!("{}/{}", payload.target_project(), payload.target_package());
+                if seen_submit_targets.contains(&target) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "two submit actions in one request target {target}: they would collide on accept; file one of them separately"
+                        ),
+                    ));
+                }
+                seen_submit_targets.push(target);
+            }
+        }
+        // An add_role granting the bugowner role and a
+        // set_bugowner on the same target contradict each other:
+        // set_bugowner is an assignment replacing the bugowner
+        // entries, so one order silently discards the grant and
+        // the other keeps both. Refuse the combination; either
+        // shape alone files the assignment.
+        for action in &self.actions {
+            let CreateRequestAction::AddRole(add_role) = action else {
+                continue;
+            };
+            let grants_bugowner = [add_role.person(), add_role.group()]
+                .into_iter()
+                .flatten()
+                .any(|(_, role)| role == "bugowner");
+            if !grants_bugowner {
+                continue;
+            }
+            let target = target_coords(add_role.target_project(), add_role.target_package());
+            let contradicted = self.actions.iter().any(|other| {
+                matches!(
+                    other,
+                    CreateRequestAction::SetBugowner(payload)
+                        if target_coords(payload.target_project(), payload.target_package())
+                            == target
+                )
+            });
+            if contradicted {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "an add_role granting the bugowner role and a set_bugowner both target {target}: set_bugowner replaces the bugowner assignment, so the two contradict each other; file one shape"
+                    ),
+                ));
             }
         }
         for (index, action) in self.actions.iter().enumerate() {
@@ -25320,6 +25373,66 @@ mod tests {
         assert!(
             CreateRequestPayload::new(description, vec![submit(description), submit(description)])
                 .is_err()
+        );
+        // Two sources landing on the same target package collide
+        // on accept, even though the hops differ.
+        let other_source = CreateRequestAction::submit(
+            SrPayload::new(
+                "home:bob",
+                "foo",
+                "devel:tools",
+                "foo",
+                description,
+                "- Update.\n",
+                &[],
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let err = CreateRequestPayload::new(description, vec![submit(description), other_source])
+            .unwrap_err();
+        assert!(
+            err.context.contains("two submit actions"),
+            "{}",
+            err.context
+        );
+        // Two set_bugowner actions on one target contradict:
+        // the second assignment overwrites the first on accept.
+        let bugowner = |person: &str| {
+            CreateRequestAction::SetBugowner(
+                SetBugownerPayload::new(
+                    "openSUSE:Factory",
+                    Some("foo"),
+                    Some(person),
+                    None,
+                    description,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(
+            CreateRequestPayload::new(description, vec![bugowner("alice"), bugowner("bob")])
+                .is_err()
+        );
+        // An add_role granting the bugowner role contradicts a
+        // set_bugowner on the same target, in either order.
+        let grant_bugowner = CreateRequestAction::AddRole(
+            AddRolePayload::new(
+                "openSUSE:Factory",
+                Some("foo"),
+                Some(("alice", "bugowner")),
+                None,
+                description,
+            )
+            .unwrap(),
+        );
+        assert!(
+            CreateRequestPayload::new(description, vec![grant_bugowner.clone(), bugowner("bob")])
+                .is_err()
+        );
+        assert!(
+            CreateRequestPayload::new(description, vec![bugowner("bob"), grant_bugowner]).is_err()
         );
         // An action built with another description.
         assert!(
