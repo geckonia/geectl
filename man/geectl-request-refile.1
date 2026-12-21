@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-refile \- File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH SYNOPSIS
-\fBgeectl request refile\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-also\-submit\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
+\fBgeectl request refile\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-also\-submit\-json\fR] [\fB\-\-force\fR] [\fB\-\-entries\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
 .SH DESCRIPTION
 File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH OPTIONS
@@ -38,6 +38,12 @@ Allow this new hard dependency to be missing from Factory when filing: repeatabl
 .TP
 \fB\-\-also\-submit\-json\fR \fI<ALSO_SUBMIT_JSON>\fR
 One more submit pair filed in the SAME request as the primary pair, as a JSON object: `{"source_project":…,"source_package":…,"changes_entry":…}` (optional `target_project`, `target_package`, `cves`, `without_cleanup`). Repeatable. With at least one, `file` files one multi\-action request with a submit action per pair under the one `\-\-description` — lockstep packages stage together instead of splitting across requests. An omitted `target_project` resolves the recorded devel project and package like the primary pair\*(Aqs (the recorded package stands on a rename), and an omitted `target_package` with an explicit `target_project` defaults to the source package. Every pair runs the same per\-action checks a single submit runs; a refusal on any pair refuses the whole filing. `refile` refuses this flag: it supersedes one named request with one pair
+.TP
+\fB\-\-force\fR
+Bypass source\-vs\-base validator refusals: findings are reported as warnings and the filing proceeds. Other filing guards still apply
+.TP
+\fB\-\-entries\fR \fI<ENTRIES>\fR [default: 1]
+Newest N `.changes` entries to lint, and the number of new entries the submission may carry vs the target (default 1: one entry per SR)
 .TP
 \fB\-\-supersede\fR \fI<SUPERSEDE>\fR
 The open request this filing supersedes

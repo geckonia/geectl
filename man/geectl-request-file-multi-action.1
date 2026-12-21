@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-file\-multi\-action \- File one multi\-action request: several actions filed together under one description, accepted or declined as a whole. Each `\-\-action\-json` is one typed action object: `{"type":"submit","source_project":…,"source_package":…, "target_project":…,"target_package":…,"changes_entry":…}` (optional `cves`, `without_cleanup`, `source_rev`), `{"type":"delete","target_project":…,"package":…}` (or `repository`, or `"whole_project":true`), `{"type":"add_role","target_project":…,"person": {"name":…,"role":…}}` (optional `target_package`, `group`), `{"type":"set_bugowner","target_project":…, "person_name":…}` (optional `target_package`, `group_name`), or `{"type":"change_devel", "source_project":…,"source_package":…,"target_project":…, "target_package":…}`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single\-action filing runs. Maintenance\-incident, maintenance\-release, and release actions keep their dedicated leaves, which already file multi\-action requests
 .SH SYNOPSIS
-\fBgeectl request file\-multi\-action\fR [\fB\-\-accept\-in\-hours\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-description\fR> <\fB\-\-action\-json\fR> 
+\fBgeectl request file\-multi\-action\fR [\fB\-\-accept\-in\-hours\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-force\fR] [\fB\-\-entries\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-description\fR> <\fB\-\-action\-json\fR> 
 .SH DESCRIPTION
 File one multi\-action request: several actions filed together under one description, accepted or declined as a whole. Each `\-\-action\-json` is one typed action object: `{"type":"submit","source_project":…,"source_package":…, "target_project":…,"target_package":…,"changes_entry":…}` (optional `cves`, `without_cleanup`, `source_rev`), `{"type":"delete","target_project":…,"package":…}` (or `repository`, or `"whole_project":true`), `{"type":"add_role","target_project":…,"person": {"name":…,"role":…}}` (optional `target_package`, `group`), `{"type":"set_bugowner","target_project":…, "person_name":…}` (optional `target_package`, `group_name`), or `{"type":"change_devel", "source_project":…,"source_package":…,"target_project":…, "target_package":…}`. At least two actions are required; one action files through its dedicated leaf. Every action runs the same guards its single\-action filing runs. Maintenance\-incident, maintenance\-release, and release actions keep their dedicated leaves, which already file multi\-action requests
 .SH OPTIONS
@@ -20,6 +20,12 @@ Auto\-accept the request this many hours after filing. Only when every action is
 .TP
 \fB\-\-allow\-missing\-factory\-dep\fR \fI<ALLOW_MISSING_FACTORY_DEP>\fR
 Allow this new hard dependency to be missing from Factory on a submit action: repeatable, as `file` does
+.TP
+\fB\-\-force\fR
+Bypass source\-vs\-base validator refusals on submit actions, as `file \-\-force` does
+.TP
+\fB\-\-entries\fR \fI<ENTRIES>\fR [default: 1]
+Newest N `.changes` entries to lint on submit actions, and the number of new entries each submit may carry vs its target, as `file \-\-entries` does
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

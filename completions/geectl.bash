@@ -14883,7 +14883,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__file)
-            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --also-submit-json --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --also-submit-json --force --entries --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14922,6 +14922,10 @@ _geectl() {
                     return 0
                     ;;
                 --also-submit-json)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --entries)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -15159,7 +15163,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__file__subcmd__multi__subcmd__action)
-            opts="-h --description --action-json --accept-in-hours --allow-missing-factory-dep --format --debug --debug-body --live --instance --help"
+            opts="-h --description --action-json --accept-in-hours --allow-missing-factory-dep --force --entries --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -15178,6 +15182,10 @@ _geectl() {
                     return 0
                     ;;
                 --allow-missing-factory-dep)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --entries)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -15957,7 +15965,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__refile)
-            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --also-submit-json --supersede --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --also-submit-json --force --entries --supersede --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -15996,6 +16004,10 @@ _geectl() {
                     return 0
                     ;;
                 --also-submit-json)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --entries)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
