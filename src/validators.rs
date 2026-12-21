@@ -227,6 +227,10 @@ pub struct ValidationCtx<'a> {
     /// or `None` when the call site passes none — the validator
     /// then runs the default options and the lookup rules skip.
     pub changelog: Option<ChangelogInputs<'a>>,
+    /// Newest N `.changes` entries the changelog validator lints
+    /// and allows vs the target, overriding the changelog inputs'
+    /// count when set (`--entries` on a filing leaf).
+    pub changelog_entries: Option<usize>,
 }
 
 impl fmt::Debug for ValidationCtx<'_> {
@@ -236,6 +240,7 @@ impl fmt::Debug for ValidationCtx<'_> {
             .field("downloader", &self.downloader.is_some())
             .field("committed", &self.committed.is_some())
             .field("changelog", &self.changelog)
+            .field("changelog_entries", &self.changelog_entries)
             .finish()
     }
 }
@@ -290,12 +295,16 @@ pub trait SourceValidator: Send + Sync {
 #[derive(Clone)]
 pub struct ValidatorRegistry {
     validators: Vec<&'static dyn SourceValidator>,
+    force: bool,
+    entries: Option<usize>,
 }
 
 impl ValidatorRegistry {
     /// The registry with the built-in validators.
     pub fn new() -> Self {
         ValidatorRegistry {
+            force: false,
+            entries: None,
             validators: vec![
                 &CopyrightHolderValidator,
                 &ChangelogValidator,
@@ -304,6 +313,30 @@ impl ValidatorRegistry {
                 &SourceUrlValidator,
             ],
         }
+    }
+
+    /// Bypass validator refusals: error findings downgrade to
+    /// warnings, still reported (`--force` on a filing leaf).
+    pub fn with_force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Whether validator refusals are bypassed.
+    pub fn force(&self) -> bool {
+        self.force
+    }
+
+    /// Newest N `.changes` entries the changelog validator lints
+    /// and allows vs the target (`--entries` on a filing leaf).
+    pub fn with_entries(mut self, entries: usize) -> Self {
+        self.entries = Some(entries.max(1));
+        self
+    }
+
+    /// The configured changelog entry count.
+    pub fn entries(&self) -> Option<usize> {
+        self.entries
     }
 
     /// Register one more validator, run after the built-ins.
@@ -319,9 +352,19 @@ impl ValidatorRegistry {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
+        let mut ctx = ctx;
+        if ctx.changelog_entries.is_none() {
+            ctx.changelog_entries = self.entries;
+        }
         self.validators
             .iter()
             .flat_map(|validator| validator.validate(new_files, base_files, ctx))
+            .map(|mut finding| {
+                if self.force {
+                    finding.severity = Severity::Warning;
+                }
+                finding
+            })
             .collect()
     }
 
@@ -335,6 +378,10 @@ impl ValidatorRegistry {
         base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
+        let mut ctx = ctx;
+        if ctx.changelog_entries.is_none() {
+            ctx.changelog_entries = self.entries;
+        }
         self.validators
             .iter()
             .flat_map(|validator| validator.skipped(new_files, base_files, ctx))
@@ -646,7 +693,7 @@ impl ChangelogValidator {
             Some(inputs) => {
                 #[allow(deprecated)]
                 let options = ValidateOptions {
-                    entries: inputs.options.entries,
+                    entries: ctx.changelog_entries.unwrap_or(inputs.options.entries),
                     news_section: inputs.options.news_section,
                     releases: inputs.options.releases.clone(),
                     expected_author: inputs.options.expected_author,
@@ -659,6 +706,7 @@ impl ChangelogValidator {
             }
             None => (
                 ValidateOptions {
+                    entries: ctx.changelog_entries.unwrap_or(1),
                     downgrade_allowed,
                     downgrade_deferred,
                     ..ValidateOptions::default()
@@ -1822,6 +1870,16 @@ fn pure_skip_lines(scan: &UrlScan) -> Vec<String> {
 /// after the cheap pure checks.
 pub struct SourceUrlValidator;
 
+/// The source-url mechanism finding: one constructor so the
+/// validator and the filing construction-failure path keep the
+/// rule ID and message consistent.
+pub fn source_url_mechanism_finding(err: &crate::error::GeectlError) -> Finding {
+    Finding::error(
+        "source-url-mechanism",
+        format!("source-url check failed: {err}"),
+    )
+}
+
 impl SourceValidator for SourceUrlValidator {
     fn name(&self) -> &'static str {
         "source-urls"
@@ -1842,10 +1900,7 @@ impl SourceValidator for SourceUrlValidator {
             if let Some(committed) = ctx.committed
                 && let Err(err) = scan_url_sources(&source_entries(new_files), committed)
             {
-                return vec![Finding::error(
-                    "source-url-mechanism",
-                    format!("source-url check failed: {err}"),
-                )];
+                return vec![source_url_mechanism_finding(&err)];
             }
             return Vec::new();
         };
@@ -1856,10 +1911,7 @@ impl SourceValidator for SourceUrlValidator {
         let reports = match check_url_sources(downloader, &entries, committed) {
             Ok(reports) => reports,
             Err(err) => {
-                return vec![Finding::error(
-                    "source-url-mechanism",
-                    format!("source-url check failed: {err}"),
-                )];
+                return vec![source_url_mechanism_finding(&err)];
             }
         };
         // The source is sanitized at the Finding boundary, like the
@@ -2919,6 +2971,91 @@ mod tests {
         let (new, base) = changelog_pair();
         let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn registry_force_downgrades_errors_to_warnings() {
+        let (_, base) = changelog_pair();
+        let findings = ValidatorRegistry::new().with_force(true).run(
+            &base,
+            Some(&base),
+            ValidationCtx::default(),
+        );
+        assert!(!findings.is_empty(), "findings still reported");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.severity == Severity::Warning),
+            "all findings downgraded to warnings"
+        );
+    }
+
+    #[test]
+    fn registry_entries_allows_two_new_entries() {
+        let (new, _) = changelog_pair();
+        let base = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                "-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n".to_string(),
+            ),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let one = ValidatorRegistry::new().run(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            one.iter()
+                .any(|finding| finding.rule == "changes-file-format"),
+            "one entry refuses two new entries"
+        );
+        let two = ValidatorRegistry::new().with_entries(2).run(
+            &new,
+            Some(&base),
+            ValidationCtx::default(),
+        );
+        assert!(
+            two.iter()
+                .all(|finding| finding.rule != "changes-file-format"),
+            "two entries allows"
+        );
+    }
+
+    #[test]
+    fn registry_entries_default_honours_changelog_inputs() {
+        let (new, _) = changelog_pair();
+        let base = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            (
+                "foo.changes".to_string(),
+                "-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n".to_string(),
+            ),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let options = ValidateOptions {
+            entries: 2,
+            ..ValidateOptions::default()
+        };
+        let findings = ValidatorRegistry::new().run(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "changes-file-format"),
+            "inputs entries honoured"
+        );
+        let findings = ValidatorRegistry::new().with_entries(1).run(
+            &new,
+            Some(&base),
+            changelog_ctx(&options, &ExpectedRefs::default()),
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "changes-file-format"),
+            "with_entries overrides inputs"
+        );
     }
 
     #[test]

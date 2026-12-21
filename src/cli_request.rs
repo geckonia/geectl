@@ -666,6 +666,15 @@ pub enum RequestCommand {
         /// Factory on a submit action: repeatable, as `file` does.
         #[arg(long)]
         allow_missing_factory_dep: Vec<String>,
+        /// Bypass source-vs-base validator refusals on submit
+        /// actions, as `file --force` does.
+        #[arg(long)]
+        force: bool,
+        /// Newest N `.changes` entries to lint on submit actions,
+        /// and the number of new entries each submit may carry vs
+        /// its target, as `file --entries` does.
+        #[arg(long, default_value = "1")]
+        entries: std::num::NonZeroUsize,
     },
     /// File a maintenance incident request: ask the maintenance team
     /// to start a maintenance incident from a maintenance update.
@@ -771,6 +780,16 @@ pub struct FileArgs {
     /// request with one pair.
     #[arg(long = "also-submit-json")]
     also_submit_json: Vec<String>,
+    /// Bypass source-vs-base validator refusals: findings are
+    /// reported as warnings and the filing proceeds. Other
+    /// filing guards still apply.
+    #[arg(long)]
+    force: bool,
+    /// Newest N `.changes` entries to lint, and the number of
+    /// new entries the submission may carry vs the target
+    /// (default 1: one entry per SR).
+    #[arg(long, default_value = "1")]
+    entries: std::num::NonZeroUsize,
 }
 
 /// The flags shared by `request file-maintenance-incident` and
@@ -1483,6 +1502,8 @@ pub fn run_with_reviewer_groups(
             action_json,
             accept_in_hours,
             allow_missing_factory_dep,
+            force,
+            entries,
         } => file_multi_action(
             debug,
             live,
@@ -1491,6 +1512,8 @@ pub fn run_with_reviewer_groups(
             &action_json,
             accept_in_hours,
             &allow_missing_factory_dep,
+            force,
+            entries.get(),
         ),
         RequestCommand::FileMaintenanceIncident { incident } => {
             file_maintenance_incident(debug, live, instance, &incident, None)
@@ -2188,7 +2211,7 @@ fn file_request(
             }
             // The source-vs-base validator registry: the built-ins
             // run on every filing, live and dry-run alike.
-            let validators = ValidatorRegistry::new();
+            let validators = filing_validators(file.force, file.entries.get());
             let filing = SrFiling::new(client, &dry_run, validators)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
@@ -2714,12 +2737,22 @@ fn file_request_text(
     text
 }
 
+/// The filing validator registry: one construction site for
+/// file/refile and file-multi-action, so force and entries
+/// cannot be wired on one path and dropped on the other.
+fn filing_validators(force: bool, entries: usize) -> ValidatorRegistry {
+    ValidatorRegistry::new()
+        .with_force(force)
+        .with_entries(entries)
+}
+
 /// File one multi-action request: parse each `--action-json`
 /// object into its typed action payload (every action built with
 /// the one description), then file them together. The filing
 /// wires the same Gitea client, freshness resolver, validator
 /// registry, and missing-dep allowances as `file`, so a submit
 /// action is guarded exactly as a single-action submit is.
+#[allow(clippy::too_many_arguments)]
 fn file_multi_action(
     debug: &Debug,
     live: bool,
@@ -2728,6 +2761,8 @@ fn file_multi_action(
     action_json: &[String],
     accept_in_hours: Option<u64>,
     allow_missing_factory_dep: &[String],
+    force: bool,
+    entries: usize,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
@@ -2752,7 +2787,7 @@ fn file_multi_action(
             }
         };
         let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-        let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
+        let filing = SrFiling::new(client, &dry_run, filing_validators(force, entries))
             .with_debug(debug.clone())
             .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
             .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
@@ -7032,6 +7067,114 @@ mod tests {
     }
 
     #[test]
+    fn filing_validators_forward_force_and_entries() {
+        let registry = filing_validators(true, 2);
+        assert!(registry.force());
+        assert_eq!(registry.entries(), Some(2));
+        let registry = filing_validators(false, 1);
+        assert!(!registry.force());
+        assert_eq!(registry.entries(), Some(1));
+    }
+
+    #[test]
+    fn clap_accepts_file_force_and_entries() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file",
+            "--source-project",
+            "hardware",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "openSUSE:Factory",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update foo",
+            "--without-cleanup",
+            "--force",
+            "--entries",
+            "2",
+        ])
+        .expect("force and entries parse");
+        match cli.command {
+            RequestCommand::File { file } => {
+                assert!(file.force);
+                assert_eq!(file.entries.get(), 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            TestCli::try_parse_from([
+                "geectl",
+                "file",
+                "--source-project",
+                "hardware",
+                "--source-package",
+                "foo",
+                "--description",
+                "Update foo",
+                "--changes-entry",
+                "- Update foo",
+                "--entries",
+                "0",
+            ])
+            .is_err(),
+            "zero entries refuses"
+        );
+    }
+
+    #[test]
+    fn clap_accepts_refile_and_multi_action_force_and_entries() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "refile",
+            "--source-project",
+            "hardware",
+            "--source-package",
+            "foo",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update foo",
+            "--supersede",
+            "42",
+            "--force",
+            "--entries",
+            "3",
+        ])
+        .expect("refile force and entries parse");
+        match cli.command {
+            RequestCommand::Refile { file, .. } => {
+                assert!(file.force);
+                assert_eq!(file.entries.get(), 3);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file-multi-action",
+            "--description",
+            "Update foo",
+            "--action-json",
+            "{}",
+            "--action-json",
+            "{}",
+            "--force",
+            "--entries",
+            "2",
+        ])
+        .expect("multi-action force and entries parse");
+        match cli.command {
+            RequestCommand::FileMultiAction { force, entries, .. } => {
+                assert!(force);
+                assert_eq!(entries.get(), 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn clap_accepts_allow_missing_factory_dep() {
         let cli = TestCli::try_parse_from([
             "geectl",
@@ -7285,6 +7428,8 @@ mod tests {
             without_cleanup: false,
             allow_missing_factory_dep: Vec::new(),
             also_submit_json: Vec::new(),
+            force: false,
+            entries: std::num::NonZeroUsize::new(1).unwrap(),
         }
     }
 
@@ -8048,6 +8193,8 @@ mod tests {
             without_cleanup: false,
             allow_missing_factory_dep: vec![],
             also_submit_json: vec![],
+            force: false,
+            entries: std::num::NonZeroUsize::new(1).unwrap(),
         }
     }
 

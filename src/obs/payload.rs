@@ -6116,13 +6116,16 @@ impl<'a> SrFiling<'a> {
             committed: Some(&committed),
             ..ValidationCtx::default()
         };
-        let (mut errors, warnings) =
+        let (mut errors, mut warnings) =
             partition_findings(registry.run(&source_view, target_view.as_ref(), ctx));
         if let Some(err) = construction_error {
-            errors.push(Finding::error(
-                "source-url-mechanism",
-                format!("source-url check failed: {err}"),
-            ));
+            let mut finding = crate::validators::source_url_mechanism_finding(&err);
+            if registry.force() {
+                finding.severity = crate::validators::Severity::Warning;
+                warnings.push(finding);
+            } else {
+                errors.push(finding);
+            }
         }
         if !errors.is_empty() {
             let message = format!(
@@ -11015,6 +11018,78 @@ mod tests {
     }
 
     #[test]
+    fn file_live_force_files_a_version_downgrade_with_warning() {
+        // --force at the filing level: the downgrade error
+        // becomes a reported warning and the request files.
+        let http = file_http_with_versions("1.0", "2.0")
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_BASE,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\nRelease: 1\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n%changelog\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new().with_force(true));
+        assert!(filing.file(&payload()).unwrap().is_some());
+        assert_eq!(http.post_calls().len(), 1);
+        let findings = filing.validator_findings();
+        assert!(
+            findings.iter().any(|finding| {
+                finding.rule == "version-downgrade" && finding.severity.as_str() == "warning"
+            }),
+            "downgrade reported as warning"
+        );
+    }
+
+    #[test]
+    fn file_force_still_refuses_cleanup_from_a_non_home_source() {
+        // --force downgrades validator findings only: the
+        // independent cleanup guard still refuses, before any
+        // read or filing POST.
+        let payload = SrPayload::new(
+            "devel:tools",
+            "geectl",
+            "openSUSE:Factory",
+            "geectl",
+            "Update geectl to 0.3.0",
+            "- Update to version 0.3.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new().with_force(true));
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("--without-cleanup"),
+            "refusal names the opt-out"
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_live_files_an_equal_version() {
         // The filed version equals the target's: not a downgrade,
         // so the filing proceeds.
@@ -14260,6 +14335,14 @@ mod tests {
     /// The source and target specs for the validator tests: the
     /// source drops the holder, the target carries it.
     fn validator_http(source_spec: &str, target_spec: &str) -> FakeHttp {
+        validator_http_changes(source_spec, target_spec, CHANGES_NEW)
+    }
+
+    fn validator_http_changes(
+        source_spec: &str,
+        target_spec: &str,
+        source_changes: &str,
+    ) -> FakeHttp {
         FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -14271,7 +14354,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
-                CHANGES_NEW,
+                source_changes,
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
@@ -14601,6 +14684,76 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "fake-rule");
         assert_eq!(findings[0].severity.as_str(), "error");
+    }
+
+    #[test]
+    fn check_source_validators_force_downgrades_error_to_warning() {
+        // Forced variant of the refusal test: the error finding
+        // lands in the warnings list the filing reports, and the
+        // check succeeds.
+        use crate::validators::{SourceValidator, ValidationCtx};
+        struct ErrorValidator;
+        impl SourceValidator for ErrorValidator {
+            fn name(&self) -> &'static str {
+                "fake-error"
+            }
+            fn validate(
+                &self,
+                _new_files: &EffectivePackage,
+                _base_files: Option<&EffectivePackage>,
+                _ctx: ValidationCtx<'_>,
+            ) -> Vec<Finding> {
+                vec![Finding::error("fake-rule", "fake problem".to_string())]
+            }
+        }
+        static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n";
+        let http = validator_http(spec, spec);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let mut registry = ValidatorRegistry::new().with_force(true);
+        registry.register(&ERROR_VALIDATOR);
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing.check_source_validators(&factory_payload()).unwrap();
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "fake-rule");
+        assert_eq!(findings[0].severity.as_str(), "warning");
+    }
+
+    #[test]
+    fn check_source_validators_entries_allows_two_new_entries() {
+        // Two new entries over the base refuse by default and
+        // pass with entries=2: the filing registry forwards the
+        // count to the changelog validator.
+        let spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n";
+        let two_new = format!(
+            "-------------------------------------------------------------------\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Another fix (boo#123457)\n\n{CHANGES_NEW}"
+        );
+        for (registry, should_pass) in [
+            (ValidatorRegistry::new(), false),
+            (ValidatorRegistry::new().with_entries(2), true),
+        ] {
+            let http = validator_http_changes(spec, spec, &two_new);
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let filing = SrFiling::new(&obs, &dry, registry);
+            let result = filing.check_source_validators(&factory_payload());
+            assert_eq!(
+                result.is_ok(),
+                should_pass,
+                "entries setting decides the refusal"
+            );
+            if !should_pass {
+                assert!(
+                    filing
+                        .validator_findings()
+                        .iter()
+                        .any(|finding| finding.severity.as_str() == "error"),
+                    "default refusal carries an error finding"
+                );
+            }
+        }
     }
 
     #[test]
