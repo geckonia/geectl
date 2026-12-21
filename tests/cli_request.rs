@@ -1076,6 +1076,130 @@ fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan
     );
 }
 
+/// A dry-run `request file` with `--also-submit-json` files the
+/// primary pair and the extra pair as ONE multi-action request:
+/// the payload carries both submit actions, and the plan names
+/// the multi-action filing, so lockstep packages stage together
+/// instead of splitting across requests. The extra pair names
+/// no target: its recorded devel pair resolves, rename
+/// included, like the primary pair's would. A `refile` with the
+/// flag refuses: it supersedes one named request with one pair.
+#[test]
+fn request_file_also_submit_dry_run_files_one_multi_action_request() {
+    let (obs_addr, _seen) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/bar/_meta".to_string(),
+            "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-bar\"/></package>".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/python-bar/_meta".to_string(),
+            "<package name=\"python-bar\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let file_args = [
+        "request",
+        "file",
+        "--source-project",
+        "home:alice:branches:devel:languages:python",
+        "--source-package",
+        "foo",
+        "--target-project",
+        "devel:languages:python",
+        "--target-package",
+        "foo",
+        "--description",
+        "Update foo and bar",
+        "--changes-entry",
+        "- Update foo.\n",
+        "--also-submit-json",
+        r#"{"source_project":"home:alice:branches:devel:languages:python","source_package":"bar","changes_entry":"- Update bar.\n"}"#,
+    ];
+    let out = geectl_isolated(&dir)
+        .args(file_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    let actions = value["actions"]
+        .as_array()
+        .expect("payload carries actions");
+    assert_eq!(actions.len(), 2, "{value}");
+    assert_eq!(actions[0]["type"], "submit");
+    assert_eq!(actions[0]["source_package"], "foo");
+    assert_eq!(actions[1]["type"], "submit");
+    assert_eq!(actions[1]["source_package"], "bar");
+    assert_eq!(actions[1]["target_project"], "devel:languages:python");
+    // The extra pair named no target: the recorded devel pair
+    // stands, rename included.
+    assert_eq!(actions[1]["target_package"], "python-bar");
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert!(
+        plan.iter().any(|line| line
+            .as_str()
+            .is_some_and(|line| line.contains("file multi-action request with 2 actions"))),
+        "plan: {plan:?}"
+    );
+    // Text mode names both pairs.
+    let out = geectl_isolated(&dir)
+        .args(["--format", "text"])
+        .args(file_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("dry-run: would file multi-action request with 2 actions"),
+        "{text}"
+    );
+    assert!(text.contains("action 2: submit"), "{text}");
+    // A refile refuses the extra pairs instead of dropping the
+    // supersede.
+    let mut refile_args = file_args.to_vec();
+    refile_args[1] = "refile";
+    refile_args.extend(["--supersede", "42"]);
+    let out = geectl_isolated(&dir)
+        .args(&refile_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = error_of(&out);
+    assert!(
+        error["error"]["context"]
+            .as_str()
+            .is_some_and(|message| message.contains("refile files one submit pair")),
+        "{error}"
+    );
+}
+
 /// A routing stub HTTP server: answers each request with the body
 /// of the first route whose needle the request target contains,
 /// recording every request target. Unmatched requests get a 404, so
