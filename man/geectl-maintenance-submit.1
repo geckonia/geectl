@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-maintenance\-submit \- File a maintenance update on the named forge: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull\-request surface: the caller names the forge with `\-\-backend`, and the returned handle records where it landed. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` files it
 .SH SYNOPSIS
-\fBgeectl maintenance submit\fR [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-release\-project\fR] [\fB\-\-description\fR] [\fB\-\-with\-cleanup\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-backend\fR> 
+\fBgeectl maintenance submit\fR [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-release\-project\fR] [\fB\-\-description\fR] [\fB\-\-with\-cleanup\fR] [\fB\-\-source\-rev\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-\-expected\-head\-sha\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-backend\fR> 
 .SH DESCRIPTION
 File a maintenance update on the named forge: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull\-request surface: the caller names the forge with `\-\-backend`, and the returned handle records where it landed. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` files it
 .SH OPTIONS
@@ -30,6 +30,9 @@ The incident description. OBS only; required there. Values starting with `\-` ar
 \fB\-\-with\-cleanup\fR
 Delete the source branch when the incident is accepted. OBS only; by default the branch survives the incident
 .TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. OBS only
+.TP
 \fB\-\-repo\fR \fI<REPO>\fR
 The repo to open the pull request in (`owner/repo`). Gitea only; required there
 .TP
@@ -47,6 +50,9 @@ The pull request body. Gitea only
 .TP
 \fB\-\-draft\fR
 Open the pull request as a draft. Gitea only
+.TP
+\fB\-\-expected\-head\-sha\fR \fI<EXPECTED_HEAD_SHA>\fR
+Pin the filing to this checked head commit: the pull request is created only while the head branch still carries it, and a head that moves while filing closes the pull request just filed. Gitea only
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

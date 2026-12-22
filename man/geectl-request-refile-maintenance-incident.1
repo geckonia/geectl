@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-refile\-maintenance\-incident \- File a maintenance incident request and supersede an old one with it: the new request is filed first, and only then is the old one superseded pointing at it
 .SH SYNOPSIS
-\fBgeectl request refile\-maintenance\-incident\fR [\fB\-\-source\-package\fR] [\fB\-\-release\-project\fR] [\fB\-\-with\-cleanup\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-target\-project\fR> <\fB\-\-description\fR> <\fB\-\-supersede\fR> 
+\fBgeectl request refile\-maintenance\-incident\fR [\fB\-\-source\-package\fR] [\fB\-\-release\-project\fR] [\fB\-\-with\-cleanup\fR] [\fB\-\-source\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-target\-project\fR> <\fB\-\-description\fR> <\fB\-\-supersede\fR> 
 .SH DESCRIPTION
 File a maintenance incident request and supersede an old one with it: the new request is filed first, and only then is the old one superseded pointing at it
 .SH OPTIONS
@@ -26,6 +26,9 @@ The request description. Values starting with `\-` are taken literally: a descri
 .TP
 \fB\-\-with\-cleanup\fR
 Delete the source branch when the incident is accepted. By default the branch survives the incident
+.TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. The filed request submits exactly the checked trees, and the filing refuses when a source has moved past its pin
 .TP
 \fB\-\-supersede\fR \fI<SUPERSEDE>\fR
 The open request this filing supersedes
