@@ -546,6 +546,9 @@ mod tests {
             "Fix CVE-2026-012345a.",
             "CVE-2026-12345"
         ));
+        // A mention at the very start has no leading character
+        // to check.
+        assert!(mentions_standalone_id("CVE-2026-12345.", "CVE-2026-12345"));
     }
 
     #[test]
@@ -558,6 +561,11 @@ mod tests {
         assert_eq!(canonical_ref_id("gh#007"), "gh#7");
         assert_eq!(canonical_ref_id("CVE-2026-0000"), "CVE-2026-0");
         assert_eq!(canonical_ref_id("not-an-id"), "not-an-id");
+        // A bare prefix and a non-digit tail name no id and
+        // pass through whole.
+        assert_eq!(canonical_ref_id("boo#"), "boo#");
+        assert_eq!(canonical_ref_id("gh#"), "gh#");
+        assert_eq!(canonical_ref_id("CVE-2026-x"), "CVE-2026-x");
     }
 
     #[test]
@@ -575,6 +583,13 @@ mod tests {
             canonicalize_ref_tokens("nothing to rewrite here"),
             "nothing to rewrite here"
         );
+        // An all-zero number keeps a single `0`.
+        assert_eq!(canonicalize_ref_tokens("CVE-2026-0000"), "cve-2026-0");
+        assert_eq!(canonicalize_ref_tokens("boo#000"), "boo#0");
+        // The CVE shape needs a four-digit year and the dash:
+        // either one missing leaves the token untouched.
+        assert_eq!(canonicalize_ref_tokens("cve-2026x0123"), "cve-2026x0123");
+        assert_eq!(canonicalize_ref_tokens("cve-abcd-0123"), "cve-abcd-0123");
     }
 
     #[test]
@@ -682,6 +697,7 @@ mod tests {
     #[test]
     fn mixed_utf8_decodes_a_truncated_tail_as_windows_1252() {
         assert_eq!(decode_mixed_utf8(b"abc\xc3"), "abc\u{c3}");
+        assert_eq!(decode_mixed_utf8(b"a\xc3"), "a\u{c3}");
     }
 
     #[test]
@@ -786,7 +802,9 @@ mod tests {
         }
         let text = decode_legacy_text_checked(&bytes).unwrap();
         assert!(text.starts_with("\u{65e5}\u{672c}\u{8a9e}\u{3067}\u{3059}\n"));
-        bytes.extend_from_slice(b"\xff\n");
+        // Two undecodable lines refuse the same way: the
+        // refusal accumulates over lines, it does not toggle.
+        bytes.extend_from_slice(b"\xff\n\xff\n");
         assert_eq!(
             decode_legacy_text_checked(&bytes),
             Err(TextDecodeError::UndecodableLegacy)
@@ -822,6 +840,122 @@ mod tests {
         assert_eq!(
             decode_package_text_checked("_service", b"<services/>\n").unwrap(),
             "<services/>\n"
+        );
+    }
+
+    #[test]
+    fn decode_with_reports_the_text_and_whether_it_substituted() {
+        assert_eq!(
+            decode_with(b"abc", encoding_rs::WINDOWS_1252),
+            ("abc".to_string(), false)
+        );
+        assert_eq!(
+            decode_with(
+                b"\x93\xfa\x96\x7b\x8c\xea\x82\xc5\x82\xb7",
+                encoding_rs::SHIFT_JIS
+            ),
+            (
+                "\u{65e5}\u{672c}\u{8a9e}\u{3067}\u{3059}".to_string(),
+                false
+            )
+        );
+        assert_eq!(
+            decode_with(b"\x82", encoding_rs::SHIFT_JIS),
+            ("\u{fffd}".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn decode_mixed_keeps_valid_utf8_spans_under_a_single_byte_guess() {
+        // The guess decodes the whole input cleanly, but a
+        // single-byte guess meeting valid multi-byte UTF-8
+        // keeps the valid span verbatim instead of mangling it.
+        let mut bytes = "café ".as_bytes().to_vec();
+        bytes.extend_from_slice(b"Tom\xe1s");
+        assert_eq!(
+            decode_mixed(&bytes, encoding_rs::WINDOWS_1252),
+            ("café Tom\u{e1}s".to_string(), false)
+        );
+        // A truncated UTF-8 tail under a multi-byte guess
+        // substitutes once, for the tail alone.
+        assert_eq!(
+            decode_mixed(b"a\xe0", encoding_rs::SHIFT_JIS),
+            ("a\u{fffd}".to_string(), true)
+        );
+        // Two undecodable runs both report: the flag
+        // accumulates, it does not toggle back off.
+        assert_eq!(
+            decode_mixed(b"\x82a\x82", encoding_rs::SHIFT_JIS),
+            ("\u{fffd}a\u{fffd}".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn guessed_can_error_and_multibyte_scan_read_their_inputs() {
+        // A single-byte encoding maps every byte; a multi-byte
+        // one reports the lone lead byte.
+        assert!(!guessed_can_error(encoding_rs::WINDOWS_1252));
+        assert!(guessed_can_error(encoding_rs::SHIFT_JIS));
+        assert!(guessed_can_error(encoding_rs::UTF_16LE));
+        assert!(contains_valid_multibyte_utf8("café".as_bytes()));
+        assert!(!contains_valid_multibyte_utf8(b"abc"));
+        assert!(!contains_valid_multibyte_utf8(b"Tom\xe1s"));
+        assert!(!contains_valid_multibyte_utf8(b"abc\xff"));
+        assert!(!contains_valid_multibyte_utf8(b"abc\xc3"));
+        let mut bytes = "\u{e9}".as_bytes().to_vec();
+        bytes.push(0xff);
+        assert!(contains_valid_multibyte_utf8(&bytes));
+        let mut bytes = vec![0xff];
+        bytes.extend_from_slice("\u{e9}".as_bytes());
+        assert!(contains_valid_multibyte_utf8(&bytes));
+    }
+
+    #[test]
+    fn utf16_without_bom_needs_length_quarter_nuls_and_one_parity() {
+        let name = |bytes: &[u8]| detect_utf16_without_bom(bytes).map(|e| e.name());
+        assert_eq!(name(b"a\0b\0"), Some("UTF-16LE"));
+        assert_eq!(name(b"\0a\0b"), Some("UTF-16BE"));
+        // Under four bytes is never UTF-16, whatever the NULs.
+        assert_eq!(name(b"a\0b"), None);
+        assert_eq!(name(b"\0a\0"), None);
+        // Exactly a quarter NULs still counts.
+        assert_eq!(name(b"a\0b\0cdef"), Some("UTF-16LE"));
+        // Nine of ten NULs on one parity is UTF-16; eight of
+        // ten is not, on either parity.
+        let mut odd9 = b"a\0".repeat(9);
+        odd9.extend_from_slice(b"\0a");
+        assert_eq!(name(&odd9), Some("UTF-16LE"));
+        let mut even9 = b"\0a".repeat(9);
+        even9.extend_from_slice(b"a\0");
+        assert_eq!(name(&even9), Some("UTF-16BE"));
+        let mut odd8 = b"a\0".repeat(8);
+        odd8.extend_from_slice(&b"\0a".repeat(2));
+        assert_eq!(name(&odd8), None);
+        let mut even8 = b"\0a".repeat(8);
+        even8.extend_from_slice(&b"a\0".repeat(2));
+        assert_eq!(name(&even8), None);
+        // BOM-less UTF-16BE decodes whole through the legacy
+        // entry point, like the LE form.
+        let be: Vec<u8> = "hello\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        assert_eq!(decode_legacy_text(&be), "hello\n");
+    }
+
+    #[test]
+    fn text_decode_error_display_names_each_refusal() {
+        assert_eq!(
+            TextDecodeError::InvalidUtf8 { valid_up_to: 5 }.to_string(),
+            "is not valid UTF-8 (first invalid byte at offset 5)"
+        );
+        assert_eq!(
+            TextDecodeError::UndecodableLegacy.to_string(),
+            "has bytes no known encoding decodes"
+        );
+        assert_eq!(
+            TextDecodeError::UnsupportedUtf32.to_string(),
+            "is UTF-32, which is not supported"
         );
     }
 
