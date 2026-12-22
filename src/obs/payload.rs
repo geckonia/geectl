@@ -1086,6 +1086,8 @@ impl MaintenanceIncidentPayload {
     /// source has moved past its pin instead of filing a tree
     /// nobody checked. The pins are all-or-none across the
     /// packages. A git SHA is refused, like a submit pin.
+    /// Pinning an already pinned payload replaces the pins; an
+    /// empty pin list refuses, like a partial one.
     pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
         self.source_revs =
             validate_source_revs(&self.source_packages, source_revs, "maintenance incident")?;
@@ -1439,7 +1441,9 @@ impl MaintenanceReleasePayload {
     /// filed action carries `rev=<pin>`, and the filing refuses
     /// when a source has moved past its pin. The pins are
     /// all-or-none across the packages. A git SHA is refused,
-    /// like a submit pin.
+    /// like a submit pin. Pinning an already pinned payload
+    /// replaces the pins; an empty pin list refuses, like a
+    /// partial one.
     pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
         self.source_revs =
             validate_source_revs(&self.source_packages, source_revs, "maintenance release")?;
@@ -1695,7 +1699,9 @@ impl ReleasePayload {
     /// when a source has moved past its pin. The pins are
     /// all-or-none across the packages, and a whole-project
     /// release (no named package) cannot pin. A git SHA is
-    /// refused, like a submit pin.
+    /// refused, like a submit pin. Pinning an already pinned
+    /// payload replaces the pins; an empty pin list refuses,
+    /// like a partial one.
     pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
         self.source_revs = validate_source_revs(&self.source_packages, source_revs, "release")?;
         self.validate_semantics()?;
@@ -2746,16 +2752,13 @@ pub enum CreateRequestAction {
 }
 
 impl CreateRequestAction {
-    /// Build a submit action, validating the pinned source
-    /// revision when one is named: a revision number or a source
-    /// md5, never a git SHA — no OBS route accepts one as a source
-    /// revision.
-    pub fn submit(payload: SrPayload, source_rev: Option<&str>) -> Result<Self, GeectlError> {
-        let payload = match source_rev {
-            Some(rev) => payload.with_source_rev(rev)?,
-            None => payload,
-        };
-        Ok(CreateRequestAction::Submit { payload })
+    /// Build a submit action from its payload. The checked
+    /// source revision pin lives on the payload
+    /// ([`SrPayload::with_source_rev`]) — one representation, so
+    /// an action can never carry a second pin that disagrees
+    /// with the payload's.
+    pub fn submit(payload: SrPayload) -> Self {
+        CreateRequestAction::Submit { payload }
     }
 
     /// The server's spelling of this action's type, as it appears
@@ -8123,7 +8126,7 @@ impl<'a> SrFiling<'a> {
             self.dry_run
                 .note(&payload.to_xml_for_filer(self.obs.credentials().username()));
             for action in payload.actions() {
-                if let CreateRequestAction::Submit { payload: sr, .. } = action {
+                if let CreateRequestAction::Submit { payload: sr } = action {
                     self.dry_run.note(&format!(
                         "would: supersede the open submit request from {}/{} to {}/{} with the new request",
                         sr.source_project,
@@ -8168,14 +8171,14 @@ impl<'a> SrFiling<'a> {
         // single-action path.
         let mut freshness = Vec::new();
         for action in payload.actions() {
-            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+            if let CreateRequestAction::Submit { payload: sr } = action {
                 self.check_scmsync_target(sr)?;
                 freshness.push(self.check_source_freshness(sr)?);
             }
         }
         let mut supersede: Vec<String> = Vec::new();
         for action in payload.actions() {
-            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+            if let CreateRequestAction::Submit { payload: sr } = action {
                 let open = self.obs.open_own_target_request_ids_for_target(
                     &sr.source_project,
                     &sr.source_package,
@@ -8190,7 +8193,7 @@ impl<'a> SrFiling<'a> {
             }
         }
         for action in payload.actions() {
-            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+            if let CreateRequestAction::Submit { payload: sr } = action {
                 self.check_new_factory_dependencies(sr)?;
                 self.check_source_validators(sr)?;
                 findings.extend(self.validator_findings());
@@ -8238,7 +8241,7 @@ impl<'a> SrFiling<'a> {
             .create_request_with_query(&xml, &query, "multi-action")?;
         let mut foreign: Vec<String> = Vec::new();
         for action in payload.actions() {
-            if let CreateRequestAction::Submit { payload: sr, .. } = action {
+            if let CreateRequestAction::Submit { payload: sr } = action {
                 let target = Self::submit_hop_target(sr);
                 self.sweep_after_create(
                     &target,
@@ -25671,10 +25674,10 @@ mod tests {
                         "- Update to version 2.0.\n",
                         &[],
                     )
+                    .unwrap()
+                    .with_source_rev("42")
                     .unwrap(),
-                    Some("42"),
-                )
-                .unwrap(),
+                ),
                 CreateRequestAction::submit(
                     SrPayload::new(
                         "home:alice:branches:devel:tools",
@@ -25685,10 +25688,10 @@ mod tests {
                         "- Update to version 3.0.\n",
                         &[],
                     )
+                    .unwrap()
+                    .with_source_rev("7")
                     .unwrap(),
-                    Some("7"),
-                )
-                .unwrap(),
+                ),
                 CreateRequestAction::AddRole(
                     AddRolePayload::new(
                         "devel:tools",
@@ -25755,10 +25758,10 @@ mod tests {
                         "- Update.\n",
                         &[],
                     )
+                    .unwrap()
+                    .with_source_rev("42")
                     .unwrap(),
-                    Some("42"),
-                )
-                .unwrap(),
+                ),
                 CreateRequestAction::submit(
                     SrPayload::new(
                         "home:alice",
@@ -25770,9 +25773,7 @@ mod tests {
                         &[],
                     )
                     .unwrap(),
-                    None,
-                )
-                .unwrap(),
+                ),
             ],
         );
         assert!(mixed.is_err());
@@ -25793,9 +25794,7 @@ mod tests {
                     &[],
                 )
                 .unwrap(),
-                None,
             )
-            .unwrap()
         };
         // The same hop twice in one request.
         assert!(
@@ -25815,9 +25814,7 @@ mod tests {
                 &[],
             )
             .unwrap(),
-            None,
-        )
-        .unwrap();
+        );
         let err = CreateRequestPayload::new(description, vec![submit(description), other_source])
             .unwrap_err();
         assert!(
@@ -26078,10 +26075,10 @@ mod tests {
                     "- Fix a crash (boo#123456)\n",
                     &[],
                 )
+                .unwrap()
+                .with_source_rev("42")
                 .unwrap(),
-                Some("42"),
             )
-            .unwrap()
         };
         let payload =
             CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap();
@@ -26257,6 +26254,69 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_release_pin_renders_rev_and_refuses_a_moved_source() {
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release for foo",
+        )
+        .unwrap()
+        .with_source_revs(&[("foo.openSUSE_Leap_15.6_Update", "42")])
+        .unwrap();
+        assert!(
+            payload
+                .to_xml()
+                .contains("package=\"foo.openSUSE_Leap_15.6_Update\" rev=\"42\" />"),
+            "{}",
+            payload.to_xml()
+        );
+        // The source moved past the pin: the filing refuses,
+        // dry-run included, before any POST.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update?expand=1",
+            "<directory rev=\"43\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .file_maintenance_release(&payload)
+            .expect_err("a moved pinned source must be refused");
+        assert!(
+            err.context.contains("refusing to file maintenance release"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_release_refuses_a_pinned_source_that_moved() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory rev=\"43\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .unwrap()
+            .with_source_revs(&[("foo", "42")])
+            .unwrap();
+        let err = filing
+            .file_release(&payload)
+            .expect_err("a moved pinned source must be refused");
+        assert!(
+            err.context.contains("refusing to file release"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn release_pin_refuses_a_whole_project_release() {
         let payload = ReleasePayload::new("home:alice", &[], "Release everything").unwrap();
         assert!(payload.with_source_revs(&[("foo", "42")]).is_err());
@@ -26310,9 +26370,7 @@ mod tests {
                         &[],
                     )
                     .unwrap(),
-                    None,
-                )
-                .unwrap(),
+                ),
                 CreateRequestAction::ChangeDevel(
                     ChangeDevelPayload::new(
                         "devel:tools",
@@ -26375,9 +26433,7 @@ mod tests {
                     &[],
                 )
                 .unwrap(),
-                None,
             )
-            .unwrap()
         };
         CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap()
     }
@@ -26483,9 +26539,7 @@ mod tests {
                 )
                 .unwrap()
                 .without_cleanup(),
-                None,
             )
-            .unwrap()
         };
         let payload =
             CreateRequestPayload::new(description, vec![submit("foo"), submit("bar")]).unwrap();
@@ -26565,9 +26619,7 @@ mod tests {
                         &[],
                     )
                     .unwrap(),
-                    None,
-                )
-                .unwrap(),
+                ),
                 CreateRequestAction::AddRole(
                     AddRolePayload::new(
                         "devel:tools",

@@ -2944,20 +2944,32 @@ fn submit_text(
 ) -> String {
     if dry_run.enabled() {
         match target {
-            SubmitTarget::Obs(payload) => format!(
-                "dry-run: would file a submit request for {}/{} to {}",
-                payload.source_project(),
-                payload.source_package(),
-                payload.target_project()
-            ),
+            SubmitTarget::Obs(payload) => {
+                let pin = match payload.source_rev() {
+                    Some(source_rev) => format!(" rev {source_rev}"),
+                    None => String::new(),
+                };
+                format!(
+                    "dry-run: would file a submit request for {}/{}{pin} to {}",
+                    payload.source_project(),
+                    payload.source_package(),
+                    payload.target_project()
+                )
+            }
             SubmitTarget::Gitea {
                 owner,
                 repo,
                 options,
-            } => format!(
-                "dry-run: would open a pull request for {owner}/{repo} from {} to {}",
-                options.head, options.base
-            ),
+            } => {
+                let pin = match &options.expected_head_sha {
+                    Some(expected) => format!(" pinned at head {expected}"),
+                    None => String::new(),
+                };
+                format!(
+                    "dry-run: would open a pull request for {owner}/{repo} from {} to {}{pin}",
+                    options.head, options.base
+                )
+            }
         }
     } else {
         match submitted {

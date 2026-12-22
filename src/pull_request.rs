@@ -15693,6 +15693,37 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+    fn pin_flags_belong_to_one_arm_on_both_filing_kinds() {
+        // --source-rev pins an OBS filing, --expected-head-sha a
+        // Gitea one: each refuses on the other arm, on a checkout
+        // filing and on a maintenance filing alike.
+        for (kind, context) in [
+            (SubmitKind::Checkout, "a git-backed checkout"),
+            (SubmitKind::Maintenance, "a Gitea maintenance submission"),
+        ] {
+            let err =
+                refuse_other_arm_flags(kind, &["--source-rev"], PullRequestBackend::Gitea, context)
+                    .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+            assert!(err.to_string().contains("--source-rev"), "{err}");
+        }
+        for (kind, context) in [
+            (SubmitKind::Checkout, "an OBS-native checkout"),
+            (SubmitKind::Maintenance, "an OBS maintenance submission"),
+        ] {
+            let err = refuse_other_arm_flags(
+                kind,
+                &["--expected-head-sha"],
+                PullRequestBackend::Obs,
+                context,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+            assert!(err.to_string().contains("--expected-head-sha"), "{err}");
+        }
+    }
+
+    #[test]
     fn title_is_shared_on_a_checkout_filing_but_gitea_only_on_maintenance() {
         // --title/--body spell the OBS submission text on a
         // checkout filing, so the checkout table never refuses

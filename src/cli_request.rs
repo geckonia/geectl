@@ -83,7 +83,7 @@ use crate::obs::{
     MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
     ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
     RequestPriority, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
-    RequestState, RequestStateInfo, ReviewState, ReviewTarget, SetBugownerPayload,
+    RequestState, RequestStateInfo, ReviewState, ReviewTarget, RevisionSpec, SetBugownerPayload,
     SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
@@ -2287,7 +2287,7 @@ fn file_request(
                 // filing runs the same per-action guards a
                 // single submit runs; a refusal on any pair
                 // refuses the whole filing.
-                let mut actions = vec![CreateRequestAction::submit(payload, None)?];
+                let mut actions = vec![CreateRequestAction::submit(payload)];
                 for also in &also_submits {
                     let (target_project, target_package) = resolve_submit_target(
                         client,
@@ -2309,10 +2309,10 @@ fn file_request(
                     if also.without_cleanup {
                         also_payload = also_payload.without_cleanup();
                     }
-                    actions.push(CreateRequestAction::submit(
-                        also_payload,
-                        also.source_rev.as_deref(),
-                    )?);
+                    if let Some(source_rev) = &also.source_rev {
+                        also_payload = also_payload.with_source_rev(source_rev)?;
+                    }
+                    actions.push(CreateRequestAction::submit(also_payload));
                 }
                 let multi = CreateRequestPayload::new(&file.description, actions)?;
                 let outcome = filing.file_create_request(&multi)?;
@@ -2514,7 +2514,7 @@ fn file_request_json(
         "changes_entry": file.changes_entry,
         "cve": cve_strings,
         "without_cleanup": file.without_cleanup,
-        "source_rev": file.source_rev,
+        "source_rev": normalized_source_rev(file.source_rev.as_deref()),
         "no_recorded_devel_remediation": remediation,
         "warnings": Value::Array(
             warnings
@@ -2718,7 +2718,7 @@ fn file_request_text(
     };
     // The targets are resolved by `file_request` before rendering,
     // so they are always present here.
-    let pin = match &file.source_rev {
+    let pin = match normalized_source_rev(file.source_rev.as_deref()) {
         Some(source_rev) => format!(" rev {source_rev}"),
         None => String::new(),
     };
@@ -3230,11 +3230,12 @@ fn parse_create_request_action(
             if action_json_opt_bool(&object, &label, "without_cleanup")? {
                 payload = payload.without_cleanup();
             }
-            CreateRequestAction::submit(
-                payload,
-                action_json_opt_string(&object, &label, "source_rev")?.as_deref(),
-            )
-            .map_err(|err| invalid(err.context))
+            if let Some(source_rev) = action_json_opt_string(&object, &label, "source_rev")? {
+                payload = payload
+                    .with_source_rev(&source_rev)
+                    .map_err(|err| invalid(err.context))?;
+            }
+            Ok(CreateRequestAction::submit(payload))
         }
         "delete" => {
             check_keys(&[
@@ -3445,6 +3446,33 @@ fn action_json_opt_grantee(
     }
 }
 
+/// A `--source-rev` value as the payload normalizes it (a
+/// revision number without its `+`/leading zeros, an md5
+/// lowercased), for rendering: the JSON and the text name the
+/// pin that filed, never the raw flag spelling. A value that
+/// does not parse renders as named — the filing itself refuses
+/// it before any rendering of a filed request.
+fn normalized_source_rev(source_rev: Option<&str>) -> Option<String> {
+    source_rev.map(|rev| {
+        RevisionSpec::parse(rev).map_or_else(|_| rev.to_string(), |spec| spec.to_string())
+    })
+}
+
+/// The pinned checked revisions as a text suffix
+/// (` (pinned revs: foo=42, bar=7)`); empty when unpinned.
+pub(crate) fn source_revs_text_suffix(source_revs: &[(String, String)]) -> String {
+    if source_revs.is_empty() {
+        String::new()
+    } else {
+        let pins = source_revs
+            .iter()
+            .map(|(package, rev)| format!("{package}={rev}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" (pinned revs: {pins})")
+    }
+}
+
 /// Parse `--source-rev package=revision` flags into pin pairs.
 /// A flag without `=` refuses naming the flag: a bare revision
 /// cannot say which package it pins.
@@ -3519,7 +3547,12 @@ fn file_maintenance_incident(
         };
         let id = filed_incident.as_ref().map(|filed| filed.id.clone());
         let filed = filed_payload(&id, &dry_run, |id| {
-            file_maintenance_incident_json(id, filed_incident.as_ref(), incident)
+            file_maintenance_incident_json(
+                id,
+                filed_incident.as_ref(),
+                incident,
+                payload.source_revs(),
+            )
         });
         let text = file_maintenance_incident_text(
             id.as_deref(),
@@ -3528,6 +3561,7 @@ fn file_maintenance_incident(
                 .as_ref()
                 .map(|filed| filed.superseded.as_slice()),
             incident,
+            payload.source_revs(),
         );
         Ok((filed, text))
     })
@@ -3543,6 +3577,7 @@ fn file_maintenance_incident_json(
     id: Option<&str>,
     filed_incident: Option<&FiledMaintenanceIncident>,
     incident: &MaintenanceIncidentArgs,
+    source_revs: &[(String, String)],
 ) -> Value {
     json!({
         "id": id.map(request_id_json).unwrap_or(Value::Null),
@@ -3561,7 +3596,7 @@ fn file_maintenance_incident_json(
         "release_project": incident.release_project,
         "description": incident.description,
         "with_cleanup": incident.with_cleanup,
-        "source_rev": incident.source_rev,
+        "source_revs": source_revs_json(source_revs),
     })
 }
 
@@ -3576,14 +3611,16 @@ fn file_maintenance_incident_text(
     supersede: Option<&str>,
     superseded: Option<&[String]>,
     incident: &MaintenanceIncidentArgs,
+    source_revs: &[(String, String)],
 ) -> String {
     let packages = incident.source_package.join(", ");
     let release = match &incident.release_project {
         Some(release) => format!(", releasing into {release}"),
         None => String::new(),
     };
+    let pins = source_revs_text_suffix(source_revs);
     let coords = format!(
-        "{packages} from {} to {}{release}",
+        "{packages} from {} to {}{release}{pins}",
         incident.source_project, incident.target_project
     );
     let superseded = match superseded {
@@ -3668,8 +3705,9 @@ fn file_maintenance_release_text(id: Option<&str>, payload: &MaintenanceReleaseP
         .map(|(source, target)| format!("{source} as {target}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let pins = source_revs_text_suffix(payload.source_revs());
     let coords = format!(
-        "{packages} from {} to {}",
+        "{packages} from {} to {}{pins}",
         payload.source_project(),
         payload.target_project()
     );
@@ -3724,11 +3762,12 @@ fn file_release_json(id: Option<&str>, payload: &ReleasePayload) -> Value {
 /// request id, every source package, and the source project. The
 /// description is long free text and stays JSON-only.
 fn file_release_text(id: Option<&str>, payload: &ReleasePayload) -> String {
+    let pins = source_revs_text_suffix(payload.source_revs());
     let coords = if payload.source_packages().is_empty() {
         payload.source_project().to_string()
     } else {
         format!(
-            "{} from {}",
+            "{} from {}{pins}",
             payload.source_packages().join(", "),
             payload.source_project()
         )
@@ -7520,6 +7559,50 @@ mod tests {
         assert_eq!(also.target_project.as_deref(), Some("openSUSE:Factory"));
         assert_eq!(also.cves.len(), 1);
         assert!(!also.without_cleanup);
+        assert_eq!(also.source_rev, None);
+        // The pair's checked-revision pin rides the object.
+        let also = parse_also_submit(
+            3,
+            r#"{"source_project":"home:alice","source_package":"foo","changes_entry":"- Update.\n","source_rev":"42"}"#,
+            "Update foo",
+        )
+        .unwrap();
+        assert_eq!(also.source_rev.as_deref(), Some("42"));
+        // A git SHA pin refuses at parse, like the primary pair's.
+        let err = parse_also_submit(
+            4,
+            r#"{"source_project":"home:alice","source_package":"foo","changes_entry":"- Update.\n","source_rev":"0123456789abcdef0123456789abcdef01234567"}"#,
+            "Update foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_source_revs_reads_package_revision_pairs() {
+        let flags = vec![
+            "foo=42".to_string(),
+            "bar=0123456789ABCDEF0123456789abcdef".to_string(),
+        ];
+        assert_eq!(
+            parse_source_revs(&flags).unwrap(),
+            [("foo", "42"), ("bar", "0123456789ABCDEF0123456789abcdef")]
+        );
+        for flag in ["42", "=42", "foo=", ""] {
+            let err = parse_source_revs(&[flag.to_string()]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{flag:?}");
+            assert!(err.context.contains("package=revision"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn normalized_source_rev_renders_the_filed_pin() {
+        assert_eq!(normalized_source_rev(None), None);
+        assert_eq!(normalized_source_rev(Some("+42")).as_deref(), Some("42"));
+        assert_eq!(
+            normalized_source_rev(Some("0123456789ABCDEF0123456789abcdef")).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
     }
 
     #[test]
@@ -9362,7 +9445,7 @@ mod tests {
             source_rev: Vec::new(),
         };
         assert_eq!(
-            file_maintenance_incident_text(Some("123"), None, Some(&[]), &incident),
+            file_maintenance_incident_text(Some("123"), None, Some(&[]), &incident, &[]),
             "filed maintenance incident request 123 for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update"
         );
         assert_eq!(
@@ -9370,12 +9453,13 @@ mod tests {
                 Some("123"),
                 None,
                 Some(&["122".to_string(), "121".to_string()]),
-                &incident
+                &incident,
+                &[]
             ),
             "filed maintenance incident request 123 for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update, superseded 122, 121"
         );
         assert_eq!(
-            file_maintenance_incident_text(None, Some("122"), None, &incident),
+            file_maintenance_incident_text(None, Some("122"), None, &incident, &[]),
             "dry-run: would file maintenance incident request for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update and supersede 122"
         );
     }
@@ -9398,12 +9482,26 @@ mod tests {
             id: "1400001".to_string(),
             superseded: vec!["1399001".to_string(), "1399002".to_string()],
         };
-        let value = file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident);
+        let value = file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident, &[]);
         assert_eq!(value["id"], json!(1400001));
         assert_eq!(value["superseded"], json!([1399001, 1399002]));
-        let value = file_maintenance_incident_json(None, None, &incident);
+        let value = file_maintenance_incident_json(None, None, &incident, &[]);
         assert_eq!(value["id"], serde_json::Value::Null);
         assert_eq!(value["superseded"], serde_json::Value::Null);
+        assert_eq!(value["source_revs"], json!({}));
+        // A pinned filing renders the normalized pins as one
+        // object, like the maintenance-release and release
+        // filings, and the text names them.
+        let pins = vec![
+            ("foo".to_string(), "42".to_string()),
+            ("bar".to_string(), "7".to_string()),
+        ];
+        let value = file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident, &pins);
+        assert_eq!(value["source_revs"], json!({"foo": "42", "bar": "7"}));
+        assert_eq!(
+            file_maintenance_incident_text(Some("123"), None, Some(&[]), &incident, &pins),
+            "filed maintenance incident request 123 for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update (pinned revs: foo=42, bar=7)"
+        );
     }
 
     #[test]
