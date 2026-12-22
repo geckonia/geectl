@@ -16,7 +16,7 @@ List the files as of this revision (default: latest): a revision number or a src
 Include files from deleted revisions in the listing: the files of a deleted package, for asking whether a project ever held it. Requires OBS credentials: the deleted listing reads the authenticated source route
 .TP
 \fB\-\-expand\fR
-List the expanded files: a link package lists as its resolved files instead of its `_link` entry. The JSON `srcmd5` is the expanded revision and `link_lsrcmd5` the unexpanded revision the expansion was computed from. A link that did not resolve fails the read; the plain listing keeps its `link_error` for diagnostics. An authenticated read, like the plain listing
+List the expanded files: a link package lists as its resolved files instead of its `_link` entry. The JSON `srcmd5` is the expanded revision, `link_lsrcmd5` the unexpanded revision the expansion was computed from, and `link_xsrcmd5` the expanded revision the link expansion produced. A link that did not resolve fails the read; the plain listing keeps its `link_error` for diagnostics. An authenticated read, like the plain listing
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
