@@ -1500,6 +1500,12 @@ pub struct PrCreateOptions {
     /// Allow maintainers of the base branch to push to the
     /// head branch.
     pub allow_maintainer_edit: bool,
+    /// The checked head commit this filing pins: the pull
+    /// request is created only while the head branch still
+    /// carries it. `None` opens the pull request on whatever
+    /// the head branch carries at filing time. See
+    /// [`PrCreateOptions::with_expected_head_sha`].
+    pub expected_head_sha: Option<String>,
 }
 
 impl PrCreateOptions {
@@ -1515,6 +1521,7 @@ impl PrCreateOptions {
             draft: false,
             labels: Vec::new(),
             allow_maintainer_edit: false,
+            expected_head_sha: None,
         };
         options.validate()?;
         Ok(options)
@@ -1539,7 +1546,44 @@ impl PrCreateOptions {
                 ));
             }
         }
+        if let Some(expected) = &self.expected_head_sha {
+            validate_head_sha(expected)?;
+        }
         Ok(())
+    }
+
+    /// Pin this filing to the checked head commit: the head
+    /// branch must still carry `expected_head_sha` when the pull
+    /// request is created, and the created pull request must
+    /// name it as its head. A branch that moved past the checked
+    /// commit refuses the filing instead of opening a pull
+    /// request on a tree nobody checked; a head that moves
+    /// between the check and the create closes the pull request
+    /// just filed and refuses. A pull request tracks its head
+    /// branch, so a push after creation still moves it — the pin
+    /// proves the tree at filing time, not forever.
+    pub fn with_expected_head_sha(mut self, expected_head_sha: &str) -> Result<Self, GeectlError> {
+        self.expected_head_sha = Some(validate_head_sha(expected_head_sha)?);
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+/// Validate a checked head commit SHA and return its normalized
+/// (lowercase) spelling: a full SHA-1 or SHA-256 hex digest,
+/// never an abbreviation — an abbreviated pin cannot prove the
+/// head is the checked commit.
+fn validate_head_sha(sha: &str) -> Result<String, GeectlError> {
+    let normalized = sha.trim().to_ascii_lowercase();
+    if (normalized.len() == 40 || normalized.len() == 64)
+        && normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        Ok(normalized)
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("an expected head SHA is a full 40- or 64-character hex commit id: {sha:?}"),
+        ))
     }
 }
 
@@ -5833,6 +5877,27 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         options.validate()?;
+        // A pinned filing refuses a head branch that moved past
+        // the checked commit, before the dry-run branch: the
+        // plan never prints "would create" for a tree nobody
+        // checked. A qualified head (`owner:branch`) lives on
+        // that owner's fork of the repo.
+        if let Some(expected) = &options.expected_head_sha {
+            let (head_owner, head_branch) = match options.head.split_once(':') {
+                Some((head_owner, branch)) => (head_owner, branch),
+                None => (owner, options.head.as_str()),
+            };
+            let current = self.branch_head(head_owner, repo, head_branch)?;
+            if !current.eq_ignore_ascii_case(expected) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to create pull request in {owner}/{repo} from {} pinned at head {expected}: the head branch is now at {current}; check the current head and pin it, or drop the pin",
+                        options.head
+                    ),
+                ));
+            }
+        }
         if !dry_run.allow(&format!(
             "create pull request in {owner}/{repo} from {} to {}",
             options.head, options.base
@@ -5876,6 +5941,40 @@ impl<'a> GiteaClient<'a> {
                 format!("unexpected Gitea pull-request response for {owner}/{repo}: {err}"),
             )
         })?;
+        // The created pull request must name the checked commit
+        // as its head: a push that landed between the head check
+        // and the create opened it on an unchecked tree, so it
+        // is closed again and the filing refuses. When the close
+        // itself fails the pull request stands, and the error
+        // names it in the filed form a retrying caller must not
+        // file past.
+        if let Some(expected) = &options.expected_head_sha
+            && !parsed.head.sha.eq_ignore_ascii_case(expected)
+        {
+            let current = if parsed.head.sha.is_empty() {
+                "an unnamed head".to_string()
+            } else {
+                parsed.head.sha.clone()
+            };
+            return Err(
+                match self.pr_close(owner, repo, parsed.number, &DryRun::new(false)) {
+                    Ok(_) => GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to create pull request in {owner}/{repo} from {} pinned at head {expected}: the head branch moved to {current} while filing; closed the pull request just filed ({owner}/{repo}#{})",
+                            options.head, parsed.number
+                        ),
+                    ),
+                    Err(close_err) => GeectlError::new(
+                        ErrorKind::FiledForeignDuplicate,
+                        format!(
+                            "filed pull request {owner}/{repo}#{}: its head is {current}, not the checked {expected}, and closing it failed ({close_err}); the pull request stands on an unchecked tree — close it or check its head",
+                            parsed.number
+                        ),
+                    ),
+                },
+            );
+        }
         Ok(Some(parsed))
     }
 
@@ -12496,6 +12595,96 @@ mod tests {
             .unwrap();
         assert!(created.is_none());
         assert!(http.post_calls().is_empty());
+    }
+
+    const CHECKED_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const MOVED_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn pr_create_expected_head_refuses_a_moved_branch_before_post() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/feature",
+            &branch_json("feature", MOVED_HEAD, "moved", false),
+        );
+        let options = PrCreateOptions::new("feature", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let err = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("pinned at head"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_create_expected_head_files_on_the_checked_commit() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/feature",
+                &branch_json("feature", CHECKED_HEAD, "checked", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+            );
+        let options = PrCreateOptions::new("feature", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let created = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.number, 123);
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_create_expected_head_closes_a_pr_whose_head_moved_while_filing() {
+        // The branch still carries the checked commit at the
+        // pre-POST read, but the created pull request names a
+        // moved head: it is closed again and the filing refuses.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/feature",
+                &branch_json("feature", CHECKED_HEAD, "checked", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &pr_json_with_shas(123, "open", false, MOVED_HEAD, MOVED_HEAD),
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/123",
+                &issue_json(123, "closed", false),
+            );
+        let options = PrCreateOptions::new("feature", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let err = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("closed the pull request just filed"),
+            "{}",
+            err.context
+        );
+        let patches = http.patch_calls();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].1, r#"{"state":"closed"}"#);
+    }
+
+    #[test]
+    fn pr_create_expected_head_refuses_an_abbreviated_sha() {
+        assert!(
+            PrCreateOptions::new("feature", "main", "Add feature")
+                .unwrap()
+                .with_expected_head_sha("0123456")
+                .is_err()
+        );
     }
 
     #[test]

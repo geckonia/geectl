@@ -1674,6 +1674,8 @@ pub struct SubmitFiling {
     /// binary of that name in Factory is otherwise refused at file
     /// time.
     pub allow_missing_factory_deps: Vec<String>,
+    /// The checked source revision this filing pins. OBS only.
+    pub source_rev: Option<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only.
     pub repo: Option<String>,
@@ -1691,6 +1693,8 @@ pub struct SubmitFiling {
     /// carries an open one by the caller: without it the Gitea
     /// arm refuses, naming the open pull request. Gitea only.
     pub allow_parallel_open: bool,
+    /// The checked head commit this filing pins. Gitea only.
+    pub expected_head_sha: Option<String>,
 }
 
 impl SubmitFlags for SubmitFiling {
@@ -1707,6 +1711,9 @@ impl SubmitFlags for SubmitFiling {
         }
         if self.draft {
             set.push("--draft");
+        }
+        if self.expected_head_sha.is_some() {
+            set.push("--expected-head-sha");
         }
         if self.target_project.is_some() {
             set.push("--target-project");
@@ -1728,6 +1735,9 @@ impl SubmitFlags for SubmitFiling {
         }
         if !self.allow_missing_factory_deps.is_empty() {
             set.push("--allow-missing-factory-dep");
+        }
+        if self.source_rev.is_some() {
+            set.push("--source-rev");
         }
         // --title/--body are shared on a checkout filing: they
         // spell the OBS submission text too, so they are never
@@ -5340,6 +5350,9 @@ pub(crate) fn obs_submit_target(
     if filing.without_cleanup {
         payload = payload.without_cleanup();
     }
+    if let Some(source_rev) = &filing.source_rev {
+        payload = payload.with_source_rev(source_rev)?;
+    }
     Ok(SubmitTarget::Obs(payload))
 }
 
@@ -5397,6 +5410,12 @@ const CHECKOUT_FLAG_OWNERSHIP: &[(&str, PullRequestBackend, &str)] = &[
         "--allow-missing-factory-dep",
         PullRequestBackend::Obs,
         "OBS-only",
+    ),
+    ("--source-rev", PullRequestBackend::Obs, "OBS-only"),
+    (
+        "--expected-head-sha",
+        PullRequestBackend::Gitea,
+        "Gitea-only",
     ),
 ];
 
@@ -5465,6 +5484,11 @@ const MAINTENANCE_FLAG_OWNERSHIP: &[(&str, PullRequestBackend, &str)] = &[
         "--source-rev",
         PullRequestBackend::Obs,
         "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--expected-head-sha",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
     ),
 ];
 
@@ -5572,6 +5596,8 @@ pub(crate) struct GitSubmitParts {
     pub(crate) body: Option<String>,
     /// Open the pull request as a draft.
     pub(crate) draft: bool,
+    /// The checked head commit this filing pins, when named.
+    pub(crate) expected_head_sha: Option<String>,
 }
 
 /// The Gitea filing target from the filing, phase one: the
@@ -5702,6 +5728,7 @@ pub(crate) fn git_submit_parts(
         title: title.to_string(),
         body: filing.body.clone(),
         draft: filing.draft,
+        expected_head_sha: filing.expected_head_sha.clone(),
     })
 }
 
@@ -5790,6 +5817,7 @@ pub(crate) fn resolve_git_submit_target(
         title,
         body,
         draft,
+        expected_head_sha,
     } = parts;
     let (owner, repo) = match repo {
         Some(repo) => repo,
@@ -5847,6 +5875,9 @@ pub(crate) fn resolve_git_submit_target(
     let mut options = PrCreateOptions::new(&head, &base, &title)?;
     options.body = body;
     options.draft = draft;
+    if let Some(expected) = &expected_head_sha {
+        options = options.with_expected_head_sha(expected)?;
+    }
     Ok(SubmitTarget::Gitea {
         owner,
         repo,

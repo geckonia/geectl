@@ -153,6 +153,12 @@ pub struct SubmitArgs {
     /// Open the pull request as a draft. Gitea only.
     #[arg(long)]
     draft: bool,
+    /// Pin the filing to this checked head commit: the pull
+    /// request is created only while the head branch still
+    /// carries it, and a head that moves while filing closes
+    /// the pull request just filed. Gitea only.
+    #[arg(long)]
+    expected_head_sha: Option<String>,
 }
 
 /// Arguments for `maintenance maintained-instances`.
@@ -932,6 +938,9 @@ fn submit_target_gitea(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlErr
     let mut options = PrCreateOptions::new(head, base, title)?;
     options.body = args.body.clone();
     options.draft = args.draft;
+    if let Some(expected) = &args.expected_head_sha {
+        options = options.with_expected_head_sha(expected)?;
+    }
     Ok(MaintenanceTarget::Gitea {
         owner,
         repo,
@@ -980,6 +989,9 @@ impl SubmitFlags for SubmitArgs {
         }
         if self.draft {
             set.push("--draft");
+        }
+        if self.expected_head_sha.is_some() {
+            set.push("--expected-head-sha");
         }
         if self.source_project.is_some() {
             set.push("--source-project");
@@ -1762,6 +1774,7 @@ mod tests {
             title: None,
             body: None,
             draft: false,
+            expected_head_sha: None,
         }
     }
 
@@ -1783,6 +1796,7 @@ mod tests {
             title: Some("Update foo".to_string()),
             body: None,
             draft: false,
+            expected_head_sha: None,
         }
     }
 

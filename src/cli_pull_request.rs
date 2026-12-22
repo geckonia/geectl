@@ -275,6 +275,13 @@ pub struct SubmitArgs {
     /// file time. OBS only.
     #[arg(long)]
     allow_missing_factory_dep: Vec<String>,
+    /// Pin the filing to this checked source revision: a
+    /// revision number or the expanded source md5 (`srcmd5`) of
+    /// the tree that was checked. The filed request submits
+    /// exactly that tree, and the filing refuses when the source
+    /// has moved past it. OBS only.
+    #[arg(long)]
+    source_rev: Option<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only; the parent of the checkout's origin remote
     /// (the fork's parent, never the fork) when unset. When the
@@ -319,6 +326,12 @@ pub struct SubmitArgs {
     /// arm refuses, naming the open pull request. Gitea only.
     #[arg(long)]
     allow_parallel_open: bool,
+    /// Pin the filing to this checked head commit: the pull
+    /// request is created only while the head branch still
+    /// carries it, and a head that moves while filing closes
+    /// the pull request just filed. Gitea only.
+    #[arg(long)]
+    expected_head_sha: Option<String>,
 }
 
 /// Arguments shared by `pull-request approve` and `pull-request
@@ -1415,6 +1428,7 @@ fn submit_filing(args: &SubmitArgs) -> SubmitFiling {
         cve: args.cve.clone(),
         without_cleanup: args.without_cleanup,
         allow_missing_factory_deps: args.allow_missing_factory_dep.clone(),
+        source_rev: args.source_rev.clone(),
         repo: args.repo.clone(),
         head: args.head.clone(),
         base: args.base.clone(),
@@ -1422,6 +1436,7 @@ fn submit_filing(args: &SubmitArgs) -> SubmitFiling {
         body: args.body.clone(),
         draft: args.draft,
         allow_parallel_open: args.allow_parallel_open,
+        expected_head_sha: args.expected_head_sha.clone(),
     }
 }
 
@@ -6704,6 +6719,8 @@ mod tests {
             draft: false,
             allow_parallel_open: false,
             allow_missing_factory_dep: Vec::new(),
+            source_rev: None,
+            expected_head_sha: None,
         }
     }
 
