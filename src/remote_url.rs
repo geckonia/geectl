@@ -224,16 +224,15 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
     })
 }
 
-/// Whether `url` is a Windows drive path (`C:\repo`): a single
-/// letter, a `:`, and a backslash path — on Windows only. On Unix
-/// the same spelling is an scp-like remote (git invokes SSH for
-/// the one-letter host, and `gix-url` reads it as SSH there), so
-/// it must parse; on Windows git treats it as a local path and
-/// the parser refuses it here.
-fn is_windows_drive_path(url: &str) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
+/// Whether `url` has the Windows drive path shape (`C:\repo`):
+/// a single letter, a `:`, and a backslash path. The shape alone
+/// decides nothing — the caller applies it on Windows only. On
+/// Unix the same spelling is an scp-like remote (git invokes SSH
+/// for the one-letter host, and `gix-url` reads it as SSH there),
+/// so it must parse; on Windows git treats it as a local path
+/// and the parser refuses it there. Keeping the shape separate
+/// from the platform gate pins it with tests on every platform.
+fn windows_drive_path_shape(url: &str) -> bool {
     let mut chars = url.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
         && chars.next() == Some(':')
@@ -299,7 +298,7 @@ fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
 }
 
 fn parse_scp_like(url: &str) -> Option<ParsedRemote> {
-    if is_windows_drive_path(url) {
+    if cfg!(windows) && windows_drive_path_shape(url) {
         return None;
     }
     let rewritten = rewrite_bracketed_scp_host(url)?;
@@ -314,10 +313,12 @@ fn parse_scp_like(url: &str) -> Option<ParsedRemote> {
     if parsed.host_unbracketed().is_some() && url.bytes().next().is_some_and(|b| b <= b' ') {
         return None;
     }
+    // Only Ssh and File are named: http(s):// spellings take
+    // the scheme branch in parse_remote_url, and gix-url yields
+    // Http/Https only for that spelling, so this branch never
+    // yields them — a helper transport lands in Other.
     let scheme = match parsed.scheme {
         gix_url::Scheme::Ssh => RemoteScheme::Ssh,
-        gix_url::Scheme::Http => RemoteScheme::Http,
-        gix_url::Scheme::Https => RemoteScheme::Https,
         gix_url::Scheme::File => RemoteScheme::Local,
         _ => RemoteScheme::Other,
     };
@@ -449,6 +450,17 @@ mod tests {
             parse_remote_url("https:example.org/owner/repo?x=://abc"),
             None
         );
+        // The helper form does not rescue it either: gix-url
+        // reads https::... as a remote helper whose address may
+        // carry a ://, so without the leading-scheme rejection
+        // this would classify as Other instead of refusing.
+        for bad in [
+            "https::example.org/owner/repo?x=://abc",
+            "ssh::example.org/owner/repo?x=://abc",
+            "file::example.org/owner/repo?x=://abc",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad}");
+        }
         assert_eq!(
             parse_remote_url("ssh:example.org/owner/repo?x=://abc"),
             None
@@ -463,6 +475,13 @@ mod tests {
         assert_eq!(remote.scheme, RemoteScheme::Ssh);
         assert_eq!(remote.host.as_deref(), Some("host"));
         assert_eq!(remote.path, "owner/repo?x=abc");
+        // The bracketed-IPv6 scp-like form rewrites to ssh://
+        // before parsing, so a :// in its path query is path text
+        // the same way, not the scheme separator.
+        let remote = parsed("git@[::1]:owner/repo?x=://abc");
+        assert_eq!(remote.scheme, RemoteScheme::Ssh);
+        assert_eq!(remote.host.as_deref(), Some("::1"));
+        assert_eq!(remote.path, "owner/repo?x=://abc");
     }
 
     #[test]
@@ -770,10 +789,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_drive_path_shape_cases() {
+        // The shape is pinned on every platform; only its
+        // application in parse_scp_like is Windows-gated.
+        assert!(windows_drive_path_shape("C:\\repo"));
+        assert!(windows_drive_path_shape("c:\\Users\\repo"));
+        assert!(windows_drive_path_shape("Z:\\"));
+        assert!(!windows_drive_path_shape("C:/repo"));
+        assert!(!windows_drive_path_shape("C:repo"));
+        assert!(!windows_drive_path_shape("CC:\\repo"));
+        assert!(!windows_drive_path_shape("1:\\repo"));
+        assert!(!windows_drive_path_shape("C:"));
+        assert!(!windows_drive_path_shape(""));
+        assert!(!windows_drive_path_shape("host:owner/repo"));
+    }
+
+    #[test]
     fn local_paths_are_local_not_ssh() {
         assert_eq!(parsed("/tmp/foo::bar").scheme, RemoteScheme::Local);
         assert_eq!(parsed("/srv/repo.git").scheme, RemoteScheme::Local);
         assert_eq!(parse_remote_url(""), None);
+        // A file:// URL names a local path, with or without a host.
+        let remote = parsed("file:///srv/repo.git");
+        assert_eq!(remote.scheme, RemoteScheme::Local);
+        assert_eq!(remote.host, None);
+        assert_eq!(remote.path, "/srv/repo.git");
+        let remote = parsed("file://host/srv/repo.git");
+        assert_eq!(remote.scheme, RemoteScheme::Local);
+        assert_eq!(remote.host.as_deref(), Some("host"));
+        assert_eq!(remote.path, "/srv/repo.git");
     }
 
     #[test]
