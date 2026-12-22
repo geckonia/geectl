@@ -204,8 +204,17 @@ pub enum RemoteCommand {
         /// identity when a service also expands). On the plain
         /// listing `srcmd5` is the unexpanded revision and
         /// `link_xsrcmd5` names the link expansion as of that
-        /// read. A link that did not resolve fails the read; the
-        /// plain listing keeps its `link_error` for diagnostics.
+        /// read. For a service expansion, `service_xsrcmd5`,
+        /// when present, names the final service output to
+        /// compare with the expanded listing's `srcmd5`: on a
+        /// service-only source `link_xsrcmd5` is absent and the
+        /// plain `srcmd5` is unexpanded, so that comparison is
+        /// the service pairing. The `service_code`,
+        /// `service_lsrcmd5`, `service_xsrcmd5`, and
+        /// `service_error` fields are null without
+        /// `<serviceinfo>`. A link that did not resolve fails
+        /// the read; the plain listing keeps its `link_error`
+        /// for diagnostics.
         /// An authenticated read, like the plain listing.
         #[arg(long, conflicts_with = "include_deleted")]
         expand: bool,

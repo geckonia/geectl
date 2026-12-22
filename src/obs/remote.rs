@@ -5784,7 +5784,12 @@ impl<'a> ObsClient<'a> {
     /// `link_xsrcmd5` names the link-stage expansion as of the
     /// read — the pairing a caller capturing an expanded
     /// identity compares against the expanded read, whose
-    /// `srcmd5` is the final expanded revision. Stamping the
+    /// `srcmd5` is the final expanded revision. For a service
+    /// expansion the plain listing's `serviceinfo.xsrcmd5`,
+    /// when present, names the final service output to compare
+    /// with that expanded `srcmd5`: on a service-only source
+    /// `link_xsrcmd5` is absent, so that comparison is the
+    /// service pairing. Stamping the
     /// plain `srcmd5` as the expanded identity names the wrong
     /// tree.
     pub fn list_files(
