@@ -1411,7 +1411,10 @@ impl ExpandedPin<'_> {
 /// unresolved arms — a link expansion error, a residual
 /// `_link` entry — carry the error's unresolved-link signal,
 /// so a broken-link fallback tells them from the identity and
-/// binding failures. The ordinary listing read does not run
+/// binding failures; a pin the listing does not bind to
+/// carries the expansion-binding-mismatch signal, so a caller
+/// drops the stale pin instead of deferring on a transient
+/// server error. The ordinary listing read does not run
 /// this check: a broken link stays readable there for
 /// diagnostics.
 pub(crate) fn check_expanded_listing(
@@ -1476,8 +1479,9 @@ pub(crate) fn check_expanded_listing(
 /// `srcmd5` itself. The expanded tree is evidenced by the
 /// listing `srcmd5` alone. A revision pin of unknown kind
 /// binds to any digest the listing evidences. Missing or
-/// conflicting evidence is a server error: the listing is not
-/// the pinned revision's files.
+/// conflicting evidence is a server error carrying the
+/// expansion-binding-mismatch signal: the listing is not
+/// the pinned revision's files, permanently, not transiently.
 fn check_expanded_pin(
     project: &str,
     package: &str,
@@ -1550,7 +1554,7 @@ fn check_expanded_pin(
             evidenced.join(", ")
         ),
     };
-    Err(GeectlError::new(ErrorKind::ServerError, message))
+    Err(GeectlError::new(ErrorKind::ServerError, message).with_expansion_binding_mismatch())
 }
 
 /// Parse an OBS package history (`<revisionlist>` with `<revision
@@ -19004,6 +19008,67 @@ mod tests {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
             }
         }
+    }
+
+    #[test]
+    fn list_files_expanded_binding_mismatch_carries_its_signal() {
+        // Every pin kind whose evidence names another revision,
+        // or carries no binding at all, fails with the
+        // expansion-binding-mismatch signal: the contradiction
+        // is permanent, told from a transient 5xx sharing the
+        // ServerError kind without matching the message. A
+        // listing naming another package is not a binding
+        // mismatch and carries no signal.
+        for (label, pin, body) in [
+            (
+                "contradicting binding",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "no binding",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"_service\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "unexpanded pin, service binding elsewhere",
+                ExpandedPin::Unexpanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><serviceinfo code=\"succeeded\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "expanded pin, srcmd5 elsewhere",
+                ExpandedPin::Expanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"foo.spec\" /></directory>",
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .list_files_expanded_pinned("home:alice", "foo", pin)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{label}");
+            assert!(err.expansion_binding_mismatch(), "{label}: {err}");
+            assert!(!err.unresolved_link(), "{label}");
+        }
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded_pinned(
+                "home:alice",
+                "foo",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .unwrap_err();
+        assert!(!err.expansion_binding_mismatch(), "{err}");
     }
 
     #[test]

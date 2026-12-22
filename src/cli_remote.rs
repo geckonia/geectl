@@ -6714,6 +6714,12 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 /// expanded revision the link expansion produced (on a plain
 /// listing, the expansion as of that read), and `link_error`
 /// carries a broken link's expansion error on the plain listing.
+/// The service legs mirror the link legs: `service_code` is the
+/// service run's state, `service_lsrcmd5` binds the expansion to
+/// the unexpanded revision, `service_xsrcmd5` names the expanded
+/// revision the service produced, and `service_error` carries a
+/// failed run's error text; all four are null when the listing
+/// carries no `<serviceinfo>`.
 fn list_files_payload(
     project: &str,
     package: &str,
@@ -6735,6 +6741,10 @@ fn list_files_payload(
         "link_lsrcmd5": listing.link_lsrcmd5,
         "link_xsrcmd5": listing.link_xsrcmd5,
         "link_error": listing.link_error,
+        "service_code": listing.serviceinfo.as_ref().map(|service| service.code.to_string()),
+        "service_lsrcmd5": listing.serviceinfo.as_ref().and_then(|service| service.lsrcmd5.clone()),
+        "service_xsrcmd5": listing.serviceinfo.as_ref().and_then(|service| service.xsrcmd5.clone()),
+        "service_error": listing.serviceinfo.as_ref().and_then(|service| service.error.clone()),
         "include_deleted": include_deleted,
         "expand": expand,
         "files": listing
@@ -14865,6 +14875,56 @@ mod tests {
         assert_eq!(payload["link_error"], "expansion failed");
         assert_eq!(payload["link_lsrcmd5"], Value::Null);
         assert_eq!(payload["link_xsrcmd5"], Value::Null);
+    }
+
+    #[test]
+    fn list_files_payload_carries_service_fields() {
+        // A serviced package's JSON carries the service state
+        // beside the link fields: the code, the binding to the
+        // unexpanded revision, and the expanded identity the
+        // service produced — the legs an agent comparing the
+        // plain and expanded listings judges. No serviceinfo
+        // reads null on every service field, never a guess.
+        let listing = DirectoryListing {
+            entries: vec![SourceFile {
+                name: "_service".to_string(),
+                size: Some(1234),
+                mtime: Some(1_700_000_000),
+                md5: Some("cccccccccccccccccccccccccccccccc".to_string()),
+            }],
+            linkinfo: None,
+            link_present: false,
+            link_error: None,
+            link_lsrcmd5: None,
+            link_xsrcmd5: None,
+            serviceinfo: Some(crate::obs::ServiceState {
+                code: crate::obs::ServiceCode::Succeeded,
+                xsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                lsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                error: None,
+            }),
+            srcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        };
+        let payload = list_files_payload("home:alice", "foo", None, false, true, &listing);
+        assert_eq!(payload["service_code"], "succeeded");
+        assert_eq!(
+            payload["service_lsrcmd5"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            payload["service_xsrcmd5"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(payload["service_error"], Value::Null);
+        let plain = DirectoryListing {
+            serviceinfo: None,
+            ..listing
+        };
+        let payload = list_files_payload("home:alice", "foo", None, false, false, &plain);
+        assert_eq!(payload["service_code"], Value::Null);
+        assert_eq!(payload["service_lsrcmd5"], Value::Null);
+        assert_eq!(payload["service_xsrcmd5"], Value::Null);
+        assert_eq!(payload["service_error"], Value::Null);
     }
 
     #[test]
