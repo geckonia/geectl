@@ -198,6 +198,9 @@ mod tests {
             "ssh://git@src.opensuse.org/pool/systemd.git",
             "file:///tmp/repo",
             "/tmp/repo",
+            // A hostless http(s) URL names no repository.
+            "https://",
+            "https:///pool/systemd.git",
         ] {
             let err = validate_repo_url(url).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "url: {url}");
