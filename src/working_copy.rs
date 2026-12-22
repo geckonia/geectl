@@ -62,7 +62,8 @@ use crate::pull_request_handle::{
 };
 use crate::text::has_suffix_ci;
 use crate::url::{
-    build_url, normalize_authority, normalize_repo_url, percent_decode, sanitize_url_for_error,
+    build_url, normalize_authority, normalize_repo_url, percent_decode,
+    raw_authority_has_ignored_characters, sanitize_url_for_error,
 };
 use crate::xml::XmlDoc;
 use fs2::FileExt;
@@ -4798,47 +4799,140 @@ fn pinned_sha_from_scmsync_url(url: &str) -> Option<String> {
     decoded_scmsync_fragment(url).filter(|fragment| looks_like_commit_sha(fragment))
 }
 
+/// The git destination a scmsync URL names: the clone URL a
+/// checkout clones (and git records as `origin`), the branch
+/// the checkout tracks, and the commit the URL pins, when it
+/// pins one. The one derivation the git-backed checkout and
+/// adopt execute, exposed so a consumer binding a checkout to
+/// its server-derived scmsync reads the same destination
+/// instead of reimplementing the URL grammar: the `#fragment`
+/// names the branch (percent-decoded) unless it pins a commit,
+/// the `trackingbranch` query names the tracked branch when
+/// the fragment names none or pins one, and neither the
+/// fragment nor any `?...` query is part of the repository.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScmsyncDestination {
+    /// The clone URL: the scmsync URL without its fragment
+    /// and query, scheme normalized to lowercase. Only
+    /// http(s) names a destination; any other scheme refuses,
+    /// like the clone gate.
+    pub clone_url: String,
+    /// The branch the checkout tracks: the fragment branch,
+    /// else the `trackingbranch` query value. `None` when the
+    /// URL names no branch at all (a plain URL, or a pin with
+    /// no tracking branch): the clone then takes the
+    /// repository's default branch, which the URL does not
+    /// name.
+    pub tracked_branch: Option<String>,
+    /// The commit the fragment pins, when it is shaped like
+    /// one (7 to 64 hex digits, percent-decoded): a pinned
+    /// checkout sits on a detached HEAD with no branch to
+    /// push to.
+    pub pinned_sha: Option<String>,
+}
+
+// Manual Debug: the clone URL can embed credentials, and a
+// consumer logging the destination must not leak them. The
+// field itself keeps the recorded spelling for origin
+// equality; only the Debug form strips the userinfo, like
+// every error and plan line naming a scmsync URL.
+impl std::fmt::Debug for ScmsyncDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScmsyncDestination")
+            .field("clone_url", &strip_url_userinfo(&self.clone_url))
+            .field("tracked_branch", &self.tracked_branch)
+            .field("pinned_sha", &self.pinned_sha)
+            .finish()
+    }
+}
+
+/// Derive the [`ScmsyncDestination`] a scmsync URL names.
+pub fn scmsync_destination(url: &str) -> Result<ScmsyncDestination, GeectlError> {
+    let (clone_url, _) = split_scmsync_url(url);
+    // The `?...` query names the tracked branch or the
+    // package subdirectory, not the repository: git does not
+    // understand it, so it is stripped from the clone URL the
+    // same way the fragment is. The recorded scmsync URL
+    // keeps the full original URL.
+    let clone_url = clone_url
+        .split_once('?')
+        .map(|(before, _)| before)
+        .unwrap_or(clone_url);
+    Ok(ScmsyncDestination {
+        clone_url: http_clone_url("scmsync URL", clone_url)?.into_owned(),
+        tracked_branch: scmsync_tracked_branch(url),
+        pinned_sha: pinned_sha_from_scmsync_url(url),
+    })
+}
+
 /// A clone URL with its scheme normalized to lowercase, when it
-/// names an http(s) transport: git treats schemes
+/// names an http(s) repository: git treats schemes
 /// case-insensitively, so an uppercase HTTPS:// URL clones over
 /// HTTPS — but the GIT_ALLOW_PROTOCOL allowlist matches
 /// case-sensitively, so the scheme is lowercased before the
 /// clone runs. An already-lowercase URL is borrowed, not copied.
-/// `Err` for any other scheme, naming the refused URL without its
-/// userinfo: a scmsync URL can embed credentials, and those must
-/// never land in stderr or a pasted log.
+/// `Err` for any other scheme, and for an http(s) URL whose
+/// authority names no valid host (`https://`, `https:///pool`):
+/// no clone could reach it, so it refuses at the gate instead
+/// of deriving a destination or reaching git. The refused URL
+/// is named without its userinfo: a scmsync URL can embed
+/// credentials, and those must never land in stderr or a
+/// pasted log.
 pub(crate) fn http_clone_url<'a>(
     label: &str,
     url: &'a str,
 ) -> Result<std::borrow::Cow<'a, str>, GeectlError> {
-    if url.starts_with("https://") || url.starts_with("http://") {
-        return Ok(std::borrow::Cow::Borrowed(url));
-    }
-    if url
+    let normalized = if url.starts_with("https://") || url.starts_with("http://") {
+        std::borrow::Cow::Borrowed(url)
+    } else if url
         .get(.."https://".len())
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
     {
-        return Ok(std::borrow::Cow::Owned(format!(
-            "https://{}",
-            &url["https://".len()..]
-        )));
-    }
-    if url
+        std::borrow::Cow::Owned(format!("https://{}", &url["https://".len()..]))
+    } else if url
         .get(.."http://".len())
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
     {
-        return Ok(std::borrow::Cow::Owned(format!(
-            "http://{}",
-            &url["http://".len()..]
-        )));
+        std::borrow::Cow::Owned(format!("http://{}", &url["http://".len()..]))
+    } else {
+        // The URL is named without its userinfo: a scmsync URL
+        // can embed credentials, and those must never land in
+        // stderr or a pasted log.
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to clone a {label} that is not http(s): {:?}",
+                strip_url_userinfo(url)
+            ),
+        ));
+    };
+    validate_clone_authority(label, &normalized)?;
+    Ok(normalized)
+}
+
+/// Refuse an http(s) clone URL whose authority names no valid
+/// host. The raw authority is checked before parsing: the
+/// `url` crate reads `https:///pool` as a host named `pool`,
+/// and strips tab/newline/backslash spellings the raw URL does
+/// not name a host with. The parse then judges the host and
+/// port (empty host behind userinfo, a bad port, a broken
+/// IPv6 literal). The URL spelling itself is unchanged: a
+/// single-segment path and embedded userinfo stay valid.
+fn validate_clone_authority(label: &str, url: &str) -> Result<(), GeectlError> {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    let valid = !authority.is_empty()
+        && !raw_authority_has_ignored_characters(authority)
+        && url::Url::parse(url).is_ok_and(|parsed| parsed.host().is_some());
+    if valid {
+        return Ok(());
     }
-    // The URL is named without its userinfo: a scmsync URL can
-    // embed credentials, and those must never land in stderr or a
-    // pasted log.
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
         format!(
-            "refusing to clone a {label} that is not http(s): {:?}",
+            "refusing to clone a {label} that does not name a valid host: {:?}",
             strip_url_userinfo(url)
         ),
     ))
@@ -5090,8 +5184,11 @@ fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, 
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "cannot update {}/{}: the package's _scmsync.obsinfo now names {obsinfo_url}, not the checkout's origin {recorded_clone}; check the package out again",
-                wc.project, wc.package
+                "cannot update {}/{}: the package's _scmsync.obsinfo now names {}, not the checkout's origin {}; check the package out again",
+                wc.project,
+                wc.package,
+                strip_url_userinfo(obsinfo_url),
+                strip_url_userinfo(recorded_clone)
             ),
         ));
     }
@@ -5155,37 +5252,19 @@ fn checkout_git(
     pin: Option<&str>,
 ) -> Result<WorkingCopy, GeectlError> {
     let target = checkout_target(dir, project, package)?;
-    // The `#branch` fragment names the branch to check out, but
-    // git does not understand it: passing it to `git clone` makes
-    // the fragment part of the path, and the clone fails. Strip it
-    // and check the branch out with `--branch` instead.
-    let (clone_url, _) = split_scmsync_url(url);
-    // The fragment is percent-decoded before it names anything:
-    // `#feature%2Fx` is the branch `feature/x`, not the literal
-    // `%2F`, and a SHA with an encoded digit pins that SHA. The
-    // tracked-branch and pin derivations below decode it the
-    // same way, or `git clone --branch` fails on the encoded
-    // name and the record misnames the branch.
-    // The `?...` query names the tracked branch, not the
-    // repository: git does not understand it either, so it is
-    // stripped from the clone URL the same way the fragment is.
-    // The recorded scmsync URL keeps the full original URL.
-    let clone_url = clone_url
-        .split_once('?')
-        .map(|(before, _)| before)
-        .unwrap_or(clone_url);
-    // A fragment shaped like a commit SHA pins a commit instead
-    // of naming a branch: `git clone --branch <sha>` fails, so
-    // the SHA is checked out after the clone. The query's
-    // `trackingbranch` still names the branch the pin tracks, so
-    // the clone takes that branch and the checkout records it:
-    // the branch the parse defines as tracked, so the local
-    // branch exists. Pinned updates follow the obsinfo revision
-    // regardless of the recorded branch.
-    let pinned_sha_owned = pinned_sha_from_scmsync_url(url);
-    let pinned_sha = pinned_sha_owned.as_deref();
+    // The destination derivation strips the fragment and query
+    // git does not understand and decodes the fragment before
+    // it names anything. A fragment shaped like a commit SHA
+    // pins a commit instead of naming a branch: `git clone
+    // --branch <sha>` fails, so the SHA is checked out after
+    // the clone, and the clone takes the branch the pin tracks
+    // so the local branch exists. Pinned updates follow the
+    // obsinfo revision regardless of the recorded branch.
+    let destination = scmsync_destination(url)?;
+    let clone_url = destination.clone_url.as_str();
+    let pinned_sha = destination.pinned_sha.as_deref();
     refuse_pin_disagreement(pin, pinned_sha)?;
-    let tracked_branch = scmsync_tracked_branch(url);
+    let tracked_branch = destination.tracked_branch;
     let mut head = clone_git(
         "scmsync URL",
         clone_url,
@@ -6038,8 +6117,8 @@ fn check_osc_apiurl(
             format!(
                 "the osc checkout at {} came from {}, not {}: pass --instance {alias} to adopt it from that instance",
                 store.dir.display(),
-                store.apiurl,
-                obs_base
+                strip_url_userinfo(&store.apiurl),
+                strip_url_userinfo(obs_base)
             ),
         )),
         _ => Err(GeectlError::new(
@@ -6047,7 +6126,7 @@ fn check_osc_apiurl(
             format!(
                 "the osc checkout at {} came from {}, which has no configured instance: run `geectl config import-oscrc` to configure it, then adopt again",
                 store.dir.display(),
-                store.apiurl
+                strip_url_userinfo(&store.apiurl)
             ),
         )),
     }
@@ -6721,17 +6800,10 @@ fn adopt_git(
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<AdoptReport, GeectlError> {
-    let (clone_url, _) = split_scmsync_url(url);
-    // The `?...` query names the tracked branch, not the
-    // repository: strip it from the clone URL, like the checkout
-    // does. The recorded scmsync URL keeps the full original URL.
-    let clone_url = clone_url
-        .split_once('?')
-        .map(|(before, _)| before)
-        .unwrap_or(clone_url);
-    let pinned_sha_owned = pinned_sha_from_scmsync_url(url);
-    let pinned_sha = pinned_sha_owned.as_deref();
-    let tracked_branch = scmsync_tracked_branch(url);
+    let destination = scmsync_destination(url)?;
+    let clone_url = destination.clone_url.as_str();
+    let pinned_sha = destination.pinned_sha.as_deref();
+    let tracked_branch = destination.tracked_branch;
     let temp = adopt_temp_dir(dir);
     let _cleanup = TempCleanup {
         paths: vec![temp.clone()],
@@ -10536,8 +10608,9 @@ fn require_matched_obs_client<'a, 'b>(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "the OBS client is for {}, but this operation runs against {base}: check out from the right instance, pass --instance <alias> for that instance, or fix the configured OBS URL",
-                client.base
+                "the OBS client is for {}, but this operation runs against {}: check out from the right instance, pass --instance <alias> for that instance, or fix the configured OBS URL",
+                strip_url_userinfo(&client.base),
+                strip_url_userinfo(base)
             ),
         ));
     }
@@ -17608,13 +17681,76 @@ mod tests {
     #[test]
     fn check_apiurl_refuses_another_instance_naming_both() {
         let http = checkout_http();
-        let (dir, wc) = do_checkout(&http);
+        let (dir, mut wc) = do_checkout(&http);
         let err = wc.check_apiurl("https://api.example.com").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         let message = err.to_string();
         assert!(message.contains("https://api.opensuse.org"), "{message}");
         assert!(message.contains("https://api.example.com"), "{message}");
+        // Both URLs are named without their userinfo: a recorded
+        // or configured apiurl can embed credentials.
+        wc.apiurl = "https://user:S3CRET-TOKEN@api.opensuse.org".to_string();
+        let err = wc
+            .check_apiurl("https://user:OTHER-TOKEN@api.example.com")
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("S3CRET-TOKEN"), "{message}");
+        assert!(!message.contains("OTHER-TOKEN"), "{message}");
+        assert!(message.contains("https://api.opensuse.org"), "{message}");
+        assert!(message.contains("https://api.example.com"), "{message}");
         let _ = dir;
+    }
+
+    #[test]
+    fn instance_mismatch_refusals_name_urls_without_userinfo() {
+        // The osc-adopt instance check and the matched-client
+        // check name the same URLs as check_apiurl: no refusal
+        // may print userinfo. A credentialed store apiurl is
+        // refused by the instance comparison itself, without
+        // naming the credential.
+        let store = OscStore {
+            dir: PathBuf::from("/tmp/pkg"),
+            project: "home:alice".to_string(),
+            package: "foo".to_string(),
+            apiurl: "https://user:S3CRET-TOKEN@api.example.com".to_string(),
+            rev: "1".to_string(),
+            srcmd5: "abc".to_string(),
+            files: Vec::new(),
+            to_be_added: Vec::new(),
+            to_be_deleted: Vec::new(),
+            version: OscStoreVersion::V2,
+        };
+        let err = check_osc_apiurl("https://api.opensuse.org", &[], &store).unwrap_err();
+        assert!(!err.to_string().contains("S3CRET-TOKEN"), "{err}");
+        // A clean mismatch names both instances, alias arm
+        // included.
+        let store = OscStore {
+            apiurl: "https://api.example.com".to_string(),
+            ..store
+        };
+        let instances = vec![("example".to_string(), "https://api.example.com".to_string())];
+        let err = check_osc_apiurl("https://api.opensuse.org", &instances, &store).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("https://api.example.com"), "{message}");
+        assert!(message.contains("https://api.opensuse.org"), "{message}");
+        assert!(message.contains("--instance example"), "{message}");
+        // The matched-client check names both bases, without
+        // the userinfo a caller-supplied base can embed.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            basic_credentials(),
+        )
+        .unwrap();
+        let err =
+            require_matched_obs_client(Some(&client), "https://user:S3CRET-TOKEN@api.example.com")
+                .err()
+                .unwrap();
+        let message = err.to_string();
+        assert!(!message.contains("S3CRET-TOKEN"), "{message}");
+        assert!(message.contains("https://api.opensuse.org"), "{message}");
+        assert!(message.contains("https://api.example.com"), "{message}");
     }
 
     #[test]
@@ -27024,6 +27160,154 @@ mod tests {
             split_scmsync_url("https://example.com/x#"),
             ("https://example.com/x", Some(""))
         );
+    }
+
+    #[test]
+    fn scmsync_destination_derives_clone_url_branch_and_pin() {
+        let sha = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let cases: Vec<(String, &str, Option<&str>, Option<String>)> = vec![
+            // Fragment branch.
+            (
+                "https://src.opensuse.org/pool/foo.git#factory".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("factory"),
+                None,
+            ),
+            // Query-only tracking branch, no fragment.
+            (
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=main".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("main"),
+                None,
+            ),
+            // Empty fragment: the query still names the branch.
+            (
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=main#".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("main"),
+                None,
+            ),
+            // Query plus branch fragment: the fragment wins.
+            (
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=main#factory".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("factory"),
+                None,
+            ),
+            // No branch named at all.
+            (
+                "https://src.opensuse.org/pool/foo.git".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                None,
+                None,
+            ),
+            // A subdir query is not part of the repository.
+            (
+                "https://src.opensuse.org/pool/foo.git?subdir=pkg#main".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("main"),
+                None,
+            ),
+            // Pin plus tracking branch.
+            (
+                format!("https://src.opensuse.org/pool/foo.git?trackingbranch=main#{sha}"),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("main"),
+                Some(sha.clone()),
+            ),
+            // Abbreviated pin, no tracking branch.
+            (
+                "https://src.opensuse.org/pool/foo.git#e490820".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                None,
+                Some("e490820".to_string()),
+            ),
+            // SHA-256 pin plus tracking branch.
+            (
+                format!("https://src.opensuse.org/pool/foo.git?trackingbranch=main#{sha256}"),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("main"),
+                Some(sha256.clone()),
+            ),
+            // Encoded fragment branch.
+            (
+                "https://src.opensuse.org/pool/foo.git#feature%2Fx".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("feature/x"),
+                None,
+            ),
+            // An encoded trackingbranch value decodes like an
+            // encoded fragment branch.
+            (
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=feature%2Fx".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("feature/x"),
+                None,
+            ),
+            // A single-segment path on a test instance names a
+            // repository too.
+            (
+                "http://127.0.0.1:9/origin#main".to_string(),
+                "http://127.0.0.1:9/origin",
+                Some("main"),
+                None,
+            ),
+            // The scheme normalizes to lowercase, as the clone
+            // records it.
+            (
+                "HTTPS://src.opensuse.org/pool/foo.git#factory".to_string(),
+                "https://src.opensuse.org/pool/foo.git",
+                Some("factory"),
+                None,
+            ),
+        ];
+        for (url, clone_url, tracked, pin) in cases {
+            let destination = scmsync_destination(&url).unwrap();
+            assert_eq!(destination.clone_url, clone_url, "{url}");
+            assert_eq!(destination.tracked_branch.as_deref(), tracked, "{url}");
+            assert_eq!(destination.pinned_sha, pin, "{url}");
+        }
+        // A non-http(s) scmsync names no destination, like the
+        // clone gate: ssh, file, and the git+ spelling the
+        // owner/repo parser normalizes all refuse here.
+        for url in [
+            "ssh://git@src.opensuse.org/pool/foo.git#factory",
+            "file:///pool/foo.git#factory",
+            "git+https://src.opensuse.org/pool/foo.git#factory",
+            // A hostless http(s) URL names no repository: the
+            // empty authority refuses instead of deriving a
+            // destination no clone could reach.
+            "https://",
+            "https://#factory",
+            "https:///pool/foo.git#main",
+            "https://?trackingbranch=main",
+        ] {
+            let err = scmsync_destination(url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{url}");
+        }
+    }
+
+    #[test]
+    fn scmsync_destination_debug_redacts_clone_url_userinfo() {
+        // The clone URL keeps its userinfo (origin equality
+        // compares the recorded spelling), but Debug must never
+        // print it: a consumer logging the destination would
+        // leak the credential.
+        let destination =
+            scmsync_destination("https://user:S3CRET-TOKEN@src.opensuse.org/pool/foo.git#main")
+                .unwrap();
+        assert_eq!(
+            destination.clone_url,
+            "https://user:S3CRET-TOKEN@src.opensuse.org/pool/foo.git"
+        );
+        let debug = format!("{destination:?}");
+        assert!(!debug.contains("S3CRET-TOKEN"), "{debug}");
+        assert!(
+            debug.contains("https://src.opensuse.org/pool/foo.git"),
+            "{debug}"
+        );
+        assert!(debug.contains("main"), "{debug}");
     }
 
     #[test]
@@ -37189,6 +37473,41 @@ mod tests {
         let message = err.to_string();
         assert!(!message.contains("S3CRET-TOKEN"));
         assert!(message.contains("ftp://forge.example/owner/repo.git"));
+        // A hostless or malformed-authority http(s) URL names no
+        // repository a clone could reach: it refuses at the gate
+        // instead of deriving a destination, or reaching git.
+        for url in [
+            "https://",
+            "https:///pool/foo.git",
+            "https://user@/pool/foo.git",
+            "https://:443/pool/foo.git",
+            "https://forge.example:99999/pool/foo.git",
+            "https://[::1/pool/foo.git",
+            "https://ho\tst/pool/foo.git",
+            "https://forge.example\\pool/foo.git",
+        ] {
+            let err = http_clone_url("scmsync URL", url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{url:?}");
+            assert!(err.to_string().contains("valid host"), "{url:?}: {err}");
+        }
+        // The hostless refusal names the URL without its
+        // userinfo, like the scheme refusal.
+        let err =
+            http_clone_url("scmsync URL", "https://user:S3CRET-TOKEN@/pool/foo.git").unwrap_err();
+        assert!(!err.to_string().contains("S3CRET-TOKEN"), "{err}");
+        // A credentialed URL with a host, a bracketed IPv6 host,
+        // and a single-segment test-instance path all name a
+        // repository and pass unchanged.
+        for url in [
+            "https://user:pass@forge.example/pool/foo.git",
+            "https://[::1]:3000/pool/foo.git",
+            "http://127.0.0.1:9/origin",
+        ] {
+            assert_eq!(
+                http_clone_url("scmsync URL", url).unwrap().into_owned(),
+                url
+            );
+        }
     }
 
     #[test]
@@ -43826,7 +44145,7 @@ esac
         let first_head = origin.head.clone();
         // The sync re-points the package at another repo: the
         // update refuses instead of rebasing onto foreign commits.
-        let moved_url = "https://src.opensuse.org/lua/lua54";
+        let moved_url = "https://user:S3CRET-TOKEN@src.opensuse.org/lua/lua54";
         let http = git_checkout_http_fragment(&origin.url, &first_head).with_get_sequence(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &[
@@ -43837,6 +44156,12 @@ esac
             ],
         );
         let mut wc = do_git_checkout(&http, &dir);
+        // The recorded scmsync carries credentials too: neither
+        // URL in the refusal may print its userinfo.
+        wc.scmsync_url = Some(format!(
+            "http://user:OTHER-TOKEN@{}#{first_head}",
+            origin.url.strip_prefix("http://").unwrap()
+        ));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update_checked(
             &mut wc,
@@ -43852,13 +44177,18 @@ esac
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(&format!(
-                "now names {moved_url}, not the checkout's origin {}",
+                "now names https://src.opensuse.org/lua/lua54, not the checkout's origin {}",
                 origin.url
             )),
             "error: {err:?}"
         );
+        assert!(!err.context.contains("S3CRET-TOKEN"), "error: {err:?}");
+        assert!(!err.context.contains("OTHER-TOKEN"), "error: {err:?}");
         // The record does not move on a refused update.
-        let first_url = format!("{}#{}", origin.url, first_head);
+        let first_url = format!(
+            "http://user:OTHER-TOKEN@{}#{first_head}",
+            origin.url.strip_prefix("http://").unwrap()
+        );
         assert_eq!(wc.scmsync_url.as_deref(), Some(first_url.as_str()));
         let _ = origin;
     }

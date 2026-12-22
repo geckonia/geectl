@@ -16,6 +16,7 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
+use crate::url::sanitize_url_for_error;
 use std::path::{Path, PathBuf};
 
 /// The git config keys that make up the checkout record.
@@ -139,7 +140,7 @@ impl Base {
 }
 
 /// One checked-out package: its root, its coordinates, and its base.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkingCopy {
     /// The checkout root (`<dir>/<project>/<package>/`).
     pub root: PathBuf,
@@ -178,6 +179,32 @@ pub struct WorkingCopy {
     pub pr_head_branch: Option<String>,
 }
 
+// Manual Debug: the apiurl and the recorded scmsync URL can
+// embed credentials, and logging a working copy must not leak
+// them. The fields keep the recorded spelling; only the Debug
+// form strips the userinfo, like every error naming a URL.
+impl std::fmt::Debug for WorkingCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkingCopy")
+            .field("root", &self.root)
+            .field("project", &self.project)
+            .field("package", &self.package)
+            .field("apiurl", &sanitize_url_for_error(&self.apiurl))
+            .field("backend", &self.backend)
+            .field("base", &self.base)
+            .field("mtimes", &self.mtimes)
+            .field(
+                "scmsync_url",
+                &self.scmsync_url.as_deref().map(sanitize_url_for_error),
+            )
+            .field("scmsync_branch", &self.scmsync_branch)
+            .field("pr_ref", &self.pr_ref)
+            .field("pr_head_repo", &self.pr_head_repo)
+            .field("pr_head_branch", &self.pr_head_branch)
+            .finish()
+    }
+}
+
 impl WorkingCopy {
     /// The git commit the base is: the synthesized root commit for
     /// an OBS-native checkout, the recorded head SHA for a
@@ -200,8 +227,8 @@ impl WorkingCopy {
                 format!(
                     "the working copy at {} was checked out from {}, but the client is using {}: check it out again from the right instance, pass --instance <alias> for that instance, or fix the configured OBS URL",
                     self.root.display(),
-                    self.apiurl,
-                    apiurl
+                    sanitize_url_for_error(&self.apiurl),
+                    sanitize_url_for_error(apiurl)
                 ),
             ));
         }
@@ -671,5 +698,37 @@ mod tests {
         assert!(decode_mtimes("bogus").is_err());
         assert!(decode_mtimes("a=1").is_err());
         assert!(decode_mtimes("a=1.x").is_err());
+    }
+
+    #[test]
+    fn working_copy_debug_redacts_recorded_url_userinfo() {
+        // The recorded scmsync URL (and the apiurl) can embed
+        // credentials; Debug must never print them, while the
+        // fields themselves keep the recorded spelling.
+        let wc = WorkingCopy {
+            root: PathBuf::from("/tmp/pkg"),
+            project: "home:alice".to_string(),
+            package: "foo".to_string(),
+            apiurl: "https://user:S3CRET-TOKEN@api.opensuse.org".to_string(),
+            backend: Backend::Git,
+            base: Base::Git {
+                head: "a".repeat(40),
+            },
+            mtimes: Vec::new(),
+            scmsync_url: Some(
+                "https://user:S3CRET-TOKEN@src.opensuse.org/pool/foo.git#main".to_string(),
+            ),
+            scmsync_branch: Some("main".to_string()),
+            pr_ref: None,
+            pr_head_repo: None,
+            pr_head_branch: None,
+        };
+        let debug = format!("{wc:?}");
+        assert!(!debug.contains("S3CRET-TOKEN"), "{debug}");
+        assert!(debug.contains("https://api.opensuse.org"), "{debug}");
+        assert!(
+            debug.contains("https://src.opensuse.org/pool/foo.git#main"),
+            "{debug}"
+        );
     }
 }
