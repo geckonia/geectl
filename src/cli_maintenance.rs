@@ -128,7 +128,9 @@ pub struct SubmitArgs {
     /// source package, as `package=revision`: the revision is a
     /// revision number or the expanded source md5 (`srcmd5`) of
     /// the tree that was checked. Repeatable; every source
-    /// package pins or none does. OBS only.
+    /// package pins or none does. A revision number pins a
+    /// plain source only: a link/service source refuses it, so
+    /// pin its expanded source md5. OBS only.
     #[arg(long)]
     source_rev: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).

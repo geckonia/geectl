@@ -28,7 +28,7 @@ The request description. Values starting with `\-` are taken literally: a descri
 Delete the source branch when the incident is accepted. By default the branch survives the incident
 .TP
 \fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
-Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. The filed request submits exactly the checked trees, and the filing refuses when a source has moved past its pin
+Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. The filed request submits exactly the checked trees, and the filing refuses when a source has moved past its pin. A revision number pins a plain source only: a link/service source refuses it, so pin its expanded source md5
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

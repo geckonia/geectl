@@ -509,7 +509,9 @@ pub(crate) struct LinkInfo {
     pub srcmd5: Option<String>,
     /// The target revision the link is based at (the link's baserev).
     pub baserev: Option<String>,
-    /// The linked package's expanded srcmd5.
+    /// The link-stage identity: the expanded srcmd5 the link
+    /// expansion produced, not the final expanded identity when
+    /// a service also expands.
     pub xsrcmd5: Option<String>,
     /// The unexpanded srcmd5 the link was expanded from: the
     /// revision an `expand=1&rev=<srcmd5>` read binds to.
@@ -526,9 +528,11 @@ pub(crate) struct LinkInfo {
 /// None when the listing carries no linkinfo (the package is not a
 /// link). An error when the body is not a `<directory>` document at
 /// all — a truncated 200 body must not read as "not a link". An
-/// `xsrcmd5` that is not exactly 32 hex digits is malformed too. The
-/// attributes are read from the open tag only, so a linkinfo with
-/// `<linked>` children still parses.
+/// `xsrcmd5` that is not exactly 32 hex digits is malformed too, as
+/// is a second `<linkinfo>`: a listing carries at most one, and a
+/// second identity element must not be silently dropped behind the
+/// first. The attributes are read from the open tag only, so a
+/// linkinfo with `<linked>` children still parses.
 pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError> {
     let malformed = || malformed_xml_document(body, "directory", "directory");
     let doc = open_xml_document(body, "directory", "directory")?;
@@ -608,6 +612,7 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
         if let Some(value) = find_attr(tag, "error") {
             info.error = Some(value);
         }
+        refuse_second_element(&rest[end..], "linkinfo", &malformed)?;
         return Ok(Some(info));
     }
     Ok(None)
@@ -952,14 +957,42 @@ fn staged_revision_ok(body: &str) -> bool {
 /// the open tag's element text (up to the closing `>`) and the body
 /// after it. The tag name must end at whitespace, `/`, or `>` — a
 /// `<serviceinformation>` element is not a serviceinfo element — and
-/// an unterminated tag is malformed, not skippable. `None` when the
-/// body carries no serviceinfo element. One finder for both
-/// `<serviceinfo>` readers (the listing and the commit-filelist
-/// answer), so the boundary rule and the unterminated-tag rule live
-/// once.
+/// an unterminated tag is malformed, not skippable, as is a second
+/// `<serviceinfo>`: a listing carries at most one identity element.
+/// `None` when the body carries no serviceinfo element. One finder
+/// for both `<serviceinfo>` readers (the listing and the
+/// commit-filelist answer), so the boundary rule, the
+/// unterminated-tag rule, and the duplicate rule live once.
 struct ServiceinfoTag<'a> {
     element: &'a str,
     after_open: &'a str,
+}
+
+/// Refuse a second `<tag>` element in `rest`, the body after the
+/// first one's open tag: identity elements (`<linkinfo>`,
+/// `<serviceinfo>`) appear at most once in a listing, and a second
+/// one — another target, a malformed digest — must not be silently
+/// dropped behind the first. The tag name must end at whitespace,
+/// `/`, or `>`, like every element reader here: a longer tag name
+/// is not the identity element.
+fn refuse_second_element(
+    rest: &str,
+    tag: &str,
+    malformed: &impl Fn() -> GeectlError,
+) -> Result<(), GeectlError> {
+    let needle = format!("<{tag}");
+    let mut rest = rest;
+    while let Some(pos) = rest.find(&needle) {
+        let after_tag = &rest[pos + needle.len()..];
+        let Some(first) = after_tag.chars().next() else {
+            return Err(malformed());
+        };
+        if first.is_whitespace() || first == '/' || first == '>' {
+            return Err(malformed());
+        }
+        rest = after_tag;
+    }
+    Ok(())
 }
 
 fn find_serviceinfo<'a>(
@@ -982,9 +1015,11 @@ fn find_serviceinfo<'a>(
         let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
+        let after_open = &after_tag[end + 1..];
+        refuse_second_element(after_open, "serviceinfo", malformed)?;
         return Ok(Some(ServiceinfoTag {
             element: &after_tag[..end],
-            after_open: &after_tag[end + 1..],
+            after_open,
         }));
     }
     Ok(None)
@@ -1121,7 +1156,8 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// is not exactly 32 hex digits is a malformed listing too, as is a
 /// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5` is not exactly 32 hex
 /// digits, as is a `<linkinfo>` whose `lsrcmd5` or `xsrcmd5` is
-/// not exactly 32 hex digits. Other children (`<devel
+/// not exactly 32 hex digits, as is a second `<linkinfo>` or
+/// `<serviceinfo>` identity element. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
@@ -1268,11 +1304,14 @@ pub(crate) fn parse_directory_named(
         if let (Some(project), Some(package)) = (project, package.or(own_package)) {
             linkinfo = Some((project, package));
         }
-        // The first linkinfo wins: a listing carries at most one.
+        // A listing carries at most one linkinfo: a second
+        // identity element is malformed, not silently dropped
+        // behind the first.
+        refuse_second_element(&after_tag[end..], "linkinfo", &malformed)?;
         break;
     }
-    // The service run state, when the listing carries one: the
-    // first `<serviceinfo>` wins (a listing carries at most one). An
+    // The service run state, when the listing carries one (a
+    // listing carries at most one `<serviceinfo>`). An
     // unknown `code`, or an `xsrcmd5`/`lsrcmd5` that is not exactly
     // 32 hex digits, is a malformed listing, not a state to guess at.
     // The element and its code read through the shared serviceinfo
@@ -1379,6 +1418,15 @@ pub(crate) fn parse_directory_named(
 /// its own evidence, so an expanded pin never binds against
 /// the unexpanded digest and an unexpanded pin never binds
 /// against the expanded one.
+///
+/// The stage model the evidence names: the unexpanded stage is
+/// evidenced by `link_lsrcmd5` and the service `lsrcmd5`; the
+/// link stage by `link_xsrcmd5`; the final expanded stage by
+/// the service `xsrcmd5` and the listing `srcmd5` — and, with
+/// no service stage after it, by `link_xsrcmd5` too. A
+/// link+service package legitimately carries distinct link-
+/// and final-stage identities; identities evidenced at the
+/// same stage must agree.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ExpandedPin<'a> {
     /// The unexpanded revision: the link or service binding
@@ -1404,10 +1452,12 @@ impl ExpandedPin<'_> {
 
 /// Check an expanded listing is the resolved files it promises:
 /// it names the package that was asked for, carries no link
-/// expansion error, holds no residual `_link` entry, and — when
-/// `pin` names a revision the read pinned — binds to that
-/// revision on the pin kind's own evidence. A listing failing
-/// any of these is a server error, not resolved files. The
+/// expansion error, holds no residual `_link` entry, carries no
+/// contradicting same-stage identity evidence (see
+/// [`ExpandedPin`]), and — when `pin` names a revision the read
+/// pinned — binds to that revision on the pin kind's own
+/// evidence. A listing failing any of these is a server error,
+/// not resolved files. The
 /// unresolved arms — a link expansion error, a residual
 /// `_link` entry — carry the error's unresolved-link signal,
 /// so a broken-link fallback tells them from the identity and
@@ -1461,23 +1511,88 @@ pub(crate) fn check_expanded_listing(
         )
         .with_unresolved_link());
     }
+    check_expanded_stage_identities(project, package, listing)?;
     if let Some(pin) = pin {
         check_expanded_pin(project, package, listing, pin)?;
     }
     Ok(())
 }
 
+/// Refuse an expanded listing whose same-stage identity
+/// evidence contradicts itself: the unexpanded stage
+/// (`link_lsrcmd5` against the service `lsrcmd5`) and the final
+/// expanded stage (the service `xsrcmd5` against the listing
+/// `srcmd5`, and — with no service stage after it —
+/// `link_xsrcmd5` against the listing `srcmd5`). Distinct
+/// stages may legitimately differ: a link+service package's
+/// link-stage identity is not its final identity, and a service
+/// stage reporting no `xsrcmd5` leaves the link stage free to
+/// differ from the final `srcmd5` its expansion produced. A
+/// contradicting listing binds no pin and an unpinned read
+/// refuses it too: its entries cannot belong to both
+/// identities, so a mixed listing caught mid-retarget must not
+/// read as either tree.
+fn check_expanded_stage_identities(
+    project: &str,
+    package: &str,
+    listing: &DirectoryListing,
+) -> Result<(), GeectlError> {
+    let service = listing.serviceinfo.as_ref();
+    let mut pairs: Vec<(&str, Option<&str>, Option<&str>)> = vec![
+        (
+            "unexpanded",
+            listing.link_lsrcmd5.as_deref(),
+            service.and_then(|service| service.lsrcmd5.as_deref()),
+        ),
+        (
+            "final expanded",
+            service.and_then(|service| service.xsrcmd5.as_deref()),
+            listing.srcmd5.as_deref(),
+        ),
+    ];
+    if service.is_none() {
+        // No service stage after the link stage: the link
+        // expansion produced the final tree, so its identity is
+        // final-stage evidence.
+        pairs.push((
+            "final expanded",
+            listing.link_xsrcmd5.as_deref(),
+            listing.srcmd5.as_deref(),
+        ));
+    }
+    for (stage, first, second) in pairs {
+        if let (Some(first), Some(second)) = (first, second)
+            && !first.eq_ignore_ascii_case(second)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "expanded listing for {project}/{package} carries contradicting {stage} revision identities {first} and {second}: the listing is not one tree"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Hold an expanded listing to the revision its read pinned,
 /// on the pin kind's own evidence. The unexpanded revision is
-/// evidenced by the link binding — a link carrying no
-/// `lsrcmd5` evidences none, however plausible its expanded
-/// `srcmd5` — or, without a link, by the service binding when
-/// the service expansion carries one, else by the listing
-/// `srcmd5` itself. The expanded tree is evidenced by the
+/// evidenced by the unexpanded stage — `link_lsrcmd5` or the
+/// service `lsrcmd5`, which the stage check has already held
+/// to agreement — and an expansion carrying neither evidences
+/// none, however plausible its expanded `srcmd5`; with no
+/// expansion stage at all, the listing `srcmd5` itself is the
+/// unexpanded revision. The expanded tree is evidenced by the
 /// listing `srcmd5` alone. A revision pin of unknown kind
-/// binds to any digest the listing evidences. Missing or
-/// conflicting evidence is a server error: the listing is not
-/// the pinned revision's files.
+/// binds to any stage identity the listing evidences — the
+/// unexpanded stage, the link stage (`link_xsrcmd5`, the
+/// evidence that binds when the listing carries no `srcmd5`),
+/// or the final stage (the service `xsrcmd5`, the listing
+/// `srcmd5`) — but only once the stage check has refused
+/// contradicting same-stage evidence, so a pin never binds a
+/// stale stage identity the entries have moved past. Missing
+/// evidence is a server error: the listing is not the pinned
+/// revision's files.
 fn check_expanded_pin(
     project: &str,
     package: &str,
@@ -1485,12 +1600,21 @@ fn check_expanded_pin(
     pin: ExpandedPin<'_>,
 ) -> Result<(), GeectlError> {
     let service = listing.serviceinfo.as_ref();
-    let unexpanded = if listing.link_lsrcmd5.is_some() || listing.link_present {
-        listing.link_lsrcmd5.as_deref()
-    } else if let Some(service) =
-        service.filter(|service| service.lsrcmd5.is_some() || service.xsrcmd5.is_some())
-    {
-        service.lsrcmd5.as_deref()
+    // The unexpanded stage, evidenced by either binding; the
+    // stage check has held the two to agreement when both are
+    // present. An expansion stage with no unexpanded evidence
+    // binds nothing: the final srcmd5 is not the unexpanded
+    // revision. With no expansion stage, the listing srcmd5 is
+    // the unexpanded revision itself.
+    let local = listing
+        .link_lsrcmd5
+        .as_deref()
+        .or_else(|| service.and_then(|service| service.lsrcmd5.as_deref()));
+    let expanded_stage = listing.link_present
+        || listing.link_xsrcmd5.is_some()
+        || service.is_some_and(|service| service.xsrcmd5.is_some());
+    let unexpanded = if local.is_some() || expanded_stage {
+        local
     } else {
         listing.srcmd5.as_deref()
     };
@@ -5045,15 +5169,21 @@ impl<'a> ObsClient<'a> {
     /// at revision `rev`: the expanded form of
     /// [`ObsClient::list_files`]. A link package lists as its
     /// resolved files, never as a `_link` entry; the listing's
-    /// `srcmd5` is the expanded revision, its `link_lsrcmd5`
-    /// the unexpanded revision the expansion was computed from,
-    /// and its `link_xsrcmd5` the expanded revision the link
-    /// expansion produced.
+    /// `srcmd5` is the final expanded revision, its
+    /// `link_lsrcmd5` (and the service `lsrcmd5`) the unexpanded
+    /// revision the expansion was computed from, its
+    /// `link_xsrcmd5` the link-stage identity the link expansion
+    /// produced — not the final identity when a service also
+    /// expands — and the service `xsrcmd5` the final stage the
+    /// service expansion produced. Same-stage identity evidence
+    /// that contradicts itself is a server error, pinned or not.
     /// A `rev` naming a digest binds the listing to it: the
-    /// listing must evidence the digest as its unexpanded
-    /// revision or as its expanded `srcmd5`, and a listing
-    /// evidencing neither — a conflicting binding, or no
-    /// binding digest at all — is a server error. A revision
+    /// listing must evidence the digest at a consistent stage —
+    /// the unexpanded stage, the link stage (`link_xsrcmd5`,
+    /// which binds even when the listing carries no `srcmd5`),
+    /// or the final stage (the service `xsrcmd5`, the expanded
+    /// `srcmd5`) — and a listing evidencing it at no stage is a
+    /// server error. A revision
     /// number names no digest and binds nothing. `None` reads
     /// the latest revision. An authenticated read with the
     /// client's credentials, so a package that is not publicly
@@ -5624,9 +5754,14 @@ impl<'a> ObsClient<'a> {
     /// An authenticated read with the client's credentials. The
     /// listing carries each
     /// file's name, size, modification time, and md5, in server
-    /// order, and the listing's `srcmd5`: the expanded revision
-    /// the entries belong to, the stable tree identity a caller
-    /// stamps the listing with.
+    /// order, and the listing's `srcmd5`: on this plain listing
+    /// the unexpanded revision the entries belong to, while
+    /// `link_xsrcmd5` names the link-stage expansion as of the
+    /// read — the pairing a caller capturing an expanded
+    /// identity compares against the expanded read, whose
+    /// `srcmd5` is the final expanded revision. Stamping the
+    /// plain `srcmd5` as the expanded identity names the wrong
+    /// tree.
     pub fn list_files(
         &self,
         project: &str,
@@ -19004,6 +19139,214 @@ mod tests {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::ServerError);
             }
         }
+    }
+
+    #[test]
+    fn list_files_expanded_refuses_contradicting_stage_identities() {
+        // Identities evidenced at the same expansion stage must
+        // agree: the unexpanded stage (`link_lsrcmd5` and the
+        // service `lsrcmd5`), and the final expanded stage (the
+        // listing `srcmd5`, the service `xsrcmd5`, and — with no
+        // service stage after it — `link_xsrcmd5`). A listing
+        // whose same-stage evidence contradicts itself binds no
+        // pin, of any kind, and an unpinned read refuses it too:
+        // its entries cannot belong to both identities.
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c = "cccccccccccccccccccccccccccccccc";
+        let d = "dddddddddddddddddddddddddddddddd";
+        let e = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        // Revision pins (unknown kind) against contradicting
+        // evidence: link-only, service-only, and link+service
+        // final-stage and unexpanded-stage contradictions.
+        for (pin, body) in [
+            (
+                b,
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+            (
+                b,
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><serviceinfo code=\"succeeded\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+            (
+                d,
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{b}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"{d}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+            (
+                c,
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{b}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"{b}\" lsrcmd5=\"{c}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={pin}"),
+                &body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .list_files_expanded(
+                    "home:alice",
+                    "foo",
+                    Some(&RevisionSpec::Md5(pin.to_string())),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+        }
+        // Kind pins against contradicting evidence, and the
+        // unpinned read of a contradicting listing.
+        for (pin, body) in [
+            (
+                Some(ExpandedPin::Expanded(b)),
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{b}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{d}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"{e}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+            (
+                Some(ExpandedPin::Unexpanded(a)),
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{b}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"{b}\" lsrcmd5=\"{c}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+            (
+                None,
+                format!(
+                    "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+                ),
+            ),
+        ] {
+            let url = match pin {
+                Some(pin) => format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                None => "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+            };
+            let http = FakeHttp::new().with_get(&url, &body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let result = match pin {
+                Some(pin) => client.list_files_expanded_pinned("home:alice", "foo", pin),
+                None => client.list_files_expanded("home:alice", "foo", None),
+            };
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn list_files_expanded_binds_consistent_stage_identities() {
+        // The legitimate shapes the consistency check must keep:
+        // `link_xsrcmd5` evidence with no listing `srcmd5`, and a
+        // link+service package whose link-stage identity differs
+        // from the final (service-stage) identity while each
+        // stage's own evidence agrees.
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c = "cccccccccccccccccccccccccccccccc";
+        // Absent srcmd5: the link-stage identity is the final
+        // evidence and binds a revision pin.
+        let body = format!(
+            "<directory name=\"foo\" rev=\"7\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+        );
+        let http = FakeHttp::new().with_get(
+            &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={b}"),
+            &body,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .list_files_expanded("home:alice", "foo", Some(&RevisionSpec::Md5(b.to_string())))
+            .unwrap();
+        assert_eq!(listing.link_xsrcmd5.as_deref(), Some(b));
+        // Link+service, distinct stage identities, each stage
+        // consistent: unexpanded a, link stage b, final c.
+        let body = format!(
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"{c}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+        );
+        for pin in [a, b, c] {
+            let http = FakeHttp::new().with_get(
+                &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={pin}"),
+                &body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            client
+                .list_files_expanded(
+                    "home:alice",
+                    "foo",
+                    Some(&RevisionSpec::Md5(pin.to_string())),
+                )
+                .unwrap();
+        }
+        for pin in [ExpandedPin::Unexpanded(a), ExpandedPin::Expanded(c)] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                &body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            client
+                .list_files_expanded_pinned("home:alice", "foo", pin)
+                .unwrap();
+        }
+        // A service stage that reports no xsrcmd5: the link-stage
+        // identity may differ from the final srcmd5, because the
+        // service expansion after it is what the entries belong
+        // to. No same-stage evidence contradicts.
+        let body = format!(
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{b}\" lsrcmd5=\"{a}\" /><serviceinfo code=\"succeeded\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+        );
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            &body,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        client
+            .list_files_expanded("home:alice", "foo", None)
+            .unwrap();
+    }
+
+    #[test]
+    fn parse_directory_rejects_duplicate_linkinfo_and_serviceinfo() {
+        // A listing carries at most one linkinfo and one
+        // serviceinfo: a second identity element — another
+        // target, a malformed digest — is a malformed listing,
+        // never silently dropped behind the first, in every
+        // reader of the element.
+        for body in [
+            "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /><linkinfo project=\"devel:bar\" package=\"bar\" xsrcmd5=\"zzzz\" /></directory>",
+            "<directory name=\"foo\"><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"zzzz\" /></directory>",
+            "<directory name=\"foo\"><serviceinfo code=\"succeeded\"><error>boom</error></serviceinfo><serviceinfo code=\"running\" /></directory>",
+        ] {
+            let err = parse_directory(body).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+        }
+        let err = parse_linkinfo(
+            "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" /><linkinfo project=\"devel:bar\" package=\"bar\" /></directory>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let err = parse_commitfilelist_response(
+            "<directory><serviceinfo code=\"running\" /><serviceinfo code=\"succeeded\" /></directory>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // A longer tag name is not the identity element.
+        let listing = parse_directory(
+            "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" /><linkinformation project=\"devel:bar\" /><serviceinformation code=\"running\" /></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(listing.serviceinfo, None);
     }
 
     #[test]

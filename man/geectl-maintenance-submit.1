@@ -31,7 +31,7 @@ The incident description. OBS only; required there. Values starting with `\-` ar
 Delete the source branch when the incident is accepted. OBS only; by default the branch survives the incident
 .TP
 \fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
-Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. OBS only
+Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. A revision number pins a plain source only: a link/service source refuses it, so pin its expanded source md5. OBS only
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
 The repo to open the pull request in (`owner/repo`). Gitea only; required there

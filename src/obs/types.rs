@@ -437,27 +437,39 @@ pub struct DirectoryListing {
     pub link_error: Option<String>,
     /// The unexpanded revision the link expansion was computed
     /// from (`lsrcmd5` on `<linkinfo>`), when the listing carries
-    /// one. An expanded listing's `srcmd5` is the expanded
-    /// revision; this binds it to the package revision the
-    /// expansion belongs to, so a caller pinning an unexpanded
-    /// revision can tell the expansion is that revision's.
+    /// one: the unexpanded-stage identity, the same stage the
+    /// service `lsrcmd5` evidences. An expanded listing's
+    /// `srcmd5` is the final expanded revision; this binds it to
+    /// the package revision the expansion belongs to, so a
+    /// caller pinning an unexpanded revision can tell the
+    /// expansion is that revision's.
     pub link_lsrcmd5: Option<String>,
-    /// The expanded revision the link expansion produced
-    /// (`xsrcmd5` on `<linkinfo>`), when the listing carries
-    /// one. On a plain listing this names the expansion as of
-    /// that read while `srcmd5` names the unexpanded revision,
-    /// so a caller capturing an expanded identity can tell a
-    /// link retarget between the plain read and the expanded
-    /// read from the expansion the plain listing named.
+    /// The link-stage identity: the expanded revision the link
+    /// expansion produced (`xsrcmd5` on `<linkinfo>`), when the
+    /// listing carries one. It is not the final expanded
+    /// identity when a service also expands — the final stage
+    /// is the service `xsrcmd5` and, on an expanded listing,
+    /// `srcmd5`. On a plain listing this names the link
+    /// expansion as of that read while `srcmd5` names the
+    /// unexpanded revision, so a caller capturing an expanded
+    /// identity can tell a link retarget between the plain read
+    /// and the expanded read from the expansion the plain
+    /// listing named.
     pub link_xsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
     pub serviceinfo: Option<ServiceState>,
     /// Source md5 of the listing (`srcmd5` attribute on the
-    /// `<directory>` element), when the listing carries one. It pins
-    /// the expanded revision the entries belong to: a download at
-    /// this srcmd5 reads exactly the files listed, never a newer
-    /// revision that landed between the listing and the download.
+    /// `<directory>` element), when the listing carries one.
+    /// What it names depends on the listing: on an expanded
+    /// listing it is the final expanded revision the entries
+    /// belong to — a download at this srcmd5 reads exactly the
+    /// files listed, never a newer revision that landed between
+    /// the listing and the download. On a plain listing it is
+    /// the unexpanded revision, and the expansion identities
+    /// ride `link_xsrcmd5` and the service state instead:
+    /// stamping a plain `srcmd5` as the expanded identity names
+    /// the wrong tree.
     pub srcmd5: Option<String>,
 }
 
@@ -537,13 +549,18 @@ impl std::fmt::Display for ServiceCode {
 pub struct ServiceState {
     /// The run's code.
     pub code: ServiceCode,
-    /// The expanded source md5, when the listing carries it:
-    /// exactly 32 hex digits, validated at parse — a listing
-    /// carrying anything else is malformed, never a state.
+    /// The final expanded source md5 the service expansion
+    /// produced, when the listing carries it: on an expanded
+    /// listing it evidences the same final stage as the
+    /// listing `srcmd5`. Exactly 32 hex digits, validated at
+    /// parse — a listing carrying anything else is malformed,
+    /// never a state.
     pub xsrcmd5: Option<String>,
-    /// The linked source md5, when the listing carries it:
-    /// exactly 32 hex digits, validated at parse — a listing
-    /// carrying anything else is malformed, never a state.
+    /// The unexpanded source md5 the expansion was computed
+    /// from, when the listing carries it: the same unexpanded
+    /// stage `link_lsrcmd5` evidences. Exactly 32 hex digits,
+    /// validated at parse — a listing carrying anything else is
+    /// malformed, never a state.
     pub lsrcmd5: Option<String>,
     /// The `<error>` text, on failure. Multi-line; terminal control
     /// characters are stripped at parse, the rest verbatim from the

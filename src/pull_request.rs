@@ -1674,7 +1674,9 @@ pub struct SubmitFiling {
     /// binary of that name in Factory is otherwise refused at file
     /// time.
     pub allow_missing_factory_deps: Vec<String>,
-    /// The checked source revision this filing pins. OBS only.
+    /// The checked source revision this filing pins: a revision
+    /// number (a plain source only — a link/service source
+    /// refuses it) or the expanded source md5. OBS only.
     pub source_rev: Option<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only.

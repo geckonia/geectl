@@ -197,11 +197,14 @@ pub enum RemoteCommand {
         include_deleted: bool,
         /// List the expanded files: a link package lists as its
         /// resolved files instead of its `_link` entry. The JSON
-        /// `srcmd5` is the expanded revision, `link_lsrcmd5`
-        /// the unexpanded revision the expansion was computed
-        /// from, and `link_xsrcmd5` the expanded revision the
-        /// link expansion produced. A link that did not resolve
-        /// fails the read; the
+        /// `srcmd5` is the final expanded revision,
+        /// `link_lsrcmd5` the unexpanded revision the expansion
+        /// was computed from, and `link_xsrcmd5` the link-stage
+        /// identity the link expansion produced (not the final
+        /// identity when a service also expands). On the plain
+        /// listing `srcmd5` is the unexpanded revision and
+        /// `link_xsrcmd5` names the link expansion as of that
+        /// read. A link that did not resolve fails the read; the
         /// plain listing keeps its `link_error` for diagnostics.
         /// An authenticated read, like the plain listing.
         #[arg(long, conflicts_with = "include_deleted")]
@@ -6709,11 +6712,14 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 /// The `list-files` JSON payload: the coordinates, the revision
 /// asked for, the listing's digests and link state, and the files.
 /// `expand` and `include_deleted` record which listing was read;
-/// `link_lsrcmd5` binds an expanded listing to the unexpanded
-/// revision it was computed from, `link_xsrcmd5` names the
-/// expanded revision the link expansion produced (on a plain
-/// listing, the expansion as of that read), and `link_error`
-/// carries a broken link's expansion error on the plain listing.
+/// `srcmd5` is the final expanded revision on an expanded listing
+/// and the unexpanded revision on a plain one, `link_lsrcmd5`
+/// binds an expanded listing to the unexpanded revision it was
+/// computed from, `link_xsrcmd5` names the link-stage identity
+/// the link expansion produced (on a plain listing, the
+/// expansion as of that read; not the final identity when a
+/// service also expands), and `link_error` carries a broken
+/// link's expansion error on the plain listing.
 fn list_files_payload(
     project: &str,
     package: &str,

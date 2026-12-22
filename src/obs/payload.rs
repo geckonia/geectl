@@ -730,7 +730,10 @@ impl SrPayload {
     /// that was checked. The filed action carries `rev=<pin>`, so
     /// the request submits exactly that tree, and the filing
     /// refuses when the source has moved past the pin instead of
-    /// filing a tree nobody checked. A git SHA is refused: the
+    /// filing a tree nobody checked. A revision number pins a
+    /// plain source only: a link/service source refuses it (the
+    /// expanded tree moves while the number stands), so pin its
+    /// expanded source md5. A git SHA is refused: the
     /// submit action's `rev` takes a revision number or a source
     /// md5, never a commit. Pinning an already pinned payload
     /// replaces the pin.
@@ -1084,7 +1087,9 @@ impl MaintenanceIncidentPayload {
     /// filed action carries `rev=<pin>`, so the incident submits
     /// exactly the checked trees, and the filing refuses when a
     /// source has moved past its pin instead of filing a tree
-    /// nobody checked. The pins are all-or-none across the
+    /// nobody checked. A revision number pins a plain source
+    /// only: a link/service source refuses it, so pin its
+    /// expanded source md5. The pins are all-or-none across the
     /// packages. A git SHA is refused, like a submit pin.
     /// Pinning an already pinned payload replaces the pins; an
     /// empty pin list refuses, like a partial one.
@@ -1439,7 +1444,9 @@ impl MaintenanceReleasePayload {
     /// package, the revision a revision number or the expanded
     /// source md5 (`srcmd5`) of the tree that was checked. Each
     /// filed action carries `rev=<pin>`, and the filing refuses
-    /// when a source has moved past its pin. The pins are
+    /// when a source has moved past its pin. A revision number
+    /// pins a plain source only: a link/service source refuses
+    /// it, so pin its expanded source md5. The pins are
     /// all-or-none across the packages. A git SHA is refused,
     /// like a submit pin. Pinning an already pinned payload
     /// replaces the pins; an empty pin list refuses, like a
@@ -1696,7 +1703,9 @@ impl ReleasePayload {
     /// package, the revision a revision number or the expanded
     /// source md5 (`srcmd5`) of the tree that was checked. Each
     /// filed action carries `rev=<pin>`, and the filing refuses
-    /// when a source has moved past its pin. The pins are
+    /// when a source has moved past its pin. A revision number
+    /// pins a plain source only: a link/service source refuses
+    /// it, so pin its expanded source md5. The pins are
     /// all-or-none across the packages, and a whole-project
     /// release (no named package) cannot pin. A git SHA is
     /// refused, like a submit pin. Pinning an already pinned
@@ -8296,10 +8305,16 @@ impl<'a> SrFiling<'a> {
     /// instead of the pinned one. The expanded listing carries
     /// both forms of the current revision — the revision number
     /// and the expanded srcmd5 `addrevision` pins — and the pin
-    /// must match one of them. A dry-run without credentials
-    /// cannot read the source: the plan records the skip, like
-    /// the other dry-run credential skips. `noun` names the
-    /// filing in the refusal ("submit", "maintenance incident").
+    /// must match one of them. A revision-number pin on a
+    /// link/service source refuses outright: the number names
+    /// the unexpanded revision only, and a link retarget or a
+    /// service rerun moves the expanded tree while the number
+    /// stands, so the number does not pin the checked tree —
+    /// the expanded source md5 is the pin there. A dry-run
+    /// without credentials cannot read the source: the plan
+    /// records the skip, like the other dry-run credential
+    /// skips. `noun` names the filing in the refusal ("submit",
+    /// "maintenance incident").
     fn check_pinned_source_rev(
         &self,
         source_project: &str,
@@ -8313,9 +8328,28 @@ impl<'a> SrFiling<'a> {
             ));
             return Ok(());
         }
-        let (_, (rev, _, srcmd5)) = self
+        let (listing, (rev, _, srcmd5)) = self
             .obs
             .directory_listing_expanded(source_project, source_package)?;
+        if matches!(RevisionSpec::parse(source_rev), Ok(RevisionSpec::Rev(_)))
+            && (listing.link_present || listing.serviceinfo.is_some())
+        {
+            let expansion = match (listing.link_present, listing.serviceinfo.is_some()) {
+                (true, true) => "a link and a service",
+                (true, false) => "a link",
+                _ => "a service",
+            };
+            let pin_instead = match &srcmd5 {
+                Some(srcmd5) => format!("pin the expanded source md5 ({srcmd5}) instead"),
+                None => "pin the expanded source md5 instead".to_string(),
+            };
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to file {noun} for {source_project}/{source_package} pinned at rev {source_rev}: the source expands through {expansion}, so a revision number does not pin the expanded tree; {pin_instead}, or drop the pin"
+                ),
+            ));
+        }
         let matches = rev.as_deref() == Some(source_rev)
             || srcmd5
                 .as_deref()
@@ -26137,6 +26171,95 @@ mod tests {
             .expect_err("a moved pinned source must be refused");
         assert!(err.context.contains("pinned at rev 42"));
         assert!(err.context.contains("rev 43"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pinned_source_rev_refuses_a_revision_number_on_a_link_or_service_source() {
+        // A revision number names the unexpanded revision only:
+        // a link retarget or a service rerun moves the expanded
+        // tree while the number stands, so a number pin on a
+        // link/service source does not pin the checked tree and
+        // refuses, naming the expanded md5 to pin instead. The
+        // expanded-md5 pin and a number pin on a plain source
+        // still bind. Every filing surface shares this check.
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c = "cccccccccccccccccccccccccccccccc";
+        for body in [
+            format!(
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{c}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+            ),
+            format!(
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"{c}\"><serviceinfo code=\"succeeded\" xsrcmd5=\"{c}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &body,
+            );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(true);
+            let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+            let err = filing
+                .check_pinned_source_rev("home:alice", "foo", "42", "submit")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{body}: {err}");
+            assert!(
+                err.context.contains("expanded source md5"),
+                "{}",
+                err.context
+            );
+            assert!(err.context.contains(c), "{}", err.context);
+            // The expanded-md5 pin binds the same source.
+            filing
+                .check_pinned_source_rev("home:alice", "foo", c, "submit")
+                .unwrap();
+        }
+        // A plain source: the number pins the tree, no expansion
+        // stage moves it independently.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            &format!("<directory name=\"foo\" rev=\"42\" srcmd5=\"{c}\" />"),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        filing
+            .check_pinned_source_rev("home:alice", "foo", "42", "submit")
+            .unwrap();
+    }
+
+    #[test]
+    fn file_maintenance_incident_refuses_a_revision_number_pin_on_a_link_source() {
+        // The per-package surfaces share the check: a maintenance
+        // incident pinning a link source by revision number
+        // refuses before any POST, dry-run included.
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c = "cccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice:branches:openSUSE:Maintenance/foo?expand=1",
+            &format!("<directory name=\"foo\" rev=\"42\" srcmd5=\"{c}\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"{c}\" lsrcmd5=\"{a}\" /><entry name=\"foo.spec\" /></directory>"),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = MaintenanceIncidentPayload::new(
+            "home:alice:branches:openSUSE:Maintenance",
+            &["foo"],
+            "openSUSE:Maintenance",
+            "Fix CVE-2026-1234",
+        )
+        .unwrap()
+        .with_source_revs(&[("foo", "42")])
+        .unwrap();
+        let err = filing
+            .file_maintenance_incident(&payload)
+            .expect_err("a revision-number pin on a link source must be refused");
+        assert!(
+            err.context.contains("expanded source md5"),
+            "{}",
+            err.context
+        );
         assert!(http.post_calls().is_empty());
     }
 
