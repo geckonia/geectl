@@ -10457,7 +10457,6 @@ mod tests {
     }
 
     #[test]
-
     fn package_versions_absent_package_reports_no_version_with_credentials() {
         // A product whose project exists for this caller but
         // whose package is absent reports no version instead of

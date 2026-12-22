@@ -19385,7 +19385,9 @@ fn changelog_resolve_target_osc_checkout_resolves_without_git() {
         requested.push(target);
     }
     assert!(
-        requested.contains(&"/source/home:bob/foo".to_string()),
+        requested
+            .iter()
+            .any(|i: &String| i == "/source/home:bob/foo"),
         "requested: {requested:?}"
     );
 }
@@ -19657,11 +19659,15 @@ fn changelog_resolve_target_working_copy_uses_its_first_commit() {
         requested.push(target);
     }
     assert!(
-        requested.contains(&"/source/home:bob/foo".to_string()),
+        requested
+            .iter()
+            .any(|i: &String| i == "/source/home:bob/foo"),
         "requested: {requested:?}"
     );
     assert!(
-        requested.contains(&"/source/openSUSE:Factory/foo/_meta".to_string()),
+        requested
+            .iter()
+            .any(|i: &String| i == "/source/openSUSE:Factory/foo/_meta"),
         "requested: {requested:?}"
     );
 }

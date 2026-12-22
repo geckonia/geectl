@@ -1117,13 +1117,15 @@ mod tests {
         // were both fetched, not skipped.
         let calls: Vec<String> = http.get_calls().into_iter().map(|(url, _)| url).collect();
         assert!(
-            calls.contains(&"https://api.opensuse.org/source/home:bob/foo".to_string()),
+            calls
+                .iter()
+                .any(|i| i == "https://api.opensuse.org/source/home:bob/foo"),
             "calls: {calls:?}"
         );
         assert!(
-            calls.contains(
-                &"https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string()
-            ),
+            calls
+                .iter()
+                .any(|i| i == "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"),
             "calls: {calls:?}"
         );
     }

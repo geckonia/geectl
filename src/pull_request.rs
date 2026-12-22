@@ -15239,7 +15239,6 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-
     fn submit_from_checkout_obs_dry_run_plans_without_filing() {
         let (_dir, wc) = obs_submit_checkout();
         // The filing fixtures can the source spec and changes the

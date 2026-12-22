@@ -17255,8 +17255,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let tracked = tracked_files(&wc).unwrap();
-        assert!(tracked.contains(&new.to_string()), "{tracked:?}");
-        assert!(!tracked.contains(&old.to_string()), "{tracked:?}");
+        assert!(tracked.iter().any(|i| i == new), "{tracked:?}");
+        assert!(!tracked.iter().any(|i| i == old), "{tracked:?}");
         assert_eq!(read_file(&dir.path, new), "Name: resume\n");
         // The old spelling is gone as a separate file: absent
         // on a sensitive filesystem, the same file as the new
@@ -17310,8 +17310,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let tracked = tracked_files(&wc).unwrap();
-        assert!(tracked.contains(&tracked_name.to_string()), "{tracked:?}");
-        assert!(!tracked.contains(&alias.to_string()), "{tracked:?}");
+        assert!(tracked.iter().any(|i| i == tracked_name), "{tracked:?}");
+        assert!(!tracked.iter().any(|i| i == alias), "{tracked:?}");
         let staged = git(&dir.path, "show", &[&format!(":{tracked_name}")], &[]).unwrap();
         assert_eq!(staged, "new\n");
         rm(&wc, &[alias.to_string()], &DryRun::new(false))
@@ -17320,7 +17320,8 @@ mod tests {
         assert!(
             !tracked_files(&wc)
                 .unwrap()
-                .contains(&tracked_name.to_string())
+                .iter()
+                .any(|i| i == tracked_name)
         );
         assert!(dir.path.join(tracked_name).symlink_metadata().is_err());
     }
@@ -19366,7 +19367,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (_, committed_files, _) = build_commit_entries(&wc).unwrap();
-        assert!(committed_files.contains(&"link.spec".to_string()));
+        assert!(committed_files.iter().any(|i: &String| i == "link.spec"));
         let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
         std::fs::remove_file(wc.root.join("link.spec")).unwrap();
         std::os::unix::fs::symlink("foo.tar.gz", wc.root.join("link.spec")).unwrap();
@@ -32707,9 +32708,9 @@ mod tests {
         addremove(&wc, &DryRun::new(false)).unwrap().unwrap();
         let tracked = git(&wc.root, "ls-files", &["-z"], &[]).unwrap();
         let tracked = split_nul(&tracked);
-        assert!(!tracked.contains(&"fix.patch".to_string()));
-        assert!(tracked.contains(&"new.txt".to_string()));
-        assert!(!tracked.contains(&"foo.tar.gz".to_string()));
+        assert!(!tracked.iter().any(|i| i == "fix.patch"));
+        assert!(tracked.iter().any(|i| i == "new.txt"));
+        assert!(!tracked.iter().any(|i| i == "foo.tar.gz"));
         let _ = dir;
     }
 
@@ -32775,7 +32776,7 @@ mod tests {
         let (dir, wc) = do_checkout(&http);
         let tracked = git(&wc.root, "ls-files", &["-z"], &[]).unwrap();
         assert!(
-            split_nul(&tracked).contains(&"fix.patch".to_string()),
+            split_nul(&tracked).iter().any(|i| i == "fix.patch"),
             "tracked: {tracked:?}"
         );
         let _ = dir;

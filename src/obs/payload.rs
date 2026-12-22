@@ -14607,7 +14607,6 @@ mod tests {
     }
 
     #[test]
-
     fn check_source_validators_records_the_skip_when_the_source_is_absent() {
         // A dry-run whose source package is absent skips the
         // check — but the skip is recorded on the filing, not just
@@ -24007,7 +24006,6 @@ mod tests {
     }
 
     #[test]
-
     fn file_maintenance_release_without_credentials_fails_closed() {
         // Live filing without credentials fails fast at client
         // construction: no request of any kind goes out.
@@ -24453,7 +24451,6 @@ mod tests {
     }
 
     #[test]
-
     fn file_change_devel_dry_run_files_when_the_source_meta_404s() {
         // An authenticated meta 404 definitively means the source
         // is not git-backed — a hidden source no longer exists to

@@ -1807,12 +1807,12 @@ fn live_list_files_at_revision() {
     };
     let rev1 = names_at(Some(&rev1_spec));
     assert!(
-        rev1.contains(&"a.spec".to_string()) && !rev1.contains(&"b.spec".to_string()),
+        rev1.iter().any(|i: &String| i == "a.spec") && !rev1.iter().any(|i: &String| i == "b.spec"),
         "rev 1 holds only the first file; got {rev1:?}"
     );
     let rev2 = names_at(Some(&rev2_spec));
     assert!(
-        rev2.contains(&"a.spec".to_string()) && rev2.contains(&"b.spec".to_string()),
+        rev2.iter().any(|i: &String| i == "a.spec") && rev2.iter().any(|i: &String| i == "b.spec"),
         "rev 2 holds both files; got {rev2:?}"
     );
     // The same revision by its srcmd5: the history reports the
@@ -1830,12 +1830,14 @@ fn live_list_files_at_revision() {
     let md5_spec = RevisionSpec::Md5(srcmd5);
     let by_hash = names_at(Some(&md5_spec));
     assert!(
-        by_hash.contains(&"a.spec".to_string()) && !by_hash.contains(&"b.spec".to_string()),
+        by_hash.iter().any(|i: &String| i == "a.spec")
+            && !by_hash.iter().any(|i: &String| i == "b.spec"),
         "rev 1 by srcmd5 holds only the first file; got {by_hash:?}"
     );
     let latest = names_at(None);
     assert!(
-        latest.contains(&"a.spec".to_string()) && latest.contains(&"b.spec".to_string()),
+        latest.iter().any(|i: &String| i == "a.spec")
+            && latest.iter().any(|i: &String| i == "b.spec"),
         "the unpinned listing holds the latest files; got {latest:?}"
     );
 }
