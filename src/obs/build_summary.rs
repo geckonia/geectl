@@ -441,6 +441,29 @@ mod tests {
         // need not be a bare token.
         assert!(has_badness_summary("2 errors, 3 warnings badnesses"));
         assert!(has_badness_summary("2 errors, 3 warnings xbadness"));
+        // The summary may sit after leading tokens: the scan
+        // checks every token position, not only the first.
+        assert!(has_badness_summary("foo 2 errors, 3 warnings badness"));
+        assert!(has_badness_summary("foo bar 2 errors, 3 warnings badness"));
+        // A truncated summary is not a summary: the warning
+        // group must be present in full.
+        assert!(!has_badness_summary("2 errors, 3"));
+        assert!(!has_badness_summary("foo 2 errors, 3"));
+        assert!(!has_badness_summary("2 errors,"));
+    }
+
+    #[test]
+    fn rpmlint_summary_needs_both_the_count_and_the_checked_tail() {
+        assert!(is_rpmlint_summary(
+            "2 packages and 0 specfiles checked; 0 errors, 1 warnings."
+        ));
+        // A digit count without the `checked;` tail, and the
+        // tail without a digit count, are not summaries.
+        assert!(!is_rpmlint_summary("2 packages and 0 specfiles"));
+        assert!(!is_rpmlint_summary(
+            "packages and x specfiles checked; 0 errors"
+        ));
+        assert!(!is_rpmlint_summary("packages and specfiles"));
     }
 
     #[test]

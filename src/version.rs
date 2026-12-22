@@ -298,6 +298,10 @@ mod tests {
             // The boundary `pre` prefix reads `previewx` as a
             // pre-release, as the old upstream rule did.
             "1.0-previewx",
+            // A boundary `a`/`b` with an all-digit rest.
+            "1.0-a1",
+            "1.0-b2",
+            "1.0-a12",
         ] {
             assert!(is_prerelease(version), "{version}");
         }
@@ -312,6 +316,11 @@ mod tests {
             "1.0-codename",
             "1.0-b",
             "1.2rc1x",
+            // A boundary `a`/`b` whose rest is empty or not
+            // all digits.
+            "1.0-a",
+            "1.0-a1x",
+            "1.0-bx",
         ] {
             assert!(!is_prerelease(version), "{version}");
         }

@@ -464,6 +464,86 @@ pass = fake-password-9ZQ4
     }
 
     #[test]
+    #[cfg(unix)]
+    fn read_oscrc_accepts_exactly_the_cap_and_refuses_one_byte_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oscrc");
+        std::fs::write(&path, "a".repeat(64 * 1024)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_oscrc(&path).unwrap().len(), 64 * 1024);
+        std::fs::write(&path, "a".repeat(64 * 1024 + 1)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = read_oscrc(&path).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_oscrc_refuses_a_directory_as_not_a_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = read_oscrc(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn oscrc_readable_distinguishes_missing_from_unstattable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!oscrc_readable(&dir.path().join("oscrc")).unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, "[general]\n").unwrap();
+        assert!(oscrc_readable(&file).unwrap());
+        // A path through a regular file cannot be statted: that
+        // is an error, never "no oscrc file found". Windows
+        // reports that stat as NotFound, so the leg is unix-only.
+        #[cfg(unix)]
+        {
+            let err = oscrc_readable(&file.join("oscrc")).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("cannot stat oscrc"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn parse_continuation_line_extends_the_previous_value() {
+        let sections = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = fake\n user@example.com\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            sections[0].username,
+            Some("fake\nuser@example.com".to_string())
+        );
+        // A blank line ends the value: a later indented line
+        // extends nothing and fails closed.
+        let err = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = fake\n\n user@example.com\n",
+            &oscrc_path(),
+        )
+        .unwrap_err();
+        assert!(err.context.contains("line 4"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_inline_comment_needs_whitespace_before_it() {
+        // A `#`/`;` glued to a value is part of the value; one
+        // preceded by whitespace starts a comment.
+        for (line, username) in [
+            ("user = fake#user", "fake#user"),
+            ("user = fake;user", "fake;user"),
+            ("user = fake # note", "fake"),
+            ("user = fake ; note", "fake"),
+        ] {
+            let text = format!("[https://api.opensuse.org]\n{line}\n");
+            let sections = parse_oscrc(&text, &oscrc_path()).unwrap();
+            assert_eq!(sections[0].username, Some(username.to_string()), "{line}");
+        }
+    }
+
+    #[test]
     fn parse_two_sections_returns_both_with_usernames() {
         let sections = parse_oscrc(TWO_SECTIONS, &oscrc_path()).unwrap();
         assert_eq!(
