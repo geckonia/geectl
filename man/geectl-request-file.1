@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-request-file 1  "geectl-request-file 0.4.6" 
+.TH geectl-request-file 1  "geectl-request-file 0.4.7" 
 .SH NAME
 geectl\-request\-file \- File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `\-\-also\-submit\-json` to file several submit actions as ONE multi\-action request under the one `\-\-description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair\*(Aqs
 .SH SYNOPSIS
@@ -48,4 +48,4 @@ Newest N `.changes` entries to lint, and the number of new entries the submissio
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .SH VERSION
-v0.4.6
+v0.4.7
