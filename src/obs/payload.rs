@@ -26095,8 +26095,8 @@ mod tests {
         let err = filing
             .file_create_request(&payload)
             .expect_err("a moved pinned source must be refused");
-        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
-        assert!(err.context.contains("rev 43"), "{}", err.context);
+        assert!(err.context.contains("pinned at rev 42"));
+        assert!(err.context.contains("rev 43"));
     }
 
     #[test]
@@ -26138,8 +26138,8 @@ mod tests {
         let err = filing
             .file(&payload().with_source_rev("42").unwrap())
             .expect_err("a moved pinned source must be refused");
-        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
-        assert!(err.context.contains("rev 43"), "{}", err.context);
+        assert!(err.context.contains("pinned at rev 42"));
+        assert!(err.context.contains("rev 43"));
         assert!(http.post_calls().is_empty());
     }
 
@@ -26252,7 +26252,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
+        assert!(err.context.contains("pinned at rev 42"));
         assert!(http.post_calls().is_empty());
     }
 
@@ -26587,7 +26587,7 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file_create_request(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("cleanup"), "{}", err.context);
+        assert!(err.context.contains("cleanup"));
         assert!(http.post_calls().is_empty());
     }
 
