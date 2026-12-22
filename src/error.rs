@@ -681,15 +681,20 @@ pub struct GeectlError {
     /// signal — never part of the JSON payload or the display
     /// text.
     pub stale_submitted_record: bool,
-    /// The expanded listing's link did not resolve: a link
-    /// expansion error or a residual `_link` entry. Set only by
-    /// the expanded-listing check, so a caller with a broken-link
-    /// fallback tells an unresolved expansion from every other
-    /// validation failure the read can raise — another package's
-    /// listing, a malformed document, a pin binding to nothing —
-    /// without matching the context string. An in-process signal
-    /// — never part of the JSON payload or the display text.
-    unresolved_link: bool,
+    /// In-process signal bits for the expanded-listing outcomes
+    /// a caller tells apart without matching the rendered
+    /// message; never part of the JSON payload or the display
+    /// text. Packed in one byte beside
+    /// `stale_submitted_record`: the error rides in `Result`
+    /// everywhere, and a bool per signal grows it past the
+    /// large-error threshold. The bits: an expanded listing
+    /// whose link did not resolve (set only by the
+    /// expanded-listing check) and a pinned expanded listing
+    /// that does not bind to the revision its read pinned (set
+    /// only by the expanded-listing check on a pinned read:
+    /// the pin check, and the stage-identity check when a pin
+    /// was supplied).
+    signals: u8,
     /// The HTTP status that produced this error, when it came from
     /// an HTTP response — the typed datum that distinguishes
     /// statuses sharing one kind (a 401 from a 403 under
@@ -777,6 +782,12 @@ enum MutationSignal {
     CreationProven,
 }
 
+/// Signal bit: an expanded listing whose link did not resolve.
+const SIGNAL_UNRESOLVED_LINK: u8 = 1 << 0;
+/// Signal bit: a pinned expanded listing that does not bind to
+/// the revision its read pinned.
+const SIGNAL_EXPANSION_BINDING_MISMATCH: u8 = 1 << 1;
+
 impl GeectlError {
     pub fn new(kind: ErrorKind, context: impl Into<String>) -> Self {
         GeectlError {
@@ -786,7 +797,7 @@ impl GeectlError {
             mutation_signal: MutationSignal::None,
             refusal_blockers: Vec::new(),
             stale_submitted_record: false,
-            unresolved_link: false,
+            signals: 0,
             status: None,
             retry_after: RetryAfterSignal::Absent,
         }
@@ -910,14 +921,30 @@ impl GeectlError {
     /// not resolve. Only the expanded-listing check sets it, on
     /// its link-error and residual-`_link` arms.
     pub fn with_unresolved_link(mut self) -> Self {
-        self.unresolved_link = true;
+        self.signals |= SIGNAL_UNRESOLVED_LINK;
         self
     }
 
     /// Whether this error is an expanded listing whose link did
     /// not resolve.
     pub fn unresolved_link(&self) -> bool {
-        self.unresolved_link
+        self.signals & SIGNAL_UNRESOLVED_LINK != 0
+    }
+
+    /// Mark this error as a pinned expanded listing that does
+    /// not bind to the revision its read pinned. Only the
+    /// expanded-listing check sets it, on a pinned read: the
+    /// pin check, and the stage-identity check when a pin was
+    /// supplied.
+    pub fn with_expansion_binding_mismatch(mut self) -> Self {
+        self.signals |= SIGNAL_EXPANSION_BINDING_MISMATCH;
+        self
+    }
+
+    /// Whether this error is a pinned expanded listing that
+    /// does not bind to the revision its read pinned.
+    pub fn expansion_binding_mismatch(&self) -> bool {
+        self.signals & SIGNAL_EXPANSION_BINDING_MISMATCH != 0
     }
 
     /// Re-wrap this error in a new context, keeping everything
@@ -1135,6 +1162,8 @@ mod tests {
         let err =
             GeectlError::new(ErrorKind::ServerError, "link did not resolve").with_unresolved_link();
         assert!(err.unresolved_link());
+        assert!(!err.expansion_binding_mismatch());
+        assert!(!err.stale_submitted_record);
         let rewrapped = err.with_context("expanded listing did not resolve");
         assert!(rewrapped.unresolved_link());
         assert!(
@@ -1149,6 +1178,30 @@ mod tests {
     }
 
     #[test]
+    fn expansion_binding_mismatch_survives_rewrap_and_stays_out_of_json() {
+        // A pinned expanded listing whose binding names another
+        // revision (or none) is a permanent contradiction a
+        // caller drops as stale, told from a transient server
+        // error by this signal, never by the message text.
+        let err = GeectlError::new(ErrorKind::ServerError, "binds to another revision")
+            .with_expansion_binding_mismatch();
+        assert!(err.expansion_binding_mismatch());
+        assert!(!err.unresolved_link());
+        assert!(!err.stale_submitted_record);
+        let rewrapped = err.with_context("expanded listing did not bind");
+        assert!(rewrapped.expansion_binding_mismatch());
+        assert!(
+            rewrapped
+                .to_json()
+                .get("error")
+                .and_then(|error| error.get("expansion_binding_mismatch"))
+                .is_none()
+        );
+        let plain = GeectlError::new(ErrorKind::ServerError, "server returned 500");
+        assert!(!plain.expansion_binding_mismatch());
+    }
+
+    #[test]
     fn stale_submitted_record_survives_rewrap_and_stays_out_of_json() {
         // #1244 CR5: the failed-clear diagnostic rides on the
         // error as a structured signal, so the CLI tells a failed
@@ -1157,6 +1210,9 @@ mod tests {
         let err = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed")
             .with_stale_submitted_record();
         assert!(err.stale_submitted_record());
+        assert!(err.stale_submitted_record);
+        assert!(!err.unresolved_link());
+        assert!(!err.expansion_binding_mismatch());
         let rewrapped = err.with_context("record submitted request");
         assert!(rewrapped.stale_submitted_record());
         assert!(
@@ -1164,8 +1220,13 @@ mod tests {
                 .get("stale_submitted_record")
                 .is_none()
         );
-        let plain = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed");
+        let mut plain = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed");
         assert!(!plain.stale_submitted_record());
+        assert!(!plain.stale_submitted_record);
+        plain.stale_submitted_record = true;
+        assert!(plain.stale_submitted_record());
+        assert!(!plain.unresolved_link());
+        assert!(!plain.expansion_binding_mismatch());
     }
 
     #[test]

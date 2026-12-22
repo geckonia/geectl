@@ -1457,13 +1457,20 @@ impl ExpandedPin<'_> {
 /// [`ExpandedPin`]), and — when `pin` names a revision the read
 /// pinned — binds to that revision on the pin kind's own
 /// evidence. A listing failing any of these is a server error,
-/// not resolved files. The
-/// unresolved arms — a link expansion error, a residual
-/// `_link` entry — carry the error's unresolved-link signal,
-/// so a broken-link fallback tells them from the identity and
-/// binding failures. The ordinary listing read does not run
-/// this check: a broken link stays readable there for
-/// diagnostics.
+/// not resolved files. The unresolved arms — a link expansion
+/// error, a residual `_link` entry — carry the error's
+/// unresolved-link signal, so a broken-link fallback tells
+/// them from the identity and binding failures. A pin the
+/// listing does not bind to carries the
+/// expansion-binding-mismatch signal — including same-stage
+/// evidence contradicting itself on a pinned read, which
+/// binds no pin — so a caller drops the stale pin instead of
+/// deferring on a transient server error; the same
+/// contradiction on an unpinned read carries no signal,
+/// because nothing was pinned. Name, link, and malformed
+/// failures carry no binding signal. The ordinary listing
+/// read does not run this check: a broken link stays readable
+/// there for diagnostics.
 pub(crate) fn check_expanded_listing(
     project: &str,
     package: &str,
@@ -1511,7 +1518,7 @@ pub(crate) fn check_expanded_listing(
         )
         .with_unresolved_link());
     }
-    check_expanded_stage_identities(project, package, listing)?;
+    check_expanded_stage_identities(project, package, listing, pin.is_some())?;
     if let Some(pin) = pin {
         check_expanded_pin(project, package, listing, pin)?;
     }
@@ -1531,11 +1538,15 @@ pub(crate) fn check_expanded_listing(
 /// contradicting listing binds no pin and an unpinned read
 /// refuses it too: its entries cannot belong to both
 /// identities, so a mixed listing caught mid-retarget must not
-/// read as either tree.
+/// read as either tree. On a pinned read the refusal carries
+/// the expansion-binding-mismatch signal — the contradiction
+/// is permanent and the pin is stale; unpinned, it carries no
+/// signal.
 fn check_expanded_stage_identities(
     project: &str,
     package: &str,
     listing: &DirectoryListing,
+    pinned: bool,
 ) -> Result<(), GeectlError> {
     let service = listing.serviceinfo.as_ref();
     let mut pairs: Vec<(&str, Option<&str>, Option<&str>)> = vec![
@@ -1564,12 +1575,17 @@ fn check_expanded_stage_identities(
         if let (Some(first), Some(second)) = (first, second)
             && !first.eq_ignore_ascii_case(second)
         {
-            return Err(GeectlError::new(
+            let err = GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "expanded listing for {project}/{package} carries contradicting {stage} revision identities {first} and {second}: the listing is not one tree"
                 ),
-            ));
+            );
+            return Err(if pinned {
+                err.with_expansion_binding_mismatch()
+            } else {
+                err
+            });
         }
     }
     Ok(())
@@ -1591,8 +1607,9 @@ fn check_expanded_stage_identities(
 /// `srcmd5`) — but only once the stage check has refused
 /// contradicting same-stage evidence, so a pin never binds a
 /// stale stage identity the entries have moved past. Missing
-/// evidence is a server error: the listing is not the pinned
-/// revision's files.
+/// evidence is a server error carrying the
+/// expansion-binding-mismatch signal: the listing is not the
+/// pinned revision's files, permanently, not transiently.
 fn check_expanded_pin(
     project: &str,
     package: &str,
@@ -1674,7 +1691,7 @@ fn check_expanded_pin(
             evidenced.join(", ")
         ),
     };
-    Err(GeectlError::new(ErrorKind::ServerError, message))
+    Err(GeectlError::new(ErrorKind::ServerError, message).with_expansion_binding_mismatch())
 }
 
 /// Parse an OBS package history (`<revisionlist>` with `<revision
@@ -5183,8 +5200,11 @@ impl<'a> ObsClient<'a> {
     /// which binds even when the listing carries no `srcmd5`),
     /// or the final stage (the service `xsrcmd5`, the expanded
     /// `srcmd5`) — and a listing evidencing it at no stage is a
-    /// server error. A revision
-    /// number names no digest and binds nothing. `None` reads
+    /// server error carrying the expansion-binding-mismatch
+    /// signal, as is same-stage evidence contradicting itself
+    /// on that pinned read; unpinned, the contradiction carries
+    /// no signal. A revision number names no digest and binds
+    /// nothing. `None` reads
     /// the latest revision. An authenticated read with the
     /// client's credentials, so a package that is not publicly
     /// visible lists as its owner sees it. The `rev` is a
@@ -5212,7 +5232,10 @@ impl<'a> ObsClient<'a> {
     /// pin is sent as `?rev=` and the listing binds to it on
     /// that kind's own evidence — an unexpanded pin to the link
     /// or service binding, an expanded pin to the listing
-    /// `srcmd5` — never to the other revision's digest.
+    /// `srcmd5` — never to the other revision's digest. A
+    /// listing that does not bind, or whose same-stage evidence
+    /// contradicts itself, fails with the
+    /// expansion-binding-mismatch signal.
     pub(crate) fn list_files_expanded_pinned(
         &self,
         project: &str,
@@ -5287,8 +5310,10 @@ impl<'a> ObsClient<'a> {
     /// source route: the expand read is a working-copy operation, and
     /// the caller holds credentials. The listing passes the same
     /// resolved-files check as [`ObsClient::list_files_expanded`]:
-    /// another package's name, a link expansion error, or a
-    /// residual `_link` entry is a server error.
+    /// another package's name, a link expansion error, a
+    /// residual `_link` entry, or contradicting same-stage
+    /// identity evidence is a server error (unpinned, so no
+    /// binding signal).
     pub(crate) fn directory_listing_expanded(
         &self,
         project: &str,
@@ -19150,7 +19175,11 @@ mod tests {
         // service stage after it — `link_xsrcmd5`). A listing
         // whose same-stage evidence contradicts itself binds no
         // pin, of any kind, and an unpinned read refuses it too:
-        // its entries cannot belong to both identities.
+        // its entries cannot belong to both identities. On a
+        // pinned read the contradiction is a permanent binding
+        // mismatch and carries its signal, so a caller drops
+        // the stale pin instead of deferring; the unpinned read
+        // pinned nothing, so it carries no signal.
         let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let c = "cccccccccccccccccccccccccccccccc";
@@ -19198,6 +19227,8 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+            assert!(err.expansion_binding_mismatch(), "{body}: {err}");
+            assert!(!err.unresolved_link(), "{body}: {err}");
         }
         // Kind pins against contradicting evidence, and the
         // unpinned read of a contradicting listing.
@@ -19236,6 +19267,12 @@ mod tests {
             };
             let err = result.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+            assert_eq!(
+                err.expansion_binding_mismatch(),
+                pin.is_some(),
+                "{body}: {err}"
+            );
+            assert!(!err.unresolved_link(), "{body}: {err}");
         }
     }
 
@@ -19313,12 +19350,74 @@ mod tests {
     }
 
     #[test]
+    fn list_files_expanded_binding_mismatch_carries_its_signal() {
+        // Every pin kind whose evidence names another revision,
+        // or carries no binding at all, fails with the
+        // expansion-binding-mismatch signal: the contradiction
+        // is permanent, told from a transient 5xx sharing the
+        // ServerError kind without matching the message. A
+        // listing naming another package is not a binding
+        // mismatch and carries no signal.
+        for (label, pin, body) in [
+            (
+                "contradicting binding",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "no binding",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"_service\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "unexpanded pin, service binding elsewhere",
+                ExpandedPin::Unexpanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><serviceinfo code=\"succeeded\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"cccccccccccccccccccccccccccccccc\" /><entry name=\"foo.spec\" /></directory>",
+            ),
+            (
+                "expanded pin, srcmd5 elsewhere",
+                ExpandedPin::Expanded("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "<directory name=\"foo\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"foo.spec\" /></directory>",
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                &format!(
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1&rev={}",
+                    pin.digest()
+                ),
+                body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .list_files_expanded_pinned("home:alice", "foo", pin)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{label}");
+            assert!(err.expansion_binding_mismatch(), "{label}: {err}");
+            assert!(!err.unresolved_link(), "{label}");
+        }
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"foo.spec\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_files_expanded_pinned(
+                "home:alice",
+                "foo",
+                ExpandedPin::Revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .unwrap_err();
+        assert!(!err.expansion_binding_mismatch(), "{err}");
+    }
+
+    #[test]
     fn parse_directory_rejects_duplicate_linkinfo_and_serviceinfo() {
         // A listing carries at most one linkinfo and one
         // serviceinfo: a second identity element — another
         // target, a malformed digest — is a malformed listing,
         // never silently dropped behind the first, in every
-        // reader of the element.
+        // reader of the element. Malformed carries neither
+        // expanded-listing signal.
         for body in [
             "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /><linkinfo project=\"devel:bar\" package=\"bar\" xsrcmd5=\"zzzz\" /></directory>",
             "<directory name=\"foo\"><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"zzzz\" /></directory>",
@@ -19326,17 +19425,23 @@ mod tests {
         ] {
             let err = parse_directory(body).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
+            assert!(!err.expansion_binding_mismatch(), "{body}: {err}");
+            assert!(!err.unresolved_link(), "{body}: {err}");
         }
         let err = parse_linkinfo(
             "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" /><linkinfo project=\"devel:bar\" package=\"bar\" /></directory>",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.expansion_binding_mismatch(), "{err}");
+        assert!(!err.unresolved_link(), "{err}");
         let err = parse_commitfilelist_response(
             "<directory><serviceinfo code=\"running\" /><serviceinfo code=\"succeeded\" /></directory>",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.expansion_binding_mismatch(), "{err}");
+        assert!(!err.unresolved_link(), "{err}");
         // A longer tag name is not the identity element.
         let listing = parse_directory(
             "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" /><linkinformation project=\"devel:bar\" /><serviceinformation code=\"running\" /></directory>",

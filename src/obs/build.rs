@@ -4749,8 +4749,12 @@ impl<'a> ObsClient<'a> {
     /// identity evidence that contradicts itself (the service
     /// stage included) is an error the caller maps to an
     /// unproven expansion, and a link+service package binds its
-    /// final-stage srcmd5. None when the proven listing carries
-    /// no srcmd5 to bind jobs to.
+    /// final-stage srcmd5. The pinned read inherits the
+    /// expansion-binding-mismatch signal on a binding or
+    /// stage-identity contradiction; the caller maps it like
+    /// every non-credential failure here, to an unproven
+    /// expansion. None when the proven listing carries no
+    /// srcmd5 to bind jobs to.
     fn expanded_srcmd5(
         &self,
         project: &str,
