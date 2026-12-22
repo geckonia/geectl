@@ -279,7 +279,9 @@ pub struct SubmitArgs {
     /// revision number or the expanded source md5 (`srcmd5`) of
     /// the tree that was checked. The filed request submits
     /// exactly that tree, and the filing refuses when the source
-    /// has moved past it. OBS only.
+    /// has moved past it. A revision number pins a plain source
+    /// only: a link/service source refuses it, so pin its
+    /// expanded source md5. OBS only.
     #[arg(long)]
     source_rev: Option<String>,
     /// The repo to open the pull request in (`owner/repo`).

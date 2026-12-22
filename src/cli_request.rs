@@ -762,7 +762,9 @@ pub struct FileArgs {
     /// number or the expanded source md5 (`srcmd5`) of the tree
     /// that was checked. The filed request submits exactly that
     /// tree, and the filing refuses when the source has moved
-    /// past it. Omit it to submit whatever is current at filing
+    /// past it. A revision number pins a plain source only: a
+    /// link/service source refuses it, so pin its expanded
+    /// source md5. Omit it to submit whatever is current at filing
     /// time. With `--also-submit-json` every pair pins or none
     /// does: name `source_rev` in each pair object too.
     #[arg(long)]
@@ -843,7 +845,9 @@ pub struct MaintenanceIncidentArgs {
     /// the tree that was checked. Repeatable; every source
     /// package pins or none does. The filed request submits
     /// exactly the checked trees, and the filing refuses when a
-    /// source has moved past its pin.
+    /// source has moved past its pin. A revision number pins a
+    /// plain source only: a link/service source refuses it, so
+    /// pin its expanded source md5.
     #[arg(long)]
     source_rev: Vec<String>,
 }
@@ -885,7 +889,9 @@ pub struct MaintenanceReleaseArgs {
     /// the tree that was checked. Repeatable; every source
     /// package pins or none does. The filed request submits
     /// exactly the checked trees, and the filing refuses when a
-    /// source has moved past its pin.
+    /// source has moved past its pin. A revision number pins a
+    /// plain source only: a link/service source refuses it, so
+    /// pin its expanded source md5.
     #[arg(long)]
     source_rev: Vec<String>,
 }
@@ -916,7 +922,9 @@ pub struct ReleaseArgs {
     /// the tree that was checked. Repeatable; every source
     /// package pins or none does. The filed request submits
     /// exactly the checked trees, and the filing refuses when a
-    /// source has moved past its pin.
+    /// source has moved past its pin. A revision number pins a
+    /// plain source only: a link/service source refuses it, so
+    /// pin its expanded source md5.
     #[arg(long)]
     source_rev: Vec<String>,
 }
