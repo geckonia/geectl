@@ -1,13 +1,12 @@
 use super::DownloadMaster;
 use super::DryRun;
+use super::ExpandedPin;
 use super::ObsClient;
 use super::ReleaseTarget;
 use super::Repository;
 use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
-use super::parse_directory;
-use super::parse_linkinfo;
 use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
@@ -4593,8 +4592,10 @@ impl<'a> ObsClient<'a> {
     /// completed job for the cell (`_jobhistory`, completed jobs
     /// only) ended in that state on the expanded sources of
     /// `revision` — for a linked package the expansion is read
-    /// with `expand=1&rev=<revision>` and must carry
-    /// `linkinfo.lsrcmd5 == revision` with no expansion error.
+    /// with `expand=1&rev=<revision>` through the shared
+    /// expanded-listing check, pinned to `revision` as the
+    /// unexpanded revision: contradicting same-stage identity
+    /// evidence proves no expanded identity.
     /// `scheduled` is confirmed through `_status` and `building`
     /// through `_jobstatus`; both are branch activity, never
     /// revision proof, so they report unbound. Dirty cells (one
@@ -4741,41 +4742,24 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The expanded srcmd5 of a linked package at `revision`:
-    /// the `expand=1&rev=<revision>` directory's srcmd5, proven
-    /// by `linkinfo.lsrcmd5 == revision`, no expansion error,
-    /// and `linkinfo.xsrcmd5` agreeing with the directory
-    /// srcmd5 when present. None when the expansion is
-    /// unproven for the revision.
+    /// the `expand=1&rev=<revision>` directory's srcmd5, read
+    /// through the shared expanded-listing funnel pinned to
+    /// `revision` as the unexpanded revision, so the stage
+    /// model holds here as on every expanded read: same-stage
+    /// identity evidence that contradicts itself (the service
+    /// stage included) is an error the caller maps to an
+    /// unproven expansion, and a link+service package binds its
+    /// final-stage srcmd5. None when the proven listing carries
+    /// no srcmd5 to bind jobs to.
     fn expanded_srcmd5(
         &self,
         project: &str,
         package: &str,
         revision: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let url = build_url(
-            &self.base,
-            &["source", project, package],
-            &[("expand", "1"), ("rev", revision)],
-        );
-        let body = self.http.get_with(&url, &self.credentials)?;
-        let listing = parse_directory(&body)?;
-        let Some(link) = parse_linkinfo(&body)? else {
-            return Ok(None);
-        };
-        if link.error.is_some() || link.lsrcmd5.as_deref() != Some(revision) {
-            return Ok(None);
-        }
-        let Some(srcmd5) = listing.srcmd5.filter(|srcmd5| is_md5(srcmd5)) else {
-            return Ok(None);
-        };
-        if link
-            .xsrcmd5
-            .as_deref()
-            .is_some_and(|xsrcmd5| xsrcmd5 != srcmd5)
-        {
-            return Ok(None);
-        }
-        Ok(Some(srcmd5))
+        let listing =
+            self.list_files_expanded_pinned(project, package, ExpandedPin::Unexpanded(revision))?;
+        Ok(listing.srcmd5.filter(|srcmd5| is_md5(srcmd5)))
     }
 
     /// Confirm one matrix status for the display: the proven
@@ -8243,6 +8227,84 @@ mod tests {
         assert_eq!(display.expanded_srcmd5, None);
         assert_eq!(display.rows[0].state, "unknown");
         assert!(!display.rows[0].revision_bound);
+    }
+
+    #[test]
+    fn build_display_expansion_stage_identities_bind_or_refuse() {
+        // The build-display expansion read holds the same stage
+        // model as every expanded listing: same-stage identity
+        // evidence that contradicts itself (final stage: service
+        // `xsrcmd5` against the listing `srcmd5`; unexpanded
+        // stage: service `lsrcmd5` against `link_lsrcmd5`) proves
+        // no expanded identity, so the display is incomplete and
+        // the row unbound. A link+service package whose link-
+        // stage identity legitimately differs from the final
+        // identity binds the final `srcmd5` jobs report.
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c = "cccccccccccccccccccccccccccccccc";
+        let d = "dddddddddddddddddddddddddddddddd";
+        let e = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let head = format!(
+            "<directory name=\"foo\" srcmd5=\"{DISPLAY_REV}\"><entry name=\"_link\"/><linkinfo project=\"devel:example\" package=\"foo\"/></directory>"
+        );
+        let matrix = "<resultlist><result project=\"home:test\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
+        for (expanded, job_srcmd5, expected) in [
+            (
+                format!(
+                    "<directory name=\"foo\" srcmd5=\"{a}\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{DISPLAY_REV}\" xsrcmd5=\"{a}\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{d}\" lsrcmd5=\"{DISPLAY_REV}\"/></directory>"
+                ),
+                a,
+                None,
+            ),
+            (
+                format!(
+                    "<directory name=\"foo\" srcmd5=\"{a}\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{DISPLAY_REV}\" xsrcmd5=\"{a}\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{a}\" lsrcmd5=\"{e}\"/></directory>"
+                ),
+                a,
+                None,
+            ),
+            (
+                format!(
+                    "<directory name=\"foo\" srcmd5=\"{c}\"><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{DISPLAY_REV}\" xsrcmd5=\"{a}\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{c}\" lsrcmd5=\"{DISPLAY_REV}\"/></directory>"
+                ),
+                c,
+                Some(c),
+            ),
+        ] {
+            let http = display_http(&head, matrix)
+                .with_get(
+                    &format!(
+                        "https://api.opensuse.org/source/home:test/foo?expand=1&rev={DISPLAY_REV}"
+                    ),
+                    &expanded,
+                )
+                .with_get(
+                    "https://api.opensuse.org/build/home:test/standard/x86_64/_jobhistory?package=foo&limit=1",
+                    &format!(
+                        "<jobhistlist><jobhist package=\"foo\" code=\"succeeded\" srcmd5=\"{job_srcmd5}\"/></jobhistlist>"
+                    ),
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let display = client
+                .build_display("home:test", "foo", DISPLAY_REV)
+                .unwrap();
+            assert_eq!(display.expanded_srcmd5.as_deref(), expected, "{expanded}");
+            assert_eq!(display.incomplete, expected.is_none(), "{expanded}");
+            assert_eq!(
+                display.rows[0].revision_bound,
+                expected.is_some(),
+                "{expanded}"
+            );
+            assert_eq!(
+                display.rows[0].state,
+                if expected.is_some() {
+                    "succeeded"
+                } else {
+                    "unknown"
+                },
+                "{expanded}"
+            );
+        }
     }
 
     #[test]
