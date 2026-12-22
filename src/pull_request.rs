@@ -5461,6 +5461,11 @@ const MAINTENANCE_FLAG_OWNERSHIP: &[(&str, PullRequestBackend, &str)] = &[
         PullRequestBackend::Obs,
         "it belongs to an OBS maintenance incident",
     ),
+    (
+        "--source-rev",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
 ];
 
 /// Which filing the flag-ownership table is read for.
