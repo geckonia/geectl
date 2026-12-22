@@ -275,6 +275,10 @@ mod tests {
             "geectl-branch: fork=fbui/descent3#master source=games/descent3 target=home:fbui:branches:games/",
             // Empty fork owner.
             "geectl-branch: fork=/descent3#master source=games/descent3 target=home:fbui:branches:games/descent3",
+            // Empty fork repo.
+            "geectl-branch: fork=fbui/#master source=games/descent3 target=home:fbui:branches:games/descent3",
+            // Empty fork branch.
+            "geectl-branch: fork=fbui/descent3# source=games/descent3 target=home:fbui:branches:games/descent3",
             // Target is not a project/package.
             "geectl-branch: fork=fbui/descent3#master source=games/descent3 target=home:fbui:branches:games",
         ] {

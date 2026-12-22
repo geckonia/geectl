@@ -179,9 +179,10 @@ fn strip_python3_prefix(lower: &str) -> String {
     if bytes.first() == Some(&b'.') {
         idx = 1;
     }
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
+    idx += rest[idx..]
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
     match bytes.get(idx) {
         Some(b'-') | Some(b'_') | Some(b'.') => format!("python{}", &rest[idx..]),
         // No separator after the version digits, but the rest
@@ -423,6 +424,11 @@ mod tests {
         assert_eq!(spelling_key("python310-foo"), "python-foo");
         assert_eq!(spelling_key("python3.11-foo"), "python-foo");
         assert_eq!(spelling_key("python3foo"), "python3foo");
+        // No separator after the prefix or its version digits: the
+        // name is kept whole, digits included.
+        assert_eq!(spelling_key("python3"), "python3");
+        assert_eq!(spelling_key("python310"), "python310");
+        assert_eq!(spelling_key("python311"), "python311");
         assert_eq!(spelling_key("python3.foo"), "python-foo");
         assert_eq!(spelling_key("python3.11foo"), "python-11foo");
         assert_eq!(spelling_key("python311foo"), "python311foo");
