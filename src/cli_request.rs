@@ -837,6 +837,15 @@ pub struct MaintenanceIncidentArgs {
     /// default the branch survives the incident.
     #[arg(long)]
     with_cleanup: bool,
+    /// Pin the filing to the checked source revision of one
+    /// source package, as `package=revision`: the revision is a
+    /// revision number or the expanded source md5 (`srcmd5`) of
+    /// the tree that was checked. Repeatable; every source
+    /// package pins or none does. The filed request submits
+    /// exactly the checked trees, and the filing refuses when a
+    /// source has moved past its pin.
+    #[arg(long)]
+    source_rev: Vec<String>,
 }
 
 /// The flags for `request file-maintenance-release`: the maintenance
@@ -870,6 +879,15 @@ pub struct MaintenanceReleaseArgs {
     /// taken literally: a description may open with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     description: String,
+    /// Pin the filing to the checked source revision of one
+    /// source package, as `package=revision`: the revision is a
+    /// revision number or the expanded source md5 (`srcmd5`) of
+    /// the tree that was checked. Repeatable; every source
+    /// package pins or none does. The filed request submits
+    /// exactly the checked trees, and the filing refuses when a
+    /// source has moved past its pin.
+    #[arg(long)]
+    source_rev: Vec<String>,
 }
 
 /// The flags for `request file-release`: the release payload,
@@ -892,6 +910,15 @@ pub struct ReleaseArgs {
     /// taken literally: a description may open with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     description: String,
+    /// Pin the filing to the checked source revision of one
+    /// source package, as `package=revision`: the revision is a
+    /// revision number or the expanded source md5 (`srcmd5`) of
+    /// the tree that was checked. Repeatable; every source
+    /// package pins or none does. The filed request submits
+    /// exactly the checked trees, and the filing refuses when a
+    /// source has moved past its pin.
+    #[arg(long)]
+    source_rev: Vec<String>,
 }
 
 /// Run one `request` subcommand, returning the command output:
@@ -3418,6 +3445,38 @@ fn action_json_opt_grantee(
     }
 }
 
+/// Parse `--source-rev package=revision` flags into pin pairs.
+/// A flag without `=` refuses naming the flag: a bare revision
+/// cannot say which package it pins.
+pub(crate) fn parse_source_revs(flags: &[String]) -> Result<Vec<(&str, &str)>, GeectlError> {
+    flags
+        .iter()
+        .map(|flag| {
+            flag.split_once('=')
+                .filter(|(package, rev)| !package.is_empty() && !rev.is_empty())
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "--source-rev takes package=revision, one per source package: {flag:?}"
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The pinned checked revisions as a JSON object, package to
+/// revision; empty when unpinned.
+fn source_revs_json(source_revs: &[(String, String)]) -> Value {
+    Value::Object(
+        source_revs
+            .iter()
+            .map(|(package, rev)| (package.clone(), Value::String(rev.clone())))
+            .collect(),
+    )
+}
+
 /// File a maintenance incident request, or refile one when
 /// `supersede` names the old request: build the payload from the
 /// flags, then file it. The branch survives the incident by
@@ -3445,6 +3504,9 @@ fn file_maintenance_incident(
         }
         if incident.with_cleanup {
             payload = payload.with_cleanup()?;
+        }
+        if !incident.source_rev.is_empty() {
+            payload = payload.with_source_revs(&parse_source_revs(&incident.source_rev)?)?;
         }
         if let Some(old_id) = supersede {
             validate_request_id(old_id)?;
@@ -3499,6 +3561,7 @@ fn file_maintenance_incident_json(
         "release_project": incident.release_project,
         "description": incident.description,
         "with_cleanup": incident.with_cleanup,
+        "source_rev": incident.source_rev,
     })
 }
 
@@ -3556,13 +3619,16 @@ fn file_maintenance_release(
     with_client(debug, instance, |client| {
         // Auth precedes validation: the payload builds after the
         // client resolves.
-        let payload = MaintenanceReleasePayload::new(
+        let mut payload = MaintenanceReleasePayload::new(
             &release.source_project,
             &source_packages,
             &release.target_project,
             &target_packages,
             &release.description,
         )?;
+        if !release.source_rev.is_empty() {
+            payload = payload.with_source_revs(&parse_source_revs(&release.source_rev)?)?;
+        }
         let filing =
             SrFiling::new(client, &dry_run, ValidatorRegistry::new()).with_debug(debug.clone());
         let id = filing.file_maintenance_release(&payload)?;
@@ -3586,6 +3652,7 @@ fn file_maintenance_release_json(id: Option<&str>, payload: &MaintenanceReleaseP
         "target_project": payload.target_project(),
         "target_packages": payload.target_packages(),
         "description": payload.description(),
+        "source_revs": source_revs_json(payload.source_revs()),
     })
 }
 
@@ -3623,11 +3690,14 @@ fn file_release(
     with_client(debug, instance, |client| {
         // Auth precedes validation: the payload builds after the
         // client resolves.
-        let payload = ReleasePayload::new(
+        let mut payload = ReleasePayload::new(
             &release.source_project,
             &source_packages,
             &release.description,
         )?;
+        if !release.source_rev.is_empty() {
+            payload = payload.with_source_revs(&parse_source_revs(&release.source_rev)?)?;
+        }
         let filing =
             SrFiling::new(client, &dry_run, ValidatorRegistry::new()).with_debug(debug.clone());
         let id = filing.file_release(&payload)?;
@@ -3646,6 +3716,7 @@ fn file_release_json(id: Option<&str>, payload: &ReleasePayload) -> Value {
         "source_project": payload.source_project(),
         "source_packages": payload.source_packages(),
         "description": payload.description(),
+        "source_revs": source_revs_json(payload.source_revs()),
     })
 }
 
@@ -9288,6 +9359,7 @@ mod tests {
             release_project: Some("openSUSE:Leap:15.6:Update".to_string()),
             description: "Fix things".to_string(),
             with_cleanup: false,
+            source_rev: Vec::new(),
         };
         assert_eq!(
             file_maintenance_incident_text(Some("123"), None, Some(&[]), &incident),
@@ -9320,6 +9392,7 @@ mod tests {
             release_project: Some("openSUSE:Leap:15.6:Update".to_string()),
             description: "Fix things".to_string(),
             with_cleanup: false,
+            source_rev: Vec::new(),
         };
         let filed = FiledMaintenanceIncident {
             id: "1400001".to_string(),

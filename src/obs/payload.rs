@@ -405,6 +405,77 @@ fn validate_source_rev(source_rev: &str) -> Result<String, GeectlError> {
     }
 }
 
+/// Validate per-package checked-source pins for a multi-package
+/// filing and return them normalized, in source-package order.
+/// The pins are all-or-none: every source package names exactly
+/// one pin, and no pin names a package the filing does not
+/// carry — `addrevision` is a request-level parameter, so a
+/// mixed filing would freeze some sources at filing time and
+/// others at a caller-named revision. `noun` names the filing
+/// in refusals ("maintenance incident", "release").
+fn validate_source_revs(
+    source_packages: &[String],
+    source_revs: &[(&str, &str)],
+    noun: &str,
+) -> Result<Vec<(String, String)>, GeectlError> {
+    if source_packages.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "a {noun} with no source package cannot pin a checked source revision: name the source packages to pin"
+            ),
+        ));
+    }
+    let mut pinned: Vec<(String, String)> = Vec::new();
+    for package in source_packages {
+        let mut named = source_revs.iter().filter(|(name, _)| name == package);
+        let Some((_, rev)) = named.next() else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "a pinned {noun} pins every source package: no checked source revision named for {package}"
+                ),
+            ));
+        };
+        if named.next().is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("a pinned {noun} names the checked source revision of {package} twice"),
+            ));
+        }
+        pinned.push((package.clone(), validate_source_rev(rev)?));
+    }
+    for (name, _) in source_revs {
+        if !source_packages.iter().any(|package| package == name) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "a pinned {noun} names a checked source revision for {name}, which is not a source package of the filing"
+                ),
+            ));
+        }
+    }
+    Ok(pinned)
+}
+
+/// The checked source revision pinned for `package`, when the
+/// filing is pinned.
+fn pinned_source_rev<'a>(source_revs: &'a [(String, String)], package: &str) -> Option<&'a str> {
+    source_revs
+        .iter()
+        .find(|(name, _)| name == package)
+        .map(|(_, rev)| rev.as_str())
+}
+
+/// The `rev="…"` attribute for one action's source element, when
+/// the filing pins that package's checked revision.
+fn rev_attr(source_revs: &[(String, String)], package: &str) -> String {
+    match pinned_source_rev(source_revs, package) {
+        Some(rev) => format!(" rev=\"{}\"", xml_escape(rev)),
+        None => String::new(),
+    }
+}
+
 impl SrPayload {
     /// Build and validate a payload. Every name must be a valid OBS
     /// project/package name, the description and `.changes` entry must
@@ -942,6 +1013,10 @@ pub struct MaintenanceIncidentPayload {
     source_update: Option<SourceUpdate>,
     /// The incident description text.
     description: String,
+    /// The checked source revision pinned per source package, in
+    /// source order; empty pins whatever is current at filing
+    /// time. See [`MaintenanceIncidentPayload::with_source_revs`].
+    source_revs: Vec<(String, String)>,
 }
 
 impl MaintenanceIncidentPayload {
@@ -963,6 +1038,7 @@ impl MaintenanceIncidentPayload {
             target_releaseproject: None,
             source_update: None,
             description: description.to_string(),
+            source_revs: Vec::new(),
         };
         payload.validate_semantics()?;
         payload.validate_xml()?;
@@ -999,6 +1075,29 @@ impl MaintenanceIncidentPayload {
         self.check_cleanup_scope()?;
         self.validate_xml()?;
         Ok(self)
+    }
+
+    /// Pin this filing to the checked source revision of every
+    /// source package: one `(package, revision)` pair per source
+    /// package, the revision a revision number or the expanded
+    /// source md5 (`srcmd5`) of the tree that was checked. Each
+    /// filed action carries `rev=<pin>`, so the incident submits
+    /// exactly the checked trees, and the filing refuses when a
+    /// source has moved past its pin instead of filing a tree
+    /// nobody checked. The pins are all-or-none across the
+    /// packages. A git SHA is refused, like a submit pin.
+    pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
+        self.source_revs =
+            validate_source_revs(&self.source_packages, source_revs, "maintenance incident")?;
+        self.validate_semantics()?;
+        self.validate_xml()?;
+        Ok(self)
+    }
+
+    /// The checked source revision pinned per source package, in
+    /// source order; empty when unpinned.
+    pub fn source_revs(&self) -> &[(String, String)] {
+        &self.source_revs
     }
 
     /// The project the update comes from.
@@ -1095,6 +1194,14 @@ impl MaintenanceIncidentPayload {
                 "maintenance incident description must not be empty",
             ));
         }
+        if !self.source_revs.is_empty() {
+            let named: Vec<(&str, &str)> = self
+                .source_revs
+                .iter()
+                .map(|(package, rev)| (package.as_str(), rev.as_str()))
+                .collect();
+            validate_source_revs(&self.source_packages, &named, "maintenance incident")?;
+        }
         Ok(())
     }
 
@@ -1130,9 +1237,10 @@ impl MaintenanceIncidentPayload {
         for package in &self.source_packages {
             actions.push_str("  <action type=\"maintenance_incident\">\n");
             actions.push_str(&format!(
-                "    <source project=\"{}\" package=\"{}\" />\n",
+                "    <source project=\"{}\" package=\"{}\"{} />\n",
                 xml_escape(&self.source_project),
                 xml_escape(package),
+                rev_attr(&self.source_revs, package),
             ));
             actions.push_str(&format!(
                 "    <target project=\"{}\"{} />\n",
@@ -1237,6 +1345,10 @@ pub struct MaintenanceReleasePayload {
     target_packages: Vec<String>,
     /// The release description text.
     description: String,
+    /// The checked source revision pinned per source package, in
+    /// source order; empty pins whatever is current at filing
+    /// time. See [`MaintenanceReleasePayload::with_source_revs`].
+    source_revs: Vec<(String, String)>,
 }
 
 impl MaintenanceReleasePayload {
@@ -1264,6 +1376,7 @@ impl MaintenanceReleasePayload {
             target_project: target_project.to_string(),
             target_packages: resolved,
             description: description.to_string(),
+            source_revs: Vec::new(),
         };
         payload.validate_semantics()?;
         payload.validate_xml()?;
@@ -1317,6 +1430,28 @@ impl MaintenanceReleasePayload {
                 ),
             )),
         }
+    }
+
+    /// Pin this filing to the checked source revision of every
+    /// source package: one `(package, revision)` pair per source
+    /// package, the revision a revision number or the expanded
+    /// source md5 (`srcmd5`) of the tree that was checked. Each
+    /// filed action carries `rev=<pin>`, and the filing refuses
+    /// when a source has moved past its pin. The pins are
+    /// all-or-none across the packages. A git SHA is refused,
+    /// like a submit pin.
+    pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
+        self.source_revs =
+            validate_source_revs(&self.source_packages, source_revs, "maintenance release")?;
+        self.validate_semantics()?;
+        self.validate_xml()?;
+        Ok(self)
+    }
+
+    /// The checked source revision pinned per source package, in
+    /// source order; empty when unpinned.
+    pub fn source_revs(&self) -> &[(String, String)] {
+        &self.source_revs
     }
 
     /// The incident project the release comes from.
@@ -1431,6 +1566,14 @@ impl MaintenanceReleasePayload {
                 "maintenance release description must not be empty",
             ));
         }
+        if !self.source_revs.is_empty() {
+            let named: Vec<(&str, &str)> = self
+                .source_revs
+                .iter()
+                .map(|(package, rev)| (package.as_str(), rev.as_str()))
+                .collect();
+            validate_source_revs(&self.source_packages, &named, "maintenance release")?;
+        }
         Ok(())
     }
 
@@ -1446,9 +1589,10 @@ impl MaintenanceReleasePayload {
         {
             actions.push_str("  <action type=\"maintenance_release\">\n");
             actions.push_str(&format!(
-                "    <source project=\"{}\" package=\"{}\" />\n",
+                "    <source project=\"{}\" package=\"{}\"{} />\n",
                 xml_escape(&self.source_project),
                 xml_escape(package),
+                rev_attr(&self.source_revs, package),
             ));
             actions.push_str(&format!(
                 "    <target project=\"{}\" package=\"{}\" />\n",
@@ -1515,6 +1659,10 @@ pub struct ReleasePayload {
     source_packages: Vec<String>,
     /// The release description text.
     description: String,
+    /// The checked source revision pinned per source package, in
+    /// source order; empty pins whatever is current at filing
+    /// time. See [`ReleasePayload::with_source_revs`].
+    source_revs: Vec<(String, String)>,
 }
 
 impl ReleasePayload {
@@ -1532,10 +1680,33 @@ impl ReleasePayload {
             source_project: source_project.to_string(),
             source_packages: source_packages.iter().map(|p| p.to_string()).collect(),
             description: description.to_string(),
+            source_revs: Vec::new(),
         };
         payload.validate_semantics()?;
         payload.validate_xml()?;
         Ok(payload)
+    }
+
+    /// Pin this filing to the checked source revision of every
+    /// source package: one `(package, revision)` pair per source
+    /// package, the revision a revision number or the expanded
+    /// source md5 (`srcmd5`) of the tree that was checked. Each
+    /// filed action carries `rev=<pin>`, and the filing refuses
+    /// when a source has moved past its pin. The pins are
+    /// all-or-none across the packages, and a whole-project
+    /// release (no named package) cannot pin. A git SHA is
+    /// refused, like a submit pin.
+    pub fn with_source_revs(mut self, source_revs: &[(&str, &str)]) -> Result<Self, GeectlError> {
+        self.source_revs = validate_source_revs(&self.source_packages, source_revs, "release")?;
+        self.validate_semantics()?;
+        self.validate_xml()?;
+        Ok(self)
+    }
+
+    /// The checked source revision pinned per source package, in
+    /// source order; empty when unpinned.
+    pub fn source_revs(&self) -> &[(String, String)] {
+        &self.source_revs
     }
 
     /// The project the release comes from.
@@ -1591,6 +1762,14 @@ impl ReleasePayload {
                 "release description must not be empty",
             ));
         }
+        if !self.source_revs.is_empty() {
+            let named: Vec<(&str, &str)> = self
+                .source_revs
+                .iter()
+                .map(|(package, rev)| (package.as_str(), rev.as_str()))
+                .collect();
+            validate_source_revs(&self.source_packages, &named, "release")?;
+        }
         Ok(())
     }
 
@@ -1613,9 +1792,10 @@ impl ReleasePayload {
             for package in &self.source_packages {
                 actions.push_str("  <action type=\"release\">\n");
                 actions.push_str(&format!(
-                    "    <source project=\"{}\" package=\"{}\" />\n",
+                    "    <source project=\"{}\" package=\"{}\"{} />\n",
                     xml_escape(&self.source_project),
                     xml_escape(package),
+                    rev_attr(&self.source_revs, package),
                 ));
                 actions.push_str("  </action>\n");
             }
@@ -7003,6 +7183,14 @@ impl<'a> SrFiling<'a> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         payload.check_cleanup_scope()?;
+        // A pinned filing refuses a source that moved past its
+        // checked revision, before the dedup check, dry-run and
+        // live alike.
+        self.check_pinned_source_revs(
+            &payload.source_project,
+            &payload.source_revs,
+            "maintenance incident",
+        )?;
         let sources = payload
             .source_packages
             .iter()
@@ -7056,8 +7244,17 @@ impl<'a> SrFiling<'a> {
             ));
             return Ok(None);
         }
+        // The pins are re-checked immediately before the create:
+        // a source that moved while the guards ran refuses.
+        self.check_pinned_source_revs(
+            &payload.source_project,
+            &payload.source_revs,
+            "maintenance incident",
+        )?;
         let xml = payload.to_xml();
-        let (id, filer) = self.obs.create_request_with_add_revision(&xml)?;
+        let (id, filer) = self
+            .obs
+            .create_request_with_add_revision(&xml, !payload.source_revs.is_empty())?;
         // The post-create sweep: the pre-create check and the
         // create are not atomic — a concurrent filing for the same
         // identity can land between them, and the server runs no
@@ -7213,6 +7410,11 @@ impl<'a> SrFiling<'a> {
     ) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        self.check_pinned_source_revs(
+            &payload.source_project,
+            &payload.source_revs,
+            "maintenance release",
+        )?;
         let sources = payload
             .source_packages
             .iter()
@@ -7334,12 +7536,20 @@ impl<'a> SrFiling<'a> {
                 .note("--- end of would-be maintenance release request ---");
             return Ok(None);
         }
-        let xml = payload.to_xml();
-        let (id, _) = self.obs.create_request_with_query(
-            &xml,
-            &[("cmd", "create"), ("addrevision", "1")],
+        self.check_pinned_source_revs(
+            &payload.source_project,
+            &payload.source_revs,
             "maintenance release",
         )?;
+        let xml = payload.to_xml();
+        let query: &[(&str, &str)] = if payload.source_revs.is_empty() {
+            &[("cmd", "create"), ("addrevision", "1")]
+        } else {
+            &[("cmd", "create")]
+        };
+        let (id, _) = self
+            .obs
+            .create_request_with_query(&xml, query, "maintenance release")?;
         Ok(Some(id))
     }
 
@@ -7368,6 +7578,7 @@ impl<'a> SrFiling<'a> {
     pub fn file_release(&self, payload: &ReleasePayload) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        self.check_pinned_source_revs(&payload.source_project, &payload.source_revs, "release")?;
         let sources = if payload.source_packages.is_empty() {
             payload.source_project.clone()
         } else {
@@ -7427,12 +7638,14 @@ impl<'a> SrFiling<'a> {
             self.dry_run.note("--- end of would-be release request ---");
             return Ok(None);
         }
+        self.check_pinned_source_revs(&payload.source_project, &payload.source_revs, "release")?;
         let xml = payload.to_xml();
-        let (id, _) = self.obs.create_request_with_query(
-            &xml,
-            &[("cmd", "create"), ("addrevision", "1")],
-            "release",
-        )?;
+        let query: &[(&str, &str)] = if payload.source_revs.is_empty() {
+            &[("cmd", "create"), ("addrevision", "1")]
+        } else {
+            &[("cmd", "create")]
+        };
+        let (id, _) = self.obs.create_request_with_query(&xml, query, "release")?;
         Ok(Some(id))
     }
 
@@ -8119,6 +8332,21 @@ impl<'a> SrFiling<'a> {
                 "refusing to file {noun} for {source_project}/{source_package} pinned at rev {source_rev}: the source is now at {current}; check the current source and pin it, or drop the pin"
             ),
         ))
+    }
+
+    /// Refuse a pinned multi-package filing when any source has
+    /// moved past its checked revision: see
+    /// [`Self::check_pinned_source_rev`] for one package.
+    fn check_pinned_source_revs(
+        &self,
+        source_project: &str,
+        source_revs: &[(String, String)],
+        noun: &str,
+    ) -> Result<(), GeectlError> {
+        for (package, source_rev) in source_revs {
+            self.check_pinned_source_rev(source_project, package, source_rev, noun)?;
+        }
+        Ok(())
     }
 
     /// Refuse a change-devel filing to Factory from a git-backed
@@ -25960,6 +26188,87 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].0, "https://api.opensuse.org/request?cmd=create");
         assert!(posts[0].1.contains("rev=\"42\""), "{}", posts[0].1);
+    }
+
+    #[test]
+    fn maintenance_incident_pin_renders_rev_per_package_all_or_none() {
+        let payload = MaintenanceIncidentPayload::new(
+            "home:alice:branches:openSUSE:Maintenance",
+            &["foo", "bar"],
+            "openSUSE:Maintenance",
+            "Fix CVE-2026-1234",
+        )
+        .unwrap();
+        // One pin for two packages refuses: the pins are
+        // all-or-none, so a mixed filing never freezes one source
+        // at filing time and the other at a named revision.
+        assert!(payload.clone().with_source_revs(&[("foo", "42")]).is_err());
+        // A pin for a package the filing does not carry refuses.
+        assert!(
+            payload
+                .clone()
+                .with_source_revs(&[("foo", "42"), ("bar", "7"), ("baz", "1")])
+                .is_err()
+        );
+        let pinned = payload
+            .with_source_revs(&[("bar", "7"), ("foo", "42")])
+            .unwrap();
+        assert_eq!(
+            pinned.source_revs(),
+            [
+                ("foo".to_string(), "42".to_string()),
+                ("bar".to_string(), "7".to_string())
+            ]
+        );
+        let xml = pinned.to_xml();
+        assert!(xml.contains("package=\"foo\" rev=\"42\" />"), "{xml}");
+        assert!(xml.contains("package=\"bar\" rev=\"7\" />"), "{xml}");
+    }
+
+    #[test]
+    fn file_maintenance_incident_refuses_a_pinned_source_that_moved() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice:branches:openSUSE:Maintenance/foo?expand=1",
+            "<directory rev=\"43\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = MaintenanceIncidentPayload::new(
+            "home:alice:branches:openSUSE:Maintenance",
+            &["foo"],
+            "openSUSE:Maintenance",
+            "Fix CVE-2026-1234",
+        )
+        .unwrap()
+        .with_source_revs(&[("foo", "42")])
+        .unwrap();
+        let err = filing
+            .file_maintenance_incident(&payload)
+            .expect_err("a moved pinned source must be refused");
+        assert!(
+            err.context
+                .contains("refusing to file maintenance incident"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn release_pin_refuses_a_whole_project_release() {
+        let payload = ReleasePayload::new("home:alice", &[], "Release everything").unwrap();
+        assert!(payload.with_source_revs(&[("foo", "42")]).is_err());
+        let pinned = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .unwrap()
+            .with_source_revs(&[("foo", "42")])
+            .unwrap();
+        assert!(
+            pinned.to_xml().contains("package=\"foo\" rev=\"42\" />"),
+            "{}",
+            pinned.to_xml()
+        );
     }
 
     #[test]

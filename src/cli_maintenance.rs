@@ -124,6 +124,13 @@ pub struct SubmitArgs {
     /// OBS only; by default the branch survives the incident.
     #[arg(long)]
     with_cleanup: bool,
+    /// Pin the filing to the checked source revision of one
+    /// source package, as `package=revision`: the revision is a
+    /// revision number or the expanded source md5 (`srcmd5`) of
+    /// the tree that was checked. Repeatable; every source
+    /// package pins or none does. OBS only.
+    #[arg(long)]
+    source_rev: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only; required there.
     #[arg(long)]
@@ -892,6 +899,10 @@ fn submit_target_obs(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlError
     if args.with_cleanup {
         payload = payload.with_cleanup()?;
     }
+    if !args.source_rev.is_empty() {
+        payload =
+            payload.with_source_revs(&crate::cli_request::parse_source_revs(&args.source_rev)?)?;
+    }
     Ok(MaintenanceTarget::Obs(payload))
 }
 
@@ -987,6 +998,9 @@ impl SubmitFlags for SubmitArgs {
         }
         if self.with_cleanup {
             set.push("--with-cleanup");
+        }
+        if !self.source_rev.is_empty() {
+            set.push("--source-rev");
         }
         set
     }
@@ -1741,6 +1755,7 @@ mod tests {
             release_project: None,
             description: Some("Maintenance incident for foo".to_string()),
             with_cleanup: false,
+            source_rev: Vec::new(),
             repo: None,
             head: None,
             base: None,
@@ -1761,6 +1776,7 @@ mod tests {
             release_project: None,
             description: None,
             with_cleanup: false,
+            source_rev: Vec::new(),
             repo: Some("pool/foo".to_string()),
             head: Some("leap-16.0-update".to_string()),
             base: Some("leap-16.0".to_string()),

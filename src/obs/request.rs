@@ -3739,19 +3739,24 @@ impl<'a> ObsClient<'a> {
     pub(crate) fn create_request_with_add_revision(
         &self,
         xml: &str,
+        pinned: bool,
     ) -> Result<(String, String), GeectlError> {
         // A permission denial on the incident filing names the
         // `:Update` fallback: branch the package from the `:Update`
         // project instead. The shared filing POST is untouched, so
-        // other request kinds keep their error as-is.
-        self.create_request_with_query(
-            xml,
-            &[("cmd", "create"), ("addrevision", "1")],
-            "maintenance incident",
-        )
-        .map_err(|err| {
-            map_maintenance_permission_denied(err, "filing the maintenance incident request")
-        })
+        // other request kinds keep their error as-is. A pinned
+        // filing carries `rev=<pin>` per action, so the create
+        // must not also freeze the current sources with
+        // `addrevision=1`: the filed trees are the checked trees.
+        let query: &[(&str, &str)] = if pinned {
+            &[("cmd", "create")]
+        } else {
+            &[("cmd", "create"), ("addrevision", "1")]
+        };
+        self.create_request_with_query(xml, query, "maintenance incident")
+            .map_err(|err| {
+                map_maintenance_permission_denied(err, "filing the maintenance incident request")
+            })
     }
 
     /// The shared filing POST: `POST /request` with the given query
@@ -15657,7 +15662,7 @@ description</description>
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
-                .create_request_with_add_revision("<request></request>")
+                .create_request_with_add_revision("<request></request>", false)
                 .unwrap(),
             ("1400001".to_string(), "alice".to_string())
         );
