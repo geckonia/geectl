@@ -142,6 +142,11 @@ pub struct SrPayload {
     /// pile up as leftovers. See [`SrPayload::without_cleanup`] for
     /// the opt-out.
     source_update: SourceUpdate,
+    /// The checked source revision this filing pins: a revision
+    /// number or the expanded source md5 (`srcmd5`) of the tree
+    /// that was checked. `None` pins whatever is current at
+    /// filing time. See [`SrPayload::with_source_rev`].
+    source_rev: Option<String>,
 }
 
 /// The SR message length caps (`references/request-text.md` "SR and
@@ -388,6 +393,18 @@ fn is_forward_prefix(line: &str) -> bool {
         && !creator.trim().is_empty()
 }
 
+/// Validate a checked-source pin and return its normalized
+/// spelling: a revision number or a source md5, never a git SHA
+/// — no OBS route accepts one as a source revision.
+fn validate_source_rev(source_rev: &str) -> Result<String, GeectlError> {
+    match RevisionSpec::parse(source_rev)? {
+        RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(
+            "pin the source by revision number or source md5",
+        )),
+        spec => Ok(spec.to_string()),
+    }
+}
+
 impl SrPayload {
     /// Build and validate a payload. Every name must be a valid OBS
     /// project/package name, the description and `.changes` entry must
@@ -422,6 +439,7 @@ impl SrPayload {
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
+            source_rev: None,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -468,6 +486,7 @@ impl SrPayload {
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
+            source_rev: None,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -512,6 +531,9 @@ impl SrPayload {
                     format!("invalid OBS package name for {label}: {value:?}"),
                 ));
             }
+        }
+        if let Some(source_rev) = &self.source_rev {
+            validate_source_rev(source_rev)?;
         }
         if self.description.as_str().trim().is_empty() {
             return Err(GeectlError::new(
@@ -632,6 +654,27 @@ impl SrPayload {
         self
     }
 
+    /// Pin this filing to the checked source revision: a revision
+    /// number or the expanded source md5 (`srcmd5`) of the tree
+    /// that was checked. The filed action carries `rev=<pin>`, so
+    /// the request submits exactly that tree, and the filing
+    /// refuses when the source has moved past the pin instead of
+    /// filing a tree nobody checked. A git SHA is refused: the
+    /// submit action's `rev` takes a revision number or a source
+    /// md5, never a commit. Pinning an already pinned payload
+    /// replaces the pin.
+    pub fn with_source_rev(mut self, source_rev: &str) -> Result<Self, GeectlError> {
+        self.source_rev = Some(validate_source_rev(source_rev)?);
+        self.validate_semantics()?;
+        self.validate_xml()?;
+        Ok(self)
+    }
+
+    /// The checked source revision this filing pins, when pinned.
+    pub fn source_rev(&self) -> Option<&str> {
+        self.source_rev.as_deref()
+    }
+
     /// The owner of the source project, when it is a branch project
     /// for this payload's target (`home:<user>:branches:<target>`),
     /// and `None` otherwise. The match is exact: the segment after
@@ -711,22 +754,19 @@ impl SrPayload {
     pub(crate) fn to_xml_for_filer(&self, filer_login: Option<&str>) -> String {
         format!(
             "<request>\n{}  <description>{}</description>\n</request>",
-            self.action_xml_for_filer(filer_login, None),
+            self.action_xml_for_filer(filer_login),
             xml_escape(self.description.as_str()),
         )
     }
 
     /// Render this payload's one `submit` action element, without
     /// the request wrapper or the description: the shape a
-    /// multi-action request ([`CreateRequestPayload`]) embeds.
-    /// `source_rev` pins the source revision the action diffs
-    /// against its target; `None` leaves the pin to the filing
-    /// POST's `addrevision=1`, which freezes the current source.
-    pub(crate) fn action_xml_for_filer(
-        &self,
-        filer_login: Option<&str>,
-        source_rev: Option<&str>,
-    ) -> String {
+    /// multi-action request ([`CreateRequestPayload`]) embeds. A
+    /// pinned payload ([`SrPayload::with_source_rev`]) renders
+    /// `rev=<pin>` on the source; an unpinned one leaves the pin
+    /// to the filing POST's `addrevision=1`, which freezes the
+    /// current source.
+    pub(crate) fn action_xml_for_filer(&self, filer_login: Option<&str>) -> String {
         // `Update` renders no `<options>` element, except from the
         // filer's branch project for the target, where the explicit
         // value blocks the server's cleanup backfill (#738).
@@ -737,7 +777,7 @@ impl SrPayload {
                 other.as_str()
             ),
         };
-        let rev = match source_rev {
+        let rev = match self.source_rev.as_deref() {
             Some(rev) => format!(" rev=\"{}\"", xml_escape(rev)),
             None => String::new(),
         };
@@ -2498,22 +2538,20 @@ impl SetBugownerPayload {
 pub enum CreateRequestAction {
     /// Submit one package: its own source, target, `.changes`
     /// entry, and CVEs, so each action's diff is its pinned source
-    /// against its own target. `source_rev` names the reviewed
-    /// source revision: filing refuses when the source has moved
-    /// past it, so the diff filed is the diff reviewed and the
-    /// source validators judge the pinned source. `None` leaves
-    /// the pin to the filing POST's `addrevision=1`. The pin is
-    /// all-or-none across a request's
+    /// against its own target. The payload's pin
+    /// ([`SrPayload::with_source_rev`]) names the checked source
+    /// revision: filing refuses when the source has moved past
+    /// it, so the diff filed is the diff checked. An unpinned
+    /// payload leaves the pin to the filing POST's
+    /// `addrevision=1`. The pin is all-or-none across a request's
     /// submit actions — `addrevision` is a request-level parameter,
     /// so a mixed request would freeze some sources at filing and
     /// others at a caller-named revision.
     Submit {
         /// The submit payload: source, target, description,
-        /// `.changes` entry, CVEs, and source update.
+        /// `.changes` entry, CVEs, source update, and the checked
+        /// source revision pin.
         payload: SrPayload,
-        /// The pinned source revision, normalized (a revision
-        /// number or a source md5), when the caller named one.
-        source_rev: Option<String>,
     },
     /// Delete a package, a repository, or a whole project. The
     /// payload's auto-accept time must be unset: it is a
@@ -2533,21 +2571,11 @@ impl CreateRequestAction {
     /// md5, never a git SHA — no OBS route accepts one as a source
     /// revision.
     pub fn submit(payload: SrPayload, source_rev: Option<&str>) -> Result<Self, GeectlError> {
-        let source_rev = match source_rev {
-            Some(rev) => match RevisionSpec::parse(rev)? {
-                RevisionSpec::Sha(_) => {
-                    return Err(RevisionSpec::sha_not_obs_revision(
-                        "pin the submit source by revision number or source md5",
-                    ));
-                }
-                spec => Some(spec.to_string()),
-            },
-            None => None,
+        let payload = match source_rev {
+            Some(rev) => payload.with_source_rev(rev)?,
+            None => payload,
         };
-        Ok(CreateRequestAction::Submit {
-            payload,
-            source_rev,
-        })
+        Ok(CreateRequestAction::Submit { payload })
     }
 
     /// The server's spelling of this action's type, as it appears
@@ -2579,11 +2607,8 @@ impl CreateRequestAction {
     /// text, and refusal rendering of the action.
     pub fn describe(&self) -> String {
         match self {
-            CreateRequestAction::Submit {
-                payload,
-                source_rev,
-            } => {
-                let rev = match source_rev {
+            CreateRequestAction::Submit { payload } => {
+                let rev = match payload.source_rev() {
                     Some(rev) => format!(" rev {rev}"),
                     None => String::new(),
                 };
@@ -2649,23 +2674,7 @@ impl CreateRequestAction {
     /// multi-action filing path.
     pub fn validate_semantics(&self) -> Result<(), GeectlError> {
         match self {
-            CreateRequestAction::Submit {
-                payload,
-                source_rev,
-            } => {
-                payload.validate_semantics()?;
-                if let Some(rev) = source_rev {
-                    // Re-check the pin: the variant's fields are
-                    // public, so a caller can build one the
-                    // constructor never validated.
-                    if let RevisionSpec::Sha(_) = RevisionSpec::parse(rev)? {
-                        return Err(RevisionSpec::sha_not_obs_revision(
-                            "pin the submit source by revision number or source md5",
-                        ));
-                    }
-                }
-                Ok(())
-            }
+            CreateRequestAction::Submit { payload } => payload.validate_semantics(),
             CreateRequestAction::Delete(payload) => payload.validate_semantics(),
             CreateRequestAction::AddRole(payload) => payload.validate_semantics(),
             CreateRequestAction::SetBugowner(payload) => payload.validate_semantics(),
@@ -2677,10 +2686,7 @@ impl CreateRequestAction {
     /// authenticated user filing the request.
     pub(crate) fn action_xml_for_filer(&self, filer_login: Option<&str>) -> String {
         match self {
-            CreateRequestAction::Submit {
-                payload,
-                source_rev,
-            } => payload.action_xml_for_filer(filer_login, source_rev.as_deref()),
+            CreateRequestAction::Submit { payload } => payload.action_xml_for_filer(filer_login),
             CreateRequestAction::Delete(payload) => payload.action_xml(),
             CreateRequestAction::AddRole(payload) => payload.action_xml(),
             CreateRequestAction::SetBugowner(payload) => payload.action_xml(),
@@ -2895,8 +2901,8 @@ impl CreateRequestPayload {
                 ));
             }
             match action {
-                CreateRequestAction::Submit { source_rev, .. } => {
-                    let is_pinned = source_rev.is_some();
+                CreateRequestAction::Submit { payload } => {
+                    let is_pinned = payload.source_rev().is_some();
                     match pinned {
                         None => pinned = Some(is_pinned),
                         Some(previous) if previous != is_pinned => {
@@ -4933,6 +4939,18 @@ impl<'a> SrFiling<'a> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         payload.check_cleanup_scope()?;
+        // A pinned filing refuses a source that moved past the
+        // checked revision, before the target check and the
+        // validators, dry-run and live alike: the plan never
+        // prints "would file" for a tree nobody checked.
+        if let Some(source_rev) = payload.source_rev() {
+            self.check_pinned_source_rev(
+                &payload.source_project,
+                &payload.source_package,
+                source_rev,
+                "submit",
+            )?;
+        }
         // A target files from the recorded devel project and
         // package when one is recorded; with no devel recorded a
         // Factory filing proceeds and the output names the
@@ -5230,6 +5248,18 @@ impl<'a> SrFiling<'a> {
         // one before the POST.
         self.check_new_factory_dependencies(payload)?;
         self.check_source_validators(payload)?;
+        // The pin is re-checked after the validators, immediately
+        // before the create: a source that moved while the guards
+        // ran refuses instead of filing the checked tree under a
+        // cleanup that would delete the moved branch on accept.
+        if let Some(source_rev) = payload.source_rev() {
+            self.check_pinned_source_rev(
+                &payload.source_project,
+                &payload.source_package,
+                source_rev,
+                "submit",
+            )?;
+        }
         let (id, filer) = self.obs.create_request(payload)?;
         // The post-create sweep, the Submit/Forward row of the dedup
         // policy table ([`dedup_policy_for`]): the pre-create read
@@ -6566,6 +6596,10 @@ impl<'a> SrFiling<'a> {
             "target: {}/{}",
             payload.target_project, payload.target_package
         ));
+        if let Some(source_rev) = payload.source_rev() {
+            self.dry_run
+                .note(&format!("source rev: {source_rev} (pinned)"));
+        }
         self.dry_run
             .note(&format!("description: {}", payload.description()));
         self.dry_run
@@ -7726,15 +7760,17 @@ impl<'a> SrFiling<'a> {
         let mut dedup_checked = true;
         for action in payload.actions() {
             match action {
-                CreateRequestAction::Submit {
-                    payload: sr,
-                    source_rev,
-                } => {
+                CreateRequestAction::Submit { payload: sr } => {
                     sr.validate_semantics()?;
                     sr.validate_xml()?;
                     sr.check_cleanup_scope()?;
-                    if let Some(source_rev) = source_rev {
-                        self.check_pinned_source_rev(sr, source_rev)?;
+                    if let Some(source_rev) = sr.source_rev() {
+                        self.check_pinned_source_rev(
+                            &sr.source_project,
+                            &sr.source_package,
+                            source_rev,
+                            "submit",
+                        )?;
                     }
                     let target_check = self.check_target(sr)?;
                     let factory_record_check = if sr.target_project != FACTORY_PROJECT {
@@ -7956,13 +7992,26 @@ impl<'a> SrFiling<'a> {
         *self.validator_report.borrow_mut() =
             ValidatorReport::new(findings.clone(), skipped.clone());
         *self.link_status.borrow_mut() = link_statuses.first().cloned().flatten();
+        // The pin is re-checked after the validators, immediately
+        // before the create: a source that moved while the guards
+        // ran refuses instead of filing the checked tree under a
+        // cleanup that would delete the moved branch on accept.
+        for action in payload.actions() {
+            if let CreateRequestAction::Submit { payload: sr } = action
+                && let Some(source_rev) = sr.source_rev()
+            {
+                self.check_pinned_source_rev(
+                    &sr.source_project,
+                    &sr.source_package,
+                    source_rev,
+                    "submit",
+                )?;
+            }
+        }
         let any_pinned = payload.actions().iter().any(|action| {
             matches!(
                 action,
-                CreateRequestAction::Submit {
-                    source_rev: Some(_),
-                    ..
-                }
+                CreateRequestAction::Submit { payload: sr } if sr.source_rev().is_some()
             )
         });
         let query: Vec<(&str, &str)> = if payload.has_submit() && !any_pinned {
@@ -8024,31 +8073,33 @@ impl<'a> SrFiling<'a> {
         })
     }
 
-    /// Refuse a pinned submit action whose source has moved past
-    /// the pinned revision: the pin names the reviewed source, so
-    /// filing a moved source would file a diff nobody reviewed
+    /// Refuse a pinned filing whose source has moved past the
+    /// pinned revision: the pin names the checked source, so
+    /// filing a moved source would file a tree nobody checked
     /// and the source validators would judge the current source
     /// instead of the pinned one. The expanded listing carries
     /// both forms of the current revision — the revision number
     /// and the expanded srcmd5 `addrevision` pins — and the pin
     /// must match one of them. A dry-run without credentials
     /// cannot read the source: the plan records the skip, like
-    /// the other dry-run credential skips.
+    /// the other dry-run credential skips. `noun` names the
+    /// filing in the refusal ("submit", "maintenance incident").
     fn check_pinned_source_rev(
         &self,
-        payload: &SrPayload,
+        source_project: &str,
+        source_package: &str,
         source_rev: &str,
+        noun: &str,
     ) -> Result<(), GeectlError> {
         if self.dry_run.enabled() && !self.obs.has_auth() {
             self.dry_run.note(&format!(
-                "pinned source revision check skipped for {}/{}: no OBS credentials in dry-run; the live filing verifies rev {source_rev} first",
-                payload.source_project, payload.source_package
+                "pinned source revision check skipped for {source_project}/{source_package}: no OBS credentials in dry-run; the live filing verifies rev {source_rev} first"
             ));
             return Ok(());
         }
         let (_, (rev, _, srcmd5)) = self
             .obs
-            .directory_listing_expanded(&payload.source_project, &payload.source_package)?;
+            .directory_listing_expanded(source_project, source_package)?;
         let matches = rev.as_deref() == Some(source_rev)
             || srcmd5
                 .as_deref()
@@ -8065,8 +8116,7 @@ impl<'a> SrFiling<'a> {
         Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "refusing to file submit for {}/{} pinned at rev {source_rev}: the source is now at {current}; review the current source and pin it, or drop the pin",
-                payload.source_project, payload.source_package
+                "refusing to file {noun} for {source_project}/{source_package} pinned at rev {source_rev}: the source is now at {current}; check the current source and pin it, or drop the pin"
             ),
         ))
     }
@@ -25819,6 +25869,97 @@ mod tests {
             .expect_err("a moved pinned source must be refused");
         assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
         assert!(err.context.contains("rev 43"), "{}", err.context);
+    }
+
+    #[test]
+    fn sr_payload_pin_renders_rev_and_refuses_a_git_sha() {
+        let pinned = payload().with_source_rev("42").unwrap();
+        assert_eq!(pinned.source_rev(), Some("42"));
+        assert!(
+            pinned
+                .to_xml()
+                .contains("<source project=\"home:scarabeus_iv\" package=\"foo\" rev=\"42\" />"),
+            "{}",
+            pinned.to_xml()
+        );
+        assert!(payload().source_rev().is_none());
+        let err = payload()
+            .with_source_rev("0123456789abcdef0123456789abcdef01234567")
+            .unwrap_err();
+        assert!(
+            err.context
+                .contains("pin the source by revision number or source md5"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn file_refuses_a_pinned_source_that_moved() {
+        // The pin names rev 42; the source is now at rev 43, so
+        // the filing refuses instead of submitting a tree nobody
+        // checked — in dry-run too, so the plan never prints
+        // "would file" for it.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+            "<directory rev=\"43\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .file(&payload().with_source_rev("42").unwrap())
+            .expect_err("a moved pinned source must be refused");
+        assert!(err.context.contains("pinned at rev 42"), "{}", err.context);
+        assert!(err.context.contains("rev 43"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_pinned_posts_rev_without_addrevision() {
+        // The checked tree is rev 42 and the source still carries
+        // it: the create carries rev="42" and no addrevision, so
+        // the filed tree is the checked tree, not whatever is
+        // current when the POST lands.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+            "<directory rev=\"42\" srcmd5=\"0123456789abcdef0123456789abcdef\" />",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let filed = filing
+            .file(&payload().with_source_rev("42").unwrap())
+            .unwrap()
+            .expect("live filing returns the filed request");
+        assert_eq!(filed.id, "1400001");
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert!(posts[0].1.contains("rev=\"42\""), "{}", posts[0].1);
     }
 
     #[test]

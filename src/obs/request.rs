@@ -3706,9 +3706,17 @@ impl<'a> ObsClient<'a> {
         // the create response named when the credentials carry no
         // username of their own, like
         // [`create_request_with_add_revision`].
+        // A pinned payload carries `rev=<pin>` in its XML, so the
+        // create must not also freeze the current source with
+        // `addrevision=1`: the filed tree is the checked tree.
+        let query: &[(&str, &str)] = if payload.source_rev().is_some() {
+            &[("cmd", "create")]
+        } else {
+            &[("cmd", "create"), ("addrevision", "1")]
+        };
         self.create_request_with_query(
             &payload.to_xml_for_filer(self.credentials().username()),
-            &[("cmd", "create"), ("addrevision", "1")],
+            query,
             "submit",
         )
     }
