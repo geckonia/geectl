@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-file\-maintenance\-release \- File a maintenance release request: ask the maintenance team to release an accepted maintenance incident into its update project
 .SH SYNOPSIS
-\fBgeectl request file\-maintenance\-release\fR [\fB\-\-source\-package\fR] [\fB\-\-target\-package\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-target\-project\fR> <\fB\-\-description\fR> 
+\fBgeectl request file\-maintenance\-release\fR [\fB\-\-source\-package\fR] [\fB\-\-target\-package\fR] [\fB\-\-source\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-target\-project\fR> <\fB\-\-description\fR> 
 .SH DESCRIPTION
 File a maintenance release request: ask the maintenance team to release an accepted maintenance incident into its update project
 .SH OPTIONS
@@ -23,6 +23,9 @@ The package in the release project, one per `\-\-source\-package`, in order. Omi
 .TP
 \fB\-\-description\fR \fI<DESCRIPTION>\fR
 The request description. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+Pin the filing to the checked source revision of one source package, as `package=revision`: the revision is a revision number or the expanded source md5 (`srcmd5`) of the tree that was checked. Repeatable; every source package pins or none does. The filed request submits exactly the checked trees, and the filing refuses when a source has moved past its pin
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
