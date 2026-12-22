@@ -83,6 +83,15 @@ pub enum ErrorKind {
     /// already filed. The context names the filed id first, in the
     /// stable `filed <kind> <id>:` form.
     FiledForeignDuplicate,
+    /// A pinned filing created a pull request on a head other
+    /// than the checked commit and closing it failed: the pull
+    /// request stands open on an unchecked tree. Distinct from
+    /// [`ErrorKind::FiledForeignDuplicate`]: there is no second
+    /// filer and no duplicate — the filed pull request itself is
+    /// the outstanding one, and a retrying caller must not file
+    /// again. The context names the filed pull request first, in
+    /// the stable `filed <kind> <id>:` form.
+    FiledUncheckedHead,
     /// A request exceeded its bounded timeout.
     Timeout,
     /// A network error that is not a timeout (DNS, connection refused).
@@ -244,6 +253,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedFlagForBackend => "unsupported_flag_for_backend",
             ErrorKind::AlreadyExists => "already_exists",
             ErrorKind::FiledForeignDuplicate => "filed_foreign_duplicate",
+            ErrorKind::FiledUncheckedHead => "filed_unchecked_head",
             ErrorKind::Timeout => "timeout",
             ErrorKind::NetworkError => "network_error",
             ErrorKind::TlsError => "tls_error",
@@ -307,6 +317,9 @@ impl ErrorKind {
             ErrorKind::AlreadyExists => "the resource already exists",
             ErrorKind::FiledForeignDuplicate => {
                 "the request filed but a foreign duplicate stands next to it"
+            }
+            ErrorKind::FiledUncheckedHead => {
+                "the pull request filed on an unchecked head and closing it failed"
             }
             ErrorKind::Timeout => "the request timed out",
             ErrorKind::NetworkError => "a network error occurred",
@@ -393,6 +406,9 @@ impl ErrorKind {
             }
             ErrorKind::FiledForeignDuplicate => {
                 "decline the new request or coordinate with the other filer; do not retry the filing, it already filed"
+            }
+            ErrorKind::FiledUncheckedHead => {
+                "close the named pull request or check its head before relying on it; do not retry the filing, it already filed"
             }
             ErrorKind::Timeout => "retry; if it persists, the server may be slow or unreachable",
             ErrorKind::NetworkError => "check the network and the server address, then retry",
@@ -518,6 +534,7 @@ impl ErrorKind {
             ErrorKind::CredentialsNotForwarded => 50,
             ErrorKind::AlreadyExists => 10,
             ErrorKind::FiledForeignDuplicate => 47,
+            ErrorKind::FiledUncheckedHead => 57,
             ErrorKind::BuildFailed => 11,
             ErrorKind::BuildTimeout => 12,
             ErrorKind::BuildInProgress => 13,
@@ -572,6 +589,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedFlagForBackend,
             ErrorKind::AlreadyExists,
             ErrorKind::FiledForeignDuplicate,
+            ErrorKind::FiledUncheckedHead,
             ErrorKind::Timeout,
             ErrorKind::NetworkError,
             ErrorKind::TlsError,
@@ -1268,7 +1286,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 52);
+        assert_eq!(ErrorKind::all().len(), 53);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

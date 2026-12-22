@@ -13,9 +13,9 @@ use crate::debug::{
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
-    GiteaPullRequestState, GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions,
-    ScmsyncRef, ScmsyncUrl, parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir,
-    validate_gitea_base, validate_gitea_name, validate_scmsync_base,
+    GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncRef, ScmsyncUrl,
+    parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir, validate_gitea_base,
+    validate_gitea_name, validate_head_sha, validate_scmsync_base,
 };
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::request::{
@@ -4131,6 +4131,11 @@ impl<'a> PullRequestClient<'a> {
             } => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 refuse_factory_base(owner, &options.base)?;
+                // The options validate before the base lookup: a
+                // raw pin set by a direct library caller reports
+                // InvalidInput here, never masked by a base
+                // lookup failure.
+                options.validate()?;
                 verify_maintenance_base(gitea, owner, repo, &options.base)?;
                 let created = gitea.pr_create(owner, repo, options, dry_run)?;
                 let Some(created) = created else {
@@ -5619,6 +5624,13 @@ pub(crate) fn git_submit_parts(
     instance_url: &str,
 ) -> Result<GitSubmitParts, GeectlError> {
     refuse_obs_flags(filing)?;
+    // The pin validates and normalizes in phase one, before any
+    // API read: a malformed SHA reports InvalidInput here, never
+    // masked by a phase-two repository lookup failure.
+    let expected_head_sha = match &filing.expected_head_sha {
+        Some(expected) => Some(validate_head_sha(expected)?),
+        None => None,
+    };
     // The origin is read in both paths: the default path needs it
     // to resolve the parent, and the explicit path needs it to
     // qualify the head (phase two) — a bare head lives on the
@@ -5728,7 +5740,7 @@ pub(crate) fn git_submit_parts(
         title: title.to_string(),
         body: filing.body.clone(),
         draft: filing.draft,
-        expected_head_sha: filing.expected_head_sha.clone(),
+        expected_head_sha,
     })
 }
 
@@ -5912,39 +5924,6 @@ fn missing_gitea_arm() -> GeectlError {
     )
 }
 
-/// Find the head owner's fork of the target under a renamed name:
-/// list the owner's repos and take the one whose parent is the
-/// target. None when the owner holds no fork of the target — the
-/// caller refuses with the fork-first remedy. The list runs after
-/// an authenticated 404 on the derived name, or after a redirect
-/// from it: a renamed repo 301s to its new name, and an anonymous
-/// redirect reaches the list too — the list returns only public
-/// repos for an anonymous caller, so nothing private leaks; worst
-/// case is the fork-first remedy instead of the token error when
-/// the server redirects a private renamed fork before checking
-/// visibility.
-fn renamed_fork_of(
-    gitea: &GiteaClient,
-    head_owner: &str,
-    expected: &str,
-) -> Result<Option<GiteaRepository>, GeectlError> {
-    // A 404 from the list means the owner holds no visible repos —
-    // a typo'd owner, or an owner with no repos at all — which is
-    // the same as holding no fork of the target: None, so the caller
-    // refuses with the fork-first remedy instead of leaking the raw
-    // 404. Any other list failure propagates.
-    let repos = match gitea.repo_list(Some(head_owner), None) {
-        Ok(repos) => repos,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    Ok(repos.into_iter().find(|repo| {
-        repo.parent
-            .as_ref()
-            .is_some_and(|parent| parent.full_name.eq_ignore_ascii_case(expected))
-    }))
-}
-
 /// Verify a flags-only Gitea filing before anything files: the
 /// head's fork is a fork of the target, the head branch exists on
 /// the fork, and the base exists on the target. The head names the
@@ -5955,11 +5934,13 @@ fn renamed_fork_of(
 /// fork-first remedy, like the checkout path refuses a non-fork
 /// origin. A fork renamed after forking no longer lives under the
 /// derived name, and `owner:branch` carries no repo name — so a 404
-/// on the derived name, or a redirect from it (Gitea 301s a renamed
-/// repo to its new name), lists the head owner's repos for a fork of
-/// the target, and the fork is read under its actual name; only when
+/// on the derived name, a redirect from it (Gitea 301s a renamed
+/// repo to its new name), or a same-named repo that is not a fork
+/// of the target lists the head owner's repos for a fork of the
+/// target, and the fork is read under its actual name; only when
 /// the owner holds no fork of the target is the filing refused with
-/// the fork-first remedy. The head check mirrors the checkout path's refusal of
+/// the fork-first remedy. A head owner equal to the target owner
+/// names the target itself and never resolves a same-owner fork. The head check mirrors the checkout path's refusal of
 /// an unpushed head: a head branch the fork does not carry is
 /// refused naming it, so a typo'd or unpushed head fails before
 /// the POST create. The base check mirrors the checkout path's: a
@@ -5981,13 +5962,34 @@ fn verify_flags_submit_target(
     // head owner's repos for a fork of the target instead of
     // refusing outright. A redirect means the same thing — Gitea
     // 301s a renamed repo to its new name, and the client refuses
-    // redirects as errors — so it lists too. Only when the owner
-    // holds no fork of the target is the filing refused with the
-    // fork-first remedy.
+    // redirects as errors — and a same-named repo that is not a
+    // fork of the target shadows the renamed fork, so both list
+    // too. Only when the owner holds no fork of the target is the
+    // filing refused with the fork-first remedy.
     let fork = match gitea.repo_get(head_owner, repo) {
-        Ok(fork) => fork,
+        Ok(fork)
+            if fork
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.full_name.eq_ignore_ascii_case(&expected)) =>
+        {
+            fork
+        }
+        // The derived name exists but is not a fork of the
+        // target: it shadows a renamed fork, so resolve by
+        // parent like the missing case; only when no fork of the
+        // target exists does the parent refusal below name the
+        // shadow. When the head owner is the target owner the
+        // derived repo is the target itself, refused fork-first
+        // below — a same-owner renamed fork never resolves in
+        // its place.
+        Ok(shadow) if head_owner.eq_ignore_ascii_case(owner) => shadow,
+        Ok(shadow) => match gitea.renamed_fork_of(head_owner, &expected)? {
+            Some(fork) => fork,
+            None => shadow,
+        },
         Err(err) if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::Redirect => {
-            match renamed_fork_of(gitea, head_owner, &expected)? {
+            match gitea.renamed_fork_of(head_owner, &expected)? {
                 Some(fork) => fork,
                 None => {
                     return Err(GeectlError::new(
@@ -13983,6 +13985,112 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+    fn submit_maintenance_gitea_refuses_a_malformed_pin_before_any_read() {
+        // A direct library caller can set a raw pin on the public
+        // options: it validates before the base-branch lookup, so
+        // a malformed SHA reports InvalidInput with no API call,
+        // never masked by a base lookup failure.
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let mut options = pr_options();
+        options.expected_head_sha = Some("not-a-sha".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options,
+                },
+                &DryRun::new(false),
+            )
+            .expect_err("a malformed pin must report the flag");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected head SHA"), "{err}");
+        assert!(http.get_calls().is_empty(), "{:?}", http.get_calls());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_git_from_flags_files_from_a_renamed_fork_shadowed_by_a_non_fork() {
+        // `scarabeus_iv/geectl` exists but is not a fork of the
+        // target; the real fork is the renamed
+        // `scarabeus_iv/renamed`. Verification resolves the fork
+        // by its parent instead of refusing on the shadow.
+        let shadow = flags_fork_json().replace(
+            "\"full_name\": \"openSUSE/geectl\"",
+            "\"full_name\": \"other/geectl\"",
+        );
+        assert!(shadow.contains("\"full_name\": \"other/geectl\""));
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
+                &shadow,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/scarabeus_iv/repos?page=1&limit=50",
+                &format!("[{}]", flags_renamed_fork_json()),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/renamed/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
+            .unwrap();
+        assert_eq!(outcome.submitted, None);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_git_from_flags_refuses_a_head_from_the_target_itself() {
+        // The head owner is the target owner: the derived repo
+        // is the target itself, refused fork-first — a same-owner
+        // renamed fork of the target never resolves in its place,
+        // so no repo list is read.
+        let standalone = flags_fork_json()
+            .replace(
+                "\"owner\": {\"login\": \"scarabeus_iv\"}",
+                "\"owner\": {\"login\": \"openSUSE\"}",
+            )
+            .replace("scarabeus_iv/geectl", "openSUSE/geectl")
+            .replace(
+                "\"parent\": {\"owner\": {\"login\": \"openSUSE\"}, \"name\": \"geectl\", \"full_name\": \"openSUSE/geectl\"}",
+                "\"parent\": null",
+            );
+        assert!(standalone.contains("\"parent\": null"));
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+            &standalone,
+        );
+        let gitea = gitea_client(&http);
+        let mut filing = flags_submit_filing();
+        filing.head = Some("openSUSE:main".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_git_from_flags(&filing, &DryRun::new(true))
+            .expect_err("a head from the target itself must fail closed");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a fork"), "{err}");
+        assert_eq!(http.get_calls().len(), 1, "{:?}", http.get_calls());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn submit_maintenance_without_its_arm_fails_closed() {
         let http = FakeHttp::new();
         let obs = obs_client(&http);
@@ -15693,34 +15801,43 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn pin_flags_belong_to_one_arm_on_both_filing_kinds() {
+    fn pin_flags_belong_to_one_arm_on_a_checkout_filing() {
         // --source-rev pins an OBS filing, --expected-head-sha a
-        // Gitea one: each refuses on the other arm, on a checkout
-        // filing and on a maintenance filing alike.
-        for (kind, context) in [
-            (SubmitKind::Checkout, "a git-backed checkout"),
-            (SubmitKind::Maintenance, "a Gitea maintenance submission"),
-        ] {
-            let err =
-                refuse_other_arm_flags(kind, &["--source-rev"], PullRequestBackend::Gitea, context)
-                    .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
-            assert!(err.to_string().contains("--source-rev"), "{err}");
-        }
-        for (kind, context) in [
-            (SubmitKind::Checkout, "an OBS-native checkout"),
-            (SubmitKind::Maintenance, "an OBS maintenance submission"),
-        ] {
-            let err = refuse_other_arm_flags(
-                kind,
-                &["--expected-head-sha"],
-                PullRequestBackend::Obs,
-                context,
-            )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
-            assert!(err.to_string().contains("--expected-head-sha"), "{err}");
-        }
+        // Gitea one: each refuses on the other arm. The filing
+        // values themselves are exercised, so a `set_flags` that
+        // drops either pin fails here. The maintenance filing's
+        // pins are exercised the same way in
+        // `submit_target_carries_the_checked_revision_pins`.
+        let mut filing = gitea_submit_filing();
+        filing.source_rev = Some("42".to_string());
+        let err = refuse_obs_flags(&filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--source-rev"), "{err}");
+        let mut filing = obs_submit_filing();
+        filing.expected_head_sha = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let err = refuse_gitea_flags(&filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--expected-head-sha"), "{err}");
+    }
+
+    #[test]
+    fn git_submit_parts_validates_and_normalizes_the_expected_head_sha() {
+        // Phase one validates the pin: a malformed SHA reports
+        // InvalidInput before phase two's repository lookups can
+        // mask it with a remote error, and a valid spelling is
+        // stored normalized.
+        let mut filing = flags_submit_filing();
+        filing.expected_head_sha = Some("not-a-sha".to_string());
+        let err = git_submit_parts(None, &filing, "https://src.opensuse.org")
+            .expect_err("a malformed --expected-head-sha must report the flag in phase one");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected head SHA"), "{err}");
+        filing.expected_head_sha = Some(" 0123456789ABCDEF0123456789abcdef01234567 ".to_string());
+        let parts = git_submit_parts(None, &filing, "https://src.opensuse.org").unwrap();
+        assert_eq!(
+            parts.expected_head_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 
     #[test]
@@ -16226,10 +16343,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "\"parent\": null",
         );
         assert!(standalone.contains("\"parent\": null"));
-        let http = FakeHttp::new().with_get(
-            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
-            &standalone,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
+                &standalone,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/scarabeus_iv/repos?page=1&limit=50",
+                "[]",
+            );
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
@@ -16246,10 +16368,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "\"full_name\": \"openSUSE/other\"}",
         );
         assert!(other_parent.contains("\"full_name\": \"openSUSE/other\""));
-        let http = FakeHttp::new().with_get(
-            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
-            &other_parent,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
+                &other_parent,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/scarabeus_iv/repos?page=1&limit=50",
+                "[]",
+            );
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))

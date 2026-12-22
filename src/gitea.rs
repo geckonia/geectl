@@ -1574,7 +1574,7 @@ impl PrCreateOptions {
 /// (lowercase) spelling: a full SHA-1 or SHA-256 hex digest,
 /// never an abbreviation — an abbreviated pin cannot prove the
 /// head is the checked commit.
-fn validate_head_sha(sha: &str) -> Result<String, GeectlError> {
+pub(crate) fn validate_head_sha(sha: &str) -> Result<String, GeectlError> {
     let normalized = sha.trim().to_ascii_lowercase();
     if (normalized.len() == 40 || normalized.len() == 64)
         && normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -3885,6 +3885,42 @@ impl<'a> GiteaClient<'a> {
         Ok(self.branch_get(owner, repo, branch)?.commit.id)
     }
 
+    /// Find `head_owner`'s fork of `expected` (`owner/repo`)
+    /// under a renamed name: list the owner's repos and take the
+    /// one whose parent is the target. None when the owner holds
+    /// no fork of the target. The list runs after an
+    /// authenticated 404 on the derived name, after a redirect
+    /// from it, or when the derived name exists but is not a
+    /// fork of the target and shadows the renamed fork: a
+    /// renamed repo 301s to its new name, and an anonymous
+    /// redirect or shadow reaches the list too — the list
+    /// returns only public repos for an anonymous caller, so
+    /// nothing private leaks; worst case is no fork found
+    /// instead of the token error when the server redirects a
+    /// private renamed fork before checking visibility.
+    pub(crate) fn renamed_fork_of(
+        &self,
+        head_owner: &str,
+        expected: &str,
+    ) -> Result<Option<GiteaRepository>, GeectlError> {
+        // A 404 from the list means the owner holds no visible
+        // repos — a typo'd owner, or an owner with no repos at
+        // all — which is the same as holding no fork of the
+        // target: None, so the caller refuses with the fork-first
+        // remedy instead of leaking the raw 404. Any other list
+        // failure propagates.
+        let repos = match self.repo_list(Some(head_owner), None) {
+            Ok(repos) => repos,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(repos.into_iter().find(|repo| {
+            repo.parent
+                .as_ref()
+                .is_some_and(|parent| parent.full_name.eq_ignore_ascii_case(expected))
+        }))
+    }
+
     /// Delete a branch (`DELETE
     /// /api/v1/repos/{owner}/{repo}/branches/{branch}`): the
     /// cleanup for a cut that landed at the wrong head. The
@@ -5865,22 +5901,90 @@ impl<'a> GiteaClient<'a> {
     }
 
     /// Refuse a pinned filing whose head branch moved past the
-    /// checked commit. A qualified head (`owner:branch`) lives
-    /// on that owner's fork of the repo.
+    /// checked commit, returning the head repo identity the
+    /// check read. A qualified head (`owner:branch`) lives on
+    /// that owner's fork of the repo — under the target's name,
+    /// or under a renamed name when the fork was renamed after
+    /// forking: `owner:branch` carries no repo name, so the
+    /// derived name is trusted only when its parent is the
+    /// target; a missing, redirected, or same-named non-fork
+    /// repo resolves the fork by its parent and reads the
+    /// branch there. The caller passes the
+    /// returned identity back for the re-check immediately
+    /// before the POST, so both checks read the same resolved
+    /// fork, never the derived name.
     fn check_expected_head(
         &self,
         owner: &str,
         repo: &str,
         options: &PrCreateOptions,
         expected: &str,
-    ) -> Result<(), GeectlError> {
+        resolved: Option<(&str, &str)>,
+    ) -> Result<(String, String), GeectlError> {
         let (head_owner, head_branch) = match options.head.split_once(':') {
-            Some((head_owner, branch)) => (head_owner, branch),
-            None => (owner, options.head.as_str()),
+            Some((head_owner, branch)) => (Some(head_owner), branch),
+            None => (None, options.head.as_str()),
         };
-        let current = self.branch_head(head_owner, repo, head_branch)?;
+        let (repo_owner, repo_name, current) = match (resolved, head_owner) {
+            (Some((resolved_owner, resolved_repo)), _) => (
+                resolved_owner.to_string(),
+                resolved_repo.to_string(),
+                self.branch_head(resolved_owner, resolved_repo, head_branch)?,
+            ),
+            (None, Some(head_owner)) if head_owner.eq_ignore_ascii_case(owner) => (
+                head_owner.to_string(),
+                repo.to_string(),
+                self.branch_head(head_owner, repo, head_branch)?,
+            ),
+            (None, Some(head_owner)) => {
+                // The derived name is trusted only when it is a
+                // fork of the target: a same-named repo that is
+                // not the fork shadows a renamed fork, and the
+                // pin must read the fork, never the shadow.
+                let expected_parent = format!("{owner}/{repo}");
+                let derived_is_fork = match self.repo_get(head_owner, repo) {
+                    Ok(derived) => derived.parent.as_ref().is_some_and(|parent| {
+                        parent.full_name.eq_ignore_ascii_case(&expected_parent)
+                    }),
+                    Err(err)
+                        if err.kind() == ErrorKind::NotFound
+                            || err.kind() == ErrorKind::Redirect =>
+                    {
+                        false
+                    }
+                    Err(err) => return Err(err),
+                };
+                if derived_is_fork {
+                    (
+                        head_owner.to_string(),
+                        repo.to_string(),
+                        self.branch_head(head_owner, repo, head_branch)?,
+                    )
+                } else {
+                    match self.renamed_fork_of(head_owner, &expected_parent)? {
+                        Some(fork) => {
+                            let current = self.branch_head(head_owner, &fork.name, head_branch)?;
+                            (head_owner.to_string(), fork.name, current)
+                        }
+                        None => {
+                            return Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                format!(
+                                    "the head repo {head_owner}/{repo} is not a fork of {expected_parent} on this instance: fork {expected_parent} first, then submit from the fork"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            (None, None) => (
+                owner.to_string(),
+                repo.to_string(),
+                self.branch_head(owner, repo, head_branch)?,
+            ),
+        };
         if current.eq_ignore_ascii_case(expected) {
-            Ok(())
+            Ok((repo_owner, repo_name))
         } else {
             Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -5917,8 +6021,10 @@ impl<'a> GiteaClient<'a> {
         // the checked commit, before the dry-run branch: the
         // plan never prints "would create" for a tree nobody
         // checked.
+        let mut resolved_head_repo = None;
         if let Some(expected) = &expected_head {
-            self.check_expected_head(owner, repo, options, expected)?;
+            resolved_head_repo =
+                Some(self.check_expected_head(owner, repo, options, expected, None)?);
         }
         let pin = match &expected_head {
             Some(expected) => format!(" pinned at head {expected}"),
@@ -5960,7 +6066,15 @@ impl<'a> GiteaClient<'a> {
         // the guards ran refuses here instead of relying on
         // the post-create close alone.
         if let Some(expected) = &expected_head {
-            self.check_expected_head(owner, repo, options, expected)?;
+            self.check_expected_head(
+                owner,
+                repo,
+                options,
+                expected,
+                resolved_head_repo
+                    .as_ref()
+                    .map(|(head_owner, head_repo)| (head_owner.as_str(), head_repo.as_str())),
+            )?;
         }
         let url = build_url(
             &self.base,
@@ -5978,9 +6092,11 @@ impl<'a> GiteaClient<'a> {
         // as its head: a push that landed between the head check
         // and the create opened it on an unchecked tree, so it
         // is closed again and the filing refuses. When the close
-        // itself fails the pull request stands, and the error
-        // names it in the filed form a retrying caller must not
-        // file past.
+        // itself fails the pull request stands on the unchecked
+        // tree: `FiledUncheckedHead` names it in the filed form a
+        // retrying caller must not file past — there is no
+        // duplicate and no second filer, the filed pull request
+        // itself is the outstanding one.
         if let Some(expected) = &expected_head
             && !parsed.head.sha.eq_ignore_ascii_case(expected)
         {
@@ -5999,7 +6115,7 @@ impl<'a> GiteaClient<'a> {
                         ),
                     ),
                     Err(close_err) => GeectlError::new(
-                        ErrorKind::FiledForeignDuplicate,
+                        ErrorKind::FiledUncheckedHead,
                         format!(
                             "filed pull request {owner}/{repo}#{}: its head is {current}, not the checked {expected}, and closing it failed ({close_err}); the pull request stands on an unchecked tree — close it or check its head",
                             parsed.number
@@ -12716,6 +12832,10 @@ mod tests {
         // the fork's branch, never the target repo's.
         let http = FakeHttp::new()
             .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl",
+                &repo_json("scarabeusiv", "geectl", Some(("openSUSE", "geectl"))),
+            )
+            .with_get(
                 "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/branches/feature",
                 &branch_json("feature", CHECKED_HEAD, "checked", false),
             )
@@ -12788,11 +12908,129 @@ mod tests {
         let err = client(&http)
             .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
+        assert_eq!(err.kind(), ErrorKind::FiledUncheckedHead);
         assert!(
             err.context.contains("openSUSE/geectl#123"),
             "{}",
             err.context
+        );
+        assert!(
+            err.kind().remediation().contains("do not retry"),
+            "{}",
+            err.kind().remediation()
+        );
+    }
+
+    #[test]
+    fn pr_create_expected_head_reads_a_renamed_fork() {
+        // `alice:topic` targeting `upstream/pkg`, but alice's fork
+        // was renamed to `alice/pkg-fork`: the derived
+        // `alice/pkg` does not exist, so both pin checks read the
+        // renamed fork the parent lookup resolves, never the
+        // derived name.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                &repo_list_json(&[repo_json("alice", "pkg-fork", Some(("upstream", "pkg")))]),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg-fork/branches/topic",
+                &branch_json("topic", CHECKED_HEAD, "checked", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/upstream/pkg/pulls",
+                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+            );
+        let options = PrCreateOptions::new("alice:topic", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let created = client(&http)
+            .pr_create("upstream", "pkg", &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.number, 123);
+        let fork_reads = http
+            .get_calls()
+            .iter()
+            .filter(|url| url.0.contains("/repos/alice/pkg-fork/branches/topic"))
+            .count();
+        assert_eq!(fork_reads, 2, "both pin checks read the renamed fork");
+    }
+
+    #[test]
+    fn pr_create_expected_head_refuses_a_moved_renamed_fork() {
+        // The derived name redirects (a renamed repo 301s) and
+        // the renamed fork's branch moved past the checked
+        // commit: the pin refuses on the renamed fork's head and
+        // nothing posts.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg",
+                ErrorKind::Redirect,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                &repo_list_json(&[repo_json("alice", "pkg-fork", Some(("upstream", "pkg")))]),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg-fork/branches/topic",
+                &branch_json("topic", MOVED_HEAD, "moved", false),
+            );
+        let options = PrCreateOptions::new("alice:topic", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let err = client(&http)
+            .pr_create("upstream", "pkg", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("pinned at head"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_create_expected_head_reads_a_renamed_fork_shadowed_by_a_non_fork() {
+        // `alice/pkg` exists but is not a fork of `upstream/pkg`;
+        // the real fork is the renamed `alice/pkg-fork`. The pin
+        // checks read the fork, never the shadow repo carrying
+        // the derived name.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg",
+                &repo_json("alice", "pkg", None),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                &repo_list_json(&[repo_json("alice", "pkg-fork", Some(("upstream", "pkg")))]),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/pkg-fork/branches/topic",
+                &branch_json("topic", CHECKED_HEAD, "checked", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/upstream/pkg/pulls",
+                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+            );
+        let options = PrCreateOptions::new("alice:topic", "main", "Add feature")
+            .unwrap()
+            .with_expected_head_sha(CHECKED_HEAD)
+            .unwrap();
+        let created = client(&http)
+            .pr_create("upstream", "pkg", &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.number, 123);
+        assert!(
+            http.get_calls()
+                .iter()
+                .all(|call| !call.0.contains("/repos/alice/pkg/branches/")),
+            "the shadow repo's branch is never read: {:?}",
+            http.get_calls()
         );
     }
 
