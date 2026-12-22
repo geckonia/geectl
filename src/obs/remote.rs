@@ -1120,8 +1120,8 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// malformed listing, not a skippable entry. An `<entry>` whose `md5`
 /// is not exactly 32 hex digits is a malformed listing too, as is a
 /// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5` is not exactly 32 hex
-/// digits, as is a `<linkinfo>` whose `lsrcmd5` is not exactly 32
-/// hex digits. Other children (`<devel
+/// digits, as is a `<linkinfo>` whose `lsrcmd5` or `xsrcmd5` is
+/// not exactly 32 hex digits. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
@@ -1158,6 +1158,7 @@ pub(crate) fn parse_directory_named(
                 link_present: false,
                 link_error: None,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5,
             },
@@ -1215,6 +1216,7 @@ pub(crate) fn parse_directory_named(
     let mut link_present = false;
     let mut link_error = None;
     let mut link_lsrcmd5 = None;
+    let mut link_xsrcmd5 = None;
     let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
@@ -1246,6 +1248,14 @@ pub(crate) fn parse_directory_named(
         // revision it was computed from: a value that is not
         // exactly 32 hex digits is malformed, not a binding.
         link_lsrcmd5 = match tag_attr(element, "lsrcmd5").map(|value| xml_unescape(&value)) {
+            Some(value) if is_md5(&value) => Some(value),
+            Some(_) => return Err(malformed()),
+            None => None,
+        };
+        // The xsrcmd5 names the expanded revision the link
+        // expansion produced: a value that is not exactly 32
+        // hex digits is malformed, not an identity to carry.
+        link_xsrcmd5 = match tag_attr(element, "xsrcmd5").map(|value| xml_unescape(&value)) {
             Some(value) if is_md5(&value) => Some(value),
             Some(_) => return Err(malformed()),
             None => None,
@@ -1353,6 +1363,7 @@ pub(crate) fn parse_directory_named(
             link_present,
             link_error,
             link_lsrcmd5,
+            link_xsrcmd5,
             serviceinfo,
             srcmd5,
         },
@@ -1490,6 +1501,7 @@ fn check_expanded_pin(
     };
     let evidenced: Vec<&str> = [
         listing.link_lsrcmd5.as_deref(),
+        listing.link_xsrcmd5.as_deref(),
         service.and_then(|service| service.lsrcmd5.as_deref()),
         service.and_then(|service| service.xsrcmd5.as_deref()),
         expanded,
@@ -5033,8 +5045,10 @@ impl<'a> ObsClient<'a> {
     /// at revision `rev`: the expanded form of
     /// [`ObsClient::list_files`]. A link package lists as its
     /// resolved files, never as a `_link` entry; the listing's
-    /// `srcmd5` is the expanded revision and its `link_lsrcmd5`
-    /// the unexpanded revision the expansion was computed from.
+    /// `srcmd5` is the expanded revision, its `link_lsrcmd5`
+    /// the unexpanded revision the expansion was computed from,
+    /// and its `link_xsrcmd5` the expanded revision the link
+    /// expansion produced.
     /// A `rev` naming a digest binds the listing to it: the
     /// listing must evidence the digest as its unexpanded
     /// revision or as its expanded `srcmd5`, and a listing
@@ -18703,6 +18717,10 @@ mod tests {
             listing.link_lsrcmd5.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+        assert_eq!(
+            listing.link_xsrcmd5.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
         assert_eq!(listing.link_error, None);
         assert_eq!(
             http.get_calls(),
@@ -19042,6 +19060,30 @@ mod tests {
             );
         }
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn parse_directory_rejects_a_malformed_link_xsrcmd5() {
+        // The xsrcmd5 is a checksum naming the expanded
+        // revision: a value that is not exactly 32 hex digits
+        // is a malformed listing, not an identity to carry.
+        let err = parse_directory(
+            "<directory name=\"foo\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"zzzz\" /></directory>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // A plain listing carries the link identity beside the
+        // unexpanded srcmd5: that pairing is what lets a caller
+        // tell a retarget after the plain read from the
+        // expansion the plain listing named.
+        let listing = parse_directory(
+            "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"devel:foo\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.link_xsrcmd5.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 
     #[test]

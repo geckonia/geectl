@@ -442,6 +442,14 @@ pub struct DirectoryListing {
     /// expansion belongs to, so a caller pinning an unexpanded
     /// revision can tell the expansion is that revision's.
     pub link_lsrcmd5: Option<String>,
+    /// The expanded revision the link expansion produced
+    /// (`xsrcmd5` on `<linkinfo>`), when the listing carries
+    /// one. On a plain listing this names the expansion as of
+    /// that read while `srcmd5` names the unexpanded revision,
+    /// so a caller capturing an expanded identity can tell a
+    /// link retarget between the plain read and the expanded
+    /// read from the expansion the plain listing named.
+    pub link_xsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
     pub serviceinfo: Option<ServiceState>,

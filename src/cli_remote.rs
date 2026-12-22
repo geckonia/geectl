@@ -197,9 +197,11 @@ pub enum RemoteCommand {
         include_deleted: bool,
         /// List the expanded files: a link package lists as its
         /// resolved files instead of its `_link` entry. The JSON
-        /// `srcmd5` is the expanded revision and `link_lsrcmd5`
+        /// `srcmd5` is the expanded revision, `link_lsrcmd5`
         /// the unexpanded revision the expansion was computed
-        /// from. A link that did not resolve fails the read; the
+        /// from, and `link_xsrcmd5` the expanded revision the
+        /// link expansion produced. A link that did not resolve
+        /// fails the read; the
         /// plain listing keeps its `link_error` for diagnostics.
         /// An authenticated read, like the plain listing.
         #[arg(long, conflicts_with = "include_deleted")]
@@ -6708,8 +6710,10 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 /// asked for, the listing's digests and link state, and the files.
 /// `expand` and `include_deleted` record which listing was read;
 /// `link_lsrcmd5` binds an expanded listing to the unexpanded
-/// revision it was computed from, and `link_error` carries a
-/// broken link's expansion error on the plain listing.
+/// revision it was computed from, `link_xsrcmd5` names the
+/// expanded revision the link expansion produced (on a plain
+/// listing, the expansion as of that read), and `link_error`
+/// carries a broken link's expansion error on the plain listing.
 fn list_files_payload(
     project: &str,
     package: &str,
@@ -6729,6 +6733,7 @@ fn list_files_payload(
         },
         "srcmd5": listing.srcmd5,
         "link_lsrcmd5": listing.link_lsrcmd5,
+        "link_xsrcmd5": listing.link_xsrcmd5,
         "link_error": listing.link_error,
         "include_deleted": include_deleted,
         "expand": expand,
@@ -14793,6 +14798,7 @@ mod tests {
             link_present: false,
             link_error: None,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("0123456789abcdef0123456789abcdef".to_string()),
         };
@@ -14821,7 +14827,9 @@ mod tests {
     fn list_files_payload_carries_expand_and_link_fields() {
         // The expanded listing's JSON: `expand` records the read,
         // `link_lsrcmd5` the unexpanded revision the expansion
-        // was computed from, `link_error` null on a resolved link.
+        // was computed from, `link_xsrcmd5` the expanded
+        // revision the expansion produced, `link_error` null on
+        // a resolved link.
         let listing = DirectoryListing {
             entries: vec![SourceFile {
                 name: "foo.spec".to_string(),
@@ -14833,6 +14841,7 @@ mod tests {
             link_present: true,
             link_error: None,
             link_lsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            link_xsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
             serviceinfo: None,
             srcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
         };
@@ -14840,6 +14849,7 @@ mod tests {
         assert_eq!(payload["expand"], true);
         assert_eq!(payload["include_deleted"], false);
         assert_eq!(payload["link_lsrcmd5"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(payload["link_xsrcmd5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(payload["link_error"], Value::Null);
         assert_eq!(payload["srcmd5"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         // The plain listing of a broken link: `expand` false, the
@@ -14847,12 +14857,14 @@ mod tests {
         let broken = DirectoryListing {
             link_error: Some("expansion failed".to_string()),
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             ..listing
         };
         let payload = list_files_payload("home:alice", "foo", None, false, false, &broken);
         assert_eq!(payload["expand"], false);
         assert_eq!(payload["link_error"], "expansion failed");
         assert_eq!(payload["link_lsrcmd5"], Value::Null);
+        assert_eq!(payload["link_xsrcmd5"], Value::Null);
     }
 
     #[test]
@@ -14871,6 +14883,7 @@ mod tests {
             link_present: true,
             link_error: Some("patch bad.patch\nfailed to apply".to_string()),
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
