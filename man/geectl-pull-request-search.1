@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-pull\-request\-search \- Search pull requests: OBS submit requests and Gitea pull requests as one list, OBS first then Gitea. With no `\-\-backend` both arms run; `\-\-backend` scopes to one
 .SH SYNOPSIS
-\fBgeectl pull\-request search\fR [\fB\-\-backend\fR] [\fB\-\-state\fR] [\fB\-\-creator\fR] [\fB\-\-reviewer\fR] [\fB\-\-reviewer\-group\fR] [\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl pull\-request search\fR [\fB\-\-backend\fR] [\fB\-\-state\fR] [\fB\-\-creator\fR] [\fB\-\-reviewer\fR] [\fB\-\-reviewer\-group\fR] [\fB\-\-repo\fR] [\fB\-\-target\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 Search pull requests: OBS submit requests and Gitea pull requests as one list, OBS first then Gitea. With no `\-\-backend` both arms run; `\-\-backend` scopes to one
 .SH OPTIONS
@@ -56,6 +56,9 @@ Only pull requests with an open review addressed to one of these groups. OBS onl
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
 Only pull requests in this Gitea repo (`owner/repo`). Requires `\-\-backend gitea`
+.TP
+\fB\-\-target\fR \fI<TARGET>\fR
+Only pull requests targeting this repository (`project/package` on OBS, `owner/repo` on Gitea); repeat for a target set. Without `\-\-backend` the pairs must be valid in both namespaces: an OBS\-only name is refused before either search runs, so name it scoped, as in `\-\-backend obs \-\-target openSUSE:Factory/geectl`. The scope is pushed to the server (with `\-\-reviewer` on Gitea it filters the global search before read\-back), so a known target set never pays for an unscoped global search. Refused together with `\-\-repo`
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

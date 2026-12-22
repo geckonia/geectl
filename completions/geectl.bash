@@ -11695,7 +11695,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__search)
-            opts="-h --backend --state --creator --reviewer --reviewer-group --repo --format --debug --debug-body --live --instance --help"
+            opts="-h --backend --state --creator --reviewer --reviewer-group --repo --target --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11722,6 +11722,10 @@ _geectl() {
                     return 0
                     ;;
                 --repo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -16103,7 +16107,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__search)
-            opts="-h --request-id --project --package --source-project --source-package --target-project --target-package --creator --who --reviewer --state --type --exclude-target-project --with-history --with-full-history --since --limit --reviewer-group --format --debug --debug-body --live --instance --help"
+            opts="-h --request-id --project --package --source-project --source-package --target-project --target-package --target --creator --who --reviewer --state --type --exclude-target-project --with-history --with-full-history --since --limit --reviewer-group --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -16134,6 +16138,10 @@ _geectl() {
                     return 0
                     ;;
                 --target-package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

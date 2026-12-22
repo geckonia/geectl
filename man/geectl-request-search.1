@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-search \- List the submit requests matching the filters: a typed search
 .SH SYNOPSIS
-\fBgeectl request search\fR [\fB\-\-request\-id\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-creator\fR] [\fB\-\-who\fR] [\fB\-\-reviewer\fR] [\fB\-\-state\fR] [\fB\-\-type\fR] [\fB\-\-exclude\-target\-project\fR] [\fB\-\-with\-history\fR] [\fB\-\-with\-full\-history\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] [\fB\-\-reviewer\-group\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl request search\fR [\fB\-\-request\-id\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-target\fR] [\fB\-\-creator\fR] [\fB\-\-who\fR] [\fB\-\-reviewer\fR] [\fB\-\-state\fR] [\fB\-\-type\fR] [\fB\-\-exclude\-target\-project\fR] [\fB\-\-with\-history\fR] [\fB\-\-with\-full\-history\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] [\fB\-\-reviewer\-group\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 List the submit requests matching the filters: a typed search
 .SH OPTIONS
@@ -29,6 +29,9 @@ Only requests with an action to these target projects
 .TP
 \fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
 Only requests with an action to these target packages
+.TP
+\fB\-\-target\fR \fI<TARGET>\fR
+Only requests targeting exactly this `project/package` pair; repeat for a target set. Pairs never cross\-admit, unlike `\-\-target\-project` with `\-\-target\-package`
 .TP
 \fB\-\-creator\fR \fI<CREATOR>\fR
 Only requests filed by these users

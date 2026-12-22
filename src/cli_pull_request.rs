@@ -560,6 +560,19 @@ pub struct SearchArgs {
     /// Requires `--backend gitea`.
     #[arg(long)]
     repo: Option<String>,
+    /// Only pull requests targeting this repository
+    /// (`project/package` on OBS, `owner/repo` on Gitea);
+    /// repeat for a target set. Without `--backend` the pairs
+    /// must be valid in both namespaces: an OBS-only name is
+    /// refused before either search runs, so name it scoped,
+    /// as in `--backend obs --target openSUSE:Factory/geectl`.
+    /// The scope is pushed to the server (with `--reviewer`
+    /// on Gitea it filters the global search before
+    /// read-back), so a known target set never pays for an
+    /// unscoped global search. Refused together with
+    /// `--repo`.
+    #[arg(long)]
+    target: Vec<String>,
 }
 
 /// Run a pull-request leaf, returning the JSON payload and the
@@ -1039,17 +1052,49 @@ fn search_query(args: &SearchArgs) -> Result<(PullRequestSearch, String), Geectl
         Some(repo) => Some(parse_gitea_repo(repo)?),
         None => None,
     };
+    let mut targets = Vec::new();
+    for target in &args.target {
+        targets.push(parse_search_target(
+            target,
+            "project/package (OBS) or owner/repo (Gitea)",
+        )?);
+    }
     let query = PullRequestSearch {
         backend,
         states,
         creator: args.creator.clone(),
         reviewer: args.reviewer.clone(),
         repo,
+        targets,
     };
     let reviewer_groups = &args.reviewer_group;
     query.validate_with_reviewer_groups(reviewer_groups)?;
     let coordinates = search_args_coordinates(args, reviewer_groups);
     Ok((query, coordinates))
+}
+
+/// One `--target` value as its exact pair: `project/package`
+/// on OBS, `owner/repo` on Gitea. Exactly one slash, both
+/// halves non-empty; the OBS arm validates the names again as
+/// OBS names before they reach the server. `expected` is the
+/// caller's spelling of the pair for the diagnostic — the
+/// unified search names both namespaces, the OBS request
+/// search only its own.
+pub(crate) fn parse_search_target(
+    target: &str,
+    expected: &str,
+) -> Result<(String, String), GeectlError> {
+    let invalid = || {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid --target {target:?}: expected {expected}"),
+        )
+    };
+    let (first, second) = target.split_once('/').ok_or_else(invalid)?;
+    if first.is_empty() || second.is_empty() || second.contains('/') {
+        return Err(invalid());
+    }
+    Ok((first.to_string(), second.to_string()))
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -3540,6 +3585,7 @@ fn search_args_coordinates(args: &SearchArgs, reviewer_groups: &[String]) -> Str
         ("reviewer", &reviewer_values),
         ("reviewer-group", reviewer_groups),
         ("repo", &repo_values),
+        ("target", &args.target),
     ])
 }
 
@@ -4254,6 +4300,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_search_target_takes_exactly_one_slash() {
+        let expected = "project/package (OBS) or owner/repo (Gitea)";
+        assert_eq!(
+            parse_search_target("openSUSE:Factory/geectl", expected).unwrap(),
+            ("openSUSE:Factory".to_string(), "geectl".to_string())
+        );
+        for bad in ["geectl", "/geectl", "openSUSE:Factory/", "a/b/c", ""] {
+            let err = parse_search_target(bad, expected).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("invalid --target {bad:?}: expected {expected}")),
+                "unified diagnostic for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn search_empty_reviewer_group_fails_before_credential_lookup() {
         // Auth precedes the query build for a scoped backend, so
         // with no credentials the gate fails closed (51). The
@@ -4267,6 +4331,7 @@ mod tests {
             reviewer: None,
             reviewer_group: vec![String::new()],
             repo: None,
+            target: Vec::new(),
         };
         let err = run_pull_request_output(
             PullRequestCommand::Search(args),

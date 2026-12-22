@@ -2831,6 +2831,12 @@ pub struct RequestSearch {
     target_projects: Vec<String>,
     /// Match requests whose target package is one of these.
     target_packages: Vec<String>,
+    /// Match requests whose target is exactly one of these
+    /// `(project, package)` pairs. Unlike the separate project
+    /// and package lists, pairs never cross-admit: a request
+    /// targeting project A package Y does not match the pairs
+    /// `(A, X)` and `(B, Y)`.
+    target_pairs: Vec<(String, String)>,
     /// Match requests created by one of these users.
     creators: Vec<String>,
     /// Match requests one of these users interacted with (as the last
@@ -2910,6 +2916,14 @@ impl RequestSearch {
     /// Match requests whose target package is one of these.
     pub fn target_packages(mut self, target_packages: Vec<String>) -> Self {
         self.target_packages = target_packages;
+        self
+    }
+
+    /// Match requests whose target is exactly one of these
+    /// `(project, package)` pairs, never a cross product of the
+    /// projects and packages named.
+    pub fn target_pairs(mut self, target_pairs: Vec<(String, String)>) -> Self {
+        self.target_pairs = target_pairs;
         self
     }
 
@@ -3033,6 +3047,16 @@ impl RequestSearch {
                 }
             }
         }
+        for (project, package) in &self.target_pairs {
+            for (label, value) in [("target project", project), ("target package", package)] {
+                if !valid_obs_name(value) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid OBS {label} name: {value:?}"),
+                    ));
+                }
+            }
+        }
         for (label, values) in [
             ("creator", &self.creators),
             ("user", &self.who),
@@ -3105,6 +3129,26 @@ impl RequestSearch {
             clauses.push(XpathQuery::Pred(
                 "target".to_string(),
                 Box::new(XpathQuery::eq_list("@package", &self.target_packages)),
+            ));
+        }
+        if !self.target_pairs.is_empty() {
+            // One predicate per pair, or-joined: the project and
+            // package of a pair must match the same target, so
+            // the pairs never cross-admit another pair's package
+            // in this pair's project.
+            clauses.push(XpathQuery::or_all(
+                self.target_pairs
+                    .iter()
+                    .map(|(project, package)| {
+                        XpathQuery::Pred(
+                            "target".to_string(),
+                            Box::new(XpathQuery::and_all(vec![
+                                XpathQuery::Eq("@project".to_string(), project.clone()),
+                                XpathQuery::Eq("@package".to_string(), package.clone()),
+                            ])),
+                        )
+                    })
+                    .collect(),
             ));
         }
         if !self.creators.is_empty() {
@@ -12479,6 +12523,33 @@ description</description>
             search.match_expr().unwrap(),
             "review[(@by_group='factory-maintainers' or @by_group='python-maintainers') and @state='new']"
         );
+    }
+
+    #[test]
+    fn search_target_pairs_match_exact_targets_never_cross_product() {
+        let search = search_without_states().target_pairs(vec![
+            ("openSUSE:Factory".to_string(), "geectl".to_string()),
+            ("devel:tools".to_string(), "freshcrab".to_string()),
+        ]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "target[@project='openSUSE:Factory' and @package='geectl'] or target[@project='devel:tools' and @package='freshcrab']"
+        );
+    }
+
+    #[test]
+    fn search_target_pair_refuses_an_invalid_name() {
+        for pair in [
+            ("bad project".to_string(), "geectl".to_string()),
+            ("openSUSE:Factory".to_string(), "bad/package".to_string()),
+            (String::new(), "geectl".to_string()),
+        ] {
+            let search = search_without_states().target_pairs(vec![pair]);
+            assert_eq!(
+                search.match_expr().unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]
