@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-maintainer-delete 1  "geectl-remote-maintainer-delete 0.4.7" 
+.TH geectl-remote-maintainer-delete 1  "geectl-remote-maintainer-delete 0.4.8" 
 .SH NAME
 geectl\-remote\-maintainer\-delete \- Remove a role directly from a project, or from a package when one is named. A mutation: dry\-run is the default (only the plan is printed, from the live meta); `\-\-live` performs the removal and also needs `\-\-force`: removing access is destructive. A role not held is an error, never a silent no\-op, and removing the last project maintainer is refused even with `\-\-force`
 .SH SYNOPSIS
@@ -33,4 +33,4 @@ The project the role is removed from
 [\fIPACKAGE\fR]
 The package the role is removed from; omit for a project\-level removal
 .SH VERSION
-v0.4.7
+v0.4.8
