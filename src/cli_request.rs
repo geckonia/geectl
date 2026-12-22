@@ -758,6 +758,15 @@ pub struct FileArgs {
     /// projects only.
     #[arg(long)]
     without_cleanup: bool,
+    /// Pin the filing to this checked source revision: a revision
+    /// number or the expanded source md5 (`srcmd5`) of the tree
+    /// that was checked. The filed request submits exactly that
+    /// tree, and the filing refuses when the source has moved
+    /// past it. Omit it to submit whatever is current at filing
+    /// time. With `--also-submit-json` every pair pins or none
+    /// does: name `source_rev` in each pair object too.
+    #[arg(long)]
+    source_rev: Option<String>,
     /// Allow this new hard dependency to be missing from Factory
     /// when filing: repeatable, one dep name per flag. A new hard
     /// dep with no same-named Factory package and no published
@@ -772,7 +781,7 @@ pub struct FileArgs {
     /// primary pair, as a JSON object:
     /// `{"source_project":…,"source_package":…,"changes_entry":…}`
     /// (optional `target_project`, `target_package`, `cves`,
-    /// `without_cleanup`). Repeatable. With at least one, `file`
+    /// `without_cleanup`, `source_rev`). Repeatable. With at least one, `file`
     /// files one multi-action request with a submit action per
     /// pair under the one `--description` — lockstep packages
     /// stage together instead of splitting across requests. An
@@ -2134,7 +2143,7 @@ fn file_request(
             // verifies the recorded devel first and a dry run
             // with no credentials for the flagged alias fails
             // closed naming the alias variables.
-            let _ = SrPayload::new(
+            let local = SrPayload::new(
                 &file.source_project,
                 &file.source_package,
                 file.target_project
@@ -2147,6 +2156,9 @@ fn file_request(
                 &file.changes_entry,
                 &cves,
             )?;
+            if let Some(source_rev) = &file.source_rev {
+                let _ = local.with_source_rev(source_rev)?;
+            }
             if let Some(old_id) = supersede {
                 validate_request_id(old_id)?;
             }
@@ -2226,6 +2238,9 @@ fn file_request(
             if file.without_cleanup {
                 payload = payload.without_cleanup();
             }
+            if let Some(source_rev) = &file.source_rev {
+                payload = payload.with_source_rev(source_rev)?;
+            }
             // The source-vs-base validator registry: the built-ins
             // run on every filing, live and dry-run alike.
             let validators = filing_validators(file.force, file.entries.get());
@@ -2267,7 +2282,10 @@ fn file_request(
                     if also.without_cleanup {
                         also_payload = also_payload.without_cleanup();
                     }
-                    actions.push(CreateRequestAction::submit(also_payload, None)?);
+                    actions.push(CreateRequestAction::submit(
+                        also_payload,
+                        also.source_rev.as_deref(),
+                    )?);
                 }
                 let multi = CreateRequestPayload::new(&file.description, actions)?;
                 let outcome = filing.file_create_request(&multi)?;
@@ -2469,6 +2487,7 @@ fn file_request_json(
         "changes_entry": file.changes_entry,
         "cve": cve_strings,
         "without_cleanup": file.without_cleanup,
+        "source_rev": file.source_rev,
         "no_recorded_devel_remediation": remediation,
         "warnings": Value::Array(
             warnings
@@ -2672,8 +2691,12 @@ fn file_request_text(
     };
     // The targets are resolved by `file_request` before rendering,
     // so they are always present here.
+    let pin = match &file.source_rev {
+        Some(source_rev) => format!(" rev {source_rev}"),
+        None => String::new(),
+    };
     let coords = format!(
-        "{}/{} to {}/{}",
+        "{}/{}{pin} to {}/{}",
         file.source_project,
         file.source_package,
         file.target_project
@@ -2915,14 +2938,11 @@ fn file_multi_action_json(
 /// revision).
 fn create_request_action_json(action: &CreateRequestAction) -> Value {
     match action {
-        CreateRequestAction::Submit {
-            payload,
-            source_rev,
-        } => json!({
+        CreateRequestAction::Submit { payload } => json!({
             "type": "submit",
             "source_project": payload.source_project(),
             "source_package": payload.source_package(),
-            "source_rev": source_rev,
+            "source_rev": payload.source_rev(),
             "target_project": payload.target_project(),
             "target_package": payload.target_package(),
             "changes_entry": payload.changes_entry(),
@@ -3038,6 +3058,7 @@ struct AlsoSubmit {
     changes_entry: String,
     cves: Vec<CveId>,
     without_cleanup: bool,
+    source_rev: Option<String>,
 }
 
 /// Parse one `--also-submit-json` object into its submit pair.
@@ -3046,8 +3067,9 @@ struct AlsoSubmit {
 /// `--action-json`: a misspelled field must never file a
 /// different pair than the caller named. The pair carries no
 /// description of its own — the request's one `--description`
-/// covers every pair — and no source revision pin, like the
-/// primary pair.
+/// covers every pair. The optional `source_rev` pins the pair's
+/// checked source revision, like the primary pair's
+/// `--source-rev`.
 fn parse_also_submit(
     index: usize,
     text: &str,
@@ -3072,6 +3094,7 @@ fn parse_also_submit(
             "changes_entry",
             "cves",
             "without_cleanup",
+            "source_rev",
         ]
         .contains(&key.as_str())
         {
@@ -3090,12 +3113,13 @@ fn parse_also_submit(
         changes_entry: action_json_string(&object, &label, "changes_entry")?,
         cves,
         without_cleanup: action_json_opt_bool(&object, &label, "without_cleanup")?,
+        source_rev: action_json_opt_string(&object, &label, "source_rev")?,
     };
     // Validate the pair's own fields now, with the source
     // standing in for an unresolved target like the primary
     // pair: the resolved target is validated again at
     // construction on the filing path.
-    let _ = SrPayload::new(
+    let local = SrPayload::new(
         &also.source_project,
         &also.source_package,
         also.target_project
@@ -3109,6 +3133,11 @@ fn parse_also_submit(
         &also.cves,
     )
     .map_err(|err| invalid(err.context))?;
+    if let Some(source_rev) = &also.source_rev {
+        let _ = local
+            .with_source_rev(source_rev)
+            .map_err(|err| invalid(err.context))?;
+    }
     Ok(also)
 }
 
@@ -7502,6 +7531,7 @@ mod tests {
             changes_entry: "- Fix a bug (CVE-2026-1234)".to_string(),
             cve: vec!["CVE-2026-1234".to_string()],
             without_cleanup: false,
+            source_rev: None,
             allow_missing_factory_dep: Vec::new(),
             also_submit_json: Vec::new(),
             force: false,
@@ -8267,6 +8297,7 @@ mod tests {
             changes_entry: "- change".to_string(),
             cve: vec![],
             without_cleanup: false,
+            source_rev: None,
             allow_missing_factory_dep: vec![],
             also_submit_json: vec![],
             force: false,
