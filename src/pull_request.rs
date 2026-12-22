@@ -15,7 +15,7 @@ use crate::gitea::{
     GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
     GiteaPullRequestState, GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions,
     ScmsyncRef, ScmsyncUrl, parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir,
-    validate_gitea_base, validate_scmsync_base,
+    validate_gitea_base, validate_gitea_name, validate_scmsync_base,
 };
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::request::{
@@ -1342,8 +1342,12 @@ pub fn check_open_pull_requests(
 /// backend — the OBS arm has no repo to scope to. A
 /// reviewer-group filter is not a field here: it rides the
 /// separate group-aware entry point,
-/// [`PullRequestClient::search_with_reviewer_groups`], so this
-/// struct keeps its shape for existing callers.
+/// [`PullRequestClient::search_with_reviewer_groups`]. The
+/// target set scopes either arm to named target repositories:
+/// the pairs read as OBS project/package on the OBS arm and
+/// Gitea owner/repo on the Gitea arm, and with no backend
+/// named they must be valid in both namespaces — an OBS-only
+/// name needs the OBS backend named (see `targets`).
 #[derive(Debug, Clone, Default)]
 pub struct PullRequestSearch {
     /// Only this backend, or both when unset.
@@ -1359,6 +1363,23 @@ pub struct PullRequestSearch {
     pub reviewer: Option<String>,
     /// Only this Gitea repo, when set; needs the Gitea backend.
     pub repo: Option<(String, String)>,
+    /// Only pull requests targeting one of these repositories,
+    /// as exact `(project, package)` pairs on OBS and
+    /// `(owner, repo)` pairs on Gitea; empty is every target.
+    /// The scope is pushed to the server on OBS (one target
+    /// predicate per pair, never a project/package cross
+    /// product); on Gitea each named repo is listed directly,
+    /// and with a reviewer filter the set applies before any
+    /// read-back of the global search. A caller that already
+    /// knows its target set never pays for an unscoped global
+    /// search. Refused together with `repo`, which
+    /// names the same scope for one Gitea repository. With
+    /// the Gitea arm in scope (no backend, or Gitea) every
+    /// pair must also be a valid Gitea `owner/repo` name: an
+    /// OBS-only name such as `openSUSE:Factory/geectl` needs
+    /// the OBS backend named, and is refused before any arm
+    /// runs otherwise.
+    pub targets: Vec<(String, String)>,
 }
 
 impl PullRequestSearch {
@@ -1383,6 +1404,62 @@ impl PullRequestSearch {
         &self,
         reviewer_groups: &[String],
     ) -> Result<(), GeectlError> {
+        if self.repo.is_some() && !self.targets.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a search names either one repo or a target set, not both: repo is the single-repository spelling of the target scope",
+            ));
+        }
+        for (first, second) in &self.targets {
+            for half in [first, second] {
+                if half.is_empty()
+                    || half
+                        .chars()
+                        .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "a search target names both halves plainly: {first:?}/{second:?} has an empty half or one carrying a slash, whitespace, or a control character"
+                        ),
+                    ));
+                }
+            }
+        }
+        if self.backend != Some(PullRequestBackend::Obs) {
+            // The Gitea arm reads the pairs as owner/repo, so a
+            // pair that cannot be a Gitea name (an OBS project
+            // colon, a package plus) is refused before any arm
+            // runs — never after the OBS hits are collected, and
+            // never as a silent empty Gitea leg. Scope the
+            // search with backend obs for OBS-shaped targets.
+            for (owner, repo) in &self.targets {
+                validate_gitea_name(owner, "owner").map_err(|_| {
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "target {owner:?}/{repo:?} is not a Gitea owner/repo pair: pass --backend obs to search OBS targets only"
+                        ),
+                    )
+                })?;
+                validate_gitea_name(repo, "repo").map_err(|_| {
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "target {owner:?}/{repo:?} is not a Gitea owner/repo pair: pass --backend obs to search OBS targets only"
+                        ),
+                    )
+                })?;
+            }
+        }
+        if let Some((owner, repo)) = &self.repo {
+            // The single-repo spelling of the target scope gets
+            // the same name validation: an invalid pair refuses
+            // here, never as a silent empty retain on the
+            // reviewer path or a late pr_list error without one.
+            validate_gitea_name(owner, "owner")?;
+            validate_gitea_name(repo, "repo")?;
+        }
         if self.repo.is_some() && self.backend != Some(PullRequestBackend::Gitea) {
             return Err(GeectlError::new(
                 ErrorKind::UnsupportedFlagForBackend,
@@ -2084,6 +2161,9 @@ impl<'a> PullRequestClient<'a> {
             if !reviewer_groups.is_empty() {
                 search = search.reviewer_groups(reviewer_groups.to_vec());
             }
+            if !query.targets.is_empty() {
+                search = search.target_pairs(query.targets.clone());
+            }
             for request in &obs.search_requests(&search)? {
                 summaries.push(PullRequestSummary::from_obs(request)?);
             }
@@ -2095,13 +2175,33 @@ impl<'a> PullRequestClient<'a> {
             let wire = gitea_state_for(&query.states);
             // The repo-scoped list has no reviewer filter, so a
             // reviewer-scoped search runs the global search even
-            // with a repo given; the retain below scopes it.
+            // with a repo or a target set given; the retain below
+            // scopes it. Without a reviewer, a target set lists
+            // each named repo directly — never the global search
+            // the scope exists to avoid.
             let mut items = match (&query.repo, &query.reviewer) {
                 (Some((owner, repo)), None) => gitea
                     .pr_list(owner, repo, wire)?
                     .iter()
                     .map(|pr| PullRequestSummary::from_gitea(owner, repo, pr))
                     .collect::<Result<Vec<_>, _>>()?,
+                (None, None) if !query.targets.is_empty() => {
+                    let mut items = Vec::new();
+                    let mut listed: Vec<(String, String)> = Vec::new();
+                    for (owner, repo) in &query.targets {
+                        if listed.iter().any(|(seen_owner, seen_repo)| {
+                            seen_owner.eq_ignore_ascii_case(owner)
+                                && seen_repo.eq_ignore_ascii_case(repo)
+                        }) {
+                            continue;
+                        }
+                        listed.push((owner.clone(), repo.clone()));
+                        for pr in &gitea.pr_list(owner, repo, wire)? {
+                            items.push(PullRequestSummary::from_gitea(owner, repo, pr)?);
+                        }
+                    }
+                    items
+                }
                 _ => {
                     let mut items = Vec::new();
                     let mut read_backs = 0usize;
@@ -2132,7 +2232,7 @@ impl<'a> PullRequestClient<'a> {
                             return Err(GeectlError::new(
                                 ErrorKind::SearchTooBroad,
                                 format!(
-                                    "the global Gitea search read back more than {} pull requests; narrow the search (a creator, a reviewer, a repo, or a state) and retry",
+                                    "the global Gitea search read back more than {} pull requests; narrow the search (a creator, a reviewer, a repo, a target set, or a state) and retry",
                                     Self::GITEA_SEARCH_READ_BACK_CAP
                                 ),
                             ));
@@ -5072,16 +5172,33 @@ fn gitea_state_for(states: &[PullRequestStatus]) -> GiteaPullRequestState {
 }
 
 /// Whether a Gitea summary matches the search's exact states,
-/// creator, and repo. The OBS arm needs no such filter: it
-/// filters server-side.
+/// creator, target set, and repo. The target set compares the
+/// reference's owner/repo, never the target endpoint: the
+/// pre-read-back issue summary carries no endpoints, so an
+/// endpoint compare would drop every item before its read.
+/// Gitea folds login/repo case, so the compare folds it too.
+/// The OBS arm needs no such filter: it filters server-side.
 fn matches_query(summary: &PullRequestSummary, query: &PullRequestSearch) -> bool {
     if !query.states.is_empty() && !query.states.contains(&summary.status) {
         return false;
     }
     if let Some(creator) = &query.creator
-        && summary.author != *creator
+        && !summary.author.eq_ignore_ascii_case(creator)
     {
         return false;
+    }
+    if !query.targets.is_empty() {
+        let in_targets = match &summary.reference {
+            PullRequestRef::Gitea { owner, repo, .. } => {
+                query.targets.iter().any(|(first, second)| {
+                    owner.eq_ignore_ascii_case(first) && repo.eq_ignore_ascii_case(second)
+                })
+            }
+            _ => false,
+        };
+        if !in_targets {
+            return false;
+        }
     }
     if let Some((owner, repo)) = &query.repo {
         let in_repo = match &summary.reference {
@@ -5089,7 +5206,9 @@ fn matches_query(summary: &PullRequestSummary, query: &PullRequestSearch) -> boo
                 owner: summary_owner,
                 repo: summary_repo,
                 ..
-            } => summary_owner == owner && summary_repo == repo,
+            } => {
+                summary_owner.eq_ignore_ascii_case(owner) && summary_repo.eq_ignore_ascii_case(repo)
+            }
             _ => false,
         };
         if !in_repo {
@@ -6917,6 +7036,81 @@ mod tests {
     }
 
     #[test]
+    fn search_obs_pushes_the_target_scope_to_the_server() {
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=%28target%5B%40project%3D%27openSUSE%3AFactory%27%20and%20%40package%3D%27geectl%27%5D%20or%20target%5B%40project%3D%27devel%3Atools%27%20and%20%40package%3D%27freshcrab%27%5D%29%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            states: vec![PullRequestStatus::Open],
+            targets: vec![
+                ("openSUSE:Factory".to_string(), "geectl".to_string()),
+                ("devel:tools".to_string(), "freshcrab".to_string()),
+            ],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+    }
+
+    #[test]
+    fn search_refuses_repo_with_targets_and_empty_target_halves() {
+        let both = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            repo: Some(("openSUSE".to_string(), "geectl".to_string())),
+            targets: vec![("openSUSE".to_string(), "geectl".to_string())],
+            ..Default::default()
+        };
+        assert_eq!(both.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+        for target in [
+            (String::new(), "geectl".to_string()),
+            ("openSUSE:Factory".to_string(), String::new()),
+        ] {
+            let query = PullRequestSearch {
+                targets: vec![target],
+                ..Default::default()
+            };
+            assert_eq!(
+                query.validate().unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        // An OBS-shaped target with the Gitea arm in scope is
+        // refused before any arm runs, naming the OBS spelling;
+        // scoped to OBS it validates.
+        for backend in [None, Some(PullRequestBackend::Gitea)] {
+            let query = PullRequestSearch {
+                backend,
+                targets: vec![("openSUSE:Factory".to_string(), "geectl".to_string())],
+                ..Default::default()
+            };
+            let err = query.validate().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("--backend obs"), "{err}");
+        }
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            targets: vec![("openSUSE:Factory".to_string(), "geectl".to_string())],
+            ..Default::default()
+        };
+        query.validate().unwrap();
+        // The repo field is validated the same way.
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            repo: Some(("devel:tools".to_string(), "geectl".to_string())),
+            ..Default::default()
+        };
+        assert_eq!(
+            query.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn search_obs_pages_past_the_result_limit() {
         // The default OBS search is too broad for the server's
         // configured result limit, so the arm pages: the first
@@ -7180,6 +7374,81 @@ mod tests {
         assert_eq!(summaries[0].target.branch.as_deref(), Some("main"));
         assert_eq!(summaries[1].source.repository, "scarabeusiv/geectl");
         assert_eq!(summaries[1].target.repository, "openSUSE/geectl");
+    }
+
+    #[test]
+    fn search_gitea_target_set_lists_each_named_repo() {
+        // No reviewer: each named repo is listed directly, a
+        // case-variant duplicate lists once, and no global
+        // issue search is canned or attempted.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls?state=open&page=1&limit=50",
+            &format!("[{PR_JSON}]"),
+        );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open],
+            targets: vec![
+                ("openSUSE".to_string(), "geectl".to_string()),
+                ("opensuse".to_string(), "geectl".to_string()),
+            ],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].target.repository, "openSUSE/geectl");
+    }
+
+    #[test]
+    fn search_gitea_reviewer_target_scope_retains_before_read_back() {
+        // With a reviewer the global search runs; the target
+        // set compares the reference (the issue summary has no
+        // endpoints yet), case-insensitively, before read-back.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeus_iv\"}",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
+                &format!("[{}]", issue_json(122, "open", false, "scarabeusiv")),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open],
+            reviewer: Some("scarabeus_iv".to_string()),
+            targets: vec![("opensuse".to_string(), "geectl".to_string())],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].target.repository, "openSUSE/geectl");
+        // A target set without the repo drops it with no
+        // read-back canned.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                "{\"login\": \"scarabeus_iv\"}",
+            )
+            .with_get(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
+            &format!("[{}]", issue_json(122, "open", false, "scarabeusiv")),
+        );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            targets: vec![("openSUSE".to_string(), "freshcrab".to_string())],
+            ..query
+        };
+        assert!(client.search(&query).unwrap().summaries.is_empty());
     }
 
     #[test]
@@ -14792,6 +15061,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             creator: None,
             reviewer: None,
             repo: None,
+            targets: Vec::new(),
         };
         assert!(query.validate().is_ok());
     }

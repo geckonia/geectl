@@ -65,6 +65,7 @@
 use crate::auth::{OBS_USERNAME_VAR, obs_alias_vars, snapshot_env};
 use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
+use crate::cli_pull_request::parse_search_target;
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
@@ -137,6 +138,12 @@ pub enum RequestCommand {
         /// Only requests with an action to these target packages.
         #[arg(long)]
         target_package: Vec<String>,
+        /// Only requests targeting exactly this
+        /// `project/package` pair; repeat for a target set.
+        /// Pairs never cross-admit, unlike `--target-project`
+        /// with `--target-package`.
+        #[arg(long)]
+        target: Vec<String>,
         /// Only requests filed by these users.
         #[arg(long)]
         creator: Vec<String>,
@@ -937,6 +944,7 @@ pub fn run_with_reviewer_groups(
             source_package,
             target_project,
             target_package,
+            target,
             creator,
             who,
             reviewer,
@@ -965,6 +973,7 @@ pub fn run_with_reviewer_groups(
                 ("source-package", &source_package),
                 ("target-project", &target_project),
                 ("target-package", &target_package),
+                ("target", &target),
                 ("creator", &creator),
                 ("who", &who),
                 ("reviewer", &reviewer),
@@ -984,6 +993,7 @@ pub fn run_with_reviewer_groups(
                     source_package,
                     target_project,
                     target_package,
+                    target,
                     creator,
                     who,
                     reviewer,
@@ -1037,6 +1047,7 @@ pub fn run_with_reviewer_groups(
                     vec![],
                     vec![],
                     vec![],
+                    Vec::new(),
                     vec![],
                     vec![],
                     vec![],
@@ -2027,6 +2038,7 @@ fn build_search(
     source_package: Vec<String>,
     target_project: Vec<String>,
     target_package: Vec<String>,
+    target: Vec<String>,
     creator: Vec<String>,
     who: Vec<String>,
     reviewer: Vec<String>,
@@ -2051,6 +2063,10 @@ fn build_search(
     for value in &state {
         states.push(parse_state(value)?);
     }
+    let mut target_pairs = Vec::new();
+    for value in &target {
+        target_pairs.push(parse_search_target(value, "project/package")?);
+    }
     let mut search = RequestSearch::new()
         .request_ids(request_ids)
         .projects(project)
@@ -2059,6 +2075,7 @@ fn build_search(
         .source_packages(source_package)
         .target_projects(target_project)
         .target_packages(target_package)
+        .target_pairs(target_pairs)
         .creators(creator)
         .who(who)
         .reviewers(reviewer)
@@ -6911,6 +6928,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
             false,
             None,
@@ -6922,6 +6940,7 @@ mod tests {
             assert!(expr.contains(state), "default match names {state}: {expr}");
         }
         let search = build_search(
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -6965,6 +6984,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec!["alice".to_string()],
             Vec::new(),
             Vec::new(),
@@ -6995,6 +7015,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec!["factory-maintainers".to_string()],
             Vec::new(),
             Vec::new(),
@@ -7012,8 +7033,63 @@ mod tests {
     }
 
     #[test]
+    fn build_search_wires_target_pairs_and_rejects_malformed_targets() {
+        let build = |target: Vec<String>| {
+            build_search(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                target,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                None,
+                None,
+            )
+        };
+        // A named pair reaches `target_pairs`: the match names
+        // the exact project/package predicate, never the
+        // separate target-project/target-package lists.
+        let search = build(vec![
+            "openSUSE:Factory/geectl".to_string(),
+            "devel:tools/freshcrab".to_string(),
+        ])
+        .expect("a target search builds");
+        let expr = search.match_expr().expect("a match builds");
+        assert!(
+            expr.contains(
+                "(target[@project='openSUSE:Factory' and @package='geectl'] \
+                 or target[@project='devel:tools' and @package='freshcrab'])"
+            ),
+            "exact target pairs in match: {expr}"
+        );
+        for malformed in ["a/b/c", "/b", "a/", "ab"] {
+            let err =
+                build(vec![malformed.to_string()]).expect_err("a malformed --target is refused");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains(&format!(
+                    "invalid --target {malformed:?}: expected project/package"
+                )),
+                "OBS diagnostic for {malformed:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn build_search_passes_reviewer_and_group_through() {
         let search = build_search(
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -9352,6 +9428,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            Vec::new(),
             vec![],
             vec![],
             vec![],
@@ -9387,6 +9464,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            Vec::new(),
             vec![],
             vec![],
             vec![],

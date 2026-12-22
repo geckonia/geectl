@@ -38,7 +38,7 @@ carries a comment's own text.
 | Subcommand | Agent use |
 |---|---|
 | `pull-request show <REF>` | Read one pull request: state, source and target, reviews, labels |
-| `pull-request search [--backend obs\|gitea] [--state …] [--creator …] [--reviewer …] [--reviewer-group …] [--repo …]` | Triage: what is open, by state, author, or requested review, on either backend or both |
+| `pull-request search [--backend obs\|gitea] [--state …] [--creator …] [--reviewer …] [--reviewer-group …] [--repo …] [--target …]` | Triage: what is open, by state, author, or requested review, on either backend or both |
 | `pull-request approve <REF> [--comment …] [--user\|--group\|--project\|--package …]` | Approve the review |
 | `pull-request request-changes <REF> [--comment …] [--user\|--group\|--project\|--package …]` | Ask for changes on the review |
 | `pull-request comment <REF> --body … [--parent …]` | Comment on the pull request; `--parent` threads the reply on OBS |
@@ -61,8 +61,14 @@ requested of the token owner's login, server-side (`review_requested`).
 `--reviewer-group` filters by an open review addressed to a group, OBS
 only — the Gitea arm has no group filter, so a group filter with
 `--backend gitea`, or unscoped with a Gitea client present, is refused.
-`--repo` scopes the Gitea arm to one repo; otherwise the Gitea arm uses
-the global search.
+`--repo` scopes the Gitea arm to one repo. `--target` scopes either arm
+to a set of exact target repositories (`project/package` on OBS,
+`owner/repo` on Gitea): the OBS arm pushes one target predicate per
+pair to the server, the Gitea arm lists each named repo directly, and
+with `--reviewer` the set filters the global search before read-back.
+An OBS-shaped target with the Gitea arm in scope is refused before any
+arm runs, naming `--backend obs`. Without a repo or target scope the
+Gitea arm uses the global search.
 
 The global Gitea search reads each surviving pull request back for
 its endpoints — the search answer carries no head/base — after the
