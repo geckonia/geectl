@@ -2328,7 +2328,7 @@ mod tests {
         );
         let cli = parse(&["osc", "log"]);
         let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"WP".to_string()));
+        assert!(to_std(run_step(&plan)).iter().any(|i| i == "WP"));
     }
 
     #[test]
@@ -2428,8 +2428,8 @@ mod tests {
         ]);
         let plan = translate(&cli, &ctx_msg(&[], &no_wc, "msg")).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(!argv.contains(&"--without-cleanup".to_string()));
-        assert!(argv.contains(&"--live".to_string()));
+        assert!(!argv.iter().any(|i| i == "--without-cleanup"));
+        assert!(argv.iter().any(|i| i == "--live"));
     }
 
     #[test]
@@ -2437,10 +2437,10 @@ mod tests {
         let cli = parse(&["osc", "sr", "TP", "-m", "msg"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--source-project=WP".to_string()));
-        assert!(argv.contains(&"--target-project=TP".to_string()));
+        assert!(argv.iter().any(|i| i == "--source-project=WP"));
+        assert!(argv.iter().any(|i| i == "--target-project=TP"));
         // The destination package defaults to the source package.
-        assert!(argv.contains(&"--target-package=WQ".to_string()));
+        assert!(argv.iter().any(|i| i == "--target-package=WQ"));
     }
 
     #[test]
@@ -2448,7 +2448,7 @@ mod tests {
         let cli = parse(&["osc", "sr", "SP", "SPKG", "TP", "-m", "msg"]);
         let plan = translate(&cli, &ctx_msg(&[], &no_wc, "msg")).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--target-package=SPKG".to_string()));
+        assert!(argv.iter().any(|i| i == "--target-package=SPKG"));
     }
 
     #[test]
@@ -2467,16 +2467,28 @@ mod tests {
         // --cleanup keeps geectl's delete-on-accept default: no flag emitted.
         let cli = parse(&["osc", "sr", "TP", "-m", "msg", "--cleanup"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
-        assert!(!to_std(run_step(&plan)).contains(&"--without-cleanup".to_string()));
+        assert!(
+            !to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--without-cleanup")
+        );
         // Plain `sr` sends no sourceupdate in osc (the branch
         // survives); geectl defaults the other way, so the shim
         // selects update explicitly.
         let cli = parse(&["osc", "sr", "TP", "-m", "msg"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--without-cleanup".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--without-cleanup")
+        );
         let cli = parse(&["osc", "sr", "TP", "-m", "msg", "--no-cleanup"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--without-cleanup".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--without-cleanup")
+        );
         let cli = parse(&["osc", "sr", "TP", "-m", "msg", "--cleanup", "--no-cleanup"]);
         let err = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap_err();
         assert!(err.context.contains("mutually exclusive"));
@@ -2486,7 +2498,7 @@ mod tests {
     fn sr_diff_is_a_dry_run() {
         let cli = parse(&["osc", "sr", "TP", "-m", "msg", "-d"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "msg")).unwrap();
-        assert!(!to_std(run_step(&plan)).contains(&"--live".to_string()));
+        assert!(!to_std(run_step(&plan)).iter().any(|i| i == "--live"));
     }
 
     #[test]
@@ -2573,7 +2585,11 @@ mod tests {
         );
         let cli = parse(&["osc", "rbl", "R", "A", "--lastsucceeded"]);
         let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--last-succeeded".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--last-succeeded")
+        );
         let cli = parse(&["osc", "rbl", "R", "A", "--last", "--lastsucceeded"]);
         let err = translate(&cli, &ctx(&[], &some_wc)).unwrap_err();
         assert!(err.context.contains("not both"));
@@ -2655,7 +2671,7 @@ mod tests {
         let cli = parse(&["osc", "mbranch", "foo", "TGT"]);
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--target-project=TGT".to_string()));
+        assert!(argv.iter().any(|i| i == "--target-project=TGT"));
         // Both forms at once is ambiguous: pick one.
         let cli = parse(&["osc", "mbranch", "foo", "TGT", "--target-project", "U"]);
         let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();
@@ -2742,7 +2758,7 @@ mod tests {
             );
             let cli = parse(&["osc", verb]);
             let plan = translate(&cli, &ctx(&[], &some_wc)).unwrap();
-            assert!(to_std(run_step(&plan)).contains(&"--package=WQ".to_string()));
+            assert!(to_std(run_step(&plan)).iter().any(|i| i == "--package=WQ"));
         }
     }
 
@@ -2787,7 +2803,7 @@ mod tests {
         let cli = parse(&["osc", "mr", "SP", "a", "REL", "-m", "fix"]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--release-project=REL".to_string()));
+        assert!(argv.iter().any(|i| i == "--release-project=REL"));
         // --incident suffixes the looked-up project.
         let cli = parse(&[
             "osc",
@@ -2802,7 +2818,7 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--target-project=M:7".to_string()));
+        assert!(argv.iter().any(|i| i == "--target-project=M:7"));
         // --incident-project wins outright.
         let cli = parse(&[
             "osc",
@@ -2817,7 +2833,7 @@ mod tests {
         ]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"--target-project=IP".to_string()));
+        assert!(argv.iter().any(|i| i == "--target-project=IP"));
     }
 
     #[test]
@@ -2838,8 +2854,8 @@ mod tests {
         let cli = parse(&["osc", "mr", "SP", "a", "REL", "-s", "42", "-m", "fix"]);
         let plan = translate(&cli, &mr_ctx).unwrap();
         let argv = to_std(run_step(&plan));
-        assert!(argv.contains(&"refile-maintenance-incident".to_string()));
-        assert!(argv.contains(&"--supersede=42".to_string()));
+        assert!(argv.iter().any(|i| i == "refile-maintenance-incident"));
+        assert!(argv.iter().any(|i| i == "--supersede=42"));
     }
 
     #[test]
@@ -2907,7 +2923,7 @@ mod tests {
                 .count(),
             2
         );
-        assert!(argv.contains(&"--release-project=RP".to_string()));
+        assert!(argv.iter().any(|i| i == "--release-project=RP"));
     }
 
     #[test]
@@ -2917,7 +2933,11 @@ mod tests {
         // `=` form survives the second parse.
         let cli = parse(&["osc", "sr", "TP", "-m", "- fix it"]);
         let plan = translate(&cli, &ctx_msg(&[], &some_wc, "- fix it")).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--description=- fix it".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--description=- fix it")
+        );
     }
 
     #[test]
@@ -2935,7 +2955,11 @@ mod tests {
         }
         let cli = parse(&["osc", "sr", "SP", "SQ", "TP", "TQ", "-F", "msg.txt"]);
         let plan = translate(&cli, &file_ctx()).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--description=canned".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--description=canned")
+        );
         // -F and -m together is an error, not a merge.
         let cli = parse(&[
             "osc", "sr", "SP", "SQ", "TP", "TQ", "-F", "msg.txt", "-m", "x",
@@ -2996,7 +3020,7 @@ mod tests {
             .filter(|a| a.starts_with("--source-package="))
             .count();
         assert_eq!(count, 1);
-        assert!(argv.contains(&"--release-project=RP".to_string()));
+        assert!(argv.iter().any(|i| i == "--release-project=RP"));
     }
 
     #[test]
@@ -3306,7 +3330,7 @@ mod tests {
             let plan = translate(&cli, &ctx_msg(&[], &some_wc, "x")).unwrap();
             let argv = to_std(run_step(&plan));
             for token in *tokens {
-                assert!(argv.contains(&token.to_string()), "{args:?}: {argv:?}");
+                assert!(argv.iter().any(|i| i == *token), "{args:?}: {argv:?}");
             }
             second_parse(run_step(&plan));
         }
@@ -3329,7 +3353,7 @@ mod tests {
             "--source-package=-a",
             "--release-project=-RP",
         ] {
-            assert!(argv.contains(&token.to_string()), "{argv:?}");
+            assert!(argv.iter().any(|i| i == token), "{argv:?}");
         }
         second_parse(run_step(&plan));
 
@@ -3532,7 +3556,11 @@ mod tests {
             "IP",
         ]);
         let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--with-cleanup")
+        );
         // Another user's tree, same login: no auto-cleanup.
         let cli = parse(&[
             "osc",
@@ -3546,10 +3574,18 @@ mod tests {
             "IP",
         ]);
         let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
-        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        assert!(
+            !to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--with-cleanup")
+        );
         // No login known (a token carries none): no auto-cleanup.
         let plan = translate(&cli, &login_ctx(None)).unwrap();
-        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        assert!(
+            !to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--with-cleanup")
+        );
         // Explicit --cleanup still opts in on a foreign tree.
         let cli = parse(&[
             "osc",
@@ -3564,7 +3600,11 @@ mod tests {
             "--cleanup",
         ]);
         let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        assert!(
+            to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--with-cleanup")
+        );
     }
 
     #[test]
@@ -3594,7 +3634,11 @@ mod tests {
             "IP",
         ]);
         let plan = translate(&cli, &ctx).unwrap();
-        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        assert!(
+            !to_std(run_step(&plan))
+                .iter()
+                .any(|i| i == "--with-cleanup")
+        );
     }
 
     #[test]
@@ -3768,7 +3812,9 @@ mod tests {
             let cli = parse(argv);
             let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
             assert!(
-                to_std(run_step(&plan)).contains(&"--comment=- bullet".to_string()),
+                to_std(run_step(&plan))
+                    .iter()
+                    .any(|i| i == "--comment=- bullet"),
                 "{argv:?}"
             );
         }
@@ -3804,7 +3850,7 @@ mod tests {
         // Positional and `-P` naming the same project agree.
         let cli = parse(&["osc", "rq", "approvenew", "P", "-P", "P"]);
         let plan = translate(&cli, &ctx(&[], &no_wc)).unwrap();
-        assert!(to_std(run_step(&plan)).contains(&"P".to_string()));
+        assert!(to_std(run_step(&plan)).iter().any(|i| i == "P"));
         // Two different projects refuse instead of picking one.
         let cli = parse(&["osc", "rq", "approvenew", "P", "-P", "Q"]);
         let err = translate(&cli, &ctx(&[], &no_wc)).unwrap_err();

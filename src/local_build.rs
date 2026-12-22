@@ -9052,7 +9052,7 @@ impl<'a> LocalBuild<'a> {
             if repo != IMAGE_REPOSITORY || digest == "<none>" {
                 continue;
             }
-            if seen.contains(&digest.to_string()) {
+            if seen.iter().any(|i| i == digest) {
                 continue;
             }
             seen.push(digest.to_string());

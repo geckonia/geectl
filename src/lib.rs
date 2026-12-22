@@ -101,13 +101,24 @@ pub mod branch_marker;
 pub mod buildcrab;
 pub mod changelog;
 pub mod checkout_record;
+// Beta clippy large_unopt_stack_frames fires on the clap derive
+// parser frames in the modules allowed below; the allow sits on
+// the module because the lint fires in the derive-generated impl,
+// where an enum-level allow does not reach.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli;
 pub mod cli_arms;
 pub mod cli_branch;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli_build;
 pub mod cli_changelog;
 pub mod cli_check;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli_gitea;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli_local_build;
 pub mod cli_maintenance;
 pub mod cli_meta;
@@ -115,7 +126,11 @@ pub mod cli_person;
 pub mod cli_prjconf;
 pub mod cli_ptf;
 pub mod cli_pull_request;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli_remote;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli_request;
 pub mod cli_service;
 pub mod cli_working_copy;
@@ -135,6 +150,8 @@ pub mod meta;
 pub mod metrics;
 pub mod obs;
 pub mod obs_name;
+// Derive parser frame; see the note above pub mod cli.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod osc_shim;
 pub mod oscrc;
 pub mod path_encoding;

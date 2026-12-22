@@ -2625,7 +2625,6 @@ mod tests {
     }
 
     #[test]
-
     fn carries_missing_historical_revision_is_not_carried() {
         // A missing historical revision, at the `carries` level:
         // the listing 404s and the authenticated meta read 404s

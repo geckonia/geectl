@@ -2586,8 +2586,14 @@ mod tests {
         let dry_run = DryRun::new(false);
         let (extracted, deleted) = stage_import_files(&wc, &files, true, &dry_run).unwrap();
         assert_eq!(extracted, ["foo.spec"]);
-        assert!(deleted.contains(&"Foo.spec".to_string()), "{deleted:?}");
-        assert!(deleted.contains(&"stale.txt".to_string()), "{deleted:?}");
+        assert!(
+            deleted.iter().any(|i: &String| i == "Foo.spec"),
+            "{deleted:?}"
+        );
+        assert!(
+            deleted.iter().any(|i: &String| i == "stale.txt"),
+            "{deleted:?}"
+        );
         assert_eq!(working_copy::tracked_files(&wc).unwrap(), ["foo.spec"]);
         assert_eq!(
             git_out(&dir.0, &["show", ":foo.spec"]),
