@@ -1120,20 +1120,29 @@ fn submit_text(
 ) -> String {
     if dry_run.enabled() {
         match target {
-            MaintenanceTarget::Obs(payload) => format!(
-                "dry-run: would file a maintenance incident for {}/{} to {}",
-                payload.source_project(),
-                payload.source_packages().join(", "),
-                payload.target_project()
-            ),
+            MaintenanceTarget::Obs(payload) => {
+                let pins = crate::cli_request::source_revs_text_suffix(payload.source_revs());
+                format!(
+                    "dry-run: would file a maintenance incident for {}/{} to {}{pins}",
+                    payload.source_project(),
+                    payload.source_packages().join(", "),
+                    payload.target_project()
+                )
+            }
             MaintenanceTarget::Gitea {
                 owner,
                 repo,
                 options,
-            } => format!(
-                "dry-run: would open a pull request for {owner}/{repo} from {} to {}",
-                options.head, options.base
-            ),
+            } => {
+                let pin = match &options.expected_head_sha {
+                    Some(expected) => format!(" pinned at head {expected}"),
+                    None => String::new(),
+                };
+                format!(
+                    "dry-run: would open a pull request for {owner}/{repo} from {} to {}{pin}",
+                    options.head, options.base
+                )
+            }
         }
     } else {
         match submitted {
@@ -1869,6 +1878,45 @@ mod tests {
         let err = submit_target_gitea(&args).expect_err("an OBS flag on a Gitea filing must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--with-cleanup"));
+    }
+
+    #[test]
+    fn submit_target_carries_the_checked_revision_pins() {
+        let mut args = obs_submit_args();
+        args.source_rev = vec!["foo=42".to_string()];
+        match submit_target_obs(&args) {
+            Ok(MaintenanceTarget::Obs(payload)) => {
+                assert_eq!(
+                    payload.source_revs(),
+                    [("foo".to_string(), "42".to_string())]
+                );
+            }
+            Ok(_) => panic!("wrong target"),
+            Err(err) => panic!("a pinned OBS filing must build: {err}"),
+        }
+        let mut args = gitea_submit_args();
+        args.expected_head_sha = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        match submit_target_gitea(&args) {
+            Ok(MaintenanceTarget::Gitea { options, .. }) => {
+                assert_eq!(
+                    options.expected_head_sha.as_deref(),
+                    Some("0123456789abcdef0123456789abcdef01234567")
+                );
+            }
+            Ok(_) => panic!("wrong target"),
+            Err(err) => panic!("a pinned Gitea filing must build: {err}"),
+        }
+        // Each pin flag on the other arm refuses, naming it.
+        let mut args = obs_submit_args();
+        args.expected_head_sha = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let err = submit_target_obs(&args).expect_err("--expected-head-sha is Gitea-only");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--expected-head-sha"));
+        let mut args = gitea_submit_args();
+        args.source_rev = vec!["foo=42".to_string()];
+        let err = submit_target_gitea(&args).expect_err("--source-rev is OBS-only");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--source-rev"));
     }
 
     #[test]
