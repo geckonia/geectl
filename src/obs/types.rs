@@ -458,6 +458,12 @@ pub struct DirectoryListing {
     pub link_xsrcmd5: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
+    /// Its `xsrcmd5`, when present, names the final service
+    /// output: on a plain listing it is the identity a caller
+    /// capturing an expanded identity compares against the
+    /// expanded listing's `srcmd5` — the service pairing, and
+    /// on a service-only source the only one, since
+    /// `link_xsrcmd5` is absent there.
     pub serviceinfo: Option<ServiceState>,
     /// Source md5 of the listing (`srcmd5` attribute on the
     /// `<directory>` element), when the listing carries one.
