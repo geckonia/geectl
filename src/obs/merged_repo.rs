@@ -2598,7 +2598,7 @@ mod tests {
         let primary = zstd::encode_all(primary.as_bytes(), 3).unwrap();
         let filelists = filelists.as_bytes();
         let repomd = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data><data type=\"filelists\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-filelists.xml\"/><size>{}</size></data></repomd>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000000</revision><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data><data type=\"filelists\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-filelists.xml\"/><size>{}</size></data></repomd>",
             sha512_hex(&primary),
             primary.len(),
             sha512_hex(filelists),
@@ -2727,6 +2727,224 @@ mod tests {
             "mirror downloads must not carry credentials: {:?}",
             http.mirror_calls()
         );
+    }
+
+    #[test]
+    fn repo_snapshot_identity_is_a_cheap_repomd_probe() {
+        let http = merged_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let identity = client
+            .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+            .unwrap();
+        assert_eq!(identity.project, "openSUSE:Tumbleweed");
+        assert_eq!(identity.repository, "standard");
+        assert_eq!(identity.arch, "x86_64");
+        assert_eq!(identity.sources.len(), 1, "{identity:?}");
+        let source = &identity.sources[0];
+        assert_eq!(source.url, "https://download.example.com/tumbleweed/repo/oss");
+        assert_eq!(source.arch.as_deref(), Some("x86_64"));
+        assert_eq!(source.archfilter, None);
+        assert_eq!(source.repomd_revision.as_deref(), Some("1700000000"));
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        assert_eq!(source.primary_checksum.algorithm, "sha512");
+        assert_eq!(source.primary_checksum.value, sha512_hex(&primary));
+        assert_eq!(source.filelists_checksum.algorithm, "sha512");
+        assert_eq!(
+            source.filelists_checksum.value,
+            sha512_hex(filelists_fixture().as_bytes())
+        );
+        // Cheap: the probe downloads repomd only, never the
+        // primary or filelists metadata it identifies.
+        let calls: Vec<&str> = http
+            .mirror_calls()
+            .iter()
+            .map(|(url, _)| url.as_str())
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml"]
+        );
+    }
+
+    #[test]
+    fn target_repo_snapshot_and_cell_carry_the_probe_identity() {
+        let http = merged_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let identity = client
+            .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+            .unwrap();
+        let snapshot = client
+            .target_repo_snapshot("openSUSE:Tumbleweed", "standard", "x86_64")
+            .unwrap();
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.identity, identity);
+        let target: Vec<(&str, &str)> = snapshot
+            .binaries
+            .iter()
+            .map(|binary| (binary.name.as_str(), binary.arch.as_str()))
+            .collect();
+        assert_eq!(
+            target,
+            vec![("bash", "x86_64"), ("bash-doc", "noarch"), ("bash", "i586")]
+        );
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells[0].target_identity, identity);
+        assert_eq!(cells[0].target, snapshot.binaries);
+    }
+
+    #[test]
+    fn repo_snapshot_identity_unreadable_source_is_an_error_never_partial() {
+        // One readable source beside one whose repomd cannot be
+        // read: no partial identity is ever returned.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+                .is_err()
+        );
+        assert!(
+            client
+                .target_repo_snapshot("openSUSE:Tumbleweed", "standard", "x86_64")
+                .is_err()
+        );
+        // No reachable source is an error, never an empty
+        // identity that reads as proven.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .repo_snapshot_identity("openSUSE:Factory", "standard", "x86_64")
+            .unwrap_err();
+        assert!(err.context.contains("no published repodata"), "{}", err.context);
+        // An unsupported repotype beside a readable source is
+        // an error for the probe exactly as for the snapshot.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"deb\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            client
+                .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repo_snapshot_identity_rejects_unverifiable_metadata() {
+        // A repomd naming no filelists, or a checksum the
+        // snapshot read cannot verify (unsupported algorithm,
+        // wrong hex shape), is an error at probe time: an
+        // identity for metadata that can never be read proven
+        // must not exist.
+        for repomd in [
+            "<repomd><data type=\"primary\"><checksum type=\"sha512\">".to_string()
+                + &"a".repeat(128)
+                + "</checksum><location href=\"repodata/x-primary.xml.zst\"/></data></repomd>",
+            "<repomd><data type=\"primary\"><checksum type=\"md5\">".to_string()
+                + &"a".repeat(32)
+                + "</checksum><location href=\"repodata/x-primary.xml.zst\"/></data><data type=\"filelists\"><checksum type=\"sha512\">"
+                + &"b".repeat(128)
+                + "</checksum><location href=\"repodata/x-filelists.xml\"/></data></repomd>",
+            "<repomd><data type=\"primary\"><checksum type=\"sha512\">abc</checksum><location href=\"repodata/x-primary.xml.zst\"/></data><data type=\"filelists\"><checksum type=\"sha512\">"
+                .to_string()
+                + &"b".repeat(128)
+                + "</checksum><location href=\"repodata/x-filelists.xml\"/></data></repomd>",
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                    &target_meta(
+                        "<download arch=\"x86_64\" url=\"https://download.example.com/repo\" repotype=\"rpmmd\"/>",
+                    ),
+                )
+                .with_mirror_file(
+                    "https://download.example.com/repo/repodata/repomd.xml",
+                    repomd.as_bytes(),
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            assert!(
+                client
+                    .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+                    .is_err(),
+                "{repomd}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_snapshot_identity_is_sorted_and_binds_the_archfilter() {
+        // Sources sort by URL whatever the download order, and
+        // the archfilter that decides which rows the snapshot
+        // carries is part of the identity: the same repodata
+        // under a different filter is a different snapshot.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let identity_for = |downloads: &str| {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(downloads),
+            );
+            let http = with_source(
+                http,
+                "https://download.example.com/b",
+                &primary_doc(&rows),
+                &filelists_doc(&rows),
+            );
+            let http = with_source(
+                http,
+                "https://download.example.com/a",
+                &primary_doc(&rows),
+                &filelists_doc(&rows),
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            client
+                .repo_snapshot_identity("openSUSE:Tumbleweed", "standard", "x86_64")
+                .unwrap()
+        };
+        let identity = identity_for(
+            "<download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+        );
+        let urls: Vec<&str> = identity
+            .sources
+            .iter()
+            .map(|source| source.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://download.example.com/a",
+                "https://download.example.com/b"
+            ]
+        );
+        let filtered = identity_for(
+            "<download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"><archfilter>x86_64,-i586</archfilter></download><download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+        );
+        assert_ne!(identity, filtered);
     }
 
     #[test]
