@@ -808,7 +808,8 @@ pub struct GiteaIssueRepository {
 
 /// A Gitea pull-request review: only the fields the read
 /// operations need are modelled — the id, the reviewer, the
-/// state, the body, the dismissed flag, and when it was submitted. Shaped
+/// state, the body, the commit the review was recorded
+/// against, the dismissed flag, and when it was submitted. Shaped
 /// like Gitea 1.24.7 answers (`GET
 /// /api/v1/repos/{owner}/{repo}/pulls/{n}/reviews`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -833,6 +834,16 @@ pub struct GiteaReview {
     /// The review body; `None` when it carries none.
     #[serde(default)]
     pub body: Option<String>,
+    /// The head commit the review was recorded against, when
+    /// the server records one: a verdict is current only while
+    /// the pull request head still carries this commit.
+    /// `None` when the wire carries none (an outstanding ask,
+    /// or a review recorded without a pin). Reads through
+    /// `pr_reviews`/`pr_review` are validated and normalized
+    /// to lowercase; a malformed value is a server error,
+    /// never silently dropped.
+    #[serde(default)]
+    pub commit_id: Option<String>,
     /// Whether a maintainer dismissed the review.
     #[serde(default)]
     pub dismissed: bool,
@@ -1586,6 +1597,28 @@ pub(crate) fn validate_head_sha(sha: &str) -> Result<String, GeectlError> {
             ErrorKind::InvalidInput,
             format!("an expected head SHA is a full 40- or 64-character hex commit id: {sha:?}"),
         ))
+    }
+}
+
+/// Validate a review's recorded commit as the server sent it:
+/// absent or empty reads as no recorded commit, a full hex
+/// commit id reads back normalized to lowercase, and anything
+/// else is a server error — a malformed pin dropped silently
+/// would read as unpinned, so the verdict could never be
+/// judged current or stale.
+pub(crate) fn validated_review_commit_id(
+    commit_id: Option<&str>,
+) -> Result<Option<String>, GeectlError> {
+    match commit_id.map(str::trim).filter(|commit| !commit.is_empty()) {
+        None => Ok(None),
+        Some(commit) => validate_head_sha(commit).map(Some).map_err(|_| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea review commit_id {commit:?}: not a full 40- or 64-character hex commit id"
+                ),
+            )
+        }),
     }
 }
 
@@ -4996,7 +5029,7 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
-        self.list_paged::<GiteaReview>(
+        let mut reviews = self.list_paged::<GiteaReview>(
             &[
                 "api",
                 "v1",
@@ -5010,7 +5043,11 @@ impl<'a> GiteaClient<'a> {
             &[],
             &format!("reviews of pull request {owner}/{repo}#{number}"),
             "the list is bounded at 500 entries",
-        )
+        )?;
+        for review in &mut reviews {
+            review.commit_id = validated_review_commit_id(review.commit_id.as_deref())?;
+        }
+        Ok(reviews)
     }
 
     /// Submit a review event on a pull request (`POST
@@ -5067,7 +5104,7 @@ impl<'a> GiteaClient<'a> {
             &[],
         );
         let response = self.http.post_json_with(&url, &body, &self.credentials)?;
-        let review: GiteaReview = serde_json::from_str(&response).map_err(|err| {
+        let mut review: GiteaReview = serde_json::from_str(&response).map_err(|err| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -5075,6 +5112,7 @@ impl<'a> GiteaClient<'a> {
                 ),
             )
         })?;
+        review.commit_id = validated_review_commit_id(review.commit_id.as_deref())?;
         Ok(Some(review))
     }
 
@@ -12493,6 +12531,33 @@ mod tests {
     }
 
     #[test]
+    fn pr_reviews_carries_the_recorded_commit_id() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+            r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "commit_id": "E490820BFABF010F5F267335067A52757ACA72AF", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"id": 2, "user": {"login": "mimi1vx"}, "state": "REQUEST_REVIEW", "body": "", "commit_id": "", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#,
+        );
+        let reviews = client(&http).pr_reviews("openSUSE", "geectl", 122).unwrap();
+        assert_eq!(
+            reviews[0].commit_id.as_deref(),
+            Some("e490820bfabf010f5f267335067a52757aca72af")
+        );
+        // An empty wire value is no recorded commit, not a pin.
+        assert_eq!(reviews[1].commit_id, None);
+    }
+
+    #[test]
+    fn pr_reviews_malformed_commit_id_is_a_server_error() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+            r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "", "commit_id": "e490820b", "dismissed": false}]"#,
+        );
+        let err = client(&http)
+            .pr_reviews("openSUSE", "geectl", 122)
+            .expect_err("a malformed commit_id must fail, not read as unpinned");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
     fn pr_reviews_missing_state_is_a_server_error() {
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12513,6 +12578,7 @@ mod tests {
         let reviews = client(&http).pr_reviews("openSUSE", "geectl", 122).unwrap();
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].id, None);
+        assert_eq!(reviews[0].commit_id, None);
     }
 
     #[test]
@@ -12627,7 +12693,7 @@ mod tests {
     fn pr_review_with_commit_id_sends_it() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews",
-            &review_json("plusky", "APPROVED", "Looks good."),
+            r#"{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "commit_id": "e490820bfabf010f5f267335067a52757aca72af", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}"#,
         );
         let review = client(&http)
             .pr_review(
@@ -12636,18 +12702,23 @@ mod tests {
                 122,
                 GiteaReviewEvent::Approve,
                 Some("Looks good."),
-                Some("e490820bfabf010f5f267335067a52757aca72af2f"),
+                Some("e490820bfabf010f5f267335067a52757aca72af"),
                 &DryRun::new(false),
             )
             .unwrap()
             .unwrap();
         assert_eq!(review.user.as_ref().unwrap().login, "plusky");
         assert_eq!(review.state, "APPROVED");
+        // The recorded pin reads back on the created review.
+        assert_eq!(
+            review.commit_id.as_deref(),
+            Some("e490820bfabf010f5f267335067a52757aca72af")
+        );
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].1,
-            r#"{"event":"APPROVED","body":"Looks good.","commit_id":"e490820bfabf010f5f267335067a52757aca72af2f"}"#
+            r#"{"event":"APPROVED","body":"Looks good.","commit_id":"e490820bfabf010f5f267335067a52757aca72af"}"#
         );
     }
 

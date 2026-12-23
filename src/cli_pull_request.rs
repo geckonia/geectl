@@ -3562,6 +3562,13 @@ fn render_pull_request_text(pr: &PullRequest) -> String {
                 strip_terminal_controls_marked(&review.comment)
             ));
         }
+        if let Some(commit_id) = &review.commit_id {
+            lines.push(format!(
+                "review {} commit: {}",
+                index + 1,
+                strip_terminal_controls(commit_id)
+            ));
+        }
         if let Some(when) = &review.when {
             lines.push(format!("review {} at: {}", index + 1, when));
         }
@@ -3767,7 +3774,7 @@ mod tests {
     const PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
 
     /// Two reviews, shaped like Gitea 1.24.7 answers.
-    const REVIEWS_JSON: &str = r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"id": 2, "user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
+    const REVIEWS_JSON: &str = r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "commit_id": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"id": 2, "user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
 
     fn fixture_obs_pull_request() -> PullRequest {
         let request = parse_request(REQUEST_XML).expect("fixture request parses");
@@ -3787,6 +3794,20 @@ mod tests {
         assert_eq!(pr.reviews.len(), 2);
         assert_eq!(pr.reviews[0].event_id, Some(1));
         assert_eq!(pr.reviews[1].event_id, Some(2));
+        // The approval is recorded at the fixture head: current
+        // while the head stands, stale once it moves.
+        assert_eq!(
+            pr.reviews[0].commit_id.as_deref(),
+            pr.source.commit.as_deref()
+        );
+        assert_eq!(pr.reviews[1].commit_id, None);
+        let text = render_pull_request_text(&pr);
+        assert!(
+            text.contains(
+                "review 1 commit: e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+            ),
+            "the recorded commit renders in text; got:\n{text}"
+        );
     }
 
     #[test]
@@ -3878,6 +3899,11 @@ mod tests {
         assert_eq!(payload["reviews"][0]["comment"], "Looks good.");
         assert_eq!(payload["reviews"][0]["event_id"], 1);
         assert_eq!(payload["reviews"][1]["event_id"], 2);
+        assert_eq!(
+            payload["reviews"][0]["commit_id"],
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+        );
+        assert_eq!(payload["reviews"][1]["commit_id"], serde_json::Value::Null);
         assert_eq!(payload["labels"][0], "bug");
 
         // Every id, name and revision in the JSON appears in the text.
@@ -4378,6 +4404,7 @@ mod tests {
             team_id: None,
             group: None,
             event_id: None,
+            commit_id: None,
             state: crate::pull_request::OpinionState::Approved,
             comment: "Looks good.".to_string(),
             when: Some("2026-11-22T19:52:58Z".to_string()),
