@@ -517,7 +517,6 @@ impl FakeHttp {
     /// a download that does not exist yet and then appears (a
     /// download-on-demand binary fetched after the versions listing
     /// warms it).
-    #[cfg(unix)]
     pub(crate) fn with_get_bytes_error_sequence(self, url: &str, kinds: &[ErrorKind]) -> Self {
         self.get_bytes_error_sequences
             .lock()
