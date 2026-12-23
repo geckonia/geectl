@@ -944,6 +944,7 @@ mod tests {
             flags,
             owner: owner.to_string(),
             group: group.to_string(),
+            digest: None,
             is_dir: (mode as u32 & 0o170000) == 0o040000,
             is_symlink: (mode as u32 & 0o170000) == 0o120000,
             link_target: link.to_string(),
