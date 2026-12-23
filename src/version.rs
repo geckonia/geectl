@@ -11,6 +11,12 @@
 //! is newer to rpm; only `~` sorts before the release). RPM wins:
 //! it is what OBS itself uses, so the guard must match it, and the
 //! changelog checks must agree with the guard.
+//!
+//! The typed EVR ([`Evr`], [`compare_evr`]) is the same
+//! ordering over the full `[epoch:]version[-release]`
+//! spelling, parsed fail-closed: a consumer comparing EVRs
+//! reads the one definition here instead of splitting the
+//! spelling itself.
 
 use std::cmp::Ordering;
 
@@ -23,6 +29,129 @@ use sandogasa_rpmvercmp::rpmvercmp;
 /// [`normalize_version_token`]), not by the comparison.
 pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
     rpmvercmp(a, b)
+}
+
+/// Whether one EVR component (a version or a release) is a
+/// spelling RPM carries: it starts with an alphanumeric and
+/// holds only alphanumerics and `.` `_` `+` `~` `^`. A `-` or
+/// `:` inside a component is a separator spelled in the wrong
+/// place, a macro or other character names no component, and
+/// a leading `.`/`~`/`^` starts no version.
+pub(crate) fn is_evr_part(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
+}
+
+/// One RPM EVR — `[epoch:]version[-release]` — as typed
+/// components. An absent epoch is `None`, distinct from an
+/// explicit `0:`, and an absent release is `None`, distinct
+/// from a stored empty one: a dependency bound that names no
+/// epoch or no release judges only the components it names,
+/// so the distinction is part of the value. Ordering is
+/// RPM's: epoch first (absent is 0), then version, then
+/// release (absent compares as empty), each by `rpmvercmp`.
+/// Equality is ordering equality: `1.0` and `0:1.0` are the
+/// same EVR.
+#[derive(Debug, Clone)]
+pub struct Evr {
+    /// The epoch, when the spelling names one.
+    pub epoch: Option<u64>,
+    /// The version component.
+    pub version: String,
+    /// The release component, when the spelling names one.
+    pub release: Option<String>,
+}
+
+impl Evr {
+    /// Parse one EVR spelling, fail-closed: `None` for a
+    /// spelling no RPM EVR carries — an empty string, a
+    /// non-numeric or overflowing epoch (never saturated: a
+    /// bound RPM would not honour covers nothing), a second
+    /// `:` or `-` separator, an empty release (`1.0-`), or a
+    /// version or release outside the EVR charset (see
+    /// `is_evr_part`). A non-numeric `:` prefix (`foo:1.0`) is
+    /// not an epoch and not part of the version either; the
+    /// PEP 440 `1!1.0` epoch spelling is an upstream-version
+    /// spelling, not an EVR, and is refused the same way.
+    pub fn parse(evr: &str) -> Option<Evr> {
+        let (epoch, rest) = match evr.split_once(':') {
+            Some((epoch, rest)) => {
+                if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (Some(epoch.parse::<u64>().ok()?), rest)
+            }
+            None => (None, evr),
+        };
+        if rest.contains(':') {
+            return None;
+        }
+        let (version, release) = match rest.split_once('-') {
+            Some((version, release)) => (version, Some(release)),
+            None => (rest, None),
+        };
+        if !is_evr_part(version) || release.is_some_and(|release| !is_evr_part(release)) {
+            return None;
+        }
+        Some(Evr {
+            epoch,
+            version: version.to_string(),
+            release: release.map(str::to_string),
+        })
+    }
+}
+
+impl std::fmt::Display for Evr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(epoch) = self.epoch {
+            write!(f, "{epoch}:")?;
+        }
+        write!(f, "{}", self.version)?;
+        if let Some(release) = &self.release {
+            write!(f, "-{release}")?;
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Evr {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Evr {}
+
+impl PartialOrd for Evr {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Evr {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.epoch
+            .unwrap_or(0)
+            .cmp(&other.epoch.unwrap_or(0))
+            .then_with(|| compare_versions(&self.version, &other.version))
+            .then_with(|| {
+                compare_versions(
+                    self.release.as_deref().unwrap_or_default(),
+                    other.release.as_deref().unwrap_or_default(),
+                )
+            })
+    }
+}
+
+/// Compare two EVR spellings the way RPM does, fail-closed:
+/// `None` when either spelling is not an EVR [`Evr::parse`]
+/// accepts, never a guessed ordering. A caller comparing a
+/// package EVR against a dependency bound reads the bound's
+/// named components off [`Evr`] instead: a component the
+/// bound does not name is not compared.
+pub fn compare_evr(a: &str, b: &str) -> Option<Ordering> {
+    Some(Evr::parse(a)?.cmp(&Evr::parse(b)?))
 }
 
 /// Strip a prose `v` prefix: a leading `v`/`V` is the changelog
@@ -193,6 +322,73 @@ pub(crate) fn is_prerelease(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evr_parse_reads_the_components_it_names() {
+        let evr = Evr::parse("2:1.0-3").unwrap();
+        assert_eq!(evr.epoch, Some(2));
+        assert_eq!(evr.version, "1.0");
+        assert_eq!(evr.release.as_deref(), Some("3"));
+        assert_eq!(evr.to_string(), "2:1.0-3");
+        // Absent components stay absent, distinct from explicit
+        // zero/empty spellings.
+        let evr = Evr::parse("1.0").unwrap();
+        assert_eq!(evr.epoch, None);
+        assert_eq!(evr.release, None);
+        assert_eq!(evr.to_string(), "1.0");
+        let evr = Evr::parse("0:1.0").unwrap();
+        assert_eq!(evr.epoch, Some(0));
+        assert_eq!(evr.to_string(), "0:1.0");
+        // Tilde and caret components are EVR spellings.
+        assert!(Evr::parse("1.0~rc1-1").is_some());
+        assert!(Evr::parse("1.0^git1-1").is_some());
+        assert!(Evr::parse("1.0+git_1-2.3").is_some());
+    }
+
+    #[test]
+    fn evr_parse_refuses_spellings_no_evr_carries() {
+        for evr in [
+            "",
+            "foo:1.0",
+            "1!1.0",
+            ":1.0",
+            "1:2:3",
+            "1.0-",
+            "1.0-1-2",
+            "-1",
+            ".1.0",
+            "~1.0",
+            "1.0-.1",
+            "1.0-%{dist}",
+            "%{version}",
+            "1.0 ",
+            " 1.0",
+            "18446744073709551616:1.0",
+        ] {
+            assert_eq!(Evr::parse(evr), None, "{evr:?}");
+            assert_eq!(compare_evr(evr, "1.0"), None, "{evr:?}");
+            assert_eq!(compare_evr("1.0", evr), None, "{evr:?}");
+        }
+    }
+
+    #[test]
+    fn evr_ordering_is_epoch_then_version_then_release() {
+        // Epoch dominates version and release.
+        assert_eq!(compare_evr("2:1.0-1", "1:9.9-9"), Some(Ordering::Greater));
+        assert_eq!(compare_evr("1:1.0", "9.9"), Some(Ordering::Greater));
+        // An absent epoch is epoch 0 for ordering and equality.
+        assert_eq!(compare_evr("1.0", "0:1.0"), Some(Ordering::Equal));
+        assert_eq!(Evr::parse("1.0"), Evr::parse("0:1.0"));
+        // Version by rpmvercmp, then release by rpmvercmp.
+        assert_eq!(compare_evr("1.10-1", "1.9-9"), Some(Ordering::Greater));
+        assert_eq!(compare_evr("1.0-2", "1.0-10"), Some(Ordering::Less));
+        assert_eq!(compare_evr("1.0~rc1-1", "1.0-1"), Some(Ordering::Less));
+        // An absent release compares as empty: a named release
+        // is newer, and the empty spelling itself is refused
+        // above, never ordered.
+        assert_eq!(compare_evr("1.0", "1.0-1"), Some(Ordering::Less));
+        assert_eq!(compare_evr("1.0-1", "1.0"), Some(Ordering::Greater));
+    }
 
     #[test]
     fn version_ordering_is_rpmvercmp() {

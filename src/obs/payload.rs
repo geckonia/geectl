@@ -11349,7 +11349,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
-                "error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
             ),
             "{}",
             err.context
@@ -11829,7 +11829,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("filed version 1.0~rc1 is older than 1.0 in the target — a downgrade"),
+                .contains("filed EVR 1.0~rc1-1 is older than 1.0-1 in the target — a downgrade"),
             "{}",
             err.context
         );
@@ -11897,7 +11897,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("filed version 2.0^git1 is older than 2.0.1 in the target — a downgrade"),
+                .contains("filed EVR 2.0^git1-1 is older than 2.0.1-1 in the target — a downgrade"),
             "{}",
             err.context
         );
@@ -12266,7 +12266,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("filed version 1.0 is older than 2.0 in the target — a downgrade"),
+                .contains("filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"),
             "{}",
             err.context
         );
@@ -12311,7 +12311,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("filed version 1.0 is older than 2.0 in the target — a downgrade"),
+                .contains("filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"),
             "{}",
             err.context
         );
@@ -12413,7 +12413,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
-                "error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
             ),
             "{}",
             err.context
@@ -12465,7 +12465,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
-                "error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
             ),
             "{}",
             err.context
@@ -12502,7 +12502,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
-                "error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
+                "error: version-downgrade: foo.spec: filed EVR 1.0-1 is older than 2.0-1 in the target — a downgrade"
             ),
             "{}",
             err.context
