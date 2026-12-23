@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-gitea-staging-group 1  "geectl-gitea-staging-group 0.4.9" 
+.TH geectl-gitea-staging-group 1  "geectl-gitea-staging-group 0.5.0" 
 .SH NAME
 geectl\-gitea\-staging\-group \- Group staging project pull requests into one target: move their `PR:` references into the target, label the target in\-progress, and close the grouped sources. Sources are named as `gitea:<owner>/<repo>#<number>` handles, or selected with `\-\-target\-repo` and `\-\-source\-owner` (the open backlog pull requests from those head owners). Without `\-\-target` a new target is created on a group branch in the target repo when the token owner can push there, else in a fork of it; an existing target keeps its title. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the grouping
 .SH SYNOPSIS
@@ -39,4 +39,4 @@ Print help
 [\fISOURCES\fR]
 The source staging project pull requests, as `gitea:<owner>/<repo>#<number>` handles. Omit with `\-\-target\-repo` and `\-\-source\-owner`
 .SH VERSION
-v0.4.9
+v0.5.0
