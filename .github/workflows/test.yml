@@ -224,10 +224,18 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # Lint runs here as well: clippy is not platform-independent for
   # cfg-gated code, so Linux clippy cannot see macOS-only dead code.
-  # Matches rpmcrab's rust-macos job.
+  # Matches rpmcrab's rust-macos job. Continue-on-error: a runner
+  # that never acquires the job cancels it before any step runs,
+  # and that cancellation must not fail the workflow. The checks
+  # outcome travels to the rust-macos-verdict job, which fails
+  # when the checks ran and failed and warns when they did not
+  # run.
   rust-macos:
     runs-on: macos-latest
     timeout-minutes: 30
+    continue-on-error: true
+    outputs:
+      outcome: ${{ steps.outcome.outputs.value }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -239,6 +247,7 @@ jobs:
       - uses: geckonia/shared-ci-actions/read-rust-version@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
         id: toolchain
       - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+        id: checks
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -246,6 +255,26 @@ jobs:
           checks: clippy,test
           clippy-args: --all-targets --features gen --locked -- -D warnings
           test-args: --locked
+      - id: outcome
+        if: always()
+        env:
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+        run: echo "value=$CHECKS_OUTCOME" >> "$GITHUB_OUTPUT"
+
+  # The macOS verdict carries the required status check for the
+  # macOS leg: a checks failure fails it, a runner cancellation
+  # warns and passes.
+  rust-macos-verdict:
+    needs: rust-macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@49f4f97d9b6e73b6e74ca4030608fa99b747b153 # unreleased
+        with:
+          results: success
+          infra-results: >-
+            rust-macos=${{ needs.rust-macos.result }}:${{ needs.rust-macos.outputs.outcome }}
 
   # Platform spread: the CLI must build and pass its tests on Windows too.
   # Lint runs here as well: clippy is not platform-independent for
