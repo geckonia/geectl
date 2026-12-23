@@ -2,7 +2,9 @@
 //! service trigger: [`ObsClient::service_state`] reads the run state
 //! the server recorded in the directory listing,
 //! [`ObsClient::list_services`] reads the stored `_service` text
-//! as typed definitions, and [`ObsClient::trigger_service`] triggers
+//! as typed definitions, [`parse_service_defs`] parses a
+//! `_service` text strictly for a submission judge, and
+//! [`ObsClient::trigger_service`] triggers
 //! a server-side run of the package's services. A service run is
 //! otherwise triggered by a commit, never by this library. Wait and
 //! merge are out under the Factory scope filter (design §4): each
@@ -23,6 +25,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
+use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
 use crate::xml::xml_child_elements;
 use crate::xml::xml_direct_comments;
@@ -40,9 +43,11 @@ pub struct ServiceDef {
     /// `download_url`.
     pub name: String,
     /// The `mode` attribute as stored (`manual`, `disabled`,
-    /// `trylocal`, `buildtime`, `serveronly`, ...). Empty when the
-    /// service carries no mode attribute (the default mode).
-    pub mode: String,
+    /// `trylocal`, `buildtime`, `serveronly`, ...). `None` when
+    /// the service carries no mode attribute: the default mode,
+    /// which runs server-side, distinct from a stored empty
+    /// mode (`Some("")`).
+    pub mode: Option<String>,
     /// The `<param>` children, in file order.
     pub params: Vec<ServiceParam>,
     /// The HTML comments that are direct children of the
@@ -255,9 +260,14 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
         if name.chars().count() < 3 || name.contains('/') {
             return Err(malformed());
         }
-        let mode = tag_attr(open_tag, "mode")
-            .map(|value| strip_terminal_controls(&xml_unescape(&value)))
-            .unwrap_or_default();
+        // The raw lookup, not `tag_attr`: that reader reads a
+        // blank value as absent, but a stored `mode=""` is
+        // `Some("")`, distinct from no mode attribute at all —
+        // the same distinction the strict parse and
+        // `ServiceDef::mode` carry. Unescaping and terminal
+        // sanitization still apply to the stored value.
+        let mode = find_attr_raw(open_tag, "mode")
+            .map(|value| strip_terminal_controls(&xml_unescape(value)));
         let mut params = Vec::new();
         let mut comments = Vec::new();
         if !open_tag.trim_end().ends_with('/') {
@@ -318,6 +328,546 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
     Ok(services)
 }
 
+/// Parse a `_service` file strictly, for a caller judging a
+/// submission before it is filed: the typed definitions, or an
+/// [`ErrorKind::InvalidInput`] naming the first construct that
+/// makes the file unjudgeable. Never a partial list.
+///
+/// Tokenizing is `quick-xml`'s, configured strict (end names
+/// checked, comments checked, no dangling `&`, no unmatched end
+/// tags); the policy over its events is this function's. The
+/// document is one unqualified `<services>` root whose element
+/// children are plain `<service>` elements, each holding only
+/// `<param>` elements, comments, processing instructions, and
+/// whitespace. Processing instructions are ignored wherever
+/// they stand — before, inside, or after the root — and an
+/// unknown attribute on the root, a `<service>`, or a `<param>`
+/// is accepted, validated like a judged one, and not carried:
+/// neither can hide a mode from the caller. Anything else
+/// is an error, never silently dropped: a `<link>` or other
+/// non-`<service>` element, a namespace-qualified element or
+/// attribute name (including an `xmlns` declaration, which
+/// qualifies the names under it), a `<service>` or `<param>`
+/// with a missing or empty `name`, a service name under three
+/// characters or carrying `/`, `:` or whitespace, a duplicate
+/// or unquoted attribute, an undefined entity, a DOCTYPE (its
+/// entities could spell a mode the file does not plainly
+/// carry), stray non-whitespace text outside a `<param>`, an
+/// element inside a `<param>`, a second root, or a character
+/// XML 1.0 does not carry, literal or entity-spelled in an
+/// attribute value or parameter text. An XML declaration, when
+/// present, names version 1.0 and UTF-8: the input is already
+/// text, so a declaration claiming another version or encoding
+/// misdescribes it.
+///
+/// The mode stays a plain string, unknown modes included, and
+/// an absent `mode` attribute is `None`, distinct from
+/// `mode=""`: which modes a submission may carry is the
+/// caller's policy, and the absent mode (the server-side
+/// default) must be visible to it. Attribute values and
+/// parameter text are entity-resolved and end-of-line
+/// normalized as XML defines; a value carrying terminal
+/// control or bidirectional-format characters is refused
+/// rather than stripped, so the typed view never silently
+/// differs from the file. Direct-child comments of a service
+/// are listed as in [`ObsClient::list_services`].
+///
+/// The stored-file read ([`ObsClient::list_services`]) keeps
+/// its lenient parse: a stored file the server accepted is
+/// reported as stored, `<link>` skipped. This parse is the
+/// submission judge's, where a construct the judge cannot see
+/// is a refusal, not a skip.
+pub fn parse_service_defs(text: &str) -> Result<Vec<ServiceDef>, GeectlError> {
+    fn malformed(reason: String) -> GeectlError {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("malformed _service file: {reason}"),
+        )
+    }
+    // One name for an error message: bounded and stripped, since
+    // the name comes from the untrusted file.
+    fn echo(name: &str) -> String {
+        let stripped = strip_terminal_controls(name);
+        let truncated: String = stripped.chars().take(64).collect();
+        format!("{truncated:?}")
+    }
+    // One parser diagnostic for an error message: bounded and
+    // stripped like `echo`, since quick-xml formats the raw
+    // expected/found names (and other file text) into its
+    // errors — a bidi control in a mismatched closing tag
+    // must not reach the terminal through the diagnostic.
+    fn diagnostic(err: impl std::fmt::Display) -> String {
+        let stripped = strip_terminal_controls(&err.to_string());
+        stripped.chars().take(256).collect()
+    }
+    // A character XML 1.0 carries: the one predicate for the
+    // literal input, a normalized attribute value (where a
+    // character reference can spell what the literal check
+    // cannot see), and a parameter entity reference.
+    fn is_xml10_char(c: char) -> bool {
+        matches!(c, '\t' | '\n' | '\r')
+            || ('\u{20}'..='\u{d7ff}').contains(&c)
+            || ('\u{e000}'..='\u{fffd}').contains(&c)
+            || ('\u{10000}'..='\u{10ffff}').contains(&c)
+    }
+    // Checked over the whole input first, so a control
+    // character in a comment or processing instruction refuses
+    // like one in a value. One leading BOM is the encoding
+    // signature, not content.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(bad) = text.chars().find(|c| !is_xml10_char(*c)) {
+        return Err(malformed(format!(
+            "character U+{:04X} is not an XML 1.0 character",
+            bad as u32
+        )));
+    }
+    // The attributes of one element, entity-resolved and
+    // normalized by the library. A namespace-qualified or
+    // malformed attribute name, a literal `<` in a value, an
+    // undefined entity, a character XML 1.0 does not carry
+    // (entity-spelled, since the literal check already ran),
+    // and a control-carrying value are all errors, on an
+    // attribute the caller ignores as much as on `name`/`mode`:
+    // a broken attribute must not hide beside a judged one.
+    fn attributes(
+        start: &quick_xml::events::BytesStart<'_>,
+        element: &str,
+    ) -> Result<Vec<(String, String)>, GeectlError> {
+        let mut attrs = Vec::new();
+        for attr in start.attributes() {
+            let attr = attr.map_err(|err| {
+                malformed(format!("bad attribute on <{element}>: {}", diagnostic(err)))
+            })?;
+            let key = attr.key.as_ref();
+            if key == "xmlns" || key.contains(':') {
+                return Err(malformed(format!(
+                    "namespace-qualified attribute {} on <{element}>",
+                    echo(key)
+                )));
+            }
+            let mut key_chars = key.chars();
+            let key_ok = key_chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && key_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !key_ok {
+                return Err(malformed(format!(
+                    "malformed attribute name {} on <{element}>",
+                    echo(key)
+                )));
+            }
+            if attr.value.contains('<') {
+                return Err(malformed(format!(
+                    "attribute {} on <{element}> carries a literal '<'",
+                    echo(key)
+                )));
+            }
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|err| {
+                    malformed(format!(
+                        "bad value of attribute {} on <{element}>: {}",
+                        echo(key),
+                        diagnostic(err)
+                    ))
+                })?
+                .into_owned();
+            if let Some(bad) = value.chars().find(|c| !is_xml10_char(*c)) {
+                return Err(malformed(format!(
+                    "attribute {} on <{element}> carries U+{:04X}, not an XML 1.0 character",
+                    echo(key),
+                    bad as u32
+                )));
+            }
+            if strip_terminal_controls(&value) != value {
+                return Err(malformed(format!(
+                    "attribute {} on <{element}> carries control characters",
+                    echo(key)
+                )));
+            }
+            attrs.push((key.to_string(), value));
+        }
+        Ok(attrs)
+    }
+    fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+    // The service definition an element's attributes name, or
+    // why they do not: the server's name rule (at least three
+    // characters, no `/`), plus no `:` (the generated-file
+    // separator `_service:<name>:<file>` would not name it
+    // back) and no whitespace.
+    fn service_def(attrs: &[(String, String)]) -> Result<ServiceDef, GeectlError> {
+        let Some(name) = attr(attrs, "name").filter(|name| !name.is_empty()) else {
+            return Err(malformed("a <service> carries no name".to_string()));
+        };
+        if name.chars().count() < 3
+            || name.contains('/')
+            || name.contains(':')
+            || name.chars().any(char::is_whitespace)
+        {
+            return Err(malformed(format!(
+                "service name {} is not a service name: at least three characters, no '/', ':' or whitespace",
+                echo(name)
+            )));
+        }
+        Ok(ServiceDef {
+            name: name.to_string(),
+            mode: attr(attrs, "mode").map(str::to_string),
+            params: Vec::new(),
+            comments: Vec::new(),
+        })
+    }
+    fn param_name(attrs: &[(String, String)]) -> Result<String, GeectlError> {
+        let Some(name) = attr(attrs, "name").filter(|name| !name.is_empty()) else {
+            return Err(malformed("a <param> carries no name".to_string()));
+        };
+        if name.chars().any(char::is_whitespace) {
+            return Err(malformed(format!(
+                "parameter name {} carries whitespace",
+                echo(name)
+            )));
+        }
+        Ok(name.to_string())
+    }
+
+    #[derive(PartialEq)]
+    enum State {
+        BeforeRoot,
+        InRoot,
+        InService,
+        InParam,
+        AfterRoot,
+    }
+    // One start or empty element tag, judged against the state
+    // it stands in.
+    #[allow(clippy::too_many_arguments)]
+    fn element(
+        start: &quick_xml::events::BytesStart<'_>,
+        empty: bool,
+        state: &mut State,
+        services: &mut Vec<ServiceDef>,
+        current: &mut Option<ServiceDef>,
+        param: &mut Option<ServiceParam>,
+    ) -> Result<(), GeectlError> {
+        let name_binding = start.name();
+        let name = name_binding.as_ref();
+        match state {
+            State::BeforeRoot => {
+                if name != "services" {
+                    return Err(malformed(format!(
+                        "the root element is <{}>, not <services>",
+                        echo(name)
+                    )));
+                }
+                attributes(start, name)?;
+                *state = if empty {
+                    State::AfterRoot
+                } else {
+                    State::InRoot
+                };
+            }
+            State::InRoot => {
+                if name != "service" {
+                    return Err(malformed(format!(
+                        "the root carries a <{}> element, not a plain <service>",
+                        echo(name)
+                    )));
+                }
+                let def = service_def(&attributes(start, name)?)?;
+                if empty {
+                    services.push(def);
+                } else {
+                    *current = Some(def);
+                    *state = State::InService;
+                }
+            }
+            State::InService => {
+                if name != "param" {
+                    return Err(malformed(format!(
+                        "a <service> carries a <{}> element, not a plain <param>",
+                        echo(name)
+                    )));
+                }
+                let param_name = param_name(&attributes(start, name)?)?;
+                if empty {
+                    if let Some(def) = current.as_mut() {
+                        def.params.push(ServiceParam {
+                            name: param_name,
+                            value: String::new(),
+                        });
+                    }
+                } else {
+                    *param = Some(ServiceParam {
+                        name: param_name,
+                        value: String::new(),
+                    });
+                    *state = State::InParam;
+                }
+            }
+            State::InParam => {
+                return Err(malformed(format!(
+                    "a <param> carries a <{}> element: a parameter value is text",
+                    echo(name)
+                )));
+            }
+            State::AfterRoot => {
+                return Err(malformed(format!(
+                    "a <{}> element stands after the <services> root",
+                    echo(name)
+                )));
+            }
+        }
+        Ok(())
+    }
+    let mut reader = quick_xml::reader::Reader::from_str(text);
+    {
+        let config = reader.config_mut();
+        config.trim_text(false);
+        config.check_end_names = true;
+        config.check_comments = true;
+        config.allow_dangling_amp = false;
+        config.allow_unmatched_ends = false;
+    }
+    let mut state = State::BeforeRoot;
+    let mut services: Vec<ServiceDef> = Vec::new();
+    let mut current: Option<ServiceDef> = None;
+    let mut param: Option<ServiceParam> = None;
+    let mut seen_event = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|err| malformed(format!("not well-formed XML: {}", diagnostic(err))))?;
+        let first_event = !seen_event;
+        seen_event = true;
+        match event {
+            quick_xml::events::Event::Eof => {
+                return match state {
+                    State::AfterRoot => Ok(services),
+                    State::BeforeRoot => Err(malformed("no <services> root element".to_string())),
+                    _ => Err(malformed(
+                        "the document ends inside the <services> root".to_string(),
+                    )),
+                };
+            }
+            quick_xml::events::Event::Decl(decl) => {
+                if !first_event {
+                    return Err(malformed(
+                        "an XML declaration stands away from the start of the file".to_string(),
+                    ));
+                }
+                let version = decl.version().map_err(|err| {
+                    malformed(format!("bad XML declaration: {}", diagnostic(err)))
+                })?;
+                if version != "1.0" {
+                    return Err(malformed(format!(
+                        "XML version {} is not supported: only 1.0",
+                        echo(&version)
+                    )));
+                }
+                if let Some(encoding) = decl.encoding() {
+                    let encoding = encoding.map_err(|err| {
+                        malformed(format!("bad XML declaration: {}", diagnostic(err)))
+                    })?;
+                    if !encoding.eq_ignore_ascii_case("UTF-8") {
+                        return Err(malformed(format!(
+                            "the XML declaration names encoding {}, not UTF-8",
+                            echo(&encoding)
+                        )));
+                    }
+                }
+                if let Some(standalone) = decl.standalone() {
+                    let standalone = standalone.map_err(|err| {
+                        malformed(format!("bad XML declaration: {}", diagnostic(err)))
+                    })?;
+                    if standalone != "yes" && standalone != "no" {
+                        return Err(malformed(format!(
+                            "the XML declaration names standalone {}, not yes or no",
+                            echo(&standalone)
+                        )));
+                    }
+                }
+            }
+            quick_xml::events::Event::DocType(_) => {
+                return Err(malformed(
+                    "a DOCTYPE stands in the file: its entities could spell a mode the file does not plainly carry"
+                        .to_string(),
+                ));
+            }
+            quick_xml::events::Event::Comment(comment) => {
+                if state == State::InService
+                    && let Some(def) = current.as_mut()
+                    && def.comments.len() < MAX_SERVICE_COMMENTS
+                {
+                    let text = html_to_plaintext(&comment.xml10_content());
+                    if !text.is_empty() {
+                        def.comments.push(text);
+                    }
+                }
+            }
+            quick_xml::events::Event::PI(pi) => {
+                let content = pi.content();
+                let target = content
+                    .split(|c: char| c.is_whitespace())
+                    .next()
+                    .unwrap_or_default();
+                if target.eq_ignore_ascii_case("xml") {
+                    return Err(malformed(
+                        "a processing instruction carries the reserved target \"xml\"".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::Text(text_event) => {
+                let content = text_event.xml10_content();
+                if content.contains("]]>") {
+                    return Err(malformed(
+                        "character data carries ']]>' outside a CDATA section".to_string(),
+                    ));
+                }
+                match state {
+                    State::InParam => {
+                        if let Some(param) = param.as_mut() {
+                            param.value.push_str(&content);
+                        }
+                    }
+                    _ if content
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    State::BeforeRoot | State::AfterRoot => {
+                        return Err(malformed(
+                            "character data stands outside the <services> root".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(malformed(
+                            "stray character data stands where only elements belong".to_string(),
+                        ));
+                    }
+                }
+            }
+            quick_xml::events::Event::CData(cdata) => {
+                let content = cdata.xml10_content();
+                match state {
+                    State::InParam => {
+                        if let Some(param) = param.as_mut() {
+                            param.value.push_str(&content);
+                        }
+                    }
+                    State::InRoot | State::InService
+                        if content
+                            .chars()
+                            .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    State::BeforeRoot | State::AfterRoot => {
+                        return Err(malformed(
+                            "a CDATA section stands outside the <services> root".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(malformed(
+                            "stray character data stands where only elements belong".to_string(),
+                        ));
+                    }
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                let spelled = format!("&{};", reference.xml10_content());
+                let resolved = quick_xml::escape::unescape_with(&spelled, |entity| {
+                    quick_xml::escape::resolve_xml_entity(entity)
+                })
+                .map_err(|err| {
+                    malformed(format!(
+                        "bad entity reference {}: {}",
+                        echo(&spelled),
+                        diagnostic(err)
+                    ))
+                })?;
+                if resolved.chars().any(|c| !is_xml10_char(c)) {
+                    return Err(malformed(format!(
+                        "entity reference {} names a character XML 1.0 does not carry",
+                        echo(&spelled)
+                    )));
+                }
+                match state {
+                    State::InParam => {
+                        if let Some(param) = param.as_mut() {
+                            param.value.push_str(&resolved);
+                        }
+                    }
+                    State::InRoot | State::InService
+                        if resolved
+                            .chars()
+                            .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) => {}
+                    State::BeforeRoot | State::AfterRoot => {
+                        return Err(malformed(
+                            "an entity reference stands outside the <services> root".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Err(malformed(
+                            "stray character data stands where only elements belong".to_string(),
+                        ));
+                    }
+                }
+            }
+            quick_xml::events::Event::Start(start) => {
+                element(
+                    &start,
+                    false,
+                    &mut state,
+                    &mut services,
+                    &mut current,
+                    &mut param,
+                )?;
+            }
+            quick_xml::events::Event::Empty(start) => {
+                element(
+                    &start,
+                    true,
+                    &mut state,
+                    &mut services,
+                    &mut current,
+                    &mut param,
+                )?;
+            }
+            quick_xml::events::Event::End(end) => {
+                let name = end.name().as_ref().to_string();
+                match (&state, name.as_str()) {
+                    (State::InRoot, "services") => state = State::AfterRoot,
+                    (State::InService, "service") => {
+                        if let Some(def) = current.take() {
+                            services.push(def);
+                        }
+                        state = State::InRoot;
+                    }
+                    (State::InParam, "param") => {
+                        if let Some(param) = param.take() {
+                            if strip_terminal_controls(&param.value) != param.value {
+                                return Err(malformed(format!(
+                                    "parameter {} carries control characters",
+                                    echo(&param.name)
+                                )));
+                            }
+                            if let Some(def) = current.as_mut() {
+                                def.params.push(param);
+                            }
+                        }
+                        state = State::InService;
+                    }
+                    _ => {
+                        return Err(malformed(format!(
+                            "unexpected closing tag </{}>",
+                            echo(&name)
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The accepted server-side service trigger: the server answered
 /// `<status code="ok"/>` to the `runservice` POST. The trigger only
 /// queues the run — the answer says the run was queued, not that it
@@ -359,8 +909,11 @@ pub struct SkippedService {
 /// as server-runnable: the server rejects unknown modes at
 /// upload, so one in a stored file is not this client's call to
 /// refuse.
-fn server_runs_mode(mode: &str) -> bool {
-    !matches!(mode, "manual" | "disabled" | "localonly" | "buildtime")
+fn server_runs_mode(mode: Option<&str>) -> bool {
+    !matches!(
+        mode,
+        Some("manual" | "disabled" | "localonly" | "buildtime")
+    )
 }
 
 /// How a service the server never runs is run instead, for the
@@ -699,17 +1252,17 @@ impl ObsClient<'_> {
                     }
                     if let Some(defined) = named_defs
                         .iter()
-                        .find(|defined| !server_runs_mode(&defined.mode))
+                        .find(|defined| !server_runs_mode(defined.mode.as_deref()))
                     {
                         let named = vec![SkippedService {
                             name: defined.name.clone(),
-                            mode: defined.mode.clone(),
+                            mode: defined.mode.clone().unwrap_or_default(),
                         }];
                         return Err(GeectlError::new(
                             ErrorKind::InvalidInput,
                             format!(
                                 "service {service} in {project}/{package} has mode {} and never runs on the server",
-                                defined.mode
+                                defined.mode.as_deref().unwrap_or_default()
                             ),
                         )
                         .with_remediation(skipped_hints(&named)));
@@ -717,10 +1270,10 @@ impl ObsClient<'_> {
                 }
                 skipped = services
                     .iter()
-                    .filter(|defined| !server_runs_mode(&defined.mode))
+                    .filter(|defined| !server_runs_mode(defined.mode.as_deref()))
                     .map(|defined| SkippedService {
                         name: defined.name.clone(),
-                        mode: defined.mode.clone(),
+                        mode: defined.mode.clone().unwrap_or_default(),
                     })
                     .collect();
                 if skipped.len() == services.len() {
@@ -931,7 +1484,7 @@ mod tests {
         let services = parse_services(SV_MIXED_ALL).unwrap();
         assert_eq!(services.len(), 6);
         assert_eq!(services[0].name, "download_url");
-        assert_eq!(services[0].mode, "manual");
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
         assert_eq!(
             services[0].params,
             vec![
@@ -950,18 +1503,18 @@ mod tests {
             ]
         );
         assert_eq!(services[1].name, "set_version");
-        assert_eq!(services[1].mode, "trylocal");
+        assert_eq!(services[1].mode.as_deref(), Some("trylocal"));
         assert_eq!(services[1].params[0].value, "version.txt");
         assert_eq!(services[1].params[1].value, "");
         assert_eq!(services[1].params[2].value, "");
         assert_eq!(services[2].name, "tar_scm");
-        assert_eq!(services[2].mode, "disabled");
+        assert_eq!(services[2].mode.as_deref(), Some("disabled"));
         assert!(services[2].params.is_empty());
-        assert_eq!(services[3].mode, "buildtime");
-        // No mode attribute: the default mode, stored as empty.
+        assert_eq!(services[3].mode.as_deref(), Some("buildtime"));
+        // No mode attribute: the default mode, absent, not empty.
         assert_eq!(services[4].name, "format_spec_file");
-        assert_eq!(services[4].mode, "");
-        assert_eq!(services[5].mode, "serveronly");
+        assert_eq!(services[4].mode, None);
+        assert_eq!(services[5].mode.as_deref(), Some("serveronly"));
     }
 
     #[test]
@@ -1008,10 +1561,32 @@ mod tests {
     }
 
     #[test]
+    fn stored_empty_mode_is_distinct_from_absent() {
+        // The stored-file read carries the same distinction as
+        // the strict parse: `mode=""` is `Some("")`, no mode
+        // attribute is `None`, and a whitespace mode is stored
+        // as spelled — none of them collapses into another.
+        let services = parse_services(
+            "<services><service name=\"download_url\" mode=\"\"/><service name=\"set_version\"/><service name=\"tar_scm\" mode=\" \"/></services>",
+        )
+        .unwrap();
+        assert_eq!(services[0].mode.as_deref(), Some(""));
+        assert_eq!(services[1].mode, None);
+        assert_eq!(services[2].mode.as_deref(), Some(" "));
+        // Unescaping and terminal sanitization still apply to
+        // the raw value.
+        let services = parse_services(
+            r#"<services><service name="download_url" mode="man&#7;ual"/></services>"#,
+        )
+        .unwrap();
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
+    }
+
+    #[test]
     fn unknown_mode_is_stored_verbatim() {
         let services = parse_services(SV_UNKNOWN_MODE).unwrap();
         assert_eq!(services.len(), 1);
-        assert_eq!(services[0].mode, "bogus-mode");
+        assert_eq!(services[0].mode.as_deref(), Some("bogus-mode"));
     }
 
     #[test]
@@ -1028,7 +1603,7 @@ mod tests {
         let services = parse_services(SV_INVALID_OSC).unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].name, "set_version");
-        assert_eq!(services[0].mode, "manual");
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
         assert_eq!(
             services[0].params,
             vec![ServiceParam {
@@ -1087,7 +1662,7 @@ mod tests {
         let services = parse_services(SV_COMMENT_IN_SERVICE).unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].name, "obs_scm");
-        assert_eq!(services[0].mode, "manual");
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
         assert_eq!(
             services[0].params,
             vec![
@@ -1209,7 +1784,7 @@ mod tests {
         .unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].name, "abc");
-        assert_eq!(services[0].mode, "manual");
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
         assert_eq!(services[0].params.len(), 1);
         assert_eq!(services[0].params[0].name, "hot");
         assert_eq!(services[0].params[0].value, "ab");
@@ -1382,6 +1957,226 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             parse_services("<services/><services/>").unwrap_err().kind(),
             ErrorKind::ServerError
+        );
+    }
+
+    #[test]
+    fn strict_parse_reads_definitions_with_absent_mode_distinct() {
+        let services = parse_service_defs(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header -->\n<services>\n  <service name=\"download_url\" mode=\"manual\">\n    <param name=\"url\">https://example.com/a?x=1&amp;y=2</param>\n    <param name=\"empty\"/>\n    <!-- a note -->\n  </service>\n  <service name=\"set_version\"/>\n  <service name=\"tar_scm\" mode=\"\"/>\n  <service name=\"obs_scm\" mode=\"bogus-mode\"><param name=\"x\"><![CDATA[a<b&c]]></param></service>\n</services>\n",
+        )
+        .unwrap();
+        assert_eq!(services.len(), 4);
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
+        assert_eq!(services[0].params[0].value, "https://example.com/a?x=1&y=2");
+        assert_eq!(services[0].params[1].value, "");
+        assert_eq!(services[0].comments, vec!["a note".to_string()]);
+        // Absent mode is None; a stored empty mode is Some("").
+        assert_eq!(services[1].mode, None);
+        assert_eq!(services[2].mode.as_deref(), Some(""));
+        // An unknown mode is stored verbatim for the caller to judge.
+        assert_eq!(services[3].mode.as_deref(), Some("bogus-mode"));
+        assert_eq!(services[3].params[0].value, "a<b&c");
+        assert_eq!(parse_service_defs("<services/>").unwrap(), Vec::new());
+        // An uppercase MODE is no mode: the absent mode is what
+        // the caller judges, exactly as a case-sensitive reader
+        // sees it.
+        let services =
+            parse_service_defs("<services><service name=\"abc\" MODE=\"manual\"/></services>")
+                .unwrap();
+        assert_eq!(services[0].mode, None);
+        // An entity spelling of a mode resolves to the mode.
+        let services =
+            parse_service_defs("<services><service name=\"abc\" mode=\"&#109;&#97;&#110;&#117;&#97;&#108;\"/></services>")
+                .unwrap();
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
+        // Processing instructions are ignored wherever they
+        // stand, and unknown attributes are accepted and not
+        // carried: neither hides the mode the caller judges.
+        let services = parse_service_defs(
+            "<?pi before?><services extra=\"1\"><service name=\"abc\" mode=\"manual\" extra=\"2\"><param name=\"x\" extra=\"3\">a<?pi inside?>b</param><?pi in-service?></service></services><?pi after?>",
+        )
+        .unwrap();
+        assert_eq!(services[0].mode.as_deref(), Some("manual"));
+        assert_eq!(services[0].params[0].value, "ab");
+    }
+
+    #[test]
+    fn strict_parse_refuses_unjudgeable_files() {
+        for (label, text) in [
+            ("empty", ""),
+            ("no root", "<!-- only a comment -->"),
+            ("wrong root", "<notservices/>"),
+            ("link element", "<services><link project=\"x\"/></services>"),
+            (
+                "other element",
+                "<services><service name=\"abc\"/><extra/></services>",
+            ),
+            (
+                "qualified service",
+                "<services xmlns:x=\"urn:y\"><x:service name=\"abc\" mode=\"manual\"/></services>",
+            ),
+            (
+                "default namespace",
+                "<services xmlns=\"urn:y\"><service name=\"abc\" mode=\"manual\"/></services>",
+            ),
+            (
+                "qualified mode attribute",
+                "<services xmlns:x=\"urn:y\"><service name=\"abc\" x:mode=\"manual\"/></services>",
+            ),
+            (
+                "namespace declaration alone",
+                "<services xmlns:x=\"urn:y\"><service name=\"abc\" mode=\"manual\"/></services>",
+            ),
+            (
+                "missing name",
+                "<services><service mode=\"manual\"/></services>",
+            ),
+            (
+                "empty name",
+                "<services><service name=\"\" mode=\"manual\"/></services>",
+            ),
+            (
+                "short name",
+                "<services><service name=\"ab\" mode=\"manual\"/></services>",
+            ),
+            (
+                "slash name",
+                "<services><service name=\"a/b\" mode=\"manual\"/></services>",
+            ),
+            (
+                "colon name",
+                "<services><service name=\"a:b\" mode=\"manual\"/></services>",
+            ),
+            (
+                "whitespace name",
+                "<services><service name=\"a b\" mode=\"manual\"/></services>",
+            ),
+            (
+                "duplicate attribute",
+                "<services><service name=\"abc\" name=\"def\"/></services>",
+            ),
+            (
+                "unquoted attribute",
+                "<services><service name=abc/></services>",
+            ),
+            (
+                "attribute without value",
+                "<services><service name=\"abc\" mode/></services>",
+            ),
+            (
+                "literal lt in attribute",
+                "<services><service name=\"a<b\"/></services>",
+            ),
+            (
+                "undefined entity in attribute",
+                "<services><service name=\"abc\" mode=\"&foo;\"/></services>",
+            ),
+            (
+                "doctype entity mode",
+                "<!DOCTYPE services [<!ENTITY m \"manual\">]><services><service name=\"abc\" mode=\"&m;\"/></services>",
+            ),
+            (
+                "bare ampersand",
+                "<services><service name=\"abc\"><param name=\"x\">a & b</param></service></services>",
+            ),
+            (
+                "undefined entity in param",
+                "<services><service name=\"abc\"><param name=\"x\">&foo;</param></service></services>",
+            ),
+            (
+                "nul character reference",
+                "<services><service name=\"abc\"><param name=\"x\">&#0;</param></service></services>",
+            ),
+            (
+                "surrogate character reference",
+                "<services><service name=\"abc\"><param name=\"x\">&#xD800;</param></service></services>",
+            ),
+            (
+                "escape character reference in param",
+                "<services><service name=\"abc\"><param name=\"x\">&#27;[2J</param></service></services>",
+            ),
+            (
+                "non-XML character reference in service name",
+                "<services><service name=\"ab&#xFFFE;\"/></services>",
+            ),
+            (
+                "non-XML character reference in mode",
+                "<services><service name=\"abc\" mode=\"manu&#xFFFF;al\"/></services>",
+            ),
+            (
+                "non-XML character reference in param name",
+                "<services><service name=\"abc\"><param name=\"x&#xFFFE;\">v</param></service></services>",
+            ),
+            (
+                "non-XML character reference in unknown service attribute",
+                "<services><service name=\"abc\" extra=\"&#xFFFF;\"/></services>",
+            ),
+            (
+                "non-XML character reference in unknown root attribute",
+                "<services extra=\"&#xFFFE;\"><service name=\"abc\"/></services>",
+            ),
+            (
+                "non-XML character reference in unknown param attribute",
+                "<services><service name=\"abc\"><param name=\"x\" extra=\"&#xFFFF;\">v</param></service></services>",
+            ),
+            (
+                "mismatched end tag",
+                "<services><service name=\"abc\"></services>",
+            ),
+            ("second root", "<services/><services/>"),
+            ("text before root", "hello<services/>"),
+            ("text after root", "<services/>hello"),
+            ("stray text in root", "<services>hello</services>"),
+            (
+                "stray text in service",
+                "<services><service name=\"abc\">hello</service></services>",
+            ),
+            (
+                "non-param in service",
+                "<services><service name=\"abc\"><extra/></service></services>",
+            ),
+            (
+                "element in param",
+                "<services><service name=\"abc\"><param name=\"x\">a<b/>b</param></service></services>",
+            ),
+            (
+                "param without name",
+                "<services><service name=\"abc\"><param>x</param></service></services>",
+            ),
+            ("cdata close in text", "<services>]]></services>"),
+            ("xml 1.1 declaration", "<?xml version=\"1.1\"?><services/>"),
+            (
+                "non-utf8 declaration",
+                "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><services/>",
+            ),
+            (
+                "declaration away from start",
+                "<!-- c --><?xml version=\"1.0\"?><services/>",
+            ),
+            ("truncated", "<services><service name=\"abc\">"),
+            (
+                "comment double hyphen",
+                "<services><!-- a -- b --></services>",
+            ),
+        ] {
+            let err = parse_service_defs(text).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{label}: {err:?}");
+        }
+        // A literal control character is not an XML character.
+        let err = parse_service_defs("<services>\u{1}</services>").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A bidi control in a mismatched closing tag reaches
+        // quick-xml's diagnostic as raw expected/found names;
+        // the error this parse returns carries it stripped,
+        // never raw to the terminal.
+        let err =
+            parse_service_defs("<services><service name=\"abc\"></serv\u{202e}ice></services>")
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            !err.to_string().contains('\u{202e}'),
+            "diagnostic carries a raw bidi control: {err:?}"
         );
     }
 
@@ -1639,7 +2434,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(services.len(), 6);
         assert_eq!(services[0].name, "download_url");
         assert_eq!(services[4].name, "format_spec_file");
-        assert_eq!(services[4].mode, "");
+        assert_eq!(services[4].mode, None);
         // Directory first, then the file: two authenticated reads.
         assert_eq!(
             http.whole_file_get_calls(),

@@ -8056,17 +8056,17 @@ fn live_list_services_round_trips_stored_file() {
         .expect("the uploaded _service must be present");
     assert_eq!(services.len(), 6);
     assert_eq!(services[0].name, "download_url");
-    assert_eq!(services[0].mode, "manual");
+    assert_eq!(services[0].mode.as_deref(), Some("manual"));
     assert_eq!(services[0].params[2].value, "a&b");
     assert_eq!(services[1].name, "set_version");
-    assert_eq!(services[1].mode, "trylocal");
+    assert_eq!(services[1].mode.as_deref(), Some("trylocal"));
     assert_eq!(services[1].params[1].value, "");
     assert_eq!(services[1].params[2].value, "");
-    assert_eq!(services[2].mode, "disabled");
-    assert_eq!(services[3].mode, "buildtime");
+    assert_eq!(services[2].mode.as_deref(), Some("disabled"));
+    assert_eq!(services[3].mode.as_deref(), Some("buildtime"));
     assert_eq!(services[4].name, "format_spec_file");
-    assert_eq!(services[4].mode, "");
-    assert_eq!(services[5].mode, "serveronly");
+    assert_eq!(services[4].mode, None);
+    assert_eq!(services[5].mode.as_deref(), Some("serveronly"));
 }
 
 // No live round-trip for an unknown mode: the server rejects the
@@ -8100,7 +8100,7 @@ fn live_list_services_osc_fixture_parses() {
         .expect("the uploaded _service must be present");
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].name, "set_version");
-    assert_eq!(services[0].mode, "manual");
+    assert_eq!(services[0].mode.as_deref(), Some("manual"));
     assert_eq!(services[0].params[0].value, "invalid");
 }
 

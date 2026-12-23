@@ -12822,11 +12822,10 @@ fn select_services(
                 format!("service {name} is not defined in the _service file"),
             ));
         };
-        if !service_selected(&def.mode, callmode) {
-            let stored = if def.mode.is_empty() {
-                "no stored mode".to_string()
-            } else {
-                format!("stored mode {:?}", def.mode)
+        if !service_selected(def.mode.as_deref().unwrap_or_default(), callmode) {
+            let stored = match def.mode.as_deref() {
+                None | Some("") => "no stored mode".to_string(),
+                Some(mode) => format!("stored mode {mode:?}"),
             };
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -12838,16 +12837,16 @@ fn select_services(
         }
         return Ok(vec![SelectedService {
             name: def.name.clone(),
-            effective_mode: def.mode.clone(),
+            effective_mode: def.mode.clone().unwrap_or_default(),
             params: def.params.clone(),
         }]);
     }
     Ok(definitions
         .iter()
-        .filter(|def| service_selected(&def.mode, callmode))
+        .filter(|def| service_selected(def.mode.as_deref().unwrap_or_default(), callmode))
         .map(|def| SelectedService {
             name: def.name.clone(),
-            effective_mode: def.mode.clone(),
+            effective_mode: def.mode.clone().unwrap_or_default(),
             params: def.params.clone(),
         })
         .collect())
@@ -29357,37 +29356,37 @@ exit 0
             vec![
                 ServiceDef {
                     name: "plain".to_string(),
-                    mode: String::new(),
+                    mode: None,
                     params: vec![],
                     comments: vec![],
                 },
                 ServiceDef {
                     name: "manualsvc".to_string(),
-                    mode: "manual".to_string(),
+                    mode: Some("manual".to_string()),
                     params: vec![],
                     comments: vec![],
                 },
                 ServiceDef {
                     name: "disabledsvc".to_string(),
-                    mode: "disabled".to_string(),
+                    mode: Some("disabled".to_string()),
                     params: vec![],
                     comments: vec![],
                 },
                 ServiceDef {
                     name: "trylocalsvc".to_string(),
-                    mode: "trylocal".to_string(),
+                    mode: Some("trylocal".to_string()),
                     params: vec![],
                     comments: vec![],
                 },
                 ServiceDef {
                     name: "buildtimesvc".to_string(),
-                    mode: "buildtime".to_string(),
+                    mode: Some("buildtime".to_string()),
                     params: vec![],
                     comments: vec![],
                 },
                 ServiceDef {
                     name: "serversvc".to_string(),
-                    mode: "serveronly".to_string(),
+                    mode: Some("serveronly".to_string()),
                     params: vec![],
                     comments: vec![],
                 },
@@ -29914,12 +29913,12 @@ exit 0
             let defs = read_local_services(&src).unwrap();
             assert_eq!(defs.len(), 2);
             assert_eq!(defs[0].name, "tar_scm");
-            assert_eq!(defs[0].mode, "");
+            assert_eq!(defs[0].mode, None);
             assert_eq!(defs[0].params.len(), 1);
             assert_eq!(defs[0].params[0].name, "url");
             assert_eq!(defs[0].params[0].value, "https://example.com/r.git");
             assert_eq!(defs[1].name, "set_version");
-            assert_eq!(defs[1].mode, "buildtime");
+            assert_eq!(defs[1].mode.as_deref(), Some("buildtime"));
         }
 
         #[test]

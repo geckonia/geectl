@@ -327,6 +327,7 @@ pub use self::services::ServiceDef;
 pub use self::services::ServiceParam;
 pub use self::services::ServiceTrigger;
 pub use self::services::SkippedService;
+pub use self::services::parse_service_defs;
 pub use self::staging::StagedRequest;
 pub use self::staging::StagingProject;
 pub use self::staging::StagingReadOptions;

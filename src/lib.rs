@@ -54,7 +54,9 @@
 //!   through the distribution — devel-project lookup, devel version,
 //!   open-submit-request check, submit-request filing, superseding,
 //!   branch cleanup, branch-project and branch-package creation,
-//!   file upload, reading service state and service definitions,
+//!   file upload, reading service state and service definitions
+//!   (and parsing a `_service` text strictly for a submission
+//!   judge),
 //!   and reading and acting on requests (show, log, search,
 //!   accept/decline/revoke, reviews, comments), with dry-run
 //!   as the default for mutations.
