@@ -30,7 +30,7 @@ pub const MAX_OSCRC_BYTES: usize = 64 * 1024;
 /// bar` in the template spelling) naming the instance. The import
 /// uses it as the geectl alias, sanitized like
 /// [`crate::config::alias_from_url`], falling back to the apiurl host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OscrcSection {
     /// The instance API URL: the section name, or the `apiurl` key of
     /// the `[general]` section.
@@ -40,6 +40,18 @@ pub struct OscrcSection {
     /// The first alias of the section's `aliases` key, when present
     /// and non-empty.
     pub aliases: Option<String>,
+}
+
+impl std::fmt::Debug for OscrcSection {
+    /// The apiurl is sanitized: a section name or `apiurl` value
+    /// can embed userinfo, and debug output must not echo it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OscrcSection")
+            .field("apiurl", &crate::url::sanitize_url_for_error(&self.apiurl))
+            .field("username", &self.username)
+            .field("aliases", &self.aliases)
+            .finish()
+    }
 }
 
 /// The default oscrc path: `$XDG_CONFIG_HOME/osc/oscrc` when set,
@@ -251,12 +263,19 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
     // current section's keys; cleared by a blank line or a new
     // section, so a continuation can never land in the wrong section.
     let mut pending_key: Option<usize> = None;
+    // A dropped key's continuation lines are skipped, never
+    // retained: `pass` and every other key the import does not
+    // read are dropped on sight, continuations included.
+    let mut pending_dropped = false;
     for (index, raw_line) in text.lines().enumerate() {
         let line_no = index + 1;
         let line = raw_line.trim_end();
         if line.starts_with([' ', '\t']) {
             // As in configparser: a comment, not continuation text, and the value goes on.
             if line.trim_start().starts_with(['#', ';']) {
+                continue;
+            }
+            if pending_dropped {
                 continue;
             }
             match (current, pending_key) {
@@ -271,6 +290,7 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
         let line = strip_inline_comment(line).trim_start();
         if line.is_empty() {
             pending_key = None;
+            pending_dropped = false;
             continue;
         }
         if line.starts_with(['#', ';']) {
@@ -303,6 +323,7 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
             sections.push((name, Vec::new()));
             current = Some(sections.len() - 1);
             pending_key = None;
+            pending_dropped = false;
             continue;
         }
         let Some(section) = current else {
@@ -321,8 +342,14 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
         if key.is_empty() {
             return Err(malformed(path, line_no));
         }
-        sections[section].1.push((key, value.to_string()));
-        pending_key = Some(sections[section].1.len() - 1);
+        if matches!(key.as_str(), "user" | "apiurl" | "aliases") {
+            sections[section].1.push((key, value.to_string()));
+            pending_key = Some(sections[section].1.len() - 1);
+            pending_dropped = false;
+        } else {
+            pending_key = None;
+            pending_dropped = true;
+        }
     }
     let mut merged: Vec<OscrcSection> = Vec::new();
     for (name, keys) in sections {

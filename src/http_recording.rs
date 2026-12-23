@@ -83,12 +83,22 @@ const MAX_HEAD_BYTES: usize = 128 * 1024;
 /// no body, so the final head follows at once); a malformed head,
 /// or one that never terminates within the cap, completes with no
 /// coding — the guard then falls back to the headers it sees.
-#[derive(Debug)]
 struct ResponseHeadRecorder {
     buf: Vec<u8>,
     /// Set once a final head was parsed (or parsing failed): the
     /// recorder stops accumulating after this.
     done: bool,
+}
+
+impl std::fmt::Debug for ResponseHeadRecorder {
+    /// The buffer is a raw response head: it can carry
+    /// `Set-Cookie`, so debug output names its length only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseHeadRecorder")
+            .field("buf_len", &self.buf.len())
+            .field("done", &self.done)
+            .finish()
+    }
 }
 
 impl ResponseHeadRecorder {

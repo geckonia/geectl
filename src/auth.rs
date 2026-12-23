@@ -151,6 +151,57 @@ impl std::str::FromStr for SecretValue {
     }
 }
 
+/// The name of an environment variable that carries a
+/// credential — never the credential itself.
+///
+/// Diagnostics name variables constantly ("set X or unset Y"),
+/// and a plain `String` field called `password` holding
+/// `GEECTL_OBS_PASSWORD` reads as the secret to every reviewer
+/// and scanner. This type makes the distinction structural: it
+/// formats as the name, and it cannot hold a resolved value
+/// because resolution returns [`SecretValue`], not this.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct EnvVarName(String);
+
+impl EnvVarName {
+    /// The variable name, for lookup and diagnostics.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for EnvVarName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EnvVarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for EnvVarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EnvVarName({:?})", self.0)
+    }
+}
+
+impl From<&str> for EnvVarName {
+    fn from(value: &str) -> Self {
+        EnvVarName(value.to_string())
+    }
+}
+
+impl From<String> for EnvVarName {
+    fn from(value: String) -> Self {
+        EnvVarName(value)
+    }
+}
+
 /// The credentials a provider supplies, as data. The HTTP client applies
 /// them to a request; the provider never touches a request itself.
 ///
@@ -1275,10 +1326,9 @@ pub fn obs_basic_fallback_warning(instance: Option<&str>) -> String {
     match instance {
         None => OBS_BASIC_FALLBACK_WARNING.to_string(),
         Some(alias) => {
-            let (username_var, password_var, password_file_var, _, _, ssh_key_var) =
-                obs_alias_vars(alias);
+            let (login_var, basic_var, basic_file_var, _, _, ssh_key_var) = obs_alias_vars(alias);
             format!(
-                "Basic auth is a fallback only; prefer SSH Signature auth ({username_var} + {ssh_key_var}; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile) and unset the password ({password_var} or {password_file_var})"
+                "Basic auth is a fallback only; prefer SSH Signature auth ({login_var} + {ssh_key_var}; for api.opensuse.org register the public key in SUSE ID at id.suse.com, Settings \u{2192} Credentials \u{2192} Keys, not on the OBS profile) and unset the password ({basic_var} or {basic_file_var})"
             )
         }
     }
@@ -1730,15 +1780,11 @@ fn resolve_secret_source(
 /// password beside it is refused rather than silently preferred,
 /// ignored, or fallen back to. The message names the variables
 /// to unset, never a value.
-fn ssh_and_password_refusal(
-    ssh_key_var: &str,
-    password_var: &str,
-    password_file_var: &str,
-) -> GeectlError {
+fn ssh_and_basic_refusal(ssh_key_var: &str, basic_var: &str, basic_file_var: &str) -> GeectlError {
     GeectlError::new(
         ErrorKind::ConfigError,
         format!(
-            "{ssh_key_var} and a password source ({password_var} or {password_file_var}) are both set for the same OBS instance: SSH Signature auth is preferred and a configured password is refused beside it — unset {password_var} and {password_file_var} to use the SSH key, or unset {ssh_key_var} to use Basic auth as a fallback only"
+            "{ssh_key_var} and a password source ({basic_var} or {basic_file_var}) are both set for the same OBS instance: SSH Signature auth is preferred and a configured password is refused beside it — unset {basic_var} and {basic_file_var} to use the SSH key, or unset {ssh_key_var} to use Basic auth as a fallback only"
         ),
     )
 }
@@ -1757,30 +1803,30 @@ fn refuse_cross_scope_ssh_and_password(
     // SSH-key-plus-password pair is refused even when the
     // alias scope would win or is empty, never silently
     // ignored beside the alias credential.
-    if vars(&plain.ssh_key).is_some()
-        && (vars(&plain.password).is_some() || vars(&plain.password_file).is_some())
+    if vars(&plain.ssh_key_var).is_some()
+        && (vars(&plain.basic_var).is_some() || vars(&plain.basic_file_var).is_some())
     {
-        return Err(ssh_and_password_refusal(
-            &plain.ssh_key,
-            &plain.password,
-            &plain.password_file,
+        return Err(ssh_and_basic_refusal(
+            &plain.ssh_key_var,
+            &plain.basic_var,
+            &plain.basic_file_var,
         ));
     }
     let alias_password =
-        vars(&alias_scope.password).is_some() || vars(&alias_scope.password_file).is_some();
-    let plain_password = vars(&plain.password).is_some() || vars(&plain.password_file).is_some();
-    if vars(&alias_scope.ssh_key).is_some() && plain_password {
-        return Err(ssh_and_password_refusal(
-            &alias_scope.ssh_key,
-            &plain.password,
-            &plain.password_file,
+        vars(&alias_scope.basic_var).is_some() || vars(&alias_scope.basic_file_var).is_some();
+    let plain_password = vars(&plain.basic_var).is_some() || vars(&plain.basic_file_var).is_some();
+    if vars(&alias_scope.ssh_key_var).is_some() && plain_password {
+        return Err(ssh_and_basic_refusal(
+            &alias_scope.ssh_key_var,
+            &plain.basic_var,
+            &plain.basic_file_var,
         ));
     }
-    if vars(&plain.ssh_key).is_some() && alias_password {
-        return Err(ssh_and_password_refusal(
-            &plain.ssh_key,
-            &alias_scope.password,
-            &alias_scope.password_file,
+    if vars(&plain.ssh_key_var).is_some() && alias_password {
+        return Err(ssh_and_basic_refusal(
+            &plain.ssh_key_var,
+            &alias_scope.basic_var,
+            &alias_scope.basic_file_var,
         ));
     }
     Ok(())
@@ -1873,21 +1919,21 @@ pub fn resolve_obs_basic_with_descriptor(
 /// carried into the descriptor.
 fn resolve_obs_basic_with(
     scope: &CredentialScope,
-    username_var: &str,
-    password_var: &str,
-    password_file_var: &str,
+    login_var: &str,
+    basic_var: &str,
+    basic_file_var: &str,
     ssh_key_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<ResolvedPair, GeectlError> {
-    let username = vars(username_var);
-    let password = vars(password_var);
-    let password_file = vars(password_file_var);
+    let username = vars(login_var);
+    let password = vars(basic_var);
+    let password_file = vars(basic_file_var);
     if vars(ssh_key_var).is_some() && (password.is_some() || password_file.is_some()) {
-        return Err(ssh_and_password_refusal(
+        return Err(ssh_and_basic_refusal(
             ssh_key_var,
-            password_var,
-            password_file_var,
+            basic_var,
+            basic_file_var,
         ));
     }
     if vars(ssh_key_var).is_some() {
@@ -1897,11 +1943,11 @@ fn resolve_obs_basic_with(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "{ssh_key_var} is set but no password source is ({password_var} or {password_file_var}): this resolver returns Basic only, and a password beside an SSH key is refused \u{2014} unset {ssh_key_var} before configuring a password to use Basic as a fallback only, or use the SSH key (preferred) through the general resolver"
+                "{ssh_key_var} is set but no password source is ({basic_var} or {basic_file_var}): this resolver returns Basic only, and a password beside an SSH key is refused \u{2014} unset {ssh_key_var} before configuring a password to use Basic as a fallback only, or use the SSH key (preferred) through the general resolver"
             ),
         ));
     }
-    let password = resolve_secret_source(password_var, password_file_var, vars, read_file)?;
+    let password = resolve_secret_source(basic_var, basic_file_var, vars, read_file)?;
     match (username, password) {
         (None, None) => Ok(no_credential()),
         (Some(username), Some(password)) => {
@@ -1910,12 +1956,12 @@ fn resolve_obs_basic_with(
             // variable (or to the file variable when it came from
             // the environment, and vice versa).
             let username =
-                validate_basic_username(&username).map_err(|e| config_error(username_var, e))?;
+                validate_basic_username(&username).map_err(|e| config_error(login_var, e))?;
             let descriptor = ResolvedCredential::new(
                 scope.clone(),
                 CredentialForm::ObsBasic,
                 password.source_var.clone(),
-                Some(username_var.to_string()),
+                Some(login_var.to_string()),
                 password.file_path.clone(),
                 None,
                 None,
@@ -1927,13 +1973,13 @@ fn resolve_obs_basic_with(
         (Some(_), None) => Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "{username_var} is set but no password source is ({password_var} or {password_file_var})"
+                "{login_var} is set but no password source is ({basic_var} or {basic_file_var})"
             ),
         )),
         (None, Some(_)) => Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "a password source is set ({password_var} or {password_file_var}) but {username_var} is not"
+                "a password source is set ({basic_var} or {basic_file_var}) but {login_var} is not"
             ),
         )),
     }
@@ -1991,7 +2037,7 @@ fn resolve_obs_bearer_plain(
     if vars(OBS_SSH_KEY_VAR).is_some()
         && (vars(OBS_PASSWORD_VAR).is_some() || vars(OBS_PASSWORD_FILE_VAR).is_some())
     {
-        return Err(ssh_and_password_refusal(
+        return Err(ssh_and_basic_refusal(
             OBS_SSH_KEY_VAR,
             OBS_PASSWORD_VAR,
             OBS_PASSWORD_FILE_VAR,
@@ -2015,12 +2061,12 @@ fn resolve_obs_bearer_plain(
 /// carried into the descriptor.
 fn resolve_obs_bearer_with(
     scope: &CredentialScope,
-    apikey_var: &str,
-    apikey_file_var: &str,
+    bearer_var: &str,
+    bearer_file_var: &str,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<ResolvedPair, GeectlError> {
-    let token = resolve_secret_source(apikey_var, apikey_file_var, vars, read_file)?;
+    let token = resolve_secret_source(bearer_var, bearer_file_var, vars, read_file)?;
     match token {
         None => Ok(no_credential()),
         Some(token) => {
@@ -2168,18 +2214,18 @@ fn validate_signature_key_file(
 /// confusing auth error.
 fn resolve_obs_signature_with(
     scope: &CredentialScope,
-    username_var: &str,
+    login_var: &str,
     ssh_key_var: &str,
     vars: VarLookup<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<ResolvedPair, GeectlError> {
-    let username = vars(username_var);
+    let username = vars(login_var);
     let ssh_key = vars(ssh_key_var);
     match (username, ssh_key) {
         (None, None) => Ok(no_credential()),
         (Some(username), Some(ssh_key)) => {
-            let username = validate_signature_username(&username)
-                .map_err(|e| config_error(username_var, e))?;
+            let username =
+                validate_signature_username(&username).map_err(|e| config_error(login_var, e))?;
             let (key, key_kind) = if is_sha256_fingerprint(ssh_key.trim()) {
                 (
                     SignatureKey::Fingerprint(ssh_key.trim().to_string()),
@@ -2211,7 +2257,7 @@ fn resolve_obs_signature_with(
                 scope.clone(),
                 CredentialForm::ObsSignature,
                 ssh_key_var.to_string(),
-                Some(username_var.to_string()),
+                Some(login_var.to_string()),
                 file_path,
                 key_fingerprint,
                 Some(key_kind),
@@ -2220,11 +2266,11 @@ fn resolve_obs_signature_with(
         }
         (Some(_), None) => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            format!("{username_var} is set but {ssh_key_var} is not"),
+            format!("{login_var} is set but {ssh_key_var} is not"),
         )),
         (None, Some(_)) => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            format!("{ssh_key_var} is set but {username_var} is not"),
+            format!("{ssh_key_var} is set but {login_var} is not"),
         )),
     }
 }
@@ -2528,17 +2574,17 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String, S
 /// only: credential resolution precedence is
 /// `resolve_obs_scope`'s.
 fn obs_alias_credentials_hint(
-    username_var: &str,
-    password_var: &str,
-    password_file_var: &str,
-    apikey_var: &str,
-    apikey_file_var: &str,
+    login_var: &str,
+    basic_var: &str,
+    basic_file_var: &str,
+    bearer_var: &str,
+    bearer_file_var: &str,
     ssh_key_var: &str,
 ) -> String {
     format!(
-        "{username_var} and {ssh_key_var} (SSH Signature, preferred); \
-         or {username_var} and {password_var} (or {password_file_var}) \
-         (Basic, fallback only); ({apikey_var} (or {apikey_file_var}) \
+        "{login_var} and {ssh_key_var} (SSH Signature, preferred); \
+         or {login_var} and {basic_var} (or {basic_file_var}) \
+         (Basic, fallback only); ({bearer_var} (or {bearer_file_var}) \
          Bearer only on instances supporting it)"
     )
 }
@@ -2562,23 +2608,17 @@ fn missing_obs_credentials(
         OBS_CREDENTIALS_HINT.to_string()
     };
     if let Ok(Some(alias)) = alias_for_url(url, instances) {
-        let (
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ) = obs_alias_vars(alias);
+        let (login_var, basic_var, basic_file_var, bearer_var, bearer_file_var, ssh_key_var) =
+            obs_alias_vars(alias);
         let alias_vars = if basic_only {
-            format!("{username_var} and {password_var} (or {password_file_var})")
+            format!("{login_var} and {basic_var} (or {basic_file_var})")
         } else {
             obs_alias_credentials_hint(
-                &username_var,
-                &password_var,
-                &password_file_var,
-                &apikey_var,
-                &apikey_file_var,
+                &login_var,
+                &basic_var,
+                &basic_file_var,
+                &bearer_var,
+                &bearer_file_var,
                 &ssh_key_var,
             )
         };
@@ -2825,38 +2865,38 @@ fn resolve_obs_basic_for_url_inner(
 /// variables, or one instance alias's.
 struct ObsScopeVars {
     effective_scope: CredentialScope,
-    apikey: String,
-    apikey_file: String,
-    username: String,
-    password: String,
-    password_file: String,
-    ssh_key: String,
+    bearer_var: EnvVarName,
+    bearer_file_var: EnvVarName,
+    login_var: EnvVarName,
+    basic_var: EnvVarName,
+    basic_file_var: EnvVarName,
+    ssh_key_var: EnvVarName,
 }
 
 impl ObsScopeVars {
     fn plain() -> Self {
         ObsScopeVars {
             effective_scope: CredentialScope::Plain,
-            apikey: OBS_APIKEY_VAR.to_string(),
-            apikey_file: OBS_APIKEY_FILE_VAR.to_string(),
-            username: OBS_USERNAME_VAR.to_string(),
-            password: OBS_PASSWORD_VAR.to_string(),
-            password_file: OBS_PASSWORD_FILE_VAR.to_string(),
-            ssh_key: OBS_SSH_KEY_VAR.to_string(),
+            bearer_var: OBS_APIKEY_VAR.into(),
+            bearer_file_var: OBS_APIKEY_FILE_VAR.into(),
+            login_var: OBS_USERNAME_VAR.into(),
+            basic_var: OBS_PASSWORD_VAR.into(),
+            basic_file_var: OBS_PASSWORD_FILE_VAR.into(),
+            ssh_key_var: OBS_SSH_KEY_VAR.into(),
         }
     }
 
     fn alias(alias: &str) -> Self {
-        let (username, password, password_file, apikey, apikey_file, ssh_key) =
+        let (login_var, basic_var, basic_file_var, bearer_var, bearer_file_var, ssh_key_var) =
             obs_alias_vars(alias);
         ObsScopeVars {
             effective_scope: CredentialScope::Alias(alias.to_string()),
-            apikey,
-            apikey_file,
-            username,
-            password,
-            password_file,
-            ssh_key,
+            bearer_var: bearer_var.into(),
+            bearer_file_var: bearer_file_var.into(),
+            login_var: login_var.into(),
+            basic_var: basic_var.into(),
+            basic_file_var: basic_file_var.into(),
+            ssh_key_var: ssh_key_var.into(),
         }
     }
 
@@ -2870,12 +2910,12 @@ impl ObsScopeVars {
     /// resolution and forgotten by a sibling rule.
     fn names(&self) -> [&str; 6] {
         [
-            &self.username,
-            &self.password,
-            &self.password_file,
-            &self.apikey,
-            &self.apikey_file,
-            &self.ssh_key,
+            &self.login_var,
+            self.basic_var.as_str(),
+            self.basic_file_var.as_str(),
+            self.bearer_var.as_str(),
+            self.bearer_file_var.as_str(),
+            self.ssh_key_var.as_str(),
         ]
     }
 
@@ -2888,10 +2928,10 @@ impl ObsScopeVars {
         match mode {
             ObsCredentialMode::General => self.any_set(vars),
             ObsCredentialMode::BasicOnly => [
-                &self.username,
-                &self.password,
-                &self.password_file,
-                &self.ssh_key,
+                &self.login_var,
+                self.basic_var.as_str(),
+                self.basic_file_var.as_str(),
+                self.ssh_key_var.as_str(),
             ]
             .iter()
             .any(|name| vars(name).is_some()),
@@ -2905,15 +2945,15 @@ impl ObsScopeVars {
         match mode {
             ObsCredentialMode::BasicOnly => format!(
                 "{} and {} (or {})",
-                self.username, self.password, self.password_file
+                self.login_var, self.basic_var, self.basic_file_var
             ),
             ObsCredentialMode::General => obs_alias_credentials_hint(
-                &self.username,
-                &self.password,
-                &self.password_file,
-                &self.apikey,
-                &self.apikey_file,
-                &self.ssh_key,
+                &self.login_var,
+                self.basic_var.as_str(),
+                self.basic_file_var.as_str(),
+                self.bearer_var.as_str(),
+                self.bearer_file_var.as_str(),
+                self.ssh_key_var.as_str(),
             ),
         }
     }
@@ -2988,7 +3028,7 @@ fn select_obs_scope(
         // same instance and stays legal.
         let bearer_only_alias = mode == ObsCredentialMode::BasicOnly
             && !scope.any_set_for(mode, vars)
-            && (vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some());
+            && (vars(&scope.bearer_var).is_some() || vars(&scope.bearer_file_var).is_some());
         if scope.any_set_for(mode, vars) || (bearer_only_alias && !is_default) {
             return Ok(ObsScopeSelection::Scope {
                 scope,
@@ -3147,75 +3187,75 @@ fn resolve_obs_scope_mode(
     read_file: FileReader<'_>,
     open_file: SecretFileOpener<'_>,
 ) -> Result<ResolvedPair, GeectlError> {
-    if vars(&scope.ssh_key).is_some()
-        && (vars(&scope.password).is_some() || vars(&scope.password_file).is_some())
+    if vars(&scope.ssh_key_var).is_some()
+        && (vars(&scope.basic_var).is_some() || vars(&scope.basic_file_var).is_some())
     {
-        return Err(ssh_and_password_refusal(
-            &scope.ssh_key,
-            &scope.password,
-            &scope.password_file,
+        return Err(ssh_and_basic_refusal(
+            &scope.ssh_key_var,
+            &scope.basic_var,
+            &scope.basic_file_var,
         ));
     }
     if mode == ObsCredentialMode::BasicOnly {
-        if (vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some())
-            && vars(&scope.username).is_none()
-            && vars(&scope.password).is_none()
-            && vars(&scope.password_file).is_none()
-            && vars(&scope.ssh_key).is_none()
+        if (vars(&scope.bearer_var).is_some() || vars(&scope.bearer_file_var).is_some())
+            && vars(&scope.login_var).is_none()
+            && vars(&scope.basic_var).is_none()
+            && vars(&scope.basic_file_var).is_none()
+            && vars(&scope.ssh_key_var).is_none()
         {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
                     "a Bearer token is set ({}) but this resolver returns Basic only: set {} and {} (or {}) for Basic as a fallback only, or use the token through the general resolver",
-                    scope.apikey, scope.username, scope.password, scope.password_file
+                    scope.bearer_var, scope.login_var, scope.basic_var, scope.basic_file_var
                 ),
             ));
         }
         return resolve_obs_basic_with(
             &scope.effective_scope,
-            &scope.username,
-            &scope.password,
-            &scope.password_file,
-            &scope.ssh_key,
+            &scope.login_var,
+            &scope.basic_var,
+            &scope.basic_file_var,
+            &scope.ssh_key_var,
             vars,
             read_file,
         );
     }
-    if vars(&scope.ssh_key).is_some() {
+    if vars(&scope.ssh_key_var).is_some() {
         return resolve_obs_signature_with(
             &scope.effective_scope,
-            &scope.username,
-            &scope.ssh_key,
+            &scope.login_var,
+            &scope.ssh_key_var,
             vars,
             open_file,
         );
     }
-    if vars(&scope.apikey).is_some() || vars(&scope.apikey_file).is_some() {
+    if vars(&scope.bearer_var).is_some() || vars(&scope.bearer_file_var).is_some() {
         return resolve_obs_bearer_with(
             &scope.effective_scope,
-            &scope.apikey,
-            &scope.apikey_file,
+            &scope.bearer_var,
+            &scope.bearer_file_var,
             vars,
             read_file,
         );
     }
-    if vars(&scope.password).is_some() || vars(&scope.password_file).is_some() {
+    if vars(&scope.basic_var).is_some() || vars(&scope.basic_file_var).is_some() {
         return resolve_obs_basic_with(
             &scope.effective_scope,
-            &scope.username,
-            &scope.password,
-            &scope.password_file,
-            &scope.ssh_key,
+            &scope.login_var,
+            &scope.basic_var,
+            &scope.basic_file_var,
+            &scope.ssh_key_var,
             vars,
             read_file,
         );
     }
-    if vars(&scope.username).is_some() {
+    if vars(&scope.login_var).is_some() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
                 "{} is set but no SSH key ({}) or password source ({} or {}) is",
-                scope.username, scope.ssh_key, scope.password, scope.password_file
+                scope.login_var, scope.ssh_key_var, scope.basic_var, scope.basic_file_var
             ),
         ));
     }
@@ -5042,20 +5082,14 @@ impl EnvObsAuth {
     /// resolves, snapshotted again for this check. The resolver
     /// itself still fails closed on a missing credential.
     pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
-        let (
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
-            ssh_key_var,
-        ) = obs_alias_vars(alias);
+        let (login_var, basic_var, basic_file_var, bearer_var, bearer_file_var, ssh_key_var) =
+            obs_alias_vars(alias);
         let names = [
-            username_var,
-            password_var,
-            password_file_var,
-            apikey_var,
-            apikey_file_var,
+            login_var,
+            basic_var,
+            basic_file_var,
+            bearer_var,
+            bearer_file_var,
             ssh_key_var,
         ];
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -5086,20 +5120,14 @@ impl EnvObsAuth {
             OBS_SSH_KEY_VAR.to_string(),
         ];
         for (alias, _) in instances {
-            let (
-                username_var,
-                password_var,
-                password_file_var,
-                apikey_var,
-                apikey_file_var,
-                ssh_key_var,
-            ) = obs_alias_vars(alias);
+            let (login_var, basic_var, basic_file_var, bearer_var, bearer_file_var, ssh_key_var) =
+                obs_alias_vars(alias);
             names.extend([
-                username_var,
-                password_var,
-                password_file_var,
-                apikey_var,
-                apikey_file_var,
+                login_var,
+                basic_var,
+                basic_file_var,
+                bearer_var,
+                bearer_file_var,
                 ssh_key_var,
             ]);
         }
@@ -5807,6 +5835,29 @@ mod tests {
         };
         let rendered = format!("{key:?}");
         assert!(rendered.contains("id_ed25519"));
+    }
+
+    #[test]
+    fn secret_value_debug_is_always_redacted() {
+        // The wrapper is the log boundary: any holder that
+        // derives Debug (options, parsed commands) prints this,
+        // never the value.
+        let secret = SecretValue::from("s3cr3t-marker");
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+        assert!(!format!("{secret:?}").contains("s3cr3t-marker"));
+        // Comparison does not expose: a failed assert_eq! prints
+        // the redacted Debug above.
+        assert_eq!(secret, "s3cr3t-marker");
+        assert_ne!(secret, "other");
+    }
+
+    #[test]
+    fn env_var_name_formats_as_the_name() {
+        // A variable name is a diagnostic, not a secret: it
+        // formats verbatim so errors can name what to set.
+        let name = EnvVarName::from(OBS_PASSWORD_VAR);
+        assert_eq!(format!("{name}"), OBS_PASSWORD_VAR);
+        assert_eq!(name.as_str(), OBS_PASSWORD_VAR);
     }
 
     #[test]
@@ -9660,12 +9711,12 @@ mod tests {
                 None,
             ),
         ];
-        for (env, secret, key, form, source, username_var, file_path, fingerprint) in rows {
+        for (env, secret, key, form, source, login_var, file_path, fingerprint) in rows {
             let descriptor = obs_descriptor(&vars(&env), &files(&secret), &files(&key)).unwrap();
             assert_eq!(descriptor.effective_scope(), &CredentialScope::Plain);
             assert_eq!(descriptor.winning_form(), form);
             assert_eq!(descriptor.source_var(), source);
-            assert_eq!(descriptor.username_var(), username_var);
+            assert_eq!(descriptor.username_var(), login_var);
             assert_eq!(
                 descriptor.file_path(),
                 file_path.map(absolute).as_deref(),
@@ -9677,7 +9728,7 @@ mod tests {
             // winning source variable, never a losing form's,
             // plus the agent socket variable when signing
             // depends on the agent (the fingerprint row).
-            let mut expected: Vec<&str> = username_var.into_iter().collect();
+            let mut expected: Vec<&str> = login_var.into_iter().collect();
             expected.push(source);
             if fingerprint.is_some() {
                 expected.push(SSH_AGENT_SOCKET_VAR);
