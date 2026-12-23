@@ -4983,7 +4983,37 @@ impl<'a> ObsClient<'a> {
         dest: &Path,
     ) -> Result<u64, GeectlError> {
         self.download_binary_to_file_inner(
-            project, package, repository, arch, filename, dest, false,
+            project, package, repository, arch, filename, dest, false, None,
+        )
+    }
+
+    /// [`ObsClient::download_binary_to_file`] with a byte cap
+    /// enforced during the stream (see
+    /// [`crate::http::HttpClient::get_to_file_capped`]): a body
+    /// over `max_bytes` fails with
+    /// [`ErrorKind::ContentTooLarge`] and the partial file
+    /// stays bounded by the cap, whatever size any listing
+    /// reported for the binary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_binary_to_file_capped(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.download_binary_to_file_inner(
+            project,
+            package,
+            repository,
+            arch,
+            filename,
+            dest,
+            false,
+            Some(max_bytes),
         )
     }
 
@@ -5002,7 +5032,9 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
-        self.download_binary_to_file_inner(project, package, repository, arch, filename, dest, true)
+        self.download_binary_to_file_inner(
+            project, package, repository, arch, filename, dest, true, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5015,7 +5047,13 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         dest: &Path,
         recovery: bool,
+        max_bytes: Option<u64>,
     ) -> Result<u64, GeectlError> {
+        // No caller is both the designated recovery download
+        // and capped; the cap would win below, so refuse the
+        // combination in debug builds rather than silently
+        // dropping the recovery designation.
+        debug_assert!(!recovery || max_bytes.is_none());
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
@@ -5029,7 +5067,10 @@ impl<'a> ObsClient<'a> {
             &["build", project, repository, arch, package, filename],
             &[],
         );
-        if recovery {
+        if let Some(max_bytes) = max_bytes {
+            self.http
+                .get_to_file_capped(&url, &self.credentials, dest, max_bytes)
+        } else if recovery {
             self.http
                 .get_to_file_recovery(&url, &self.credentials, dest)
         } else {
@@ -14869,6 +14910,51 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), bytes.to_vec());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_binary_to_file_capped_bounds_the_body_by_the_cap() {
+        // The capped streamed download refuses a body over the
+        // cap with the typed kind and leaves at most the cap on
+        // disk; a body at the cap downloads whole.
+        let http = FakeHttp::new().with_get_to_file(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
+            &[7u8; 64],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = crate::env::temp_dir().join(format!(
+            "geectl-download-binary-to-file-capped-{}.rpm",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = client
+            .download_binary_to_file_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                &path,
+                16,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
+        let _ = std::fs::remove_file(&path);
+        let written = client
+            .download_binary_to_file_capped(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+                &path,
+                64,
+            )
+            .unwrap();
+        assert_eq!(written, 64);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 64]);
         let _ = std::fs::remove_file(&path);
     }
 

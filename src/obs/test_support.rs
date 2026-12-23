@@ -210,6 +210,7 @@ pub(crate) struct FakeHttp {
     get_to_file_errors: Mutex<HashMap<String, ErrorKind>>,
     get_to_file_error_writes: Mutex<HashMap<String, Vec<u8>>>,
     get_to_file_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    get_to_file_cap_errors: Mutex<HashSet<String>>,
     get_to_file_calls: Mutex<Vec<(String, bool)>>,
     mirror_files: Mutex<HashMap<String, Vec<u8>>>,
     mirror_redirects: Mutex<HashMap<String, String>>,
@@ -285,6 +286,7 @@ impl FakeHttp {
             get_to_file_errors: Mutex::new(HashMap::new()),
             get_to_file_error_writes: Mutex::new(HashMap::new()),
             get_to_file_error_sequences: Mutex::new(HashMap::new()),
+            get_to_file_cap_errors: Mutex::new(HashSet::new()),
             get_to_file_calls: Mutex::new(Vec::new()),
             mirror_files: Mutex::new(HashMap::new()),
             mirror_redirects: Mutex::new(HashMap::new()),
@@ -586,6 +588,19 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), kinds.iter().copied().collect());
+        self
+    }
+
+    /// Answer capped streamed downloads of `url` with the
+    /// transport's cap refusal: models a body over the caller's
+    /// cap, so a caller enforcing a multi-gigabyte cap can be
+    /// tested without serving a multi-gigabyte body. The
+    /// streamed twin of `with_get_bytes_cap_error`.
+    pub(crate) fn with_get_to_file_cap_error(self, url: &str) -> Self {
+        self.get_to_file_cap_errors
+            .lock()
+            .unwrap()
+            .insert(url.to_string());
         self
     }
 
@@ -1152,6 +1167,152 @@ impl FakeHttp {
         }
         None
     }
+
+    /// The streamed-download fake, capped or not: a canned body
+    /// over the cap writes only the capped prefix and refuses
+    /// with the typed kind, mirroring the transport's
+    /// mid-stream bound; a URL canned with
+    /// `with_get_to_file_cap_error` refuses the same way
+    /// without a body to serve.
+    fn get_to_file_capped_inner(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &std::path::Path,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, GeectlError> {
+        let authed = !matches!(credentials, Credentials::None);
+        self.get_to_file_calls
+            .lock()
+            .unwrap()
+            .push((url.to_string(), authed));
+        if let Some(kind) = self
+            .get_to_file_error_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            if kind == ErrorKind::AlreadyExists {
+                // A temp-name collision: the destination was created
+                // by another downloader between the name allocation
+                // and this open. The file is created once, by this
+                // entry only, and left in place: the caller retries
+                // with the next name and must not delete a file it
+                // did not create.
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path);
+            }
+            return Err(GeectlError::new(
+                kind,
+                format!("canned GET error for {url}"),
+            ));
+        }
+        if let Some(kind) = self.get_to_file_errors.lock().unwrap().get(url).cloned() {
+            // A server 409 reports `AlreadyExists` without creating
+            // the file: writing a partial first would make the caller
+            // read the error as a temp-name collision and retry,
+            // creating a fresh temp file on every attempt.
+            let partial = if kind == ErrorKind::AlreadyExists {
+                None
+            } else {
+                self.get_to_file_error_writes
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .cloned()
+            };
+            if let Some(partial) = partial {
+                // The partial file is created the way the real client
+                // creates it: exclusively. A pre-existing destination
+                // is an `AlreadyExists` error, not a truncation.
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| {
+                        let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            ErrorKind::AlreadyExists
+                        } else {
+                            ErrorKind::InternalError
+                        };
+                        GeectlError::new(
+                            kind,
+                            format!("cannot create download file {}: {e}", path.display()),
+                        )
+                    })?;
+                std::io::Write::write_all(&mut file, &partial).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("cannot write download file {}: {e}", path.display()),
+                    )
+                })?;
+            }
+            return Err(GeectlError::new(
+                kind,
+                format!("canned GET error for {url}"),
+            ));
+        }
+        if max_bytes.is_some() && self.get_to_file_cap_errors.lock().unwrap().contains(url) {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!(
+                    "download of {url} exceeds the {}-byte cap",
+                    max_bytes.unwrap_or_default()
+                ),
+            ));
+        }
+        let body = self
+            .get_to_file
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::NetworkError,
+                    format!("no canned GET bytes response for {url}"),
+                )
+            })?;
+        let over_cap = max_bytes.is_some_and(|cap| body.len() as u64 > cap);
+        let body: &[u8] = match max_bytes {
+            Some(cap) if over_cap => &body[..cap as usize],
+            _ => &body,
+        };
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| {
+                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    ErrorKind::AlreadyExists
+                } else {
+                    ErrorKind::InternalError
+                };
+                GeectlError::new(
+                    kind,
+                    format!("cannot create download file {}: {e}", path.display()),
+                )
+            })?;
+        std::io::Write::write_all(&mut file, body).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot write download file {}: {e}", path.display()),
+            )
+        })?;
+        if over_cap {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!(
+                    "download of {url} exceeds the {}-byte cap",
+                    max_bytes.unwrap_or_default()
+                ),
+            ));
+        }
+        Ok(body.len() as u64)
+    }
 }
 
 impl HttpClient for FakeHttp {
@@ -1360,114 +1521,17 @@ impl HttpClient for FakeHttp {
         credentials: &Credentials,
         path: &std::path::Path,
     ) -> Result<u64, GeectlError> {
-        let authed = !matches!(credentials, Credentials::None);
-        self.get_to_file_calls
-            .lock()
-            .unwrap()
-            .push((url.to_string(), authed));
-        if let Some(kind) = self
-            .get_to_file_error_sequences
-            .lock()
-            .unwrap()
-            .get_mut(url)
-            .and_then(|queue| queue.pop_front())
-        {
-            if kind == ErrorKind::AlreadyExists {
-                // A temp-name collision: the destination was created
-                // by another downloader between the name allocation
-                // and this open. The file is created once, by this
-                // entry only, and left in place: the caller retries
-                // with the next name and must not delete a file it
-                // did not create.
-                let _ = std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(path);
-            }
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
-        }
-        if let Some(kind) = self.get_to_file_errors.lock().unwrap().get(url).cloned() {
-            // A server 409 reports `AlreadyExists` without creating
-            // the file: writing a partial first would make the caller
-            // read the error as a temp-name collision and retry,
-            // creating a fresh temp file on every attempt.
-            let partial = if kind == ErrorKind::AlreadyExists {
-                None
-            } else {
-                self.get_to_file_error_writes
-                    .lock()
-                    .unwrap()
-                    .get(url)
-                    .cloned()
-            };
-            if let Some(partial) = partial {
-                // The partial file is created the way the real client
-                // creates it: exclusively. A pre-existing destination
-                // is an `AlreadyExists` error, not a truncation.
-                let mut file = std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|e| {
-                        let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            ErrorKind::AlreadyExists
-                        } else {
-                            ErrorKind::InternalError
-                        };
-                        GeectlError::new(
-                            kind,
-                            format!("cannot create download file {}: {e}", path.display()),
-                        )
-                    })?;
-                std::io::Write::write_all(&mut file, &partial).map_err(|e| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!("cannot write download file {}: {e}", path.display()),
-                    )
-                })?;
-            }
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
-        }
-        let body = self
-            .get_to_file
-            .lock()
-            .unwrap()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::NetworkError,
-                    format!("no canned GET bytes response for {url}"),
-                )
-            })?;
-        let mut file = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    ErrorKind::AlreadyExists
-                } else {
-                    ErrorKind::InternalError
-                };
-                GeectlError::new(
-                    kind,
-                    format!("cannot create download file {}: {e}", path.display()),
-                )
-            })?;
-        std::io::Write::write_all(&mut file, &body).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot write download file {}: {e}", path.display()),
-            )
-        })?;
-        Ok(body.len() as u64)
+        self.get_to_file_capped_inner(url, credentials, path, None)
+    }
+
+    fn get_to_file_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file_capped_inner(url, credentials, path, Some(max_bytes))
     }
 
     fn get_to_file_mirror(

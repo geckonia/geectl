@@ -1706,6 +1706,7 @@ pub fn rpms_in_dir(dir: &Path) -> Vec<PathBuf> {
                     || name.contains("debuginfo")
                     || name.contains("debugsource")
                     || name.ends_with(".src.rpm")
+                    || name.ends_with(".nosrc.rpm")
                 {
                     continue;
                 }
@@ -2890,6 +2891,7 @@ mod tests {
             "libfoo1-debuginfo-1.0.x86_64.rpm",
             "libfoo1-debugsource-1.0.x86_64.rpm",
             "libfoo1-1.0.src.rpm",
+            "libfoo1-1.0.nosrc.rpm",
         ] {
             std::fs::write(rpms.join(name), b"x").unwrap();
         }
