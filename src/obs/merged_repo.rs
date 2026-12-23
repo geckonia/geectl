@@ -1,0 +1,3073 @@
+//! Merged-repo metadata: one judged cell's candidate binaries
+//! beside the whole published target repository they would
+//! merge into, for an installcheck judge.
+//!
+//! The candidate side is the package's succeeded build-results
+//! cells, read through `list_binaries`, the fileinfo file list,
+//! and each candidate RPM's own header. The target side is the
+//! published repodata (primary and filelists,
+//! checksum-verified and joined by pkgid) of the rpmmd
+//! download-on-demand sources reachable through the target
+//! repository's paths and downloads.
+//!
+//! `complete` means exactly that whole published target
+//! repository: the union of the published repodata of every
+//! reachable source that serves the cell. Binaries built in the
+//! target or an intermediate path repository but not published
+//! into that repodata are not in the published repository and
+//! are not enumerated; that is the definition of the judged
+//! set, not incompleteness. Any reachable source that cannot
+//! be fully read — an unsupported repotype, unreadable or
+//! malformed repodata, an incomplete join — is an error. A
+//! cell is returned only when both sides were fully read:
+//! incompleteness is an error, never a partial cell.
+
+use super::ObsClient;
+use super::ProjectMeta;
+use super::ResultsQuery;
+use super::common::validate_obs_names;
+use super::remote::CappedReader;
+use super::remote::MAX_PRIMARY_BYTES;
+use super::remote::MAX_PRIMARY_FIELD_BYTES;
+use super::remote::MAX_PRIMARY_OPEN_BYTES;
+use super::remote::MAX_PUBLISHED_VERSION_REPOSITORIES;
+use super::remote::MAX_REPOMD_BYTES;
+use super::remote::archfilter_allows;
+use super::remote::archfilter_malformed;
+use super::remote::check_element_attrs;
+use super::remote::decompress_metadata;
+use super::remote::metadata_attr;
+use super::remote::metadata_packages_count;
+use super::remote::normalize_epoch;
+use super::remote::parse_repomd_entries;
+use super::remote::resolve_repodata_href;
+use super::remote::verify_metadata_checksum;
+use super::resolve_general_ref;
+use crate::error::ErrorKind;
+use crate::error::GeectlError;
+use crate::xml::xml_unescape;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::io::Read;
+
+/// One file a binary package carries. Metadata the source does
+/// not report is `None` (unknown), never a fabricated default:
+/// candidate files come from the candidate RPM's header, which
+/// reports the directory/ghost kind, digest, link target, mode,
+/// and owner; target files come from repodata filelists, which
+/// report the directory/ghost kind and nothing else, so their
+/// digest, link target, mode, and owner are `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoFile {
+    /// The file path.
+    pub path: String,
+    /// Whether the path is a directory, when the source says.
+    pub is_dir: Option<bool>,
+    /// Whether the path is a ghost file, when the source says.
+    pub ghost: Option<bool>,
+    /// The file digest, when the source reports one: the
+    /// candidate header's `FILEDIGESTS` value as recorded
+    /// (without its algorithm tag). Repodata carries no
+    /// per-file digests, so target files are `None` here.
+    pub digest: Option<String>,
+    /// The link target, when the source reports one: a
+    /// candidate symlink's target. Repodata carries none, so
+    /// target files are `None` here.
+    pub link_target: Option<String>,
+    /// The file mode, when the source reports one, as an octal
+    /// string with the type bits included (`100644`, `40755`,
+    /// `120777`): the candidate header's `FILEMODES` value
+    /// formatted in octal. Repodata carries no modes, so
+    /// target files are `None` here.
+    pub mode: Option<String>,
+    /// The file owner, when the source reports one.
+    pub owner: Option<String>,
+}
+
+/// One binary package in a repository snapshot: its identity,
+/// dependency capabilities as `name [operator EVR]` strings, and
+/// the files it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoBinary {
+    /// The binary package name.
+    pub name: String,
+    /// The binary architecture (`x86_64`, `noarch`, ...).
+    pub arch: String,
+    /// The epoch-version-release: `epoch:version-release` with a
+    /// non-zero epoch, `version-release` without one.
+    pub evr: String,
+    /// The provided capabilities.
+    pub provides: Vec<String>,
+    /// The required capabilities. Candidate prerequires merge
+    /// in here; repodata marks them on the requires entries.
+    pub requires: Vec<String>,
+    /// The conflicting capabilities.
+    pub conflicts: Vec<String>,
+    /// The obsoleted capabilities.
+    pub obsoletes: Vec<String>,
+    /// The files the binary carries.
+    pub files: Vec<RepoFile>,
+}
+
+/// One judged merged-repo cell: the candidate binaries built for
+/// one repository/architecture cell beside the whole published
+/// target repository of the same name in the target project:
+/// every architecture row the published repodata carries,
+/// multilib and duplicate name-and-architecture versions
+/// included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergedRepoCell {
+    /// The candidate project the cell was built in.
+    pub candidate_project: String,
+    /// The target project the target repository belongs to.
+    pub target_project: String,
+    /// The repository name, the same on both sides.
+    pub repository: String,
+    /// The cell architecture.
+    pub arch: String,
+    /// Both sides were fully read, and the target side is the
+    /// whole published target repository: the union of the
+    /// published repodata of every reachable download-on-demand
+    /// source serving the cell. Binaries built in the target or
+    /// an intermediate path repository but not published into
+    /// that repodata are not in the published repository and
+    /// are not enumerated. A cell that cannot be fully read —
+    /// any reachable source unsupported, unreadable, or
+    /// incomplete — is an error from
+    /// [`ObsClient::merged_repo_cells`], never a returned cell
+    /// with `complete` false. This is snapshot completeness as
+    /// of the read, not a claim that the candidate build is
+    /// settled.
+    pub complete: bool,
+    /// The cell is in the judged scope: the package succeeded
+    /// in it. Every returned cell is judged; cells where the
+    /// package did not succeed are not returned.
+    pub judged: bool,
+    /// The candidate binaries, sorted by name, arch, and EVR.
+    pub candidate: Vec<RepoBinary>,
+    /// The whole published target repository binaries, in
+    /// source order: multilib architectures and duplicate
+    /// name-and-architecture versions are kept, and only an
+    /// exact duplicate binary (the same pkgid in two sources)
+    /// is deduplicated, first source winning.
+    pub target: Vec<RepoBinary>,
+}
+
+/// The byte cap on downloaded filelists metadata, compressed.
+const MAX_FILELISTS_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The byte cap on filelists metadata as parsed, decompressed.
+const MAX_FILELISTS_OPEN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How many package rows one metadata document may carry before
+/// the parse refuses.
+const MAX_REPO_PACKAGES: usize = 250_000;
+
+/// How many files one package may carry before the parse
+/// refuses.
+const MAX_PACKAGE_FILES: usize = 1_000_000;
+
+/// How many files one metadata document may carry in total
+/// before the parse refuses.
+const MAX_REPO_FILES: usize = 20_000_000;
+
+/// How many capability entries one package may carry in one
+/// list before the parse refuses.
+const MAX_PACKAGE_CAPABILITIES: usize = 100_000;
+
+/// How many candidate binaries one cell may carry before the
+/// read refuses.
+const MAX_CANDIDATE_BINARIES: usize = 10_000;
+
+/// The byte cap on one candidate RPM download, by the size the
+/// binary listing reports: a larger candidate is an error,
+/// never a partial candidate side. Debuginfo and debugsource
+/// binaries are excluded before any download (they publish to
+/// the separate debug repository, not the target repository),
+/// so the cap bounds ordinary binaries only.
+const MAX_CANDIDATE_RPM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Whether a component string (a package name, architecture,
+/// version, release, or capability name) is well-formed enough
+/// to carry into a capability or EVR string: non-empty, within
+/// the captured-field cap, and free of control characters.
+/// Whitespace, `-`, and `:` are judged per component by the
+/// callers below, because a rich-dependency capability name
+/// legitimately carries spaces and parentheses.
+fn valid_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_PRIMARY_FIELD_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+/// Whether a version or release component is well-formed: a
+/// valid component with no whitespace, `-`, or `:`, which would
+/// make the `epoch:version-release` spelling ambiguous.
+fn valid_version_component(value: &str) -> bool {
+    valid_component(value)
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '-' || ch == ':')
+}
+
+/// Whether a package name or architecture is well-formed: a
+/// valid component with no whitespace or path separator.
+fn valid_name_component(value: &str) -> bool {
+    valid_component(value)
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '/' || ch == ':')
+}
+
+/// An epoch-version-release string: a non-zero epoch rides in
+/// front, a zero or absent epoch does not.
+fn format_evr(epoch: Option<&str>, version: &str, release: &str) -> String {
+    match epoch.and_then(|epoch| normalize_epoch(epoch.to_string())) {
+        Some(epoch) => format!("{epoch}:{version}-{release}"),
+        None => format!("{version}-{release}"),
+    }
+}
+
+/// One repodata capability entry as a `name [operator EVR]`
+/// string, the spelling the fileinfo dependency lists use. An
+/// entry whose flags and version disagree (one without the
+/// other, an unknown flag, an epoch without a version) is
+/// malformed, never a guessed capability.
+fn format_capability(
+    name: &str,
+    flags: Option<&str>,
+    epoch: Option<&str>,
+    version: Option<&str>,
+    release: Option<&str>,
+) -> Result<String, String> {
+    if !valid_component(name) {
+        return Err(format!(
+            "a capability entry carries a malformed name {name:?}"
+        ));
+    }
+    let Some(flags) = flags else {
+        if version.is_some() || release.is_some() || epoch.is_some() {
+            return Err(format!(
+                "capability {name:?} carries a version without flags"
+            ));
+        }
+        return Ok(name.to_string());
+    };
+    let operator = match flags {
+        "EQ" => "=",
+        "LT" => "<",
+        "GT" => ">",
+        "LE" => "<=",
+        "GE" => ">=",
+        other => {
+            return Err(format!(
+                "capability {name:?} carries unknown flags {other:?}"
+            ));
+        }
+    };
+    let Some(version) = version else {
+        return Err(format!(
+            "capability {name:?} carries flags without a version"
+        ));
+    };
+    if !valid_version_component(version)
+        || release.is_some_and(|release| !valid_version_component(release))
+    {
+        return Err(format!(
+            "capability {name:?} carries a malformed version or release"
+        ));
+    }
+    if let Some(epoch) = epoch
+        && !epoch.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!(
+            "capability {name:?} carries a non-numeric epoch {epoch:?}"
+        ));
+    }
+    let evr = match release {
+        Some(release) => format_evr(epoch, version, release),
+        None => match epoch.and_then(|epoch| normalize_epoch(epoch.to_string())) {
+            Some(epoch) => format!("{epoch}:{version}"),
+            None => version.to_string(),
+        },
+    };
+    Ok(format!("{name} {operator} {evr}"))
+}
+
+/// Merge one file into a package's file list, by path. A second
+/// report of the same path must agree on every field both
+/// reports know; a disagreement is malformed metadata, never a
+/// first-wins guess.
+fn merge_file(
+    files: &mut Vec<RepoFile>,
+    index: &mut HashMap<String, usize>,
+    file: RepoFile,
+) -> Result<(), String> {
+    if let Some(&at) = index.get(&file.path) {
+        let existing = &mut files[at];
+        for (known, reported, what) in [
+            (&mut existing.is_dir, file.is_dir, "directory"),
+            (&mut existing.ghost, file.ghost, "ghost"),
+        ] {
+            match (*known, reported) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(format!(
+                        "file {:?} is reported as both {what} and not {what}",
+                        file.path
+                    ));
+                }
+                (None, Some(_)) => *known = reported,
+                _ => {}
+            }
+        }
+        for (known, reported, what) in [
+            (&mut existing.digest, file.digest, "digest"),
+            (&mut existing.link_target, file.link_target, "link target"),
+            (&mut existing.mode, file.mode, "mode"),
+            (&mut existing.owner, file.owner, "owner"),
+        ] {
+            match (&*known, &reported) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(format!(
+                        "file {:?} is reported with two different {what} values",
+                        file.path
+                    ));
+                }
+                (None, Some(_)) => *known = reported,
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    if files.len() >= MAX_PACKAGE_FILES {
+        return Err(format!(
+            "a package carries more than {MAX_PACKAGE_FILES} files"
+        ));
+    }
+    index.insert(file.path.clone(), files.len());
+    files.push(file);
+    Ok(())
+}
+
+/// The file a repodata `<file>` element reports: the `type`
+/// attribute names the kind (`dir`, `ghost`, or absent for a
+/// plain file); any other type is malformed.
+fn repodata_file(path: String, kind: Option<&str>) -> Result<RepoFile, String> {
+    let (is_dir, ghost) = match kind {
+        None => (Some(false), Some(false)),
+        Some("dir") => (Some(true), Some(false)),
+        Some("ghost") => (Some(false), Some(true)),
+        Some(other) => return Err(format!("file {path:?} carries unknown type {other:?}")),
+    };
+    Ok(RepoFile {
+        path,
+        is_dir,
+        ghost,
+        digest: None,
+        link_target: None,
+        mode: None,
+        owner: None,
+    })
+}
+
+/// One primary-metadata package row, before the filelists join.
+struct PrimaryPackage {
+    pkgid: String,
+    binary: RepoBinary,
+}
+
+/// The text field a streaming metadata parse is capturing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Name,
+    Arch,
+    Checksum,
+    File,
+}
+
+/// Shared streaming state for the primary and filelists parses:
+/// the root/package envelope, the element stack inside the
+/// current package, and the text capture.
+struct MetadataParse {
+    root_open: bool,
+    root_closed: bool,
+    expected_packages: Option<u64>,
+    package_count: usize,
+    total_files: usize,
+    in_package: bool,
+    stack: Vec<String>,
+    capturing: Option<Capture>,
+    captured: String,
+}
+
+impl MetadataParse {
+    fn new() -> Self {
+        MetadataParse {
+            root_open: false,
+            root_closed: false,
+            expected_packages: None,
+            package_count: 0,
+            total_files: 0,
+            in_package: false,
+            stack: Vec::new(),
+            capturing: None,
+            captured: String::new(),
+        }
+    }
+
+    fn capture_text(&mut self, text: &str) -> Result<(), String> {
+        self.captured.push_str(text);
+        if self.captured.len() > MAX_PRIMARY_FIELD_BYTES {
+            return Err(format!(
+                "a captured field exceeds the {MAX_PRIMARY_FIELD_BYTES}-byte limit"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Text outside a capture: whitespace is layout; anything
+    /// else is stray where the document shape carries no text
+    /// (outside a package, or directly inside the package, its
+    /// `<format>`, or a capability section). Text inside an
+    /// element the parse does not read (a summary, say) is
+    /// ignored.
+    fn stray_text(&self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let stray = !self.in_package
+            || self.stack.is_empty()
+            || self.stack == ["format"]
+            || (self.stack.len() == 2
+                && self.stack[0] == "format"
+                && is_capability_section(&self.stack[1]));
+        if stray {
+            return Err("text where the metadata shape carries none".to_string());
+        }
+        Ok(())
+    }
+
+    fn finish(&self, root: &str) -> Result<(), String> {
+        if !self.root_open || !self.root_closed || self.in_package {
+            return Err(format!("the document is not a complete <{root}> document"));
+        }
+        if let Some(expected) = self.expected_packages
+            && expected != self.package_count as u64
+        {
+            return Err(format!(
+                "the document declares {expected} packages and carries {} rows",
+                self.package_count
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The capability section a `<format>` child names, with the
+/// `rpm:` namespace prefix stripped, when it is one of the four
+/// lists the snapshot carries.
+fn capability_section(tag: &str) -> Option<&'static str> {
+    match tag.strip_prefix("rpm:").unwrap_or(tag) {
+        "provides" => Some("provides"),
+        "requires" => Some("requires"),
+        "conflicts" => Some("conflicts"),
+        "obsoletes" => Some("obsoletes"),
+        _ => None,
+    }
+}
+
+fn is_capability_section(tag: &str) -> bool {
+    capability_section(tag).is_some()
+}
+
+/// The in-progress primary package row.
+#[derive(Default)]
+struct PrimaryRow {
+    name: Option<String>,
+    arch: Option<String>,
+    epoch: Option<String>,
+    version: Option<String>,
+    release: Option<String>,
+    checksum: Option<String>,
+    seen_version: bool,
+    seen_location: bool,
+    seen_format: bool,
+    sections: BTreeSet<&'static str>,
+    provides: Vec<String>,
+    requires: Vec<String>,
+    conflicts: Vec<String>,
+    obsoletes: Vec<String>,
+    files: Vec<RepoFile>,
+    file_index: HashMap<String, usize>,
+    file_kind: Option<String>,
+}
+
+impl PrimaryRow {
+    fn capabilities(&mut self, section: &str) -> &mut Vec<String> {
+        match section {
+            "provides" => &mut self.provides,
+            "requires" => &mut self.requires,
+            "conflicts" => &mut self.conflicts,
+            _ => &mut self.obsoletes,
+        }
+    }
+
+    fn finish(self) -> Result<PrimaryPackage, String> {
+        let (Some(name), Some(arch), Some(version), Some(release), Some(pkgid)) = (
+            self.name,
+            self.arch,
+            self.version,
+            self.release,
+            self.checksum,
+        ) else {
+            return Err(
+                "a package row carries no name, architecture, version, release or checksum"
+                    .to_string(),
+            );
+        };
+        if !valid_name_component(&name)
+            || !valid_name_component(&arch)
+            || !valid_version_component(&version)
+            || !valid_version_component(&release)
+        {
+            return Err(
+                "a package row carries a malformed name, architecture, version or release"
+                    .to_string(),
+            );
+        }
+        if !self.seen_format {
+            return Err("a package row carries no <format> element".to_string());
+        }
+        if !self.seen_location {
+            return Err("a package row carries no <location> element".to_string());
+        }
+        if pkgid.is_empty() {
+            return Err("a package row carries an empty checksum".to_string());
+        }
+        if let Some(epoch) = &self.epoch
+            && !epoch.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(format!(
+                "a package row carries a non-numeric epoch {epoch:?}"
+            ));
+        }
+        Ok(PrimaryPackage {
+            pkgid,
+            binary: RepoBinary {
+                name,
+                arch,
+                evr: format_evr(self.epoch.as_deref(), &version, &release),
+                provides: self.provides,
+                requires: self.requires,
+                conflicts: self.conflicts,
+                obsoletes: self.obsoletes,
+                files: self.files,
+            },
+        })
+    }
+}
+
+/// Parse primary repository metadata whole: every package row
+/// with its capabilities and the files the primary carries,
+/// streaming the decompression under the decompressed cap. A
+/// malformed document, a decompression failure, or metadata
+/// past a cap is an error, never a partial repository.
+fn parse_primary_full(
+    reader: impl Read + 'static,
+    href: &str,
+    project: &str,
+    repository: &str,
+) -> Result<Vec<PrimaryPackage>, GeectlError> {
+    let malformed = |detail: String| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected primary metadata for {project}/{repository}: {detail}"),
+        )
+    };
+    let decoded = decompress_metadata(reader, href, "primary", project, repository)?;
+    let capped = CappedReader {
+        inner: decoded,
+        remaining: MAX_PRIMARY_OPEN_BYTES,
+        cap: MAX_PRIMARY_OPEN_BYTES,
+        label: "primary",
+    };
+    let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(capped));
+    let mut buf = Vec::new();
+    let mut state = MetadataParse::new();
+    let mut rows: Vec<PrimaryPackage> = Vec::new();
+    let mut row = PrimaryRow::default();
+    loop {
+        let event = xml
+            .read_event_into(&mut buf)
+            .map_err(|err| malformed(err.to_string()))?;
+        match event {
+            quick_xml::events::Event::Start(start) => {
+                check_element_attrs(&start).map_err(&malformed)?;
+                if state.capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a captured field".to_string(),
+                    ));
+                }
+                let tag = start.name().as_ref().to_string();
+                if state.root_closed {
+                    return Err(malformed(
+                        "content follows the </metadata> root".to_string(),
+                    ));
+                }
+                if !state.root_open {
+                    if tag != "metadata" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <metadata>"
+                        )));
+                    }
+                    state.root_open = true;
+                    state.expected_packages =
+                        metadata_packages_count(&start).map_err(&malformed)?;
+                } else if !state.in_package {
+                    if tag != "package" {
+                        return Err(malformed(format!(
+                            "unexpected <{tag}> element in <metadata>"
+                        )));
+                    }
+                    if metadata_attr(&start, "type")
+                        .map_err(&malformed)?
+                        .as_deref()
+                        != Some("rpm")
+                    {
+                        return Err(malformed(
+                            "a package row does not declare type=\"rpm\"".to_string(),
+                        ));
+                    }
+                    state.in_package = true;
+                    state.stack.clear();
+                    row = PrimaryRow::default();
+                } else {
+                    if tag == "package" || tag == "metadata" {
+                        return Err(malformed(format!(
+                            "a nested <{tag}> element in a package row"
+                        )));
+                    }
+                    let parent: Vec<&str> = state.stack.iter().map(String::as_str).collect();
+                    match parent.as_slice() {
+                        [] => match tag.as_str() {
+                            "name" => state.capturing = Some(Capture::Name),
+                            "arch" => state.capturing = Some(Capture::Arch),
+                            "checksum" => state.capturing = Some(Capture::Checksum),
+                            "version" | "location" => {
+                                return Err(malformed(format!(
+                                    "a package row carries a non-empty <{tag}> element"
+                                )));
+                            }
+                            "format" => {
+                                if row.seen_format {
+                                    return Err(malformed(
+                                        "a package row carries two <format> elements".to_string(),
+                                    ));
+                                }
+                                row.seen_format = true;
+                            }
+                            _ => {}
+                        },
+                        ["format"] => {
+                            if let Some(section) = capability_section(&tag) {
+                                if !row.sections.insert(section) {
+                                    return Err(malformed(format!(
+                                        "a package row carries two <{tag}> sections"
+                                    )));
+                                }
+                            } else if tag == "file" {
+                                row.file_kind =
+                                    metadata_attr(&start, "type").map_err(&malformed)?;
+                                state.capturing = Some(Capture::File);
+                            }
+                        }
+                        ["format", section] if is_capability_section(section) => {
+                            return Err(malformed(format!(
+                                "a capability section carries a non-empty <{tag}> element"
+                            )));
+                        }
+                        _ => {}
+                    }
+                    if state.capturing.is_some() {
+                        state.captured.clear();
+                    }
+                    state.stack.push(tag);
+                }
+            }
+            quick_xml::events::Event::Empty(empty) => {
+                check_element_attrs(&empty).map_err(&malformed)?;
+                if state.capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a captured field".to_string(),
+                    ));
+                }
+                let tag = empty.name().as_ref().to_string();
+                if state.root_closed {
+                    return Err(malformed(
+                        "content follows the </metadata> root".to_string(),
+                    ));
+                }
+                if !state.root_open {
+                    if tag != "metadata" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <metadata>"
+                        )));
+                    }
+                    state.root_open = true;
+                    state.root_closed = true;
+                    state.expected_packages =
+                        metadata_packages_count(&empty).map_err(&malformed)?;
+                } else if !state.in_package {
+                    return Err(malformed(format!(
+                        "unexpected <{tag}/> element in <metadata>"
+                    )));
+                } else {
+                    let parent: Vec<&str> = state.stack.iter().map(String::as_str).collect();
+                    match parent.as_slice() {
+                        [] => match tag.as_str() {
+                            "name" | "arch" | "checksum" | "package" | "metadata" => {
+                                return Err(malformed(format!(
+                                    "a package row carries an empty <{tag}/> element"
+                                )));
+                            }
+                            "format" => {
+                                if row.seen_format {
+                                    return Err(malformed(
+                                        "a package row carries two <format> elements".to_string(),
+                                    ));
+                                }
+                                row.seen_format = true;
+                            }
+                            "version" => {
+                                if row.seen_version {
+                                    return Err(malformed(
+                                        "a package row carries two <version> elements".to_string(),
+                                    ));
+                                }
+                                row.seen_version = true;
+                                row.epoch = metadata_attr(&empty, "epoch").map_err(&malformed)?;
+                                row.version = metadata_attr(&empty, "ver").map_err(&malformed)?;
+                                row.release = metadata_attr(&empty, "rel").map_err(&malformed)?;
+                            }
+                            "location" => {
+                                if row.seen_location {
+                                    return Err(malformed(
+                                        "a package row carries two <location> elements".to_string(),
+                                    ));
+                                }
+                                if metadata_attr(&empty, "href").map_err(&malformed)?.is_none() {
+                                    return Err(malformed(
+                                        "a package row carries a <location> with no href"
+                                            .to_string(),
+                                    ));
+                                }
+                                row.seen_location = true;
+                            }
+                            _ => {}
+                        },
+                        ["format"] => {
+                            if tag == "file" {
+                                return Err(malformed(
+                                    "a package format carries an empty <file/> element".to_string(),
+                                ));
+                            }
+                            if let Some(section) = capability_section(&tag)
+                                && !row.sections.insert(section)
+                            {
+                                return Err(malformed(format!(
+                                    "a package row carries two <{tag}/> sections"
+                                )));
+                            }
+                        }
+                        ["format", section] if is_capability_section(section) => {
+                            if tag.strip_prefix("rpm:").unwrap_or(&tag) != "entry" {
+                                return Err(malformed(format!(
+                                    "a capability section carries an unexpected <{tag}/> element"
+                                )));
+                            }
+                            let section = capability_section(section).unwrap();
+                            let capability = format_capability(
+                                metadata_attr(&empty, "name")
+                                    .map_err(&malformed)?
+                                    .as_deref()
+                                    .unwrap_or(""),
+                                metadata_attr(&empty, "flags")
+                                    .map_err(&malformed)?
+                                    .as_deref(),
+                                metadata_attr(&empty, "epoch")
+                                    .map_err(&malformed)?
+                                    .as_deref(),
+                                metadata_attr(&empty, "ver").map_err(&malformed)?.as_deref(),
+                                metadata_attr(&empty, "rel").map_err(&malformed)?.as_deref(),
+                            )
+                            .map_err(&malformed)?;
+                            let list = row.capabilities(section);
+                            if list.len() >= MAX_PACKAGE_CAPABILITIES {
+                                return Err(malformed(format!(
+                                    "a package carries more than {MAX_PACKAGE_CAPABILITIES} {section} entries"
+                                )));
+                            }
+                            list.push(capability);
+                        }
+                        _ => {
+                            if matches!(tag.as_str(), "package" | "metadata" | "name" | "arch") {
+                                return Err(malformed(format!(
+                                    "a package row carries a nested empty <{tag}/> element"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            quick_xml::events::Event::Text(text) => {
+                if state.capturing.is_some() {
+                    state
+                        .capture_text(&xml_unescape(text.as_ref()))
+                        .map_err(&malformed)?;
+                } else {
+                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if state.capturing.is_some() {
+                    let resolved = resolve_general_ref(reference.as_ref()).ok_or_else(|| {
+                        malformed(format!(
+                            "an unresolved entity reference &{};",
+                            reference.as_ref()
+                        ))
+                    })?;
+                    state.capture_text(&resolved).map_err(&malformed)?;
+                } else if !state.in_package {
+                    return Err(malformed(
+                        "text outside a package row in <metadata>".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::CData(text) => {
+                if state.capturing.is_some() {
+                    state.capture_text(text.as_ref()).map_err(&malformed)?;
+                } else {
+                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                }
+            }
+            quick_xml::events::Event::End(end) => {
+                let tag = end.name().as_ref().to_string();
+                if !state.in_package && tag == "metadata" {
+                    if !state.root_open || state.root_closed {
+                        return Err(malformed(
+                            "the document is not a complete <metadata> document".to_string(),
+                        ));
+                    }
+                    state.root_closed = true;
+                } else if state.in_package && state.stack.is_empty() && tag == "package" {
+                    state.in_package = false;
+                    state.package_count += 1;
+                    if state.package_count > MAX_REPO_PACKAGES {
+                        return Err(malformed(format!(
+                            "more than {MAX_REPO_PACKAGES} package rows"
+                        )));
+                    }
+                    rows.push(std::mem::take(&mut row).finish().map_err(&malformed)?);
+                } else if state.in_package {
+                    let Some(open) = state.stack.pop() else {
+                        return Err(malformed(format!("an unmatched </{tag}> element")));
+                    };
+                    if open != tag {
+                        return Err(malformed(format!("a </{tag}> element closes <{open}>")));
+                    }
+                    if let Some(capture) = state.capturing.take() {
+                        let value = state.captured.trim().to_string();
+                        match capture {
+                            Capture::Name => {
+                                if row.name.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <name> elements".to_string(),
+                                    ));
+                                }
+                                row.name = Some(value);
+                            }
+                            Capture::Arch => {
+                                if row.arch.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <arch> elements".to_string(),
+                                    ));
+                                }
+                                row.arch = Some(value);
+                            }
+                            Capture::Checksum => {
+                                if row.checksum.is_some() {
+                                    return Err(malformed(
+                                        "a package row carries two <checksum> elements".to_string(),
+                                    ));
+                                }
+                                row.checksum = Some(value);
+                            }
+                            Capture::File => {
+                                if value.is_empty() {
+                                    return Err(malformed(
+                                        "a package row carries an empty <file> element".to_string(),
+                                    ));
+                                }
+                                state.total_files += 1;
+                                if state.total_files > MAX_REPO_FILES {
+                                    return Err(malformed(format!(
+                                        "more than {MAX_REPO_FILES} files"
+                                    )));
+                                }
+                                let file = repodata_file(value, row.file_kind.as_deref())
+                                    .map_err(&malformed)?;
+                                row.file_kind = None;
+                                merge_file(&mut row.files, &mut row.file_index, file)
+                                    .map_err(&malformed)?;
+                            }
+                        }
+                    }
+                } else {
+                    return Err(malformed(format!(
+                        "an unmatched </{tag}> element in <metadata>"
+                    )));
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    state.finish("metadata").map_err(&malformed)?;
+    Ok(rows)
+}
+
+/// One filelists-metadata package row, before the primary join.
+struct FilelistsPackage {
+    pkgid: String,
+    name: String,
+    arch: String,
+    epoch: Option<String>,
+    version: String,
+    release: String,
+    files: Vec<RepoFile>,
+}
+
+/// The in-progress filelists package row.
+#[derive(Default)]
+struct FilelistsRow {
+    pkgid: Option<String>,
+    name: Option<String>,
+    arch: Option<String>,
+    epoch: Option<String>,
+    version: Option<String>,
+    release: Option<String>,
+    seen_version: bool,
+    files: Vec<RepoFile>,
+    file_index: HashMap<String, usize>,
+    file_kind: Option<String>,
+}
+
+/// Parse filelists repository metadata whole: every package
+/// row with the files it carries and their directory/ghost
+/// kinds, streaming the decompression under the decompressed
+/// cap. A malformed document, a decompression failure, or
+/// metadata past a cap is an error, never a partial repository.
+fn parse_filelists(
+    reader: impl Read + 'static,
+    href: &str,
+    project: &str,
+    repository: &str,
+) -> Result<Vec<FilelistsPackage>, GeectlError> {
+    let malformed = |detail: String| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected filelists metadata for {project}/{repository}: {detail}"),
+        )
+    };
+    let decoded = decompress_metadata(reader, href, "filelists", project, repository)?;
+    let capped = CappedReader {
+        inner: decoded,
+        remaining: MAX_FILELISTS_OPEN_BYTES,
+        cap: MAX_FILELISTS_OPEN_BYTES,
+        label: "filelists",
+    };
+    let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(capped));
+    let mut buf = Vec::new();
+    let mut state = MetadataParse::new();
+    let mut rows: Vec<FilelistsPackage> = Vec::new();
+    let mut row = FilelistsRow::default();
+    loop {
+        let event = xml
+            .read_event_into(&mut buf)
+            .map_err(|err| malformed(err.to_string()))?;
+        match event {
+            quick_xml::events::Event::Start(start) => {
+                check_element_attrs(&start).map_err(&malformed)?;
+                if state.capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a captured field".to_string(),
+                    ));
+                }
+                let tag = start.name().as_ref().to_string();
+                if state.root_closed {
+                    return Err(malformed(
+                        "content follows the </filelists> root".to_string(),
+                    ));
+                }
+                if !state.root_open {
+                    if tag != "filelists" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <filelists>"
+                        )));
+                    }
+                    state.root_open = true;
+                    state.expected_packages =
+                        metadata_packages_count(&start).map_err(&malformed)?;
+                } else if !state.in_package {
+                    if tag != "package" {
+                        return Err(malformed(format!(
+                            "unexpected <{tag}> element in <filelists>"
+                        )));
+                    }
+                    row = FilelistsRow {
+                        pkgid: metadata_attr(&start, "pkgid").map_err(&malformed)?,
+                        name: metadata_attr(&start, "name").map_err(&malformed)?,
+                        arch: metadata_attr(&start, "arch").map_err(&malformed)?,
+                        ..FilelistsRow::default()
+                    };
+                    state.in_package = true;
+                    state.stack.clear();
+                } else if state.stack.is_empty() {
+                    match tag.as_str() {
+                        "file" => {
+                            row.file_kind = metadata_attr(&start, "type").map_err(&malformed)?;
+                            state.capturing = Some(Capture::File);
+                            state.captured.clear();
+                        }
+                        "version" => {
+                            return Err(malformed(
+                                "a package row carries a non-empty <version> element".to_string(),
+                            ));
+                        }
+                        _ => {
+                            return Err(malformed(format!(
+                                "unexpected <{tag}> element in a package row"
+                            )));
+                        }
+                    }
+                    state.stack.push(tag);
+                } else {
+                    return Err(malformed(format!(
+                        "a nested <{tag}> element in a package row"
+                    )));
+                }
+            }
+            quick_xml::events::Event::Empty(empty) => {
+                check_element_attrs(&empty).map_err(&malformed)?;
+                if state.capturing.is_some() {
+                    return Err(malformed(
+                        "a nested element inside a captured field".to_string(),
+                    ));
+                }
+                let tag = empty.name().as_ref().to_string();
+                if state.root_closed {
+                    return Err(malformed(
+                        "content follows the </filelists> root".to_string(),
+                    ));
+                }
+                if !state.root_open {
+                    if tag != "filelists" {
+                        return Err(malformed(format!(
+                            "the root element is <{tag}>, not <filelists>"
+                        )));
+                    }
+                    state.root_open = true;
+                    state.root_closed = true;
+                    state.expected_packages =
+                        metadata_packages_count(&empty).map_err(&malformed)?;
+                } else if !state.in_package {
+                    return Err(malformed(format!(
+                        "unexpected <{tag}/> element in <filelists>"
+                    )));
+                } else if state.stack.is_empty() && tag == "version" {
+                    if row.seen_version {
+                        return Err(malformed(
+                            "a package row carries two <version> elements".to_string(),
+                        ));
+                    }
+                    row.seen_version = true;
+                    row.epoch = metadata_attr(&empty, "epoch").map_err(&malformed)?;
+                    row.version = metadata_attr(&empty, "ver").map_err(&malformed)?;
+                    row.release = metadata_attr(&empty, "rel").map_err(&malformed)?;
+                } else {
+                    return Err(malformed(format!(
+                        "unexpected <{tag}/> element in a package row"
+                    )));
+                }
+            }
+            quick_xml::events::Event::Text(text) => {
+                if state.capturing.is_some() {
+                    state
+                        .capture_text(&xml_unescape(text.as_ref()))
+                        .map_err(&malformed)?;
+                } else {
+                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                }
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if state.capturing.is_some() {
+                    let resolved = resolve_general_ref(reference.as_ref()).ok_or_else(|| {
+                        malformed(format!(
+                            "an unresolved entity reference &{};",
+                            reference.as_ref()
+                        ))
+                    })?;
+                    state.capture_text(&resolved).map_err(&malformed)?;
+                } else if !state.in_package {
+                    return Err(malformed(
+                        "text outside a package row in <filelists>".to_string(),
+                    ));
+                }
+            }
+            quick_xml::events::Event::CData(text) => {
+                if state.capturing.is_some() {
+                    state.capture_text(text.as_ref()).map_err(&malformed)?;
+                } else {
+                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                }
+            }
+            quick_xml::events::Event::End(end) => {
+                let tag = end.name().as_ref().to_string();
+                if !state.in_package && tag == "filelists" {
+                    if !state.root_open || state.root_closed {
+                        return Err(malformed(
+                            "the document is not a complete <filelists> document".to_string(),
+                        ));
+                    }
+                    state.root_closed = true;
+                } else if state.in_package && state.stack.is_empty() && tag == "package" {
+                    state.in_package = false;
+                    state.package_count += 1;
+                    if state.package_count > MAX_REPO_PACKAGES {
+                        return Err(malformed(format!(
+                            "more than {MAX_REPO_PACKAGES} package rows"
+                        )));
+                    }
+                    let finished = std::mem::take(&mut row);
+                    let (Some(pkgid), Some(name), Some(arch)) =
+                        (finished.pkgid, finished.name, finished.arch)
+                    else {
+                        return Err(malformed(
+                            "a package row carries no pkgid, name or architecture".to_string(),
+                        ));
+                    };
+                    if !valid_name_component(&name) || !valid_name_component(&arch) {
+                        return Err(malformed(
+                            "a package row carries a malformed name or architecture".to_string(),
+                        ));
+                    }
+                    // The version element is required, with both
+                    // version and release: the join cross-checks
+                    // the EVR against the primary row, and a row
+                    // without one would skip that check.
+                    let (Some(version), Some(release)) = (finished.version, finished.release)
+                    else {
+                        return Err(malformed(
+                            "a package row carries no version or release".to_string(),
+                        ));
+                    };
+                    if !valid_version_component(&version) || !valid_version_component(&release) {
+                        return Err(malformed(
+                            "a package row carries a malformed version or release".to_string(),
+                        ));
+                    }
+                    if let Some(epoch) = &finished.epoch
+                        && !epoch.bytes().all(|byte| byte.is_ascii_digit())
+                    {
+                        return Err(malformed(format!(
+                            "a package row carries a non-numeric epoch {epoch:?}"
+                        )));
+                    }
+                    rows.push(FilelistsPackage {
+                        pkgid,
+                        name,
+                        arch,
+                        epoch: finished.epoch,
+                        version,
+                        release,
+                        files: finished.files,
+                    });
+                } else if state.in_package {
+                    let Some(open) = state.stack.pop() else {
+                        return Err(malformed(format!("an unmatched </{tag}> element")));
+                    };
+                    if open != tag {
+                        return Err(malformed(format!("a </{tag}> element closes <{open}>")));
+                    }
+                    if state.capturing.take() == Some(Capture::File) {
+                        let value = state.captured.trim().to_string();
+                        if value.is_empty() {
+                            return Err(malformed(
+                                "a package row carries an empty <file> element".to_string(),
+                            ));
+                        }
+                        state.total_files += 1;
+                        if state.total_files > MAX_REPO_FILES {
+                            return Err(malformed(format!("more than {MAX_REPO_FILES} files")));
+                        }
+                        let file =
+                            repodata_file(value, row.file_kind.as_deref()).map_err(&malformed)?;
+                        row.file_kind = None;
+                        merge_file(&mut row.files, &mut row.file_index, file)
+                            .map_err(&malformed)?;
+                    }
+                } else {
+                    return Err(malformed(format!(
+                        "an unmatched </{tag}> element in <filelists>"
+                    )));
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    state.finish("filelists").map_err(&malformed)?;
+    Ok(rows)
+}
+
+/// One binary of one published repodata source, with the pkgid
+/// that identifies the exact binary across sources: the union
+/// deduplicates on it, and on nothing else.
+#[derive(Debug)]
+struct SourceBinary {
+    pkgid: String,
+    binary: RepoBinary,
+}
+
+/// Join primary and filelists rows by pkgid into the whole
+/// repository snapshot. Every primary row must carry exactly
+/// one filelists row naming the same package, architecture,
+/// and version, and every filelists row must join: an
+/// incomplete or contradictory join is an error, never a
+/// partial repository.
+fn join_repodata(
+    primary: Vec<PrimaryPackage>,
+    filelists: Vec<FilelistsPackage>,
+    project: &str,
+    repository: &str,
+) -> Result<Vec<SourceBinary>, GeectlError> {
+    let malformed = |detail: String| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected repository metadata for {project}/{repository}: {detail}"),
+        )
+    };
+    let mut by_pkgid: HashMap<String, usize> = HashMap::new();
+    let mut binaries: Vec<SourceBinary> = Vec::with_capacity(primary.len());
+    for package in primary {
+        if by_pkgid
+            .insert(package.pkgid.clone(), binaries.len())
+            .is_some()
+        {
+            return Err(malformed(format!(
+                "primary metadata carries pkgid {:?} more than once",
+                package.pkgid
+            )));
+        }
+        binaries.push(SourceBinary {
+            pkgid: package.pkgid,
+            binary: package.binary,
+        });
+    }
+    let mut joined = vec![false; binaries.len()];
+    for package in filelists {
+        let Some(&at) = by_pkgid.get(&package.pkgid) else {
+            return Err(malformed(format!(
+                "filelists metadata carries {} {} (pkgid {:?}) with no primary row",
+                package.name, package.arch, package.pkgid
+            )));
+        };
+        if joined[at] {
+            return Err(malformed(format!(
+                "filelists metadata carries pkgid {:?} more than once",
+                package.pkgid
+            )));
+        }
+        joined[at] = true;
+        let binary = &mut binaries[at].binary;
+        if binary.name != package.name || binary.arch != package.arch {
+            return Err(malformed(format!(
+                "filelists row {} {} does not name the primary row {} {} for pkgid {:?}",
+                package.name, package.arch, binary.name, binary.arch, package.pkgid
+            )));
+        }
+        let evr = format_evr(package.epoch.as_deref(), &package.version, &package.release);
+        if evr != binary.evr {
+            return Err(malformed(format!(
+                "filelists row {} {} carries EVR {evr} and the primary row carries {}",
+                package.name, package.arch, binary.evr
+            )));
+        }
+        let mut index: HashMap<String, usize> = binary
+            .files
+            .iter()
+            .enumerate()
+            .map(|(at, file)| (file.path.clone(), at))
+            .collect();
+        for file in package.files {
+            merge_file(&mut binary.files, &mut index, file).map_err(&malformed)?;
+        }
+    }
+    if let Some(at) = joined.iter().position(|joined| !joined) {
+        let binary = &binaries[at].binary;
+        return Err(malformed(format!(
+            "primary row {} {} {} carries no filelists row: the join is incomplete",
+            binary.name, binary.arch, binary.evr
+        )));
+    }
+    Ok(binaries)
+}
+
+/// The target-side read cache one `merged_repo_cells` call
+/// shares across its cells: project metas by project, and
+/// whole repodata sources by download URL, so two architecture
+/// cells of one repository download its metadata once.
+#[derive(Default)]
+struct TargetCache {
+    metas: BTreeMap<String, ProjectMeta>,
+    sources: BTreeMap<String, Vec<SourceBinary>>,
+}
+
+impl<'a> ObsClient<'a> {
+    /// The merged-repo cells for `package`: one cell per
+    /// candidate build-results cell (repository/architecture)
+    /// where the package, or one of its multibuild flavours,
+    /// succeeded in `candidate_project`, carrying the candidate
+    /// binaries beside the whole published target repository of
+    /// the same name in `target_project`. No succeeded cell
+    /// reads as an empty list.
+    ///
+    /// Candidate binaries are the cell's `.rpm` files excluding
+    /// `.src.rpm` and the debuginfo/debugsource binaries, which
+    /// publish to the separate debug repository rather than the
+    /// target repository and are not part of the judged set.
+    /// Each candidate is read through the fileinfo file list
+    /// (name, arch, EVR, provides, requires with prerequires
+    /// merged in, conflicts, obsoletes, file paths) and its own
+    /// RPM header, downloaded to a temporary file and parsed
+    /// header-only: the header carries the file directory/ghost
+    /// kind, digest, link target, mode, and owner the fileinfo
+    /// file list does not report. The two reads must agree on
+    /// name, arch, EVR, and the file path set; a disagreement
+    /// (including an empty fileinfo file list beside a
+    /// non-empty header file list) is an error.
+    ///
+    /// Target binaries are the whole published target
+    /// repository: the union of the published repodata of the
+    /// rpmmd download-on-demand sources reachable through the
+    /// target repository's paths and downloads that serve the
+    /// cell. Every architecture row is kept, multilib and
+    /// duplicate name-and-architecture versions included; only
+    /// an exact duplicate binary (the same pkgid in two
+    /// sources) is deduplicated, first source winning. Primary
+    /// and filelists are checksum-verified, parsed whole under
+    /// caps, and joined by pkgid, so target files carry their
+    /// directory/ghost kind. Per-file digest, link target,
+    /// mode, and owner are `None`: repodata does not carry
+    /// them.
+    ///
+    /// `complete` is that whole published repository, fully
+    /// read. Binaries built in the target or an intermediate
+    /// path repository but not published into the repodata are
+    /// not in the published repository and are not enumerated.
+    /// A target repository with no rpmmd source reachable that
+    /// way (an OBS-published-only repository) is an error, as
+    /// is any reachable source that is unsupported, unreadable,
+    /// or incomplete, and an empty published target: a returned
+    /// cell is always `complete` and `judged`, and
+    /// incompleteness never reads as a partial cell. Requires
+    /// credentials; the repodata downloads themselves send
+    /// none, like every mirror download.
+    pub fn merged_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<MergedRepoCell>, GeectlError> {
+        validate_obs_names(&[
+            ("candidate project", candidate_project),
+            ("package", package),
+            ("target project", target_project),
+        ])?;
+        let results = self.results(
+            candidate_project,
+            &ResultsQuery {
+                package: Some(package.to_string()),
+                multibuild: true,
+                locallink: true,
+                ..ResultsQuery::default()
+            },
+        )?;
+        // The succeeded cells, with the package names (the
+        // package and its flavours) that succeeded in each.
+        let mut cells: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for result in &results.results {
+            for status in &result.statuses {
+                let matches = status.package == package
+                    || status
+                        .package
+                        .strip_prefix(package)
+                        .is_some_and(|rest| rest.starts_with(':'));
+                if matches && status.code == "succeeded" {
+                    cells
+                        .entry((result.repository.clone(), result.arch.clone()))
+                        .or_default()
+                        .insert(status.package.clone());
+                }
+            }
+        }
+        let mut cache = TargetCache::default();
+        let mut merged = Vec::new();
+        for ((repository, arch), packages) in cells {
+            let candidate = self.candidate_binaries(
+                candidate_project,
+                &packages.into_iter().collect::<Vec<_>>(),
+                &repository,
+                &arch,
+            )?;
+            let target = self.target_binaries(&mut cache, target_project, &repository, &arch)?;
+            merged.push(MergedRepoCell {
+                candidate_project: candidate_project.to_string(),
+                target_project: target_project.to_string(),
+                repository,
+                arch,
+                complete: true,
+                judged: true,
+                candidate,
+                target,
+            });
+        }
+        Ok(merged)
+    }
+
+    /// The candidate binaries of one succeeded cell: the
+    /// `.rpm` files (excluding `.src.rpm` and the
+    /// debuginfo/debugsource binaries that publish to the
+    /// separate debug repository) of each succeeded package
+    /// name, each read through the fileinfo file list and its
+    /// own RPM header, cross-checked against each other. A
+    /// succeeded cell carrying no candidate binary, a duplicate
+    /// candidate name and architecture, a candidate arch
+    /// outside the cell architecture plus `noarch`, or any
+    /// disagreement between the fileinfo and header reads is an
+    /// error: the candidate side did not fully read.
+    fn candidate_binaries(
+        &self,
+        project: &str,
+        packages: &[String],
+        repository: &str,
+        arch: &str,
+    ) -> Result<Vec<RepoBinary>, GeectlError> {
+        // Filename to the package name listing it, with the size
+        // the listing reports. The same filename listed twice —
+        // by two flavours, or twice by one — is an error, never
+        // a first-flavour guess at which binary it names.
+        let mut filenames: BTreeMap<String, (String, Option<u64>)> = BTreeMap::new();
+        for package in packages {
+            for file in self.list_binaries(project, Some(package), repository, arch)? {
+                if file.name.ends_with(".rpm")
+                    && !file.name.ends_with(".src.rpm")
+                    && filenames
+                        .insert(file.name.clone(), (package.clone(), file.size))
+                        .is_some()
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the succeeded cell {project}/{repository}/{arch} lists the binary {:?} more than once: the candidate side did not fully read",
+                            file.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if filenames.len() > MAX_CANDIDATE_BINARIES {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the succeeded cell {project}/{repository}/{arch} carries more than {MAX_CANDIDATE_BINARIES} candidate binaries: the candidate side did not fully read"
+                ),
+            ));
+        }
+        let dir = tempfile::tempdir().map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temporary directory for candidate binaries: {err}"),
+            )
+        })?;
+        let mut binaries = Vec::new();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        for (index, (filename, (package, size))) in filenames.into_iter().enumerate() {
+            let info =
+                self.fileinfo_with_filelist(project, &package, repository, arch, &filename)?;
+            let malformed = |detail: String| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected OBS fileinfo response for {filename:?} in {project}/{repository}/{arch}: {detail}"
+                    ),
+                )
+            };
+            if info.filename != filename {
+                return Err(malformed(format!("it names {:?}", info.filename)));
+            }
+            let (Some(name), Some(binary_arch), Some(version), Some(release)) =
+                (info.name, info.arch, info.version, info.release)
+            else {
+                return Err(malformed(
+                    "no name, architecture, version or release".to_string(),
+                ));
+            };
+            if !valid_name_component(&name)
+                || !valid_name_component(&binary_arch)
+                || !valid_version_component(&version)
+                || !valid_version_component(&release)
+            {
+                return Err(malformed(
+                    "a malformed name, architecture, version or release".to_string(),
+                ));
+            }
+            // Debuginfo and debugsource publish to the separate
+            // debug repository, not the target repository: they
+            // are not part of the judged candidate set, and
+            // excluding them before the download keeps their
+            // payloads off the wire.
+            if is_debug_binary(&name) {
+                continue;
+            }
+            if binary_arch != arch && binary_arch != "noarch" {
+                return Err(malformed(format!(
+                    "the candidate architecture {binary_arch} is outside the cell architecture {arch} plus noarch"
+                )));
+            }
+            if !seen.insert((name.clone(), binary_arch.clone())) {
+                return Err(malformed(format!(
+                    "the cell carries the candidate {name} {binary_arch} more than once"
+                )));
+            }
+            if size.is_some_and(|size| size > MAX_CANDIDATE_RPM_BYTES) {
+                return Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!(
+                        "the candidate binary {filename:?} in {project}/{repository}/{arch} exceeds the {MAX_CANDIDATE_RPM_BYTES}-byte limit: the candidate side did not fully read"
+                    ),
+                ));
+            }
+            let epoch = info.epoch.map(|epoch| epoch.to_string());
+            let evr = format_evr(epoch.as_deref(), &version, &release);
+            for list in [
+                &info.provides,
+                &info.requires,
+                &info.prerequires,
+                &info.conflicts,
+                &info.obsoletes,
+            ] {
+                for capability in list {
+                    if !valid_component(capability) {
+                        return Err(malformed(format!("a malformed capability {capability:?}")));
+                    }
+                }
+            }
+            // The header read: the RPM streams to a temporary
+            // file (a single binary can pass the transport's
+            // in-memory body cap) and only its header is parsed.
+            // The destination name is ours, never the server's
+            // filename.
+            let dest = dir.path().join(format!("candidate-{index}.rpm"));
+            let downloaded = self
+                .download_binary_to_file(project, &package, repository, arch, &filename, &dest)?;
+            if downloaded > MAX_CANDIDATE_RPM_BYTES {
+                return Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!(
+                        "the candidate binary {filename:?} in {project}/{repository}/{arch} exceeds the {MAX_CANDIDATE_RPM_BYTES}-byte limit: the candidate side did not fully read"
+                    ),
+                ));
+            }
+            let header = crate::rpm::read_rpm(&dest).map_err(|err| {
+                if err.kind() == ErrorKind::InternalError {
+                    err
+                } else {
+                    // A downloaded RPM is the server's output: a
+                    // malformed one is a server error naming the
+                    // file, not the caller's invalid input.
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("{filename}: {}", err.context),
+                    )
+                }
+            })?;
+            std::fs::remove_file(&dest).map_err(|err| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot delete the downloaded candidate binary {filename:?}: {err}"),
+                )
+            })?;
+            // The header and the fileinfo read must name the
+            // same binary: a disagreement means one of the two
+            // reads does not describe the candidate.
+            let header_evr = match (&header.version, &header.release) {
+                (Some(version), Some(release)) => {
+                    Some(format_evr(header.epoch.as_deref(), version, release))
+                }
+                _ => None,
+            };
+            if header.name != name
+                || header.arch.as_deref() != Some(binary_arch.as_str())
+                || header_evr.as_deref() != Some(evr.as_str())
+            {
+                return Err(malformed(format!(
+                    "the RPM header names {} {:?} {:?} and the fileinfo names {name} {binary_arch} {evr}",
+                    header.name, header.arch, header_evr
+                )));
+            }
+            let mut requires = info.requires;
+            for prerequire in info.prerequires {
+                if !requires.contains(&prerequire) {
+                    requires.push(prerequire);
+                }
+            }
+            // The fileinfo paths and the header paths must be
+            // the same set. An empty fileinfo file list beside a
+            // non-empty header list is the signature of a server
+            // ignoring `withfilelist=1`, and reads as the
+            // disagreement it is, never as a file-less package.
+            let fileinfo_paths: BTreeSet<&str> = info.filelist.iter().map(String::as_str).collect();
+            if fileinfo_paths.len() != info.filelist.len() {
+                return Err(malformed(
+                    "the fileinfo file list carries a path more than once".to_string(),
+                ));
+            }
+            for path in &info.filelist {
+                if !valid_component(path) {
+                    return Err(malformed(format!("a malformed file path {path:?}")));
+                }
+            }
+            let mut files: Vec<RepoFile> = Vec::new();
+            let mut file_index: HashMap<String, usize> = HashMap::new();
+            for file in &header.files {
+                if !valid_component(&file.path) {
+                    return Err(malformed(format!(
+                        "the RPM header carries a malformed file path {:?}",
+                        file.path
+                    )));
+                }
+                // The header read normalises ghosts the
+                // installcheck way: a ghost directory loses the
+                // ghost flag and compares as a plain directory,
+                // a ghost file's link target is cleared.
+                let merged = RepoFile {
+                    path: file.path.clone(),
+                    is_dir: Some(file.is_dir),
+                    ghost: Some(file.flags & crate::rpm::FLAG_GHOST != 0),
+                    digest: file.digest.clone(),
+                    link_target: if file.is_symlink && !file.link_target.is_empty() {
+                        Some(file.link_target.clone())
+                    } else {
+                        None
+                    },
+                    mode: Some(format!("{:o}", file.mode)),
+                    owner: if file.owner.is_empty() {
+                        None
+                    } else {
+                        Some(file.owner.clone())
+                    },
+                };
+                merge_file(&mut files, &mut file_index, merged).map_err(&malformed)?;
+            }
+            let header_paths: BTreeSet<&str> =
+                files.iter().map(|file| file.path.as_str()).collect();
+            if header_paths != fileinfo_paths {
+                return Err(malformed(format!(
+                    "the fileinfo file list carries {} paths and the RPM header carries {} paths, and they disagree",
+                    fileinfo_paths.len(),
+                    header_paths.len()
+                )));
+            }
+            binaries.push(RepoBinary {
+                name,
+                arch: binary_arch,
+                evr,
+                provides: dedup(info.provides),
+                requires: dedup(requires),
+                conflicts: dedup(info.conflicts),
+                obsoletes: dedup(info.obsoletes),
+                files,
+            });
+        }
+        if binaries.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the succeeded cell {project}/{repository}/{arch} carries no binary RPM: the candidate side did not fully read"
+                ),
+            ));
+        }
+        binaries.sort_by(|a, b| (&a.name, &a.arch, &a.evr).cmp(&(&b.name, &b.arch, &b.evr)));
+        Ok(binaries)
+    }
+
+    /// The whole published target repository for one cell: the
+    /// union of the published repodata of the download-on-demand
+    /// sources reachable through the repository's paths and
+    /// downloads that serve the cell (breadth-first in path
+    /// order). Every architecture row a serving source carries
+    /// is kept, multilib and duplicate name-and-architecture
+    /// versions included; only an exact duplicate binary (the
+    /// same pkgid in two sources) is deduplicated, first source
+    /// winning, and the same pkgid naming different binaries in
+    /// two sources is an error. A download for another
+    /// architecture contributes its `noarch` rows only, which
+    /// count for every architecture. An archfilter-allowed
+    /// source of an unsupported repotype is an error, never
+    /// silently ignored beside a readable source, and no
+    /// reachable rpmmd source — or an empty published union —
+    /// is an error, never an empty target: the lookup did not
+    /// establish the repository.
+    fn target_binaries(
+        &self,
+        cache: &mut TargetCache,
+        target_project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Vec<RepoBinary>, GeectlError> {
+        let mut queue: VecDeque<(String, String)> =
+            VecDeque::from([(target_project.to_string(), repository.to_string())]);
+        let mut visited: BTreeSet<(String, String)> =
+            BTreeSet::from([(target_project.to_string(), repository.to_string())]);
+        let mut explored = 0usize;
+        let mut sources_read = 0usize;
+        // pkgid to the identity it first named: deduplication is
+        // on the exact binary only, and a pkgid that names a
+        // different binary in a later source is contradictory
+        // published metadata, not a first-source guess.
+        let mut seen: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        let mut binaries: Vec<RepoBinary> = Vec::new();
+        while let Some((node_project, node_repository)) = queue.pop_front() {
+            explored += 1;
+            if explored > MAX_PUBLISHED_VERSION_REPOSITORIES {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the repository paths of {target_project}/{repository} resolve through more than {MAX_PUBLISHED_VERSION_REPOSITORIES} repositories"
+                    ),
+                ));
+            }
+            let is_start = node_project == target_project && node_repository == repository;
+            if !cache.metas.contains_key(&node_project) {
+                let meta = self.project_meta(&node_project)?;
+                cache.metas.insert(node_project.clone(), meta);
+            }
+            let meta = &cache.metas[&node_project];
+            if meta
+                .repositories
+                .iter()
+                .filter(|repo| repo.name == node_repository)
+                .count()
+                > 1
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "project {node_project} defines repository {node_repository} more than once"
+                    ),
+                ));
+            }
+            let Some(repo) = meta
+                .repositories
+                .iter()
+                .find(|repo| repo.name == node_repository)
+            else {
+                return Err(GeectlError::new(
+                    if is_start {
+                        ErrorKind::InvalidInput
+                    } else {
+                        ErrorKind::ServerError
+                    },
+                    format!(
+                        "repository {node_repository} is not defined in project {node_project}"
+                    ),
+                ));
+            };
+            // The downloads and paths are read out before the
+            // source reads borrow the cache mutably.
+            let downloads = repo.downloads.clone();
+            let paths = repo.paths.clone();
+            for download in &downloads {
+                if download
+                    .archfilter
+                    .as_deref()
+                    .is_some_and(archfilter_malformed)
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the download-on-demand source of {node_project}/{node_repository} carries a malformed archfilter"
+                        ),
+                    ));
+                }
+                // The archfilter decides whether the source
+                // serves this cell: a source filtered to other
+                // architectures (and not serving `noarch`) is not
+                // part of this cell's published repository. A
+                // serving source's rows are kept whole below,
+                // multilib included: the archfilter gates the
+                // source, not the rows it publishes.
+                if !archfilter_allows(download.archfilter.as_deref(), arch)
+                    && !archfilter_allows(download.archfilter.as_deref(), "noarch")
+                {
+                    continue;
+                }
+                if let Some(repotype) = download
+                    .repotype
+                    .as_deref()
+                    .filter(|repotype| *repotype != "rpmmd")
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "the download-on-demand source of {node_project}/{node_repository} is a {repotype} repository, which the merged-repo read cannot scan, so the published target repository was not established"
+                        ),
+                    ));
+                }
+                if !cache.sources.contains_key(&download.url) {
+                    let source =
+                        self.read_repodata_source(&download.url, &node_project, &node_repository)?;
+                    cache.sources.insert(download.url.clone(), source);
+                }
+                sources_read += 1;
+                // A download naming the cell architecture (or no
+                // architecture) serves its whole published
+                // repository; a download for another architecture
+                // still carries `noarch` rows, which count for
+                // every architecture, and only those.
+                let whole = download
+                    .arch
+                    .as_deref()
+                    .is_none_or(|download_arch| download_arch == arch);
+                for source in &cache.sources[&download.url] {
+                    let binary = &source.binary;
+                    if !whole && binary.arch != "noarch" {
+                        continue;
+                    }
+                    let identity = (binary.name.clone(), binary.arch.clone(), binary.evr.clone());
+                    match seen.get(&source.pkgid) {
+                        Some(first) if *first != identity => {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "the published target repository carries pkgid {:?} as both {} {} {} and {} {} {}: the union is contradictory",
+                                    source.pkgid,
+                                    first.0,
+                                    first.1,
+                                    first.2,
+                                    identity.0,
+                                    identity.1,
+                                    identity.2
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            seen.insert(source.pkgid.clone(), identity);
+                            binaries.push(binary.clone());
+                        }
+                    }
+                }
+            }
+            for path in paths {
+                if visited.insert(path.clone()) {
+                    queue.push_back(path);
+                }
+            }
+        }
+        if sources_read == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "no published repodata is reachable through the paths and downloads of {target_project}/{repository}: the published target repository was not established"
+                ),
+            ));
+        }
+        if binaries.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the published target repository {target_project}/{repository} is empty: the target side did not fully read"
+                ),
+            ));
+        }
+        Ok(binaries)
+    }
+
+    /// One download-on-demand source whole: download its
+    /// `repodata/repomd.xml`, then the primary and filelists
+    /// metadata it names (both checksum-verified), parse both
+    /// whole, and join them by pkgid. The downloads are mirror
+    /// downloads: no credentials, the mirror redirect guard,
+    /// and a byte cap. A source whose repomd names no primary
+    /// or no filelists entry is an error: unverified or
+    /// file-less metadata never answers the snapshot.
+    fn read_repodata_source(
+        &self,
+        base_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<SourceBinary>, GeectlError> {
+        if !crate::http::valid_mirror_url(base_url) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the download-on-demand source of {project}/{repository} carries an unusable download URL: {}",
+                    crate::url::sanitize_url_for_error(base_url)
+                ),
+            ));
+        }
+        let base = format!("{}/", base_url.trim_end_matches('/'));
+        let dir = tempfile::tempdir().map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temporary directory for repository metadata: {err}"),
+            )
+        })?;
+        let repomd_path = dir.path().join("repomd.xml");
+        self.download_mirror_to_file(
+            &format!("{base}repodata/repomd.xml"),
+            &repomd_path,
+            MAX_REPOMD_BYTES,
+        )?;
+        let repomd = std::fs::read_to_string(&repomd_path).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("cannot read the downloaded repomd.xml of {project}/{repository}: {err}"),
+            )
+        })?;
+        let mut entries = parse_repomd_entries(&repomd, &["primary", "filelists"]).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected repository metadata for {project}/{repository}: repomd.xml is malformed"
+                ),
+            )
+        })?;
+        let mut wanted = Vec::new();
+        for (label, cap) in [
+            ("primary", MAX_PRIMARY_BYTES),
+            ("filelists", MAX_FILELISTS_BYTES),
+        ] {
+            let entry = entries.remove(label).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected repository metadata for {project}/{repository}: repomd.xml names no checksum-verified {label} metadata"
+                    ),
+                )
+            })?;
+            wanted.push((label, cap, entry));
+        }
+        let mut downloaded = Vec::new();
+        for (label, cap, entry) in wanted {
+            if entry.size.is_some_and(|size| size > cap) {
+                return Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!(
+                        "the {label} metadata of {project}/{repository} exceeds the {cap}-byte limit"
+                    ),
+                ));
+            }
+            let url = resolve_repodata_href(&base, &entry.href).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected repository metadata for {project}/{repository}: the {label} location {:?} does not resolve inside the repository",
+                        entry.href
+                    ),
+                )
+            })?;
+            let path = dir.path().join(label);
+            self.download_mirror_to_file(&url, &path, cap)?;
+            let (checksum_type, expected) = &entry.checksum;
+            verify_metadata_checksum(&path, label, checksum_type, expected).map_err(|err| {
+                GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "the {label} metadata of {project}/{repository} does not verify: {}",
+                        err.context
+                    ),
+                )
+            })?;
+            downloaded.push((label, entry.href, path));
+        }
+        let mut primary = None;
+        let mut filelists = None;
+        for (label, href, path) in downloaded {
+            let file = std::fs::File::open(&path).map_err(|err| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot open the downloaded {label} metadata: {err}"),
+                )
+            })?;
+            if label == "primary" {
+                primary = Some(parse_primary_full(file, &href, project, repository)?);
+            } else {
+                filelists = Some(parse_filelists(file, &href, project, repository)?);
+            }
+        }
+        join_repodata(
+            primary.expect("primary downloaded"),
+            filelists.expect("filelists downloaded"),
+            project,
+            repository,
+        )
+    }
+}
+
+/// Whether a binary name is a debuginfo or debugsource binary:
+/// the `-debuginfo`/`-debugsource` subpackages (and their
+/// `-32bit` forms) that publish to the separate debug
+/// repository rather than the target repository. The published
+/// target repodata carries no such rows, so the judged
+/// candidate set excludes them to match the published set.
+fn is_debug_binary(name: &str) -> bool {
+    ["-debuginfo", "-debugsource"].iter().any(|suffix| {
+        name.ends_with(suffix)
+            || name
+                .strip_suffix("-32bit")
+                .is_some_and(|base| base.ends_with(suffix))
+    })
+}
+
+/// A capability list with duplicates dropped, first occurrence
+/// kept.
+fn dedup(list: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    list.into_iter()
+        .filter(|entry| seen.insert(entry.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obs::test_support::FakeHttp;
+    use crate::obs::test_support::basic_credentials;
+
+    fn primary_fixture() -> String {
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"3\">",
+            "<package type=\"rpm\"><name>bash</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
+            "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+            "<format><rpm:sourcerpm>bash-5.3.20-11.1.src.rpm</rpm:sourcerpm>",
+            "<rpm:provides><rpm:entry name=\"bash\" flags=\"EQ\" epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/><rpm:entry name=\"/bin/bash\"/></rpm:provides>",
+            "<rpm:requires><rpm:entry name=\"libc.so.6()(64bit)\"/><rpm:entry name=\"rpmlib(FileDigests)\" flags=\"LE\" epoch=\"0\" ver=\"4.6.0\" rel=\"1\"/></rpm:requires>",
+            "<rpm:conflicts><rpm:entry name=\"oldbash\" flags=\"LT\" epoch=\"1\" ver=\"2.0\" rel=\"1\"/></rpm:conflicts>",
+            "<rpm:obsoletes><rpm:entry name=\"bash2\"/></rpm:obsoletes>",
+            "<file>/bin/bash</file><file type=\"dir\">/etc/bash_completion.d</file>",
+            "</format></package>",
+            "<package type=\"rpm\"><name>bash-doc</name><arch>noarch</arch>",
+            "<version epoch=\"2\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">bbb</checksum>",
+            "<location href=\"noarch/bash-doc-5.3.20-11.1.noarch.rpm\"/>",
+            "<format><rpm:requires><rpm:entry name=\"bash\" flags=\"GE\" epoch=\"0\" ver=\"5.0\"/></rpm:requires></format></package>",
+            "<package type=\"rpm\"><name>bash</name><arch>i586</arch>",
+            "<version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">ccc</checksum>",
+            "<location href=\"i586/bash-5.3.20-11.1.i586.rpm\"/>",
+            "<format/></package>",
+            "</metadata>"
+        )
+        .to_string()
+    }
+
+    fn filelists_fixture() -> String {
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"3\">",
+            "<package pkgid=\"aaa\" name=\"bash\" arch=\"x86_64\"><version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<file>/bin/bash</file><file type=\"dir\">/etc/bash_completion.d</file>",
+            "<file type=\"ghost\">/run/bash.pid</file><file>/etc/bash.bashrc</file></package>",
+            "<package pkgid=\"bbb\" name=\"bash-doc\" arch=\"noarch\"><version epoch=\"2\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<file>/usr/share/doc/packages/bash</file></package>",
+            "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\"><version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<file>/bin/bash</file></package>",
+            "</filelists>"
+        )
+        .to_string()
+    }
+
+    fn parse_primary(xml: &str) -> Result<Vec<PrimaryPackage>, GeectlError> {
+        parse_primary_full(
+            std::io::Cursor::new(xml.as_bytes().to_vec()),
+            "repodata/x-primary.xml",
+            "openSUSE:Tumbleweed",
+            "dod",
+        )
+    }
+
+    fn parse_lists(xml: &str) -> Result<Vec<FilelistsPackage>, GeectlError> {
+        parse_filelists(
+            std::io::Cursor::new(xml.as_bytes().to_vec()),
+            "repodata/x-filelists.xml",
+            "openSUSE:Tumbleweed",
+            "dod",
+        )
+    }
+
+    #[test]
+    fn format_capability_spells_the_fileinfo_form() {
+        assert_eq!(
+            format_capability("bash", None, None, None, None).unwrap(),
+            "bash"
+        );
+        assert_eq!(
+            format_capability("bash", Some("EQ"), Some("0"), Some("5.3"), Some("11.1")).unwrap(),
+            "bash = 5.3-11.1"
+        );
+        assert_eq!(
+            format_capability("bash", Some("LT"), Some("1"), Some("2.0"), Some("1")).unwrap(),
+            "bash < 1:2.0-1"
+        );
+        assert_eq!(
+            format_capability("bash", Some("GE"), None, Some("5.0"), None).unwrap(),
+            "bash >= 5.0"
+        );
+        assert_eq!(
+            format_capability("bash", Some("LE"), Some("0"), Some("4.6.0"), Some("1")).unwrap(),
+            "bash <= 4.6.0-1"
+        );
+        assert_eq!(
+            format_capability("bash", Some("GT"), Some("00"), Some("1"), Some("1")).unwrap(),
+            "bash > 1-1"
+        );
+        // Flags and version must agree; an unknown flag is
+        // malformed, never a guessed operator.
+        assert!(format_capability("", None, None, None, None).is_err());
+        assert!(format_capability("bash", Some("EQ"), None, None, None).is_err());
+        assert!(format_capability("bash", None, None, Some("1"), None).is_err());
+        assert!(format_capability("bash", Some("NE"), None, Some("1"), None).is_err());
+        assert!(format_capability("bash", Some("EQ"), Some("x"), Some("1"), None).is_err());
+        // A version or release component with whitespace, '-',
+        // or ':' would make the spelling ambiguous.
+        assert!(format_capability("bash", Some("EQ"), None, Some("1-2"), None).is_err());
+        assert!(format_capability("bash", Some("EQ"), None, Some("1:2"), None).is_err());
+        assert!(format_capability("bash", Some("EQ"), None, Some("1"), Some("1 2")).is_err());
+        // A rich-dependency name carries spaces legitimately.
+        assert_eq!(
+            format_capability("(bash or zsh)", None, None, None, None).unwrap(),
+            "(bash or zsh)"
+        );
+    }
+
+    #[test]
+    fn primary_and_filelists_join_by_pkgid() {
+        let binaries = join_repodata(
+            parse_primary(&primary_fixture()).unwrap(),
+            parse_lists(&filelists_fixture()).unwrap(),
+            "openSUSE:Tumbleweed",
+            "dod",
+        )
+        .unwrap();
+        assert_eq!(binaries.len(), 3);
+        assert_eq!(binaries[0].pkgid, "aaa");
+        let bash = &binaries[0].binary;
+        assert_eq!(bash.name, "bash");
+        assert_eq!(bash.arch, "x86_64");
+        assert_eq!(bash.evr, "5.3.20-11.1");
+        assert_eq!(bash.provides, vec!["bash = 5.3.20-11.1", "/bin/bash"]);
+        assert_eq!(
+            bash.requires,
+            vec!["libc.so.6()(64bit)", "rpmlib(FileDigests) <= 4.6.0-1"]
+        );
+        assert_eq!(bash.conflicts, vec!["oldbash < 1:2.0-1"]);
+        assert_eq!(bash.obsoletes, vec!["bash2"]);
+        // Primary files and filelists files union by path, with
+        // the directory/ghost kinds filelists reports.
+        let files: Vec<(&str, Option<bool>, Option<bool>)> = bash
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.is_dir, file.ghost))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("/bin/bash", Some(false), Some(false)),
+                ("/etc/bash_completion.d", Some(true), Some(false)),
+                ("/run/bash.pid", Some(false), Some(true)),
+                ("/etc/bash.bashrc", Some(false), Some(false)),
+            ]
+        );
+        assert!(bash.files.iter().all(|file| file.digest.is_none()
+            && file.link_target.is_none()
+            && file.mode.is_none()
+            && file.owner.is_none()));
+        assert_eq!(binaries[1].binary.evr, "2:5.3.20-11.1");
+        assert_eq!(binaries[1].binary.requires, vec!["bash >= 5.0"]);
+    }
+
+    #[test]
+    fn incomplete_or_contradictory_join_is_an_error() {
+        let primary = || parse_primary(&primary_fixture()).unwrap();
+        // A primary row without a filelists row.
+        let lists = filelists_fixture().replace(
+            "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\"><version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/><file>/bin/bash</file></package>",
+            "",
+        );
+        let lists = lists.replace("packages=\"3\"", "packages=\"2\"");
+        let err = join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").unwrap_err();
+        assert!(
+            err.context.contains("join is incomplete"),
+            "{}",
+            err.context
+        );
+        // A filelists row with no primary row.
+        let lists = filelists_fixture().replace("pkgid=\"ccc\"", "pkgid=\"ddd\"");
+        assert!(join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").is_err());
+        // A filelists row naming another package.
+        let lists = filelists_fixture().replace("name=\"bash-doc\"", "name=\"other\"");
+        assert!(join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").is_err());
+        // A filelists row at another EVR.
+        let lists = filelists_fixture().replace(
+            "<package pkgid=\"bbb\" name=\"bash-doc\" arch=\"noarch\"><version epoch=\"2\" ver=\"5.3.20\" rel=\"11.1\"/>",
+            "<package pkgid=\"bbb\" name=\"bash-doc\" arch=\"noarch\"><version epoch=\"2\" ver=\"5.3.21\" rel=\"11.1\"/>",
+        );
+        assert!(join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").is_err());
+        // A duplicated pkgid on either side.
+        let lists = filelists_fixture().replace("pkgid=\"ccc\"", "pkgid=\"aaa\"");
+        assert!(join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").is_err());
+        let dup_primary = primary_fixture().replace(">ccc</checksum>", ">aaa</checksum>");
+        assert!(
+            join_repodata(
+                parse_primary(&dup_primary).unwrap(),
+                parse_lists(&filelists_fixture()).unwrap(),
+                "p",
+                "r"
+            )
+            .is_err()
+        );
+        // A file reported as a directory on one side and a
+        // plain file on the other.
+        let lists = filelists_fixture().replace(
+            "<file type=\"dir\">/etc/bash_completion.d</file>",
+            "<file>/etc/bash_completion.d</file>",
+        );
+        assert!(join_repodata(primary(), parse_lists(&lists).unwrap(), "p", "r").is_err());
+    }
+
+    #[test]
+    fn malformed_primary_and_filelists_are_errors() {
+        // Packages count contradicting the rows.
+        assert!(
+            parse_primary(&primary_fixture().replace("packages=\"3\"", "packages=\"2\"")).is_err()
+        );
+        assert!(
+            parse_lists(&filelists_fixture().replace("packages=\"3\"", "packages=\"4\"")).is_err()
+        );
+        // A row without a checksum cannot join.
+        assert!(
+            parse_primary(
+                &primary_fixture()
+                    .replace("<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>", "")
+            )
+            .is_err()
+        );
+        // An unknown capability flag, and an entry without a name.
+        assert!(parse_primary(&primary_fixture().replace("flags=\"EQ\"", "flags=\"NE\"")).is_err());
+        assert!(
+            parse_primary(
+                &primary_fixture().replace("<rpm:entry name=\"/bin/bash\"/>", "<rpm:entry/>")
+            )
+            .is_err()
+        );
+        // An unknown file type, on either side.
+        assert!(
+            parse_primary(&primary_fixture().replace(
+                "<file type=\"dir\">/etc/bash_completion.d</file>",
+                "<file type=\"link\">/etc/bash_completion.d</file>"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_lists(&filelists_fixture().replace(
+                "<file type=\"ghost\">/run/bash.pid</file>",
+                "<file type=\"link\">/run/bash.pid</file>"
+            ))
+            .is_err()
+        );
+        // A truncated document, and a wrong root.
+        assert!(
+            parse_primary("<metadata packages=\"1\"><package type=\"rpm\"><name>x</name>").is_err()
+        );
+        assert!(parse_lists("<metadata></metadata>").is_err());
+        assert!(parse_primary("<filelists></filelists>").is_err());
+        // A primary row without <format> or without <location>.
+        assert!(
+            parse_primary(&primary_fixture().replace(
+                "<location href=\"x86_64/bash-5.3.20-11.1.x86_64.rpm\"/>",
+                ""
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_primary(&primary_fixture().replace("<format/></package>", "</package>")).is_err()
+        );
+        // A filelists row without a version element, or with a
+        // version but no release: the EVR join check must not
+        // be skippable.
+        assert!(
+            parse_lists(&filelists_fixture().replace(
+                "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\"><version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+                "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\">"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_lists(&filelists_fixture().replace(
+                "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\"><version epoch=\"0\" ver=\"5.3.20\" rel=\"11.1\"/>",
+                "<package pkgid=\"ccc\" name=\"bash\" arch=\"i586\"><version epoch=\"0\" ver=\"5.3.20\"/>"
+            ))
+            .is_err()
+        );
+        // A capability version carrying a '-' would make the
+        // EVR spelling ambiguous; a capability name past the
+        // attribute cap is refused like captured text.
+        assert!(
+            parse_primary(&primary_fixture().replace(
+                "ver=\"5.0\"/></rpm:requires>",
+                "ver=\"5.0-1\"/></rpm:requires>"
+            ))
+            .is_err()
+        );
+        let long_name = "x".repeat(MAX_PRIMARY_FIELD_BYTES + 1);
+        assert!(
+            parse_primary(
+                &primary_fixture()
+                    .replace("name=\"/bin/bash\"/>", &format!("name=\"{long_name}\"/>"))
+            )
+            .is_err()
+        );
+        // A package name carrying whitespace.
+        assert!(
+            parse_primary(
+                &primary_fixture().replace("<name>bash-doc</name>", "<name>bash doc</name>")
+            )
+            .is_err()
+        );
+    }
+
+    fn sha512_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha512::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The candidate RPM header fixture: bash 5.3.21-1.1
+    /// x86_64 carrying a regular file with a digest, a
+    /// directory, a ghost, and a symlink.
+    fn candidate_rpm() -> Vec<u8> {
+        candidate_rpm_version("5.3.21")
+    }
+
+    fn candidate_rpm_version(version: &str) -> Vec<u8> {
+        crate::rpm::build_rpm_with_identity(
+            "bash",
+            "x86_64",
+            None,
+            version,
+            "1.1",
+            &["bash = 5.3.21-1.1"],
+            &[
+                ("/bin/bash", 0o100755, 0, "", "aaa111"),
+                ("/etc/bash.bashrc", 0o100644, 0, "", "bbb222"),
+                ("/etc/bash_completion.d", 0o040755, 0, "", ""),
+                ("/run/bash.pid", 0o100644, 64, "", ""),
+                ("/usr/bin/bash-link", 0o120777, 0, "../../bin/bash", ""),
+            ],
+        )
+    }
+
+    const CANDIDATE_FILEINFO: &str = "<fileinfo filename=\"bash-5.3.21-1.1.x86_64.rpm\"><name>bash</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch><provides>bash = 5.3.21-1.1</provides><requires>libc.so.6()(64bit)</requires><prerequires>/bin/sh</prerequires><conflicts>oldbash</conflicts><filelist>/bin/bash</filelist><filelist>/etc/bash.bashrc</filelist><filelist>/etc/bash_completion.d</filelist><filelist>/run/bash.pid</filelist><filelist>/usr/bin/bash-link</filelist></fileinfo>";
+
+    /// The candidate side of the merged-repo fake: `home:alice`
+    /// built `bash` successfully for standard/x86_64 (and
+    /// failed aarch64), with the binary listing, the fileinfo
+    /// file list, and the RPM download the header read uses.
+    fn candidate_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result><result project=\"home:alice\" repository=\"standard\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"failed\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-5.3.21-1.1.src.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+    }
+
+    /// Register one rpmmd source at `base` serving the given
+    /// primary and filelists documents, checksum-verified.
+    fn with_source(http: FakeHttp, base: &str, primary: &str, filelists: &str) -> FakeHttp {
+        let primary = zstd::encode_all(primary.as_bytes(), 3).unwrap();
+        let filelists = filelists.as_bytes();
+        let repomd = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data><data type=\"filelists\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-filelists.xml\"/><size>{}</size></data></repomd>",
+            sha512_hex(&primary),
+            primary.len(),
+            sha512_hex(filelists),
+            filelists.len()
+        );
+        http.with_mirror_file(&format!("{base}/repodata/repomd.xml"), repomd.as_bytes())
+            .with_mirror_file(&format!("{base}/repodata/abc-primary.xml.zst"), &primary)
+            .with_mirror_file(&format!("{base}/repodata/abc-filelists.xml"), filelists)
+    }
+
+    /// A primary document for rows of (name, arch, version,
+    /// release); the pkgid is the row identity, so the same row
+    /// in two sources is the same binary.
+    fn primary_doc(rows: &[(&str, &str, &str, &str)]) -> String {
+        let mut doc = format!(
+            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"{}\">",
+            rows.len()
+        );
+        for (name, arch, version, release) in rows {
+            doc.push_str(&format!(
+                "<package type=\"rpm\"><name>{name}</name><arch>{arch}</arch><version epoch=\"0\" ver=\"{version}\" rel=\"{release}\"/><checksum type=\"sha256\" pkgid=\"YES\">{name}-{arch}-{version}-{release}</checksum><location href=\"{arch}/{name}-{version}-{release}.{arch}.rpm\"/><format/></package>"
+            ));
+        }
+        doc.push_str("</metadata>");
+        doc
+    }
+
+    /// The filelists document joining `primary_doc`'s rows.
+    fn filelists_doc(rows: &[(&str, &str, &str, &str)]) -> String {
+        let mut doc = format!(
+            "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"{}\">",
+            rows.len()
+        );
+        for (name, arch, version, release) in rows {
+            doc.push_str(&format!(
+                "<package pkgid=\"{name}-{arch}-{version}-{release}\" name=\"{name}\" arch=\"{arch}\"><version epoch=\"0\" ver=\"{version}\" rel=\"{release}\"/><file>/usr/share/{name}</file></package>"
+            ));
+        }
+        doc.push_str("</filelists>");
+        doc
+    }
+
+    /// The target side of the standard fake: `openSUSE:Tumbleweed`
+    /// standard paths to `dod`, which downloads the fixture
+    /// repodata.
+    fn merged_http() -> FakeHttp {
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+        );
+        with_source(
+            http,
+            "https://download.example.com/tumbleweed/repo/oss",
+            &primary_fixture(),
+            &filelists_fixture(),
+        )
+    }
+
+    #[test]
+    fn merged_repo_cells_reads_candidate_and_target() {
+        let http = merged_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        let cell = &cells[0];
+        assert_eq!(cell.candidate_project, "home:alice");
+        assert_eq!(cell.target_project, "openSUSE:Tumbleweed");
+        assert_eq!(cell.repository, "standard");
+        assert_eq!(cell.arch, "x86_64");
+        assert!(cell.complete);
+        assert!(cell.judged);
+        // Candidate: the binary RPM only, prerequires merged,
+        // file kind/digest/link/mode/owner from the RPM header.
+        assert_eq!(cell.candidate.len(), 1);
+        let candidate = &cell.candidate[0];
+        assert_eq!(candidate.name, "bash");
+        assert_eq!(candidate.evr, "5.3.21-1.1");
+        assert_eq!(candidate.requires, vec!["libc.so.6()(64bit)", "/bin/sh"]);
+        assert_eq!(candidate.conflicts, vec!["oldbash"]);
+        let files: Vec<(&str, Option<bool>, Option<bool>)> = candidate
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.is_dir, file.ghost))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("/bin/bash", Some(false), Some(false)),
+                ("/etc/bash.bashrc", Some(false), Some(false)),
+                ("/etc/bash_completion.d", Some(true), Some(false)),
+                ("/run/bash.pid", Some(false), Some(true)),
+                ("/usr/bin/bash-link", Some(false), Some(false)),
+            ]
+        );
+        assert_eq!(candidate.files[0].digest.as_deref(), Some("aaa111"));
+        assert_eq!(candidate.files[0].mode.as_deref(), Some("100755"));
+        assert_eq!(candidate.files[0].owner.as_deref(), Some("root"));
+        assert_eq!(candidate.files[2].mode.as_deref(), Some("40755"));
+        assert_eq!(
+            candidate.files[4].link_target.as_deref(),
+            Some("../../bin/bash")
+        );
+        assert_eq!(candidate.files[4].mode.as_deref(), Some("120777"));
+        // Target: the whole published repository, the i586
+        // multilib row kept beside x86_64 and noarch, file kinds
+        // known, digest/link/mode/owner unknown from repodata.
+        let target: Vec<(&str, &str)> = cell
+            .target
+            .iter()
+            .map(|binary| (binary.name.as_str(), binary.arch.as_str()))
+            .collect();
+        assert_eq!(
+            target,
+            vec![("bash", "x86_64"), ("bash-doc", "noarch"), ("bash", "i586")]
+        );
+        assert_eq!(cell.target[0].files[1].is_dir, Some(true));
+        assert!(cell.target[0].files.iter().all(|file| file.digest.is_none()
+            && file.link_target.is_none()
+            && file.mode.is_none()
+            && file.owner.is_none()));
+        // The metadata downloads send no credentials.
+        assert!(
+            http.mirror_calls().iter().all(|(_, authed)| !authed),
+            "mirror downloads must not carry credentials: {:?}",
+            http.mirror_calls()
+        );
+    }
+
+    #[test]
+    fn merged_repo_cells_no_succeeded_cell_is_empty() {
+        // No target meta is registered: a read of the target
+        // would error, so an empty answer proves the target is
+        // not read without a judged cell.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"failed\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn merged_repo_cells_unreachable_target_repodata_is_an_error() {
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Factory")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("no published repodata"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn merged_repo_cells_succeeded_without_binary_rpm_is_an_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.src.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("no binary RPM"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_cells_repomd_without_filelists_is_an_error() {
+        let primary = zstd::encode_all(primary_fixture().as_bytes(), 3).unwrap();
+        let repomd = format!(
+            "<repomd><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/></data></repomd>",
+            sha512_hex(&primary)
+        );
+        let http = candidate_http()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><download arch=\"x86_64\" url=\"https://download.example.com/repo\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+            )
+            .with_mirror_file(
+                "https://download.example.com/repo/repodata/repomd.xml",
+                repomd.as_bytes(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("filelists"), "{}", err.context);
+    }
+
+    /// A target meta whose standard repository downloads the
+    /// given `<download>` elements directly.
+    fn target_meta(downloads: &str) -> String {
+        format!(
+            "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\">{downloads}<arch>x86_64</arch></repository></project>"
+        )
+    }
+
+    #[test]
+    fn merged_repo_union_dedupes_pkgid_and_keeps_duplicates_and_multilib() {
+        // Two sources: the same bash binary in both (same
+        // pkgid, deduplicated first-source), a second bash
+        // version in the second source (duplicate name+arch,
+        // kept), and an i586 multilib row (kept).
+        let rows_a = [
+            ("bash", "x86_64", "5.3.20", "11.1"),
+            ("bash", "i586", "5.3.20", "11.1"),
+        ];
+        let rows_b = [
+            ("bash", "x86_64", "5.3.20", "11.1"),
+            ("bash", "x86_64", "5.3.19", "11.1"),
+            ("zsh", "noarch", "5.9", "1.1"),
+        ];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows_a),
+            &filelists_doc(&rows_a),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/b",
+            &primary_doc(&rows_b),
+            &filelists_doc(&rows_b),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        let target: Vec<(&str, &str, &str)> = cells[0]
+            .target
+            .iter()
+            .map(|binary| {
+                (
+                    binary.name.as_str(),
+                    binary.arch.as_str(),
+                    binary.evr.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            target,
+            vec![
+                ("bash", "x86_64", "5.3.20-11.1"),
+                ("bash", "i586", "5.3.20-11.1"),
+                ("bash", "x86_64", "5.3.19-11.1"),
+                ("zsh", "noarch", "5.9-1.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_repo_unsupported_source_is_an_error_even_beside_a_readable_one() {
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/deb\" repotype=\"deb\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("deb repository"), "{}", err.context);
+        assert!(err.context.contains("not established"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_archfilter_gates_sources_and_malformed_archfilter_errors() {
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        // An unsupported source filtered to another
+        // architecture does not serve the cell and is ignored;
+        // the rpmmd source serving x86_64 answers whole.
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"aarch64\" url=\"https://download.example.com/deb\" repotype=\"deb\"><archfilter>aarch64,-noarch</archfilter></download><download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"><archfilter>x86_64</archfilter></download>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells[0].target.len(), 1);
+        // A malformed archfilter must not read as filtering the
+        // cell out.
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"><archfilter>x86_64,,i586</archfilter></download>",
+            ),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(
+            err.context.contains("malformed archfilter"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn merged_repo_other_arch_download_contributes_noarch_only() {
+        // A download for aarch64 beside the x86_64 download:
+        // its noarch rows count for the cell, its aarch64 rows
+        // do not enter the x86_64 published repository.
+        let rows_a = [("bash", "x86_64", "5.3.20", "11.1")];
+        let rows_b = [
+            ("bash", "aarch64", "5.3.20", "11.1"),
+            ("bash-doc", "noarch", "5.3.20", "11.1"),
+        ];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"aarch64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows_a),
+            &filelists_doc(&rows_a),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/b",
+            &primary_doc(&rows_b),
+            &filelists_doc(&rows_b),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        let target: Vec<(&str, &str)> = cells[0]
+            .target
+            .iter()
+            .map(|binary| (binary.name.as_str(), binary.arch.as_str()))
+            .collect();
+        assert_eq!(target, vec![("bash", "x86_64"), ("bash-doc", "noarch")]);
+    }
+
+    #[test]
+    fn merged_repo_checksum_mismatch_is_an_error() {
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let primary = zstd::encode_all(primary_doc(&rows).as_bytes(), 3).unwrap();
+        let filelists = filelists_doc(&rows);
+        let repomd = format!(
+            "<repomd><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/></data><data type=\"filelists\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-filelists.xml\"/></data></repomd>",
+            sha512_hex(b"not the primary"),
+            sha512_hex(filelists.as_bytes())
+        );
+        let http = candidate_http()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(
+                    "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+                ),
+            )
+            .with_mirror_file(
+                "https://download.example.com/a/repodata/repomd.xml",
+                repomd.as_bytes(),
+            )
+            .with_mirror_file(
+                "https://download.example.com/a/repodata/abc-primary.xml.zst",
+                &primary,
+            )
+            .with_mirror_file(
+                "https://download.example.com/a/repodata/abc-filelists.xml",
+                filelists.as_bytes(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("does not verify"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_empty_published_target_is_an_error() {
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&[]),
+            &filelists_doc(&[]),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("is empty"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_multibuild_flavour_cell_reads_flavour_binaries() {
+        // The package itself failed; its `bash:doc` flavour
+        // succeeded, so the cell is judged on the flavour's
+        // binaries.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"failed\"/><status package=\"bash:doc\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash:doc",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash:doc/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash:doc/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(
+                    "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+                ),
+            );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].candidate.len(), 1);
+        assert_eq!(cells[0].candidate[0].name, "bash");
+    }
+
+    #[test]
+    fn merged_repo_candidate_debuginfo_and_debugsource_are_excluded() {
+        // No download is registered for the debug binaries:
+        // exclusion happens before any download, and the
+        // candidate set matches the published set, which carries
+        // no debuginfo rows.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-debuginfo-5.3.21-1.1.x86_64.rpm\" size=\"999\" mtime=\"1\"/><binary filename=\"bash-debugsource-5.3.21-1.1.x86_64.rpm\" size=\"999\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-debuginfo-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                "<fileinfo filename=\"bash-debuginfo-5.3.21-1.1.x86_64.rpm\"><name>bash-debuginfo</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch></fileinfo>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-debugsource-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                "<fileinfo filename=\"bash-debugsource-5.3.21-1.1.x86_64.rpm\"><name>bash-debugsource</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch></fileinfo>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(
+                    "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+                ),
+            );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells[0].candidate.len(), 1);
+        assert_eq!(cells[0].candidate[0].name, "bash");
+    }
+
+    #[test]
+    fn merged_repo_candidate_duplicate_and_outside_arch_are_errors() {
+        // Two candidate binaries with the same name and arch.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-5.3.20-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.20-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                &CANDIDATE_FILEINFO.replace("5.3.21", "5.3.20"),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.20-1.1.x86_64.rpm",
+                &candidate_rpm_version("5.3.20"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("more than once"), "{}", err.context);
+        // A candidate arch outside the cell plus noarch.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.aarch64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.aarch64.rpm?view=fileinfo&withfilelist=1",
+                "<fileinfo filename=\"bash-5.3.21-1.1.aarch64.rpm\"><name>bash</name><version>5.3.21</version><release>1.1</release><arch>aarch64</arch></fileinfo>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("outside the cell"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_candidate_header_disagreement_is_an_error() {
+        // An empty fileinfo file list beside a non-empty header
+        // file list: the signature of a server ignoring
+        // `withfilelist=1`, never a file-less package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                "<fileinfo filename=\"bash-5.3.21-1.1.x86_64.rpm\"><name>bash</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch></fileinfo>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("disagree"), "{}", err.context);
+        // A header naming another EVR than the fileinfo.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                &CANDIDATE_FILEINFO.replace("<version>5.3.21</version>", "<version>5.3.22</version>"),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("RPM header names"), "{}", err.context);
+    }
+}
