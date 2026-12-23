@@ -154,14 +154,13 @@ impl std::str::FromStr for SecretValue {
 /// The name of an environment variable that carries a
 /// credential — never the credential itself.
 ///
-/// Diagnostics name variables constantly ("set X or unset Y"),
-/// and a plain `String` field called `password` holding
-/// `GEECTL_OBS_PASSWORD` reads as the secret to every reviewer
-/// and scanner. This type makes the distinction structural: it
-/// formats as the name, and it cannot hold a resolved value
-/// because resolution returns [`SecretValue`], not this.
+/// Diagnostics name variables constantly ("set X or unset Y").
+/// This type keeps a variable name distinct from the
+/// [`SecretValue`] resolution returns for it: it formats as the
+/// name, and it is crate-private so no caller can construct one
+/// from a resolved value.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct EnvVarName(String);
+pub(crate) struct EnvVarName(String);
 
 impl EnvVarName {
     /// The variable name, for lookup and diagnostics.
@@ -2632,7 +2631,8 @@ fn missing_obs_credentials(
         return GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
-                "no OBS credentials configured for {url}; instance alias '{alias}' matches this URL — set {alias_vars}{default_suffix}"
+                "no OBS credentials configured for {}; instance alias '{alias}' matches this URL — set {alias_vars}{default_suffix}",
+                crate::url::sanitize_url_for_error(url)
             ),
         );
     }
@@ -2650,7 +2650,8 @@ fn missing_obs_credentials(
     GeectlError::new(
         ErrorKind::MissingCredentials,
         format!(
-            "no OBS credentials configured for {url}; no instance alias matches it — add an [instances] entry for it in the config file and set {alias_vars} for that alias"
+            "no OBS credentials configured for {}; no instance alias matches it — add an [instances] entry for it in the config file and set {alias_vars} for that alias",
+            crate::url::sanitize_url_for_error(url)
         ),
     )
 }
@@ -2675,7 +2676,8 @@ fn missing_gitea_credentials(
         return GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
-                "no Gitea token configured for {url}; instance alias '{alias}' matches this URL — set {token_var} (or {token_file_var}){default_suffix}"
+                "no Gitea token configured for {}; instance alias '{alias}' matches this URL — set {token_var} (or {token_file_var}){default_suffix}",
+                crate::url::sanitize_url_for_error(url)
             ),
         );
     }
@@ -2688,7 +2690,8 @@ fn missing_gitea_credentials(
     GeectlError::new(
         ErrorKind::MissingCredentials,
         format!(
-            "no Gitea token configured for {url}; no instance alias matches it — add an [instances] entry for it in the config file and set GEECTL_GITEA_TOKEN_<ALIAS> (or GEECTL_GITEA_TOKEN_FILE_<ALIAS>) for that alias"
+            "no Gitea token configured for {}; no instance alias matches it — add an [instances] entry for it in the config file and set GEECTL_GITEA_TOKEN_<ALIAS> (or GEECTL_GITEA_TOKEN_FILE_<ALIAS>) for that alias",
+            crate::url::sanitize_url_for_error(url)
         ),
     )
 }
@@ -3144,12 +3147,17 @@ fn resolve_obs_selection(
                 Ok(_) => Err(GeectlError::new(
                     ErrorKind::CredentialsNotForwarded,
                     format!(
-                        "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
+                        "no credentials configured for {}; {guidance} — the credentials configured for the default instance are never forwarded to another instance",
+                        crate::url::sanitize_url_for_error(url)
                     ),
                 )),
                 Err(err) => Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    format!("{} — for {url}, {guidance}", err.context),
+                    format!(
+                        "{} — for {}, {guidance}",
+                        err.context,
+                        crate::url::sanitize_url_for_error(url)
+                    ),
                 )),
             }
         }
@@ -4262,7 +4270,8 @@ fn resolve_gitea_unmatched_url(
         Ok(_) => Err(GeectlError::new(
             ErrorKind::CredentialsNotForwarded,
             format!(
-                "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
+                "no credentials configured for {}; {guidance} — the credentials configured for the default instance are never forwarded to another instance",
+                crate::url::sanitize_url_for_error(url)
             ),
         )),
         // Both token sources set errors about the plain
@@ -4270,7 +4279,11 @@ fn resolve_gitea_unmatched_url(
         // to fix, so the error carries the guidance too.
         Err(err) => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            format!("{} — for {url}, {guidance}", err.context),
+            format!(
+                "{} — for {}, {guidance}",
+                err.context,
+                crate::url::sanitize_url_for_error(url)
+            ),
         )),
     }
 }
@@ -8673,6 +8686,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+    }
+
+    #[test]
+    fn missing_credentials_error_never_echoes_url_userinfo() {
+        // The URL is caller-supplied at the pub entry points: a
+        // userinfo or credential-query URL must not leak into
+        // the error context.
+        let err = missing_obs_credentials(
+            "https://alice:s3cr3t-marker@api.example.org?token=tok3n-marker",
+            "https://api.opensuse.org",
+            &instances(&[]),
+            false,
+        );
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(!err.context.contains("s3cr3t-marker"), "{}", err.context);
+        assert!(!err.context.contains("tok3n-marker"), "{}", err.context);
     }
 
     #[test]
