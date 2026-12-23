@@ -3804,7 +3804,9 @@ impl<'a> ObsClient<'a> {
     /// Supersede submit request `old_id` with `new_id`: the old
     /// request moves to state `superseded`, with `superseded_by` set
     /// to the new id. Requires credentials; without them the call
-    /// fails loudly before any request.
+    /// fails loudly before any request. Dry-run records the plan
+    /// and posts nothing; the ids validate first, in dry-run as in
+    /// live.
     ///
     /// Semantics, verified against the OBS API server
     /// (`BsRequest#change_state` and
@@ -3832,8 +3834,16 @@ impl<'a> ObsClient<'a> {
     ///   on superseded requests.
     /// - Success is the `<status code="ok"/>` body: any other body
     ///   is a server error, never success.
-    pub fn supersede_request(&self, old_id: &str, new_id: &str) -> Result<(), GeectlError> {
+    pub fn supersede_request(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
         let (old, new) = validate_supersede_ids(old_id, new_id)?;
+        if !dry_run.allow(&format!("supersede request {old} with {new}")) {
+            return Ok(());
+        }
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -9684,7 +9694,11 @@ mod tests {
             "<status code=\"ok\" />",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client.supersede_request("1397357", "1397897").is_ok());
+        assert!(
+            client
+                .supersede_request("1397357", "1397897", &DryRun::new(false))
+                .is_ok()
+        );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
         assert_eq!(
@@ -9694,6 +9708,32 @@ mod tests {
         // The comment is the form osc sends and the live API shows.
         assert_eq!(posted[0].1, "superseded by 1397897");
         assert!(posted[0].2);
+    }
+
+    #[test]
+    fn supersede_request_dry_run_posts_nothing() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(
+            client
+                .supersede_request("1397357", "1397897", &dry_run)
+                .is_ok()
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: supersede request 1397357 with 1397897"]
+        );
+        // Invalid ids still refuse in dry-run, before any plan.
+        let dry_run = DryRun::new(true);
+        assert!(
+            client
+                .supersede_request("1397357", "1397357", &dry_run)
+                .is_err()
+        );
+        assert!(dry_run.plan().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -9708,7 +9748,11 @@ mod tests {
             ("0", "1397897"),
             ("1397357", "1397357"),
         ] {
-            assert!(client.supersede_request(old, new).is_err());
+            assert!(
+                client
+                    .supersede_request(old, new, &DryRun::new(false))
+                    .is_err()
+            );
         }
         assert!(http.post_calls().is_empty());
     }
@@ -9738,7 +9782,9 @@ mod tests {
             "<status code=\"not_found\"><summary>no such request</summary></status>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client.supersede_request("1397357", "1397897").unwrap_err();
+        let err = client
+            .supersede_request("1397357", "1397897", &DryRun::new(false))
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
@@ -9746,7 +9792,11 @@ mod tests {
     fn supersede_request_transport_failure_is_error() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client.supersede_request("1397357", "1397897").is_err());
+        assert!(
+            client
+                .supersede_request("1397357", "1397897", &DryRun::new(false))
+                .is_err()
+        );
     }
 
     #[test]

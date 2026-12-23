@@ -6906,7 +6906,12 @@ impl<'a> SrFiling<'a> {
     ) -> Result<Vec<String>, GeectlError> {
         let mut done = Vec::new();
         for (index, old_id) in ids.iter().enumerate() {
-            match self.obs.supersede_request(old_id, new_id) {
+            // Live: this runs only after the new request was
+            // created live, so the supersede is not a plan.
+            match self
+                .obs
+                .supersede_request(old_id, new_id, &DryRun::new(false))
+            {
                 Ok(()) => done.push(old_id.clone()),
                 Err(err) => {
                     if self.request_already_closed(old_id) {

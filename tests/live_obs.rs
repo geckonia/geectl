@@ -10382,7 +10382,7 @@ fn live_prjconf_project(client: &ObsClient<'_>, base: &str, package: &str, confi
         &project_meta_with_bare_repo(&project, "standard", "x86_64"),
     );
     client
-        .put_project_config(&project, config)
+        .put_project_config(&project, config, &DryRun::new(false))
         .expect("put the prjconf on the live instance");
     project
 }
