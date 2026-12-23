@@ -2702,7 +2702,9 @@ fn pool_create_wire_and_verify(
             return Err(PoolCreateWireFailure::package_created(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "package {project}/{package} carries scmsync {url:?}, not the created repository {scmsync_url:?}"
+                    "package {project}/{package} carries scmsync {:?}, not the created repository {:?}",
+                    sanitize_url_for_error(url),
+                    sanitize_url_for_error(&scmsync_url)
                 ),
             )));
         }
@@ -2710,7 +2712,8 @@ fn pool_create_wire_and_verify(
             return Err(PoolCreateWireFailure::package_created(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "package {project}/{package} carries no scmsync after creation; expected {scmsync_url:?}"
+                    "package {project}/{package} carries no scmsync after creation; expected {:?}",
+                    sanitize_url_for_error(&scmsync_url)
                 ),
             )));
         }
