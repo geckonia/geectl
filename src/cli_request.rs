@@ -74,7 +74,7 @@ use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::forward_check::{clean_text, valid_ymd_date, ymd_days_ago};
 use crate::obs::payload::change_devel_remediation;
-use crate::obs::request::{validate_request_id, validate_supersede_ids};
+use crate::obs::request::validate_request_id;
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep,
     CreateRequestAction, CreateRequestOutcome, CreateRequestPayload, CveId, DeletePayload,
@@ -1582,43 +1582,21 @@ pub fn run_with_reviewer_groups(
         }
         RequestCommand::FileRelease { release } => file_release(debug, live, instance, &release),
         RequestCommand::Supersede { old_id, new_id } => {
-            // The library's raw supersede has no dry-run of its own,
-            // so the CLI records the plan here — but through the same
-            // client the live path uses, so an unknown `--instance`
-            // (or a broken instance config) fails the dry run like
-            // every other request mutation instead of planning
-            // success and failing only live. In dry-run no network
-            // happens: the client resolves, the supersede is not
-            // called. The ids validate after the client resolves,
-            // so a malformed, zero, or identical pair fails as
-            // InvalidInput once credentials resolve and as
-            // MissingCredentials without them, never as a plan.
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             with_client(debug, instance, |client| {
-                validate_supersede_ids(&old_id, &new_id)?;
-                if dry_run.enabled() {
-                    dry_run.note(&format!("would: supersede request {old_id} with {new_id}"));
-                    let mut payload = json!({
-                        "old_id": request_id_json(&old_id),
-                        "new_id": request_id_json(&new_id),
-                        "dry_run": true,
-                    });
-                    add_plan(&mut payload, &dry_run);
-                    return Ok((
-                        payload,
-                        format!("dry-run: would supersede request {old_id} with {new_id}"),
-                    ));
-                }
-                client.supersede_request(&old_id, &new_id)?;
-                let payload = json!({
+                client.supersede_request(&old_id, &new_id, &dry_run)?;
+                let mut payload = json!({
                     "old_id": request_id_json(&old_id),
                     "new_id": request_id_json(&new_id),
-                    "dry_run": false,
+                    "dry_run": dry_run.enabled(),
                 });
-                Ok((
-                    payload,
-                    format!("superseded request {old_id} with {new_id}"),
-                ))
+                add_plan(&mut payload, &dry_run);
+                let text = if dry_run.enabled() {
+                    format!("dry-run: would supersede request {old_id} with {new_id}")
+                } else {
+                    format!("superseded request {old_id} with {new_id}")
+                };
+                Ok((payload, text))
             })
         }
         RequestCommand::Prioritize {

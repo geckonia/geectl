@@ -3847,13 +3847,25 @@ impl ObsClient<'_> {
 
     /// Write a project's raw prjconf (`PUT /source/<project>/_config`).
     /// An empty body deletes the config. Scmsync-controlled projects
-    /// refuse the write.
-    pub fn put_project_config(&self, project: &str, config: &str) -> Result<(), GeectlError> {
+    /// refuse the write. Dry-run records the plan and puts nothing;
+    /// the project name validates first, in dry-run as in live. The
+    /// validated writes ([`ObsClient::set_project_config`] and its
+    /// siblings) gate on their own `DryRun` before calling this
+    /// live, so their plan lines stay theirs.
+    pub fn put_project_config(
+        &self,
+        project: &str,
+        config: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS project name: {project:?}"),
             ));
+        }
+        if !dry_run.allow(&format!("put config for {project}")) {
+            return Ok(());
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -3947,7 +3959,7 @@ impl ObsClient<'_> {
                     "project config changed since it was read; refusing to set",
                 ));
             }
-            self.put_project_config(project, config)?;
+            self.put_project_config(project, config, &DryRun::new(false))?;
             true
         } else {
             false
@@ -4060,7 +4072,7 @@ impl ObsClient<'_> {
                     "project config changed since it was read; refusing to clean",
                 ));
             }
-            self.put_project_config(project, &cleaned)?;
+            self.put_project_config(project, &cleaned, &DryRun::new(false))?;
             true
         } else {
             false
@@ -4117,7 +4129,7 @@ impl ObsClient<'_> {
                     "project config changed since it was read; refusing to inject rpmcrab",
                 ));
             }
-            self.put_project_config(project, &new_config)?;
+            self.put_project_config(project, &new_config, &DryRun::new(false))?;
             true
         } else {
             false
@@ -5861,6 +5873,32 @@ mod tests {
             result.cleaned,
             "Substitute: foo baz\nPrefer: foo\nPrefer: foo\nPrefer: !bar\n"
         );
+    }
+
+    #[test]
+    fn put_project_config_dry_run_puts_nothing() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(
+            client
+                .put_project_config("home:test", "Prefer: foo\n", &dry_run)
+                .is_ok()
+        );
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: put config for home:test"]
+        );
+        // An invalid project name still refuses in dry-run.
+        let dry_run = DryRun::new(true);
+        assert!(
+            client
+                .put_project_config("bad/name", "Prefer: foo\n", &dry_run)
+                .is_err()
+        );
+        assert!(dry_run.plan().is_empty());
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
