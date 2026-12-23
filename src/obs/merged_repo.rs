@@ -21,6 +21,16 @@
 //! malformed repodata, an incomplete join — is an error. A
 //! cell is returned only when both sides were fully read:
 //! incompleteness is an error, never a partial cell.
+//!
+//! The target side also stands alone as a reusable snapshot:
+//! [`ObsClient::target_repo_snapshot`] returns the whole
+//! published repository with its [`RepoSnapshotIdentity`]
+//! attached, and [`ObsClient::repo_snapshot_identity`] is the
+//! cheap repomd-only probe of that identity, so a consumer
+//! can cache an index of the snapshot keyed by identity and
+//! revalidate it without re-reading whole-distro metadata.
+//! An unreadable source is an error from both, never a
+//! partial identity or snapshot.
 
 use super::ObsClient;
 use super::ProjectMeta;
@@ -32,6 +42,7 @@ use super::remote::MAX_PRIMARY_FIELD_BYTES;
 use super::remote::MAX_PRIMARY_OPEN_BYTES;
 use super::remote::MAX_PUBLISHED_VERSION_REPOSITORIES;
 use super::remote::MAX_REPOMD_BYTES;
+use super::remote::RepomdEntry;
 use super::remote::archfilter_allows;
 use super::remote::archfilter_malformed;
 use super::remote::check_element_attrs;
@@ -39,7 +50,7 @@ use super::remote::decompress_metadata;
 use super::remote::metadata_attr;
 use super::remote::metadata_packages_count;
 use super::remote::normalize_epoch;
-use super::remote::parse_repomd_entries;
+use super::remote::parse_repomd;
 use super::remote::resolve_repodata_href;
 use super::remote::verify_metadata_checksum;
 use super::resolve_general_ref;
@@ -113,6 +124,97 @@ pub struct RepoBinary {
     pub files: Vec<RepoFile>,
 }
 
+/// One repodata metadata checksum as `repomd.xml` states it:
+/// the digest algorithm and the hex value. A snapshot read
+/// verifies the downloaded metadata against exactly this
+/// checksum; an identity probe only reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RepoSnapshotChecksum {
+    /// The digest algorithm (`sha256` or `sha512`: the types
+    /// a snapshot read can verify; anything else is an error,
+    /// never an identity for unverifiable metadata).
+    pub algorithm: String,
+    /// The hex digest value, lower-case.
+    pub value: String,
+}
+
+/// One rpmmd download-on-demand source of a repository
+/// snapshot, as identity material: where it is read from, the
+/// architecture and archfilter that decide which of its rows
+/// the snapshot carries, and its `repomd.xml` revision and
+/// primary/filelists checksums. The arch and archfilter are
+/// part of the identity because the same repodata under a
+/// different filter is a different snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RepoSnapshotSource {
+    /// The download-on-demand source URL.
+    pub url: String,
+    /// The architecture the download names, when it names
+    /// one. A download for another architecture than the
+    /// snapshot's contributes its `noarch` rows only.
+    pub arch: Option<String>,
+    /// The download's archfilter, when it carries one.
+    pub archfilter: Option<String>,
+    /// The `repomd.xml` revision, when the document carries
+    /// one. Identity material only: the checksums below are
+    /// what a snapshot read verifies.
+    pub repomd_revision: Option<String>,
+    /// The primary metadata checksum.
+    pub primary_checksum: RepoSnapshotChecksum,
+    /// The filelists metadata checksum.
+    pub filelists_checksum: RepoSnapshotChecksum,
+}
+
+/// The identity of one published repository snapshot: the
+/// project, repository, and architecture it was read for, and
+/// every rpmmd source that serves it, sorted. Two snapshots
+/// with the same identity carry the same binaries; a consumer
+/// caches by this identity and revalidates with
+/// [`ObsClient::repo_snapshot_identity`]. The identity is
+/// only ever returned whole: any reachable source that cannot
+/// be read is an error, never a partial identity, and no
+/// reachable source is an error, never an empty identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RepoSnapshotIdentity {
+    /// The project the repository belongs to.
+    pub project: String,
+    /// The repository name.
+    pub repository: String,
+    /// The architecture the snapshot was read for.
+    pub arch: String,
+    /// Every serving rpmmd source, sorted by URL, arch, and
+    /// archfilter, exact duplicates dropped.
+    pub sources: Vec<RepoSnapshotSource>,
+}
+
+/// One whole published repository snapshot: its identity and
+/// every binary the published repodata carries for the
+/// architecture, read and checksum-verified whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoSnapshot {
+    /// The snapshot identity, from the same repomd documents
+    /// whose checksums this read verified.
+    pub identity: RepoSnapshotIdentity,
+    /// The whole published repository was fully read: the
+    /// union of every reachable serving source. A snapshot
+    /// that cannot be fully read is an error from
+    /// [`ObsClient::target_repo_snapshot`], never a returned
+    /// snapshot with `complete` false.
+    pub complete: bool,
+    /// The whole published repository binaries, in source
+    /// order: multilib architectures and duplicate
+    /// name-and-architecture versions are kept, and only an
+    /// exact duplicate binary (the same pkgid in two sources,
+    /// with identical metadata) is deduplicated, first source
+    /// winning; the same pkgid with differing metadata is an
+    /// error.
+    pub binaries: Vec<RepoBinary>,
+}
+
 /// One judged merged-repo cell: the candidate binaries built for
 /// one repository/architecture cell beside the whole published
 /// target repository of the same name in the target project:
@@ -148,6 +250,10 @@ pub struct MergedRepoCell {
     /// in it. Every returned cell is judged; cells where the
     /// package did not succeed are not returned.
     pub judged: bool,
+    /// The identity of the target snapshot this cell was
+    /// judged against, from the same repomd documents whose
+    /// checksums the target read verified.
+    pub target_identity: RepoSnapshotIdentity,
     /// The candidate binaries, sorted by name, arch, and EVR.
     pub candidate: Vec<RepoBinary>,
     /// The whole published target repository binaries, in
@@ -1429,7 +1535,94 @@ fn join_repodata(
 #[derive(Default)]
 struct TargetCache {
     metas: BTreeMap<String, ProjectMeta>,
-    sources: BTreeMap<String, Vec<SourceBinary>>,
+    sources: BTreeMap<String, CachedSource>,
+}
+
+/// One whole repodata source as read and verified: the
+/// identity material of its `repomd.xml` beside its binaries,
+/// so a snapshot's identity comes from the same document
+/// whose checksums the read verified, never a re-probe.
+struct CachedSource {
+    repomd_revision: Option<String>,
+    primary_checksum: RepoSnapshotChecksum,
+    filelists_checksum: RepoSnapshotChecksum,
+    binaries: Vec<SourceBinary>,
+}
+
+/// One serving download-on-demand source of a target
+/// repository, as discovered through its paths and downloads:
+/// the node that named it (for error context) and the
+/// download's URL, architecture, and archfilter.
+struct TargetSource {
+    node_project: String,
+    node_repository: String,
+    url: String,
+    arch: Option<String>,
+    archfilter: Option<String>,
+}
+
+/// The identity of one snapshot from its per-source identity
+/// material, sorted with exact duplicates dropped: download
+/// order never changes the identity of the same snapshot.
+fn snapshot_identity(
+    project: &str,
+    repository: &str,
+    arch: &str,
+    mut sources: Vec<RepoSnapshotSource>,
+) -> RepoSnapshotIdentity {
+    sources.sort_by(|a, b| {
+        (&a.url, &a.arch, &a.archfilter, &a.repomd_revision).cmp(&(
+            &b.url,
+            &b.arch,
+            &b.archfilter,
+            &b.repomd_revision,
+        ))
+    });
+    sources.dedup();
+    RepoSnapshotIdentity {
+        project: project.to_string(),
+        repository: repository.to_string(),
+        arch: arch.to_string(),
+        sources,
+    }
+}
+
+/// One repomd entry's checksum as snapshot identity material.
+/// Only the digest types a snapshot read can verify, at their
+/// exact hex shape: metadata that can never be read proven
+/// gets no identity, at probe time exactly as at read time.
+fn snapshot_checksum(
+    label: &str,
+    entry: &RepomdEntry,
+    project: &str,
+    repository: &str,
+) -> Result<RepoSnapshotChecksum, GeectlError> {
+    let (algorithm, value) = &entry.checksum;
+    let hex_len = match algorithm.as_str() {
+        "sha256" => 64,
+        "sha512" => 128,
+        other => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected repository metadata for {project}/{repository}: the {label} metadata carries an unsupported checksum type {other:?}"
+                ),
+            ));
+        }
+    };
+    let value = value.trim().to_ascii_lowercase();
+    if value.len() != hex_len || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected repository metadata for {project}/{repository}: the {label} metadata checksum is not a {algorithm} hex digest"
+            ),
+        ));
+    }
+    Ok(RepoSnapshotChecksum {
+        algorithm: algorithm.clone(),
+        value,
+    })
 }
 
 impl<'a> ObsClient<'a> {
@@ -1541,7 +1734,8 @@ impl<'a> ObsClient<'a> {
                 &repository,
                 &arch,
             )?;
-            let target = self.target_binaries(&mut cache, target_project, &repository, &arch)?;
+            let snapshot =
+                self.target_snapshot_cached(&mut cache, target_project, &repository, &arch)?;
             merged.push(MergedRepoCell {
                 candidate_project: candidate_project.to_string(),
                 target_project: target_project.to_string(),
@@ -1549,8 +1743,9 @@ impl<'a> ObsClient<'a> {
                 arch,
                 complete: true,
                 judged: true,
+                target_identity: snapshot.identity,
                 candidate,
-                target,
+                target: snapshot.binaries,
             });
         }
         Ok(merged)
@@ -1841,37 +2036,160 @@ impl<'a> ObsClient<'a> {
         Ok(binaries)
     }
 
-    /// The whole published target repository for one cell: the
-    /// union of the published repodata of the download-on-demand
-    /// sources reachable through the repository's paths and
-    /// downloads that serve the cell (breadth-first in path
-    /// order). Every architecture row a serving source carries
-    /// that its archfilter allows is kept, multilib and
-    /// duplicate name-and-architecture versions included; only an exact duplicate binary (the
-    /// same pkgid in two sources, with identical metadata) is
-    /// deduplicated, first source winning, and the same pkgid
-    /// naming a different binary or differing metadata in two
-    /// sources is an error. A download for another
-    /// architecture contributes its `noarch` rows only, which
-    /// count for every architecture. An archfilter-allowed
-    /// source of an unsupported repotype is an error, never
-    /// silently ignored beside a readable source, and no
-    /// reachable rpmmd source — or an empty published union —
-    /// is an error, never an empty target: the lookup did not
-    /// establish the repository.
-    fn target_binaries(
+    /// The identity of the published repository snapshot of
+    /// `repository` in `project` for `arch`: a cheap probe
+    /// that walks the repository's paths and downloads and
+    /// reads each serving rpmmd source's `repomd.xml` only,
+    /// never the primary or filelists metadata it identifies.
+    /// A consumer caches a snapshot index keyed by this
+    /// identity and revalidates it with this probe; an
+    /// identity change means the cached snapshot is stale.
+    ///
+    /// The identity is only ever returned whole: a reachable
+    /// source that is unsupported, unreadable, malformed, or
+    /// carries no verifiable primary/filelists checksum is an
+    /// error, never a partial identity, and no reachable
+    /// source is an error, never an empty identity that reads
+    /// as proven. The probe reports the checksums `repomd.xml`
+    /// states; it does not verify the metadata against them
+    /// (that is [`ObsClient::target_repo_snapshot`]), so an
+    /// identity alone never proves a snapshot's content.
+    /// Requires credentials; the repomd downloads themselves
+    /// send none, like every mirror download.
+    pub fn repo_snapshot_identity(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<RepoSnapshotIdentity, GeectlError> {
+        validate_obs_names(&[
+            ("project", project),
+            ("repository", repository),
+            ("arch", arch),
+        ])?;
+        let mut cache = TargetCache::default();
+        let sources = self.target_sources(&mut cache, project, repository, arch)?;
+        // One repomd read per distinct source URL, however
+        // many downloads name it.
+        let mut probed: BTreeMap<
+            String,
+            (Option<String>, RepoSnapshotChecksum, RepoSnapshotChecksum),
+        > = BTreeMap::new();
+        let mut identity_sources = Vec::new();
+        for source in &sources {
+            if !probed.contains_key(&source.url) {
+                let (_, revision, primary, filelists) =
+                    self.read_repomd(&source.url, &source.node_project, &source.node_repository)?;
+                probed.insert(
+                    source.url.clone(),
+                    (
+                        revision,
+                        snapshot_checksum(
+                            "primary",
+                            &primary,
+                            &source.node_project,
+                            &source.node_repository,
+                        )?,
+                        snapshot_checksum(
+                            "filelists",
+                            &filelists,
+                            &source.node_project,
+                            &source.node_repository,
+                        )?,
+                    ),
+                );
+            }
+            let (revision, primary_checksum, filelists_checksum) = &probed[&source.url];
+            identity_sources.push(RepoSnapshotSource {
+                url: source.url.clone(),
+                arch: source.arch.clone(),
+                archfilter: source.archfilter.clone(),
+                repomd_revision: revision.clone(),
+                primary_checksum: primary_checksum.clone(),
+                filelists_checksum: filelists_checksum.clone(),
+            });
+        }
+        Ok(snapshot_identity(
+            project,
+            repository,
+            arch,
+            identity_sources,
+        ))
+    }
+
+    /// The whole published repository snapshot of
+    /// `repository` in `project` for `arch`, reusable without
+    /// a candidate: the union of the published repodata of
+    /// the rpmmd download-on-demand sources reachable through
+    /// the repository's paths and downloads that serve `arch`,
+    /// with the snapshot identity attached from the same
+    /// repomd documents whose checksums this read verified.
+    /// Every architecture row a serving source carries that
+    /// its archfilter allows is kept, multilib and duplicate
+    /// name-and-architecture versions included; only an exact
+    /// duplicate binary (the same pkgid in two sources, with
+    /// identical metadata) is deduplicated, first source
+    /// winning, and the same pkgid with differing metadata is
+    /// an error. A download for another architecture
+    /// contributes its `noarch` rows only. Primary and
+    /// filelists are checksum-verified, parsed whole under
+    /// caps, and joined by pkgid, so files carry their
+    /// directory/ghost kind and no per-file digest, link
+    /// target, mode, or owner.
+    ///
+    /// `complete` is that whole published repository, fully
+    /// read. Binaries built in the project or an intermediate
+    /// path repository but not published into the repodata
+    /// are not in the published repository and are not
+    /// enumerated. No reachable rpmmd source, an unsupported
+    /// or unreadable reachable source, an empty published
+    /// repository, and any incomplete read are errors: a
+    /// returned snapshot is always `complete`, never partial.
+    /// Requires credentials; the repodata downloads
+    /// themselves send none, like every mirror download.
+    pub fn target_repo_snapshot(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<RepoSnapshot, GeectlError> {
+        validate_obs_names(&[
+            ("project", project),
+            ("repository", repository),
+            ("arch", arch),
+        ])?;
+        let mut cache = TargetCache::default();
+        self.target_snapshot_cached(&mut cache, project, repository, arch)
+    }
+
+    /// The whole published target repository for one cell,
+    /// identity attached, sharing `cache` across the cells of
+    /// one `merged_repo_cells` call: the union of the
+    /// published repodata of the download-on-demand sources
+    /// reachable through the repository's paths and downloads
+    /// that serve the cell (breadth-first in path order).
+    /// Every architecture row a serving source carries that
+    /// its archfilter allows is kept, multilib and duplicate
+    /// name-and-architecture versions included; only an exact
+    /// duplicate binary (the same pkgid in two sources, with
+    /// identical metadata) is deduplicated, first source
+    /// winning, and the same pkgid naming a different binary
+    /// or differing metadata in two sources is an error. A
+    /// download for another architecture contributes its
+    /// `noarch` rows only, which count for every architecture.
+    /// An archfilter-allowed source of an unsupported repotype
+    /// is an error, never silently ignored beside a readable
+    /// source, and no reachable rpmmd source — or an empty
+    /// published union — is an error, never an empty target:
+    /// the lookup did not establish the repository.
+    fn target_snapshot_cached(
         &self,
         cache: &mut TargetCache,
         target_project: &str,
         repository: &str,
         arch: &str,
-    ) -> Result<Vec<RepoBinary>, GeectlError> {
-        let mut queue: VecDeque<(String, String)> =
-            VecDeque::from([(target_project.to_string(), repository.to_string())]);
-        let mut visited: BTreeSet<(String, String)> =
-            BTreeSet::from([(target_project.to_string(), repository.to_string())]);
-        let mut explored = 0usize;
-        let mut sources_read = 0usize;
+    ) -> Result<RepoSnapshot, GeectlError> {
+        let sources = self.target_sources(cache, target_project, repository, arch)?;
         // pkgid to the index in `binaries` of the binary it
         // first named: deduplication is on the exact binary
         // only, and a pkgid that names a different binary —
@@ -1884,6 +2202,106 @@ impl<'a> ObsClient<'a> {
         // the output.
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut binaries: Vec<RepoBinary> = Vec::new();
+        let mut identity_sources = Vec::new();
+        for source in &sources {
+            if !cache.sources.contains_key(&source.url) {
+                let read = self.read_repodata_source(
+                    &source.url,
+                    &source.node_project,
+                    &source.node_repository,
+                )?;
+                cache.sources.insert(source.url.clone(), read);
+            }
+            let cached = &cache.sources[&source.url];
+            identity_sources.push(RepoSnapshotSource {
+                url: source.url.clone(),
+                arch: source.arch.clone(),
+                archfilter: source.archfilter.clone(),
+                repomd_revision: cached.repomd_revision.clone(),
+                primary_checksum: cached.primary_checksum.clone(),
+                filelists_checksum: cached.filelists_checksum.clone(),
+            });
+            // A download naming the cell architecture (or no
+            // architecture) serves its whole published
+            // repository; a download for another architecture
+            // still carries `noarch` rows, which count for
+            // every architecture, and only those.
+            let whole = source
+                .arch
+                .as_deref()
+                .is_none_or(|download_arch| download_arch == arch);
+            for source_binary in &cached.binaries {
+                let binary = &source_binary.binary;
+                if !whole && binary.arch != "noarch" {
+                    continue;
+                }
+                if !archfilter_allows(source.archfilter.as_deref(), &binary.arch) {
+                    continue;
+                }
+                match seen.get(&source_binary.pkgid) {
+                    Some(&first) if binaries[first] != *binary => {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "the published target repository carries pkgid {:?} as both {} {} {} and {} {} {} with differing metadata: the union is contradictory",
+                                source_binary.pkgid,
+                                binaries[first].name,
+                                binaries[first].arch,
+                                binaries[first].evr,
+                                binary.name,
+                                binary.arch,
+                                binary.evr
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert(source_binary.pkgid.clone(), binaries.len());
+                        binaries.push(binary.clone());
+                    }
+                }
+            }
+        }
+        if binaries.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the published target repository {target_project}/{repository} is empty: the target side did not fully read"
+                ),
+            ));
+        }
+        Ok(RepoSnapshot {
+            identity: snapshot_identity(target_project, repository, arch, identity_sources),
+            complete: true,
+            binaries,
+        })
+    }
+
+    /// The serving download-on-demand sources of one target
+    /// repository: breadth-first through its paths and
+    /// downloads in path order, sharing the project-meta
+    /// cache. A malformed archfilter is an error, never a
+    /// filter that reads as excluding the cell; a source
+    /// filtered to other architectures (and not serving
+    /// `noarch`) does not serve the cell and is not part of
+    /// its published repository; an archfilter-allowed source
+    /// of an unsupported repotype is an error, never silently
+    /// ignored beside a readable source. No reachable rpmmd
+    /// source is an error, never an empty source list: the
+    /// lookup did not establish the repository.
+    fn target_sources(
+        &self,
+        cache: &mut TargetCache,
+        target_project: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Vec<TargetSource>, GeectlError> {
+        let mut queue: VecDeque<(String, String)> =
+            VecDeque::from([(target_project.to_string(), repository.to_string())]);
+        let mut visited: BTreeSet<(String, String)> =
+            BTreeSet::from([(target_project.to_string(), repository.to_string())]);
+        let mut explored = 0usize;
+        let mut sources: Vec<TargetSource> = Vec::new();
         while let Some((node_project, node_repository)) = queue.pop_front() {
             explored += 1;
             if explored > MAX_PUBLISHED_VERSION_REPOSITORIES {
@@ -1951,8 +2369,8 @@ impl<'a> ObsClient<'a> {
                 // serves this cell: a source filtered to other
                 // architectures (and not serving `noarch`) is not
                 // part of this cell's published repository. It
-                // also gates each row below, as in
-                // `published_version`: a negated architecture
+                // also gates each row in the snapshot union, as
+                // in `published_version`: a negated architecture
                 // (e.g. `x86_64,-noarch`) excludes that
                 // architecture's rows even from a serving
                 // source, while allowed multilib rows are
@@ -1974,52 +2392,13 @@ impl<'a> ObsClient<'a> {
                         ),
                     ));
                 }
-                if !cache.sources.contains_key(&download.url) {
-                    let source =
-                        self.read_repodata_source(&download.url, &node_project, &node_repository)?;
-                    cache.sources.insert(download.url.clone(), source);
-                }
-                sources_read += 1;
-                // A download naming the cell architecture (or no
-                // architecture) serves its whole published
-                // repository; a download for another architecture
-                // still carries `noarch` rows, which count for
-                // every architecture, and only those.
-                let whole = download
-                    .arch
-                    .as_deref()
-                    .is_none_or(|download_arch| download_arch == arch);
-                for source in &cache.sources[&download.url] {
-                    let binary = &source.binary;
-                    if !whole && binary.arch != "noarch" {
-                        continue;
-                    }
-                    if !archfilter_allows(download.archfilter.as_deref(), &binary.arch) {
-                        continue;
-                    }
-                    match seen.get(&source.pkgid) {
-                        Some(&first) if binaries[first] != *binary => {
-                            return Err(GeectlError::new(
-                                ErrorKind::ServerError,
-                                format!(
-                                    "the published target repository carries pkgid {:?} as both {} {} {} and {} {} {} with differing metadata: the union is contradictory",
-                                    source.pkgid,
-                                    binaries[first].name,
-                                    binaries[first].arch,
-                                    binaries[first].evr,
-                                    binary.name,
-                                    binary.arch,
-                                    binary.evr
-                                ),
-                            ));
-                        }
-                        Some(_) => {}
-                        None => {
-                            seen.insert(source.pkgid.clone(), binaries.len());
-                            binaries.push(binary.clone());
-                        }
-                    }
-                }
+                sources.push(TargetSource {
+                    node_project: node_project.clone(),
+                    node_repository: node_repository.clone(),
+                    url: download.url.clone(),
+                    arch: download.arch.clone(),
+                    archfilter: download.archfilter.clone(),
+                });
             }
             for path in paths {
                 if visited.insert(path.clone()) {
@@ -2027,7 +2406,7 @@ impl<'a> ObsClient<'a> {
                 }
             }
         }
-        if sources_read == 0 {
+        if sources.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -2035,31 +2414,23 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        if binaries.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "the published target repository {target_project}/{repository} is empty: the target side did not fully read"
-                ),
-            ));
-        }
-        Ok(binaries)
+        Ok(sources)
     }
 
-    /// One download-on-demand source whole: download its
-    /// `repodata/repomd.xml`, then the primary and filelists
-    /// metadata it names (both checksum-verified), parse both
-    /// whole, and join them by pkgid. The downloads are mirror
-    /// downloads: no credentials, the mirror redirect guard,
-    /// and a byte cap. A source whose repomd names no primary
-    /// or no filelists entry is an error: unverified or
-    /// file-less metadata never answers the snapshot.
-    fn read_repodata_source(
+    /// One download-on-demand source's `repomd.xml` whole:
+    /// the repository base URL, the document revision, and
+    /// the primary and filelists entries it names. A source
+    /// whose repomd names no primary or no filelists entry is
+    /// an error: unverified or file-less metadata never
+    /// answers the snapshot or its identity. The download is
+    /// a mirror download: no credentials, the mirror redirect
+    /// guard, and a byte cap.
+    fn read_repomd(
         &self,
         base_url: &str,
         project: &str,
         repository: &str,
-    ) -> Result<Vec<SourceBinary>, GeectlError> {
+    ) -> Result<(String, Option<String>, RepomdEntry, RepomdEntry), GeectlError> {
         if !crate::http::valid_mirror_url(base_url) {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
@@ -2088,20 +2459,18 @@ impl<'a> ObsClient<'a> {
                 format!("cannot read the downloaded repomd.xml of {project}/{repository}: {err}"),
             )
         })?;
-        let mut entries = parse_repomd_entries(&repomd, &["primary", "filelists"]).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected repository metadata for {project}/{repository}: repomd.xml is malformed"
-                ),
-            )
-        })?;
-        let mut wanted = Vec::new();
-        for (label, cap) in [
-            ("primary", MAX_PRIMARY_BYTES),
-            ("filelists", MAX_FILELISTS_BYTES),
-        ] {
-            let entry = entries.remove(label).ok_or_else(|| {
+        let mut document =
+            parse_repomd(&repomd, &["primary", "filelists"]).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected repository metadata for {project}/{repository}: repomd.xml is malformed"
+                    ),
+                )
+            })?;
+        let mut named = Vec::new();
+        for label in ["primary", "filelists"] {
+            let entry = document.entries.remove(label).ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
@@ -2109,8 +2478,44 @@ impl<'a> ObsClient<'a> {
                     ),
                 )
             })?;
-            wanted.push((label, cap, entry));
+            // The identity checksums are judged here, at the
+            // one repomd read both the probe and the snapshot
+            // share: unverifiable metadata gets no identity.
+            snapshot_checksum(label, &entry, project, repository)?;
+            named.push(entry);
         }
+        let filelists = named.pop().expect("filelists entry read");
+        let primary = named.pop().expect("primary entry read");
+        Ok((base, document.revision, primary, filelists))
+    }
+
+    /// One download-on-demand source whole: its `repomd.xml`,
+    /// then the primary and filelists metadata it names (both
+    /// checksum-verified), parsed whole and joined by pkgid,
+    /// with the repomd identity material beside the binaries.
+    /// The downloads are mirror downloads: no credentials, the
+    /// mirror redirect guard, and a byte cap.
+    fn read_repodata_source(
+        &self,
+        base_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<CachedSource, GeectlError> {
+        let (base, repomd_revision, primary_entry, filelists_entry) =
+            self.read_repomd(base_url, project, repository)?;
+        let primary_checksum = snapshot_checksum("primary", &primary_entry, project, repository)?;
+        let filelists_checksum =
+            snapshot_checksum("filelists", &filelists_entry, project, repository)?;
+        let dir = tempfile::tempdir().map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create a temporary directory for repository metadata: {err}"),
+            )
+        })?;
+        let wanted = [
+            ("primary", MAX_PRIMARY_BYTES, primary_entry),
+            ("filelists", MAX_FILELISTS_BYTES, filelists_entry),
+        ];
         let mut downloaded = Vec::new();
         for (label, cap, entry) in wanted {
             if entry.size.is_some_and(|size| size > cap) {
@@ -2159,12 +2564,17 @@ impl<'a> ObsClient<'a> {
                 filelists = Some(parse_filelists(file, &href, project, repository)?);
             }
         }
-        join_repodata(
-            primary.expect("primary downloaded"),
-            filelists.expect("filelists downloaded"),
-            project,
-            repository,
-        )
+        Ok(CachedSource {
+            repomd_revision,
+            primary_checksum,
+            filelists_checksum,
+            binaries: join_repodata(
+                primary.expect("primary downloaded"),
+                filelists.expect("filelists downloaded"),
+                project,
+                repository,
+            )?,
+        })
     }
 }
 
@@ -2741,7 +3151,10 @@ mod tests {
         assert_eq!(identity.arch, "x86_64");
         assert_eq!(identity.sources.len(), 1, "{identity:?}");
         let source = &identity.sources[0];
-        assert_eq!(source.url, "https://download.example.com/tumbleweed/repo/oss");
+        assert_eq!(
+            source.url,
+            "https://download.example.com/tumbleweed/repo/oss"
+        );
         assert_eq!(source.arch.as_deref(), Some("x86_64"));
         assert_eq!(source.archfilter, None);
         assert_eq!(source.repomd_revision.as_deref(), Some("1700000000"));
@@ -2755,14 +3168,16 @@ mod tests {
         );
         // Cheap: the probe downloads repomd only, never the
         // primary or filelists metadata it identifies.
-        let calls: Vec<&str> = http
+        let calls: Vec<String> = http
             .mirror_calls()
-            .iter()
-            .map(|(url, _)| url.as_str())
+            .into_iter()
+            .map(|(url, _)| url)
             .collect();
         assert_eq!(
             calls,
-            vec!["https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml"]
+            vec![
+                "https://download.example.com/tumbleweed/repo/oss/repodata/repomd.xml".to_string()
+            ]
         );
     }
 
@@ -2832,7 +3247,11 @@ mod tests {
         let err = client
             .repo_snapshot_identity("openSUSE:Factory", "standard", "x86_64")
             .unwrap_err();
-        assert!(err.context.contains("no published repodata"), "{}", err.context);
+        assert!(
+            err.context.contains("no published repodata"),
+            "{}",
+            err.context
+        );
         // An unsupported repotype beside a readable source is
         // an error for the probe exactly as for the snapshot.
         let http = FakeHttp::new().with_get(
