@@ -901,6 +901,27 @@ pub struct PublishedBinary {
     pub epoch: Option<String>,
 }
 
+/// A published-binary search result: the rows that parsed, and
+/// whether the response was incomplete — a malformed row was
+/// skipped, the server truncated the result set, or the
+/// advertised match count contradicts the parsed rows. An
+/// incomplete result never proves the absence of a row class
+/// the parsed rows do not show: a skipped or truncated row may
+/// have held it. Callers whose question is the absence of a
+/// class (for example a binary from another source package)
+/// must read `incomplete` and fail closed on it;
+/// [`ObsClient::search_published_binaries`](super::ObsClient::search_published_binaries)
+/// already judges incompleteness for the narrower "any
+/// installable binary" question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBinarySearch {
+    /// The published-binary rows that parsed.
+    pub binaries: Vec<PublishedBinary>,
+    /// True when the response was incomplete (see the type
+    /// documentation): absence of a row class is not proven.
+    pub incomplete: bool,
+}
+
 /// One published version of a package in a repository: the
 /// version a distribution repository carries for one architecture.
 /// A repository can carry several rows for one package (one per
