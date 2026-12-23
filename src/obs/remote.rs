@@ -2947,6 +2947,16 @@ pub(crate) struct RepomdEntry {
     pub(crate) size: Option<u64>,
 }
 
+/// One parsed `repomd.xml` document: the named metadata
+/// entries and the document's own revision, when it carries
+/// one. The revision is identity material for a repository
+/// snapshot, never a freshness proof on its own: the entry
+/// checksums are what a snapshot read verifies.
+pub(crate) struct RepomdDocument {
+    pub(crate) revision: Option<String>,
+    pub(crate) entries: BTreeMap<String, RepomdEntry>,
+}
+
 /// Whether a download `archfilter` serves `arch`, in the OBS
 /// download-on-demand semantics: a comma list of architectures,
 /// `-arch` negations, `all`/`any` for every architecture, and
@@ -3015,6 +3025,15 @@ pub(crate) fn parse_repomd_entries(
     body: &str,
     wanted: &[&str],
 ) -> Option<BTreeMap<String, RepomdEntry>> {
+    parse_repomd(body, wanted).map(|document| document.entries)
+}
+
+/// Parse a `repomd.xml` document whole: the named entries
+/// (see [`parse_repomd_entries`]) and the `<revision>` text.
+/// A duplicated, empty, nested, or control-carrying revision
+/// is malformed, never a first-wins or fabricated identity;
+/// an absent revision is `None`.
+pub(crate) fn parse_repomd(body: &str, wanted: &[&str]) -> Option<RepomdDocument> {
     // One `<repomd>` root holding `<data>` entries (plus the
     // standard `<revision>`/`<tags>` metadata), at most one entry
     // per named type, each carrying exactly one location and one
@@ -3026,7 +3045,11 @@ pub(crate) fn parse_repomd_entries(
     let mut root_closed = false;
     let mut depth = 0usize; // relative to a <data> element
     let mut in_data = false;
-    let mut skip_depth = 0usize; // inside <revision>/<tags>
+    let mut skip_depth = 0usize; // inside <tags>
+    let mut revision: Option<String> = None;
+    let mut revision_seen = false;
+    let mut in_revision = false;
+    let mut revision_text = String::new();
     let mut data_type: Option<String> = None;
     let mut entries: BTreeMap<String, RepomdEntry> = BTreeMap::new();
     let mut href: Option<String> = None;
@@ -3043,7 +3066,7 @@ pub(crate) fn parse_repomd_entries(
         match event {
             quick_xml::events::Event::Start(start) => {
                 check_element_attrs(&start).ok()?;
-                if capturing.is_some() {
+                if capturing.is_some() || in_revision {
                     // A nested element inside a captured field
                     // would fabricate its text by concatenation.
                     return None;
@@ -3074,7 +3097,15 @@ pub(crate) fn parse_repomd_entries(
                             size = None;
                             seen_size = false;
                         }
-                        "revision" | "tags" => skip_depth = 1,
+                        "revision" => {
+                            if revision_seen {
+                                return None;
+                            }
+                            revision_seen = true;
+                            in_revision = true;
+                            revision_text.clear();
+                        }
+                        "tags" => skip_depth = 1,
                         _ => return None,
                     }
                 } else {
@@ -3115,7 +3146,7 @@ pub(crate) fn parse_repomd_entries(
             }
             quick_xml::events::Event::Empty(empty) => {
                 check_element_attrs(&empty).ok()?;
-                if capturing.is_some() {
+                if capturing.is_some() || in_revision {
                     return None;
                 }
                 let tag = empty.name().as_ref().to_string();
@@ -3137,7 +3168,10 @@ pub(crate) fn parse_repomd_entries(
                                 return None;
                             }
                         }
-                        "revision" | "tags" => {}
+                        // An empty revision names nothing: it
+                        // is malformed, not an absent revision.
+                        "revision" => return None,
+                        "tags" => {}
                         _ => return None,
                     }
                 } else if tag == "data" {
@@ -3159,6 +3193,8 @@ pub(crate) fn parse_repomd_entries(
             quick_xml::events::Event::Text(text) => {
                 if capturing.is_some() {
                     captured.push_str(&xml_unescape(text.as_ref()));
+                } else if in_revision {
+                    revision_text.push_str(&xml_unescape(text.as_ref()));
                 } else if depth == 0 && skip_depth == 0 && !text.as_ref().trim().is_empty() {
                     return None;
                 }
@@ -3166,6 +3202,8 @@ pub(crate) fn parse_repomd_entries(
             quick_xml::events::Event::GeneralRef(reference) => {
                 if capturing.is_some() {
                     captured.push_str(&resolve_general_ref(reference.as_ref())?);
+                } else if in_revision {
+                    revision_text.push_str(&resolve_general_ref(reference.as_ref())?);
                 } else if depth == 0 && skip_depth == 0 {
                     return None;
                 }
@@ -3173,6 +3211,8 @@ pub(crate) fn parse_repomd_entries(
             quick_xml::events::Event::CData(text) => {
                 if capturing.is_some() {
                     captured.push_str(text.as_ref());
+                } else if in_revision {
+                    revision_text.push_str(text.as_ref());
                 } else if depth == 0 && skip_depth == 0 && !text.as_ref().trim().is_empty() {
                     return None;
                 }
@@ -3181,6 +3221,17 @@ pub(crate) fn parse_repomd_entries(
                 let tag = end.name().as_ref().to_string();
                 if skip_depth > 0 {
                     skip_depth -= 1;
+                } else if in_revision {
+                    if tag != "revision" {
+                        return None;
+                    }
+                    let value = revision_text.trim();
+                    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    revision = Some(value.to_string());
+                    in_revision = false;
                 } else if !in_data && tag == "repomd" {
                     if !root_open || root_closed {
                         return None;
@@ -3228,10 +3279,10 @@ pub(crate) fn parse_repomd_entries(
         }
         buf.clear();
     }
-    if !root_open || !root_closed || in_data || skip_depth > 0 {
+    if !root_open || !root_closed || in_data || skip_depth > 0 || in_revision {
         return None;
     }
-    Some(entries)
+    Some(RepomdDocument { revision, entries })
 }
 
 /// Reject duplicate or malformed attributes on one element: no
@@ -23036,6 +23087,28 @@ mod tests {
         let body = "<repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000000</revision><tags><distro cpeid=\"cpe:/o:opensuse:tumbleweed\">openSUSE Tumbleweed</distro></tags><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><open-checksum type=\"sha256\">def</open-checksum><location href=\"repodata/x-primary.xml.zst\"/><timestamp>1700000000</timestamp><size>10</size><open-size>20</open-size></data><data type=\"filelists\"><checksum type=\"sha256\">ghi</checksum><location href=\"repodata/x-filelists.xml.zst\"/></data></repomd>";
         let primary = parse_repomd_primary(body).expect("createrepo repomd");
         assert_eq!(primary.href, "repodata/x-primary.xml.zst");
+        // The revision is captured as snapshot identity; an
+        // absent revision is None, and a duplicated, empty, or
+        // nested revision is malformed, never first-wins.
+        let document = parse_repomd(body, &["primary", "filelists"]).unwrap();
+        assert_eq!(document.revision.as_deref(), Some("1700000000"));
+        let document = parse_repomd(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"a\"/></data></repomd>",
+            &["primary"],
+        )
+        .unwrap();
+        assert_eq!(document.revision, None);
+        for malformed in [
+            "<repomd><revision>1</revision><revision>2</revision></repomd>",
+            "<repomd><revision/></repomd>",
+            "<repomd><revision> </revision></repomd>",
+            "<repomd><revision>1<foo>2</foo></revision></repomd>",
+        ] {
+            assert!(
+                parse_repomd(malformed, &["primary"]).is_none(),
+                "{malformed}"
+            );
+        }
         // Exactly-one cannot be bypassed by an empty first field or
         // a nested primary data.
         assert!(parse_repomd_primary(
