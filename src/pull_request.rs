@@ -583,9 +583,16 @@ fn obs_endpoint(project: &str, package: Option<&str>) -> PullRequestEndpoint {
 /// The source endpoint of an OBS submit-style action: the project
 /// and package it comes from, with the source revision when the
 /// action pins one.
-fn obs_source_endpoint(project: &str, package: &str, rev: Option<&str>) -> PullRequestEndpoint {
+fn obs_source_endpoint(
+    project: &str,
+    package: Option<&str>,
+    rev: Option<&str>,
+) -> PullRequestEndpoint {
     PullRequestEndpoint {
-        repository: format!("{project}/{package}"),
+        repository: match package {
+            Some(package) => format!("{project}/{package}"),
+            None => project.to_string(),
+        },
         branch: None,
         commit: rev.map(str::to_string),
     }
@@ -605,7 +612,7 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
             target_package,
             ..
         } => (
-            obs_source_endpoint(source_project, source_package, source_rev.as_deref()),
+            obs_source_endpoint(source_project, Some(source_package), source_rev.as_deref()),
             target_project
                 .as_deref()
                 .map_or_else(PullRequestEndpoint::default, |project| {
@@ -636,12 +643,13 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
             target_project,
             target_package,
         } => (
-            obs_source_endpoint(source_project, source_package, None),
+            obs_source_endpoint(source_project, Some(source_package), None),
             obs_endpoint(target_project, Some(target_package)),
         ),
         RequestAction::MaintenanceIncident {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             ..
@@ -649,6 +657,7 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
         | RequestAction::MaintenanceRelease {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             ..
@@ -656,11 +665,16 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
         | RequestAction::Release {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             ..
         } => (
-            obs_endpoint(source_project, source_package.as_deref()),
+            obs_source_endpoint(
+                source_project,
+                source_package.as_deref(),
+                source_rev.as_deref(),
+            ),
             obs_endpoint(target_project, target_package.as_deref()),
         ),
     }
@@ -6500,7 +6514,7 @@ mod tests {
 
     const INCIDENT_REQUEST_XML: &str = r#"<request creator="adrianSuSE" id="107538">
   <action type="maintenance_incident">
-    <source project="home:adrianSuSE:branches:OBS_Maintained:build" />
+    <source project="home:adrianSuSE:branches:OBS_Maintained:build" rev="abc123" />
     <target project="openSUSE:Maintenance" />
     <options>
       <sourceupdate>cleanup</sourceupdate>
@@ -6511,7 +6525,7 @@ mod tests {
 
     const RELEASE_REQUEST_XML: &str = r#"<request creator="alice" id="107539">
   <action type="release">
-    <source project="home:alice" />
+    <source project="home:alice" rev="def456" />
     <target project="openSUSE:Maintenance" />
   </action>
   <state name="superseded" when="2016-04-15T06:32:27" who="alice" />
@@ -6519,6 +6533,14 @@ mod tests {
 
     const MAINTENANCE_RELEASE_REQUEST_XML: &str = r#"<request creator="alice" id="107540">
   <action type="maintenance_release">
+    <source project="home:alice" rev="def456" />
+    <target project="openSUSE:Maintenance" />
+  </action>
+  <state name="superseded" when="2016-04-15T06:32:27" who="alice" />
+</request>"#;
+
+    const UNPINNED_RELEASE_REQUEST_XML: &str = r#"<request creator="alice" id="107541">
+  <action type="release">
     <source project="home:alice" />
     <target project="openSUSE:Maintenance" />
   </action>
@@ -6826,13 +6848,14 @@ mod tests {
 
     #[test]
     fn show_obs_reads_each_remaining_single_action_kind() {
-        for (id, xml, kind, source, target) in [
+        for (id, xml, kind, source, target, pin) in [
             (
                 107538,
                 INCIDENT_REQUEST_XML,
                 "maintenance_incident",
                 "home:adrianSuSE:branches:OBS_Maintained:build",
                 "openSUSE:Maintenance",
+                Some("abc123"),
             ),
             (
                 107539,
@@ -6840,6 +6863,7 @@ mod tests {
                 "release",
                 "home:alice",
                 "openSUSE:Maintenance",
+                Some("def456"),
             ),
             (
                 107540,
@@ -6847,6 +6871,15 @@ mod tests {
                 "maintenance_release",
                 "home:alice",
                 "openSUSE:Maintenance",
+                Some("def456"),
+            ),
+            (
+                107541,
+                UNPINNED_RELEASE_REQUEST_XML,
+                "release",
+                "home:alice",
+                "openSUSE:Maintenance",
+                None,
             ),
         ] {
             let url = format!("https://api.opensuse.org/request/{id}?withhistory=1");
@@ -6858,6 +6891,11 @@ mod tests {
             assert_eq!(pr.actions.len(), 1);
             assert_eq!(pr.actions[0].kind, kind, "request {id} names its kind");
             assert_eq!(pr.actions[0].source.repository, source);
+            assert_eq!(
+                pr.actions[0].source.commit.as_deref(),
+                pin,
+                "request {id} source pin reaches the endpoint commit exactly"
+            );
             assert_eq!(pr.actions[0].target.repository, target);
         }
     }
