@@ -87,6 +87,9 @@
 //!   the JSON request/info/verdict contract. Stock is the default;
 //!   buildcrab is opt-in and fails closed on a missing or skewed
 //!   binary.
+//! - [`version`]: the one RPM version ordering and the typed
+//!   EVR (`[epoch:]version[-release]`) parsed fail-closed over
+//!   it, for consumers comparing EVRs.
 //! - [`working_copy`]: the git working copy — checkout, update,
 //!   status, diff, add, rm, addremove, commit, pull, and resolve
 //!   over one OBS package or one git-backed package, through the

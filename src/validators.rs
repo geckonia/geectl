@@ -13,8 +13,8 @@
 //! `check source-files` both-directions check over the new file
 //! set, returning one error finding per missing entry or stray file.
 //! The version-downgrade guard is the fourth: it refuses a filed
-//! `Version:` older than the target's on a release target, and
-//! allows it on Tumbleweed. The source-URL check is the fifth: it
+//! EVR older than the target's on a release target, and allows
+//! it on Tumbleweed. The source-URL check is the fifth: it
 //! downloads every URL `Source:` in the new file set and compares it with
 //! the committed file, returning one error finding per mismatch or
 //! unreachable URL. It is the one validator that fetches: its
@@ -34,7 +34,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
 use crate::spec::extract_spec_version;
 use crate::text::has_suffix_ci;
-use crate::version::compare_versions;
+use crate::version::{Evr, compare_versions, is_evr_part};
 use crate::working_copy::md5_of_file;
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -481,6 +481,8 @@ impl EffectivePackage {
                     file: name.clone(),
                     name: parsed.name,
                     version: extract_spec_version(content),
+                    epoch: parsed.epoch,
+                    release: parsed.release,
                 }
             })
             .collect()
@@ -489,12 +491,16 @@ impl EffectivePackage {
 
 /// One `.spec` file of an effective package as the validators see
 /// it: the file name, the spec's own `Name:` tag, and its
-/// `Version:` — `None` when the spec carries no such tag.
+/// `Version:`, `Epoch:`, and `Release:` values — `None` when the
+/// spec carries no such tag, `Some("")` for a present-but-empty
+/// `Epoch:`/`Release:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecIdentity {
     pub file: String,
     pub name: Option<String>,
     pub version: Option<String>,
+    pub epoch: Option<String>,
+    pub release: Option<String>,
 }
 
 /// One validator run's outcome, findings and skips together: a
@@ -789,6 +795,17 @@ fn source_entries(new_files: &EffectivePackage) -> Vec<SourceEntry> {
         }
     }
     entries
+}
+
+/// One spec token (Version/Epoch/Release spelling, or a whole
+/// EVR) for a finding message: bounded and stripped of terminal
+/// controls, since the token comes from an untrusted spec file
+/// and the library `Finding` is printed raw downstream — a bidi
+/// or escape character in a Release token must not reach the
+/// terminal through the diagnostic.
+fn echo_spec_token(value: &str) -> String {
+    let stripped = crate::debug::strip_terminal_controls(value);
+    stripped.chars().take(64).collect()
 }
 
 /// Sanitize a Source: value (or a basename derived from one) for
@@ -1309,14 +1326,14 @@ fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
     (8..=9).contains(&len) && word.starts_with('n') && word.ends_with("rnberg")
 }
 
-/// Refuse a version downgrade at file time — the filed `Version:`
-/// against the target's current `Version:`, compared with RPM
-/// version comparison semantics (`compare_versions`, the one
-/// `Version` ordering), not string comparison. The fourth
-/// validator on the registry, and the one that closes the dry-run
-/// gap: the old filing guard ran live-only, so a dry-run plan
-/// printed "would file" for a downgrade the live filing refused;
-/// the registry runs identically in dry-run and live.
+/// Refuse a version downgrade at file time — the filed EVR
+/// (`Epoch:`/`Version:`/`Release:`) against the target's
+/// current EVR, compared with RPM EVR semantics ([`Evr`], the
+/// one ordering), not string comparison. The fourth validator
+/// on the registry, and the one that closes the dry-run gap:
+/// the old filing guard ran live-only, so a dry-run plan
+/// printed "would file" for a downgrade the live filing
+/// refused; the registry runs identically in dry-run and live.
 ///
 /// Target-aware, by Tom's call: a downgrade is an error on a
 /// release target and fine on Tumbleweed. The target kind arrives
@@ -1327,18 +1344,32 @@ fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
 /// missing-version and macro checks, which exist only to make the
 /// comparison possible.
 ///
-/// Semantics, preserving the old guard's exactly: a spec that
-/// exists but carries no readable `Version:` — empty, missing, or
-/// a macro in the version — refuses fail-closed with the side
-/// named; a spec absent on either side means no version to
-/// compare, so the rule skips that spec; a macro-bearing version
-/// refuses (no ordering exists); a filed version older than the
-/// target's refuses on a release target. A first submission has
-/// no base, so the rule is skipped and reported. Every spec the
-/// new and base sets share is compared: by file name first, then
-/// by the spec's own `Name:` tag, so a renamed spec still compares
-/// against the base spec carrying the same name. A new spec with
-/// no base counterpart is new or renamed, never a downgrade — but
+/// Semantics: a spec that exists but carries no readable
+/// `Version:` — empty, missing, or a macro in the version —
+/// refuses fail-closed with
+/// the side named; a present `Epoch:` that is not a plain
+/// integer refuses the same way (an absent epoch is 0, an epoch
+/// drop is a downgrade even when the version rises, and an
+/// epoch bump covers a version drop). Epoch and version decide
+/// first. On an epoch+version tie the release decides only
+/// where both spellings are concrete EVR releases: identical
+/// literal spellings tie (the standard `0%{?dist}` on both
+/// sides), the OBS build-counter placeholder ties against a
+/// concrete release, and a present-but-empty or absent
+/// `Release:` refuses — no release named is as unreadable as
+/// an empty one, on either side. A differing macro or
+/// malformed release spelling claims no ordering — macro
+/// expansion is not guessed here, and refusing the standard
+/// `0%{?dist}` to `1%{?dist}` bump
+/// would make the guard unusable; the concrete-release
+/// downgrade is the one this rule catches. A spec absent on
+/// either side means no version to compare, so the rule skips
+/// that spec. A first submission has no base, so the rule is
+/// skipped and reported. Every spec the new and base sets
+/// share is compared: by file name first, then by the spec's
+/// own `Name:` tag, so a renamed spec still compares against
+/// the base spec carrying the same name. A new spec with no
+/// base counterpart is new or renamed, never a downgrade — but
 /// when the sets share nothing at all the rule says so loudly in
 /// `skipped` instead of passing silently: a rename must never
 /// hide a downgrade.
@@ -1404,8 +1435,9 @@ impl SourceValidator for VersionDowngradeValidator {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{}: cannot compare versions: the filed Version {filed:?} contains a macro, so no ordering exists",
-                        new_spec.file
+                        "{}: cannot compare versions: the filed Version {:?} contains a macro, so no ordering exists",
+                        new_spec.file,
+                        echo_spec_token(filed)
                     ),
                 ));
                 continue;
@@ -1424,18 +1456,151 @@ impl SourceValidator for VersionDowngradeValidator {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{}: cannot compare versions: the target Version {current:?} contains a macro, so no ordering exists",
+                        "{}: cannot compare versions: the target Version {:?} contains a macro, so no ordering exists",
+                        new_spec.file,
+                        echo_spec_token(current)
+                    ),
+                ));
+                continue;
+            }
+            // The epoch each side names: absent is 0, a present
+            // spelling that is not a plain integer (empty, a
+            // macro, overflowing) refuses — guessing 0 there
+            // would hide an epoch drop.
+            let epoch_of = |spec: &SpecIdentity, side: &str| -> Result<u64, Finding> {
+                match spec.epoch.as_deref() {
+                    None => Ok(0),
+                    Some(epoch)
+                        if !epoch.is_empty()
+                            && epoch.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        epoch.parse::<u64>().map_err(|_| {
+                            Finding::error(
+                                "version-downgrade",
+                                format!(
+                                    "{}: cannot compare versions: the {side} Epoch {:?} is not a plain integer, so no ordering exists",
+                                    new_spec.file,
+                                    echo_spec_token(epoch)
+                                ),
+                            )
+                        })
+                    }
+                    Some(epoch) => Err(Finding::error(
+                        "version-downgrade",
+                        format!(
+                            "{}: cannot compare versions: the {side} Epoch {:?} is not a plain integer, so no ordering exists",
+                            new_spec.file,
+                            echo_spec_token(epoch)
+                        ),
+                    )),
+                }
+            };
+            let filed_epoch = match epoch_of(new_spec, "filed") {
+                Ok(epoch) => epoch,
+                Err(finding) => {
+                    findings.push(finding);
+                    continue;
+                }
+            };
+            let current_epoch = match epoch_of(matched, "target") {
+                Ok(epoch) => epoch,
+                Err(finding) => {
+                    findings.push(finding);
+                    continue;
+                }
+            };
+            let evr_of = |spec: &SpecIdentity, epoch: u64, version: &str| Evr {
+                epoch: spec.epoch.as_ref().map(|_| epoch),
+                version: version.to_string(),
+                release: spec.release.clone().filter(|release| !release.is_empty()),
+            };
+            let filed_evr = evr_of(new_spec, filed_epoch, filed);
+            let current_evr = evr_of(matched, current_epoch, current);
+            let decided = filed_epoch
+                .cmp(&current_epoch)
+                .then_with(|| compare_versions(filed, current));
+            if decided == Ordering::Less {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{}: filed EVR {} is older than {} in the target — a downgrade",
+                        new_spec.file,
+                        echo_spec_token(&filed_evr.to_string()),
+                        echo_spec_token(&current_evr.to_string())
+                    ),
+                ));
+                continue;
+            }
+            if decided == Ordering::Greater {
+                continue;
+            }
+            // Epoch and version tie: the release decides where
+            // it can be judged (see the validator doc).
+            let filed_release = new_spec.release.as_deref();
+            let current_release = matched.release.as_deref();
+            if matches!(filed_release, None | Some(""))
+                || matches!(current_release, None | Some(""))
+            {
+                let (side, reason) = if matches!(filed_release, None | Some("")) {
+                    (
+                        "new",
+                        if filed_release.is_none() {
+                            "the spec carries no Release: tag"
+                        } else {
+                            "the Release: tag carries no value"
+                        },
+                    )
+                } else {
+                    (
+                        "base",
+                        if current_release.is_none() {
+                            "the spec carries no Release: tag"
+                        } else {
+                            "the Release: tag carries no value"
+                        },
+                    )
+                };
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{}: cannot read the Release of the {side} spec ({reason})",
                         new_spec.file
                     ),
                 ));
                 continue;
             }
-            if compare_versions(filed, current) == Ordering::Less {
+            let release_ordering = match (filed_release, current_release) {
+                (Some(filed_release), Some(current_release))
+                    if filed_release == current_release =>
+                {
+                    Some(Ordering::Equal)
+                }
+                (Some(filed_release), Some(current_release))
+                    if is_evr_part(filed_release) && is_evr_part(current_release) =>
+                {
+                    Some(compare_versions(filed_release, current_release))
+                }
+                // The OBS build-counter placeholder carries no
+                // release ordering: against a concrete release
+                // it ties, in either direction.
+                (Some("<CI_CNT>.<B_CNT>"), Some(current_release))
+                    if is_evr_part(current_release) =>
+                {
+                    Some(Ordering::Equal)
+                }
+                (Some(filed_release), Some("<CI_CNT>.<B_CNT>")) if is_evr_part(filed_release) => {
+                    Some(Ordering::Equal)
+                }
+                _ => None,
+            };
+            if release_ordering == Some(Ordering::Less) {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{}: filed version {filed} is older than {current} in the target — a downgrade",
-                        new_spec.file
+                        "{}: filed EVR {} is older than {} in the target — a downgrade",
+                        new_spec.file,
+                        echo_spec_token(&filed_evr.to_string()),
+                        echo_spec_token(&current_evr.to_string())
                     ),
                 ));
             }
@@ -4361,9 +4526,173 @@ mod tests {
         assert!(
             findings[0]
                 .message
-                .contains("filed version 1.0 is older than 2.0 in the target"),
+                .contains("filed EVR 1.0-1 is older than 2.0-1 in the target"),
             "finding names both versions: {}",
             findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_judges_the_whole_evr() {
+        let spec = |epoch: Option<&str>, version: &str, release: Option<&str>| {
+            let mut text = "Name: foo\n".to_string();
+            if let Some(epoch) = epoch {
+                text.push_str(&format!("Epoch: {epoch}\n"));
+            }
+            text.push_str(&format!("Version: {version}\n"));
+            if let Some(release) = release {
+                text.push_str(&format!("Release: {release}\n"));
+            }
+            EffectivePackage::new(vec![("foo.spec".to_string(), text)])
+        };
+        let findings = |new: &EffectivePackage, base: &EffectivePackage| {
+            VersionDowngradeValidator.validate(new, Some(base), release_ctx())
+        };
+        // An epoch drop is a downgrade even when the version
+        // rises; an epoch bump covers a version drop.
+        let found = findings(
+            &spec(None, "3.0", Some("1")),
+            &spec(Some("1"), "2.0", Some("1")),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .message
+                .contains("filed EVR 3.0-1 is older than 1:2.0-1"),
+            "{}",
+            found[0].message
+        );
+        assert!(
+            findings(
+                &spec(Some("1"), "1.0", Some("1")),
+                &spec(None, "2.0", Some("1")),
+            )
+            .is_empty()
+        );
+        // A concrete release drop on an epoch+version tie is a
+        // downgrade; a release bump is not.
+        assert_eq!(
+            findings(&spec(None, "2.0", Some("1")), &spec(None, "2.0", Some("2")),).len(),
+            1
+        );
+        assert!(findings(&spec(None, "2.0", Some("2")), &spec(None, "2.0", Some("1")),).is_empty());
+        // Identical macro release spellings tie, and a differing
+        // macro bump claims no ordering rather than refusing.
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("0%{?dist}")),
+                &spec(None, "2.0", Some("0%{?dist}")),
+            )
+            .is_empty()
+        );
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("1%{?dist}")),
+                &spec(None, "2.0", Some("0%{?dist}")),
+            )
+            .is_empty()
+        );
+        // The build-counter placeholder ties against a concrete
+        // release in either direction.
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+                &spec(None, "2.0", Some("1")),
+            )
+            .is_empty()
+        );
+        assert!(
+            findings(
+                &spec(None, "2.0", Some("1")),
+                &spec(None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+            )
+            .is_empty()
+        );
+        // A malformed epoch refuses on either side: empty, a
+        // macro, non-numeric, overflowing.
+        for epoch in ["", "%{epoch}", "one", "18446744073709551616"] {
+            let found = findings(
+                &spec(Some(epoch), "2.0", Some("1")),
+                &spec(None, "2.0", Some("1")),
+            );
+            assert_eq!(found.len(), 1, "epoch {epoch:?}: {found:?}");
+            assert!(
+                found[0].message.contains("filed Epoch"),
+                "{}",
+                found[0].message
+            );
+            let found = findings(
+                &spec(None, "2.0", Some("1")),
+                &spec(Some(epoch), "2.0", Some("1")),
+            );
+            assert_eq!(found.len(), 1, "epoch {epoch:?}: {found:?}");
+            assert!(
+                found[0].message.contains("target Epoch"),
+                "{}",
+                found[0].message
+            );
+        }
+        // A present-but-empty Release refuses on a tie.
+        let found = findings(&spec(None, "2.0", Some("")), &spec(None, "2.0", Some("1")));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.contains("cannot read the Release"),
+            "{}",
+            found[0].message
+        );
+        // An absent Release refuses on a tie like an empty one,
+        // either side, both sides included: no release named is
+        // as unreadable as an empty one against a concrete 5.
+        for (new, base, side) in [
+            (spec(None, "2.0", None), spec(None, "2.0", Some("5")), "new"),
+            (
+                spec(None, "2.0", Some("1")),
+                spec(None, "2.0", None),
+                "base",
+            ),
+            (spec(None, "2.0", None), spec(None, "2.0", None), "new"),
+        ] {
+            let found = findings(&new, &base);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0]
+                    .message
+                    .contains(&format!("cannot read the Release of the {side} spec")),
+                "{}",
+                found[0].message
+            );
+        }
+        // Whitespace before the colon is the same tag: a target
+        // `Epoch : 2` is an epoch the filed spec drops, and a
+        // target `Release : 5` is a release drop on a tie.
+        let raw =
+            |text: &str| EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
+        let found = findings(
+            &spec(None, "2.0", Some("1")),
+            &raw("Name: foo\nEpoch : 2\nVersion: 2.0\nRelease: 1\n"),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let found = findings(
+            &spec(None, "2.0", Some("1")),
+            &raw("Name: foo\nVersion: 2.0\nRelease : 5\n"),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn version_downgrade_diagnostic_strips_spec_tokens() {
+        // A bidi control in a Release token reaches the EVR
+        // spelling; the finding carries it stripped, never raw.
+        let raw =
+            |text: &str| EffectivePackage::new(vec![("foo.spec".to_string(), text.to_string())]);
+        let new = raw("Name: foo\nVersion: 1.0\nRelease: 1\u{202e}evil\n");
+        let base = raw("Name: foo\nVersion: 2.0\nRelease: 1\n");
+        let found = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            !found[0].message.contains('\u{202e}'),
+            "finding carries a raw bidi control: {}",
+            found[0].message
         );
     }
 

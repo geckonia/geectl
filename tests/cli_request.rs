@@ -1533,7 +1533,7 @@ fn request_file_live_version_downgrade_refuses() {
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("version-downgrade: gsl.spec: filed version 1.0 is older than 2.0 in the target \u{2014} a downgrade"),
+            .contains("version-downgrade: gsl.spec: filed EVR 1.0 is older than 2.0 in the target \u{2014} a downgrade"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

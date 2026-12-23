@@ -1,9 +1,9 @@
 //! Parsing of spec files: the tags and lists the validation rules
-//! and the generator read — `Name:`, `Version:`, `License:`,
-//! `%changelog`, subpackages (`%package`), `Source:`/`Patch:` values,
-//! and `Requires:`/`BuildRequires:` lines. First occurrence wins for
-//! the tags; a value is the rest of the line, trimmed, macros left
-//! as-is.
+//! and the generator read — `Name:`, `Version:`, `Epoch:`,
+//! `Release:`, `License:`, `%changelog`, subpackages (`%package`),
+//! `Source:`/`Patch:` values, and `Requires:`/`BuildRequires:`
+//! lines. First occurrence wins for the tags; a value is the rest
+//! of the line, trimmed, macros left as-is.
 
 use crate::text::has_suffix_ci;
 
@@ -18,6 +18,17 @@ pub struct SpecInfo {
     /// can only see it in the raw remainder, since `version`
     /// already holds the first token.
     pub version_raw: Option<String>,
+    /// The first `Epoch:` value, first token only, macros left
+    /// as-is. `None` when the spec carries no `Epoch:` tag;
+    /// `Some("")` when the tag stands with no value (or only a
+    /// comment): present-but-empty is a malformed epoch a judge
+    /// must refuse, not an absent epoch it may read as 0.
+    pub epoch: Option<String>,
+    /// The first `Release:` value, first token only, macros
+    /// left as-is (`0%{?dist}` stays spelled that way). `None`
+    /// when the spec carries no `Release:` tag; `Some("")`
+    /// when the tag stands with no value.
+    pub release: Option<String>,
     pub license: Option<String>,
     /// The first `URL:` line, first token only: a URL is one
     /// token, and a trailing comment is not part of it — the same
@@ -71,7 +82,10 @@ fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 
 fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     let rest = strip_tag_prefix(line, tag)?;
-    let rest = rest.strip_prefix(':')?;
+    // Whitespace before the colon is the same tag spelling
+    // (`Epoch : 2`), as `spec_tag` reads it: reading it as no
+    // tag would hide an epoch or release from its judge.
+    let rest = rest.trim_start().strip_prefix(':')?;
     Some(rest.trim())
 }
 
@@ -101,12 +115,26 @@ fn is_changelog_line(trimmed: &str) -> bool {
         || trimmed.starts_with("%changelog\t")
 }
 
+/// The first token of a single-token tag value, or empty when
+/// the value carries none: a value that is only a comment
+/// (`Epoch: # comment`) carries no token, and a trailing
+/// comment never reaches the value.
+fn single_token_value(value: &str) -> String {
+    match value.split_whitespace().next() {
+        Some(token) if !token.starts_with('#') => token.to_string(),
+        _ => String::new(),
+    }
+}
+
 /// The remainder of a `Version:` line, if this line is one: leading
 /// whitespace is skipped, like rpm tag parsing — an indented tag
-/// still counts — and the tag name matches case-insensitively,
-/// like every other tag here.
+/// still counts — the tag name matches case-insensitively, and
+/// whitespace before the colon is the same tag (`Version : 2.0`),
+/// like every other tag here: the one whitespace-aware reader
+/// (`tag_value`) serves all of them, so no tag spelling reads as
+/// present for one judge and absent for another.
 fn version_line_value(line: &str) -> Option<&str> {
-    strip_tag_prefix(line, "Version:").map(|rest| rest.trim())
+    tag_value(line, "Version")
 }
 
 /// Extract the Version field from a spec file: the first token of
@@ -170,6 +198,16 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         {
             info.version_raw = Some(rest.to_string());
             info.version = rest.split_whitespace().next().map(str::to_string);
+        }
+        if info.epoch.is_none()
+            && let Some(value) = tag_value(line, "Epoch")
+        {
+            info.epoch = Some(single_token_value(value));
+        }
+        if info.release.is_none()
+            && let Some(value) = tag_value(line, "Release")
+        {
+            info.release = Some(single_token_value(value));
         }
         if info.license.is_none()
             && let Some(value) = tag_value(line, "License")
@@ -272,6 +310,12 @@ impl SpecInfo {
             self.version = other.version.clone();
             self.version_raw = other.version_raw.clone();
         }
+        if self.epoch.is_none() {
+            self.epoch = other.epoch.clone();
+        }
+        if self.release.is_none() {
+            self.release = other.release.clone();
+        }
         if self.license.is_none() {
             self.license = other.license.clone();
         }
@@ -340,19 +384,23 @@ fn is_endif_line(trimmed: &str) -> bool {
     trimmed == "%endif" || trimmed.starts_with("%endif ") || trimmed.starts_with("%endif\t")
 }
 
-/// `Source0:` / `Patch12:` forms: the tag plus digits, then `:`.
+/// `Source0:` / `Patch12:` forms: the tag plus digits, then `:`,
+/// whitespace before the colon allowed like every other tag
+/// (`Source12 : x` is the same tag, never an absent source).
 fn numbered_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     let rest = strip_tag_prefix(line, tag)?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
-    let rest = rest[digits.len()..].strip_prefix(':')?;
+    let rest = rest[digits.len()..].trim_start().strip_prefix(':')?;
     let value = rest.trim();
     if value.is_empty() { None } else { Some(value) }
 }
 
-/// `Requires:` / `BuildRequires:`, with an optional `(qualifier)`.
+/// `Requires:` / `BuildRequires:`, with an optional `(qualifier)`,
+/// whitespace before the colon allowed like every other tag
+/// (`Requires(post) : x` is the same tag, never an absent dep).
 fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     let rest = strip_tag_prefix(line, tag)?;
     let rest = if let Some(rest) = rest.strip_prefix('(') {
@@ -361,7 +409,7 @@ fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     } else {
         rest
     };
-    let rest = rest.strip_prefix(':')?;
+    let rest = rest.trim_start().strip_prefix(':')?;
     let value = rest.trim();
     if value.is_empty() { None } else { Some(value) }
 }
@@ -859,6 +907,51 @@ mod tests {
         let info = parse_spec("Name: foo\n%changelog\n- Version: 9.9\n");
         assert_eq!(info.version, None);
         assert_eq!(info.version_raw, None);
+    }
+
+    #[test]
+    fn parse_spec_reads_epoch_and_release_first_token() {
+        let info = parse_spec(
+            "Name: foo\nEpoch: 2\nVersion: 1.0\nRelease: 0%{?dist} # comment\nEpoch: 9\nRelease: 9\n%changelog\n- Epoch: 7\n",
+        );
+        assert_eq!(info.epoch.as_deref(), Some("2"));
+        assert_eq!(info.release.as_deref(), Some("0%{?dist}"));
+        // Absent tags are None; present-but-empty tags are
+        // Some("") — the judge refuses the second, reads the
+        // first as no epoch/release named.
+        let info = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert_eq!(info.epoch, None);
+        assert_eq!(info.release, None);
+        let info = parse_spec("Name: foo\nEpoch:\nVersion: 1.0\nRelease: # comment\n");
+        assert_eq!(info.epoch.as_deref(), Some(""));
+        assert_eq!(info.release.as_deref(), Some(""));
+        // A macro epoch stays spelled as written for the judge
+        // to refuse; it is never expanded or guessed here.
+        let info = parse_spec("Name: foo\nEpoch: %{epoch}\nVersion: 1.0\n");
+        assert_eq!(info.epoch.as_deref(), Some("%{epoch}"));
+        // Whitespace before the colon is the same tag: an
+        // `Epoch :` / `Version :` / `Release :` spelling reads,
+        // never as an absent epoch, version, or release — all
+        // three EVR tags together, as `rpmspec -q` reads them.
+        let info = parse_spec("Name: foo\nEpoch : 2\nVersion : 1.0\nRelease\t: 5\n");
+        assert_eq!(info.epoch.as_deref(), Some("2"));
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        assert_eq!(info.release.as_deref(), Some("5"));
+        assert_eq!(
+            extract_spec_version("Version : 1.0\n").as_deref(),
+            Some("1.0")
+        );
+        // The numbered and dep tags read the same spelling: a
+        // spaced colon hides no source, patch, or dep from its
+        // judge, and `Source0 :` sets source0 and sources alike.
+        let info = parse_spec(
+            "Name: foo\nSource0 : foo-1.0.tar.gz\nSource12 : extra.tar.gz\nPatch0 : fix.patch\nRequires : bar\nRequires(post) : baz\nBuildRequires : gcc\n",
+        );
+        assert_eq!(info.source0.as_deref(), Some("foo-1.0.tar.gz"));
+        assert_eq!(info.sources, ["foo-1.0.tar.gz", "extra.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch"]);
+        assert_eq!(info.requires, ["bar", "baz"]);
+        assert_eq!(info.build_requires, ["gcc"]);
     }
 
     #[test]
