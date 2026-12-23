@@ -2917,34 +2917,34 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinar
 /// through before refusing: the walk is breadth-first over
 /// repository paths, and a distribution repository resolves in a
 /// few hops.
-const MAX_PUBLISHED_VERSION_REPOSITORIES: usize = 16;
+pub(crate) const MAX_PUBLISHED_VERSION_REPOSITORIES: usize = 16;
 
 /// The byte cap on a downloaded `repomd.xml`.
-const MAX_REPOMD_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_REPOMD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The byte cap on downloaded primary metadata, compressed. The
 /// Tumbleweed primary is under 20 MiB compressed.
-const MAX_PRIMARY_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PRIMARY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The byte cap on primary metadata as scanned, decompressed. The
 /// Tumbleweed primary is under 200 MiB decompressed.
-const MAX_PRIMARY_OPEN_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_PRIMARY_OPEN_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The byte cap on one captured package name or architecture in
 /// primary metadata.
-const MAX_PRIMARY_FIELD_BYTES: usize = 4096;
+pub(crate) const MAX_PRIMARY_FIELD_BYTES: usize = 4096;
 
 /// How many published versions of one package primary metadata may
 /// carry before the scan refuses.
 const MAX_PRIMARY_ROWS: usize = 1024;
 
-/// The primary-metadata entry of a `repomd.xml`: where it lives,
-/// its checksum, and its compressed size, when the document
-/// carries them.
-struct RepomdPrimary {
-    href: String,
-    checksum: (String, String),
-    size: Option<u64>,
+/// One metadata entry of a `repomd.xml` (`primary`, `filelists`,
+/// ...): where it lives, its checksum, and its compressed size,
+/// when the document carries them.
+pub(crate) struct RepomdEntry {
+    pub(crate) href: String,
+    pub(crate) checksum: (String, String),
+    pub(crate) size: Option<u64>,
 }
 
 /// Whether a download `archfilter` serves `arch`, in the OBS
@@ -2952,7 +2952,7 @@ struct RepomdPrimary {
 /// `-arch` negations, `all`/`any` for every architecture, and
 /// `noarch` implicitly included unless negated. A filter with no
 /// positive entry serves every architecture it does not negate.
-fn archfilter_allows(filter: Option<&str>, arch: &str) -> bool {
+pub(crate) fn archfilter_allows(filter: Option<&str>, arch: &str) -> bool {
     let Some(filter) = filter else {
         return true;
     };
@@ -2974,9 +2974,24 @@ fn archfilter_allows(filter: Option<&str>, arch: &str) -> bool {
         || arch == "noarch"
 }
 
+/// Whether a download `archfilter` carries a malformed token: an
+/// empty token, or one with characters no architecture name
+/// carries. A malformed filter must not read as filtering an
+/// architecture out.
+pub(crate) fn archfilter_malformed(filter: &str) -> bool {
+    filter.split(',').any(|token| {
+        let token = token.trim();
+        let token = token.strip_prefix('-').unwrap_or(token);
+        token.is_empty()
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
 /// An epoch as the published-version rows report it: a zero epoch
 /// (in any spelling) is no epoch.
-fn normalize_epoch(epoch: String) -> Option<String> {
+pub(crate) fn normalize_epoch(epoch: String) -> Option<String> {
     (!epoch.trim_start_matches('0').is_empty()).then_some(epoch)
 }
 
@@ -2984,10 +2999,25 @@ fn normalize_epoch(epoch: String) -> Option<String> {
 /// the document is not a `repomd` or names no primary metadata:
 /// an unexpected document is an error for the caller, never an
 /// empty repository.
-fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
+fn parse_repomd_primary(body: &str) -> Option<RepomdEntry> {
+    parse_repomd_entries(body, &["primary"])?.remove("primary")
+}
+
+/// Parse the named entries of a `repomd.xml` document, keyed by
+/// their `data` type. None when the document is not a `repomd`,
+/// or a named entry is duplicated or carries no location or
+/// checksum: an unexpected document is an error for the caller,
+/// never an empty repository. Entries the caller did not name
+/// are ignored, however they are shaped; a named entry the
+/// document does not carry is simply absent from the map, and
+/// the caller judges whether that is an error.
+pub(crate) fn parse_repomd_entries(
+    body: &str,
+    wanted: &[&str],
+) -> Option<BTreeMap<String, RepomdEntry>> {
     // One `<repomd>` root holding `<data>` entries (plus the
-    // standard `<revision>`/`<tags>` metadata), exactly one of
-    // them primary, carrying exactly one location and one
+    // standard `<revision>`/`<tags>` metadata), at most one entry
+    // per named type, each carrying exactly one location and one
     // checksum: a wrapped, multi-root, or duplicate-field document
     // is malformed, never a first-wins answer.
     let mut xml = quick_xml::Reader::from_str(body);
@@ -2997,8 +3027,8 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
     let mut depth = 0usize; // relative to a <data> element
     let mut in_data = false;
     let mut skip_depth = 0usize; // inside <revision>/<tags>
-    let mut data_is_primary = false;
-    let mut primary: Option<RepomdPrimary> = None;
+    let mut data_type: Option<String> = None;
+    let mut entries: BTreeMap<String, RepomdEntry> = BTreeMap::new();
     let mut href: Option<String> = None;
     let mut seen_location = false;
     let mut checksum: Option<(String, String)> = None;
@@ -3034,8 +3064,9 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
                         "data" => {
                             in_data = true;
                             depth = 1;
-                            data_is_primary =
-                                primary_attr(&start, "type").ok()?.as_deref() == Some("primary");
+                            data_type = metadata_attr(&start, "type")
+                                .ok()?
+                                .filter(|kind| wanted.contains(&kind.as_str()));
                             href = None;
                             seen_location = false;
                             checksum = None;
@@ -3050,21 +3081,21 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
                     if tag == "data" {
                         return None;
                     }
-                    if depth == 1 && data_is_primary {
+                    if depth == 1 && data_type.is_some() {
                         match tag.as_str() {
                             "location" => {
                                 if seen_location {
                                     return None;
                                 }
                                 seen_location = true;
-                                href = primary_attr(&start, "href").ok()?;
+                                href = metadata_attr(&start, "href").ok()?;
                             }
                             "checksum" => {
                                 if seen_checksum {
                                     return None;
                                 }
                                 seen_checksum = true;
-                                checksum_type = primary_attr(&start, "type").ok()?;
+                                checksum_type = metadata_attr(&start, "type").ok()?;
                                 capturing = Some("checksum");
                                 captured.clear();
                             }
@@ -3099,7 +3130,10 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
                 } else if !in_data {
                     match tag.as_str() {
                         "data" => {
-                            if primary_attr(&empty, "type").ok()?.as_deref() == Some("primary") {
+                            if metadata_attr(&empty, "type")
+                                .ok()?
+                                .is_some_and(|kind| wanted.contains(&kind.as_str()))
+                            {
                                 return None;
                             }
                         }
@@ -3108,14 +3142,14 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
                     }
                 } else if tag == "data" {
                     return None;
-                } else if depth == 1 && data_is_primary {
+                } else if depth == 1 && data_type.is_some() {
                     match tag.as_str() {
                         "location" => {
                             if seen_location {
                                 return None;
                             }
                             seen_location = true;
-                            href = primary_attr(&empty, "href").ok()?;
+                            href = metadata_attr(&empty, "href").ok()?;
                         }
                         "checksum" | "size" => return None,
                         _ => {}
@@ -3155,17 +3189,20 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
                 } else if in_data && depth == 1 && tag == "data" {
                     in_data = false;
                     depth = 0;
-                    if data_is_primary {
-                        if primary.is_some() {
+                    if let Some(kind) = data_type.take() {
+                        if entries.contains_key(&kind) {
                             return None;
                         }
-                        primary = Some(RepomdPrimary {
-                            href: href.take()?,
-                            // The checksum is required: unverified
-                            // metadata never answers the lookup.
-                            checksum: checksum.take()?,
-                            size,
-                        });
+                        entries.insert(
+                            kind,
+                            RepomdEntry {
+                                href: href.take()?,
+                                // The checksum is required: unverified
+                                // metadata never answers the lookup.
+                                checksum: checksum.take()?,
+                                size,
+                            },
+                        );
                     }
                 } else if in_data && depth >= 2 {
                     if depth == 2 {
@@ -3194,12 +3231,14 @@ fn parse_repomd_primary(body: &str) -> Option<RepomdPrimary> {
     if !root_open || !root_closed || in_data || skip_depth > 0 {
         return None;
     }
-    primary
+    Some(entries)
 }
 
 /// Reject duplicate or malformed attributes on one element: no
 /// element in the metadata may answer first-wins.
-fn check_element_attrs(element: &quick_xml::events::BytesStart<'_>) -> Result<(), String> {
+pub(crate) fn check_element_attrs(
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Result<(), String> {
     let mut seen: Vec<String> = Vec::new();
     for attr in element.attributes().with_checks(true) {
         let attr = attr.map_err(|err| format!("a malformed attribute: {err}"))?;
@@ -3220,7 +3259,7 @@ fn check_element_attrs(element: &quick_xml::events::BytesStart<'_>) -> Result<()
 /// the same origin, under the base path, and pass the mirror-URL
 /// check, so the metadata download cannot be pointed at another
 /// host or out of the repository.
-fn resolve_repodata_href(base: &str, href: &str) -> Option<String> {
+pub(crate) fn resolve_repodata_href(base: &str, href: &str) -> Option<String> {
     if href.trim().is_empty()
         || href.to_ascii_lowercase().contains("%2e")
         || href.to_ascii_lowercase().contains("%2f")
@@ -3246,24 +3285,25 @@ fn resolve_repodata_href(base: &str, href: &str) -> Option<String> {
 /// checksum. Only the digest types OBS writes are supported; an
 /// unsupported type, or a mismatch, is an error: unverified
 /// metadata never answers the lookup.
-fn verify_metadata_checksum(
+pub(crate) fn verify_metadata_checksum(
     path: &Path,
+    label: &str,
     checksum_type: &str,
     expected: &str,
 ) -> Result<(), GeectlError> {
     let mut file = std::fs::File::open(path).map_err(|err| {
         GeectlError::new(
             ErrorKind::InternalError,
-            format!("cannot open the downloaded primary metadata: {err}"),
+            format!("cannot open the downloaded {label} metadata: {err}"),
         )
     })?;
     let digest = match checksum_type {
-        "sha512" => hex_lower(&hash_metadata::<sha2::Sha512>(&mut file)?),
-        "sha256" => hex_lower(&hash_metadata::<sha2::Sha256>(&mut file)?),
+        "sha512" => hex_lower(&hash_metadata::<sha2::Sha512>(&mut file, label)?),
+        "sha256" => hex_lower(&hash_metadata::<sha2::Sha256>(&mut file, label)?),
         other => {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unsupported primary metadata checksum type {other:?}"),
+                format!("unsupported {label} metadata checksum type {other:?}"),
             ));
         }
     };
@@ -3279,11 +3319,14 @@ fn verify_metadata_checksum(
 
 fn hash_metadata<D: sha2::Digest>(
     file: &mut std::fs::File,
+    label: &str,
 ) -> Result<sha2::digest::Output<D>, GeectlError> {
     let mut hasher = D::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buf).map_err(metadata_read_error)?;
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| metadata_read_error(err, label))?;
         if read == 0 {
             break;
         }
@@ -3292,10 +3335,10 @@ fn hash_metadata<D: sha2::Digest>(
     Ok(hasher.finalize())
 }
 
-fn metadata_read_error(err: std::io::Error) -> GeectlError {
+fn metadata_read_error(err: std::io::Error, label: &str) -> GeectlError {
     GeectlError::new(
         ErrorKind::InternalError,
-        format!("cannot read the downloaded primary metadata: {err}"),
+        format!("cannot read the downloaded {label} metadata: {err}"),
     )
 }
 
@@ -3306,9 +3349,11 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// A reader that refuses past a byte cap, so a decompression bomb
 /// in repository metadata fails the scan instead of filling
 /// memory or running without bound.
-struct CappedReader<R> {
-    inner: R,
-    remaining: u64,
+pub(crate) struct CappedReader<R> {
+    pub(crate) inner: R,
+    pub(crate) remaining: u64,
+    pub(crate) cap: u64,
+    pub(crate) label: &'static str,
 }
 
 impl<R: Read> Read for CappedReader<R> {
@@ -3322,7 +3367,10 @@ impl<R: Read> Read for CappedReader<R> {
                 0 => Ok(0),
                 _ => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("primary metadata exceeds the {MAX_PRIMARY_OPEN_BYTES}-byte limit"),
+                    format!(
+                        "{} metadata exceeds the {}-byte limit",
+                        self.label, self.cap
+                    ),
                 )),
             };
         }
@@ -3330,6 +3378,37 @@ impl<R: Read> Read for CappedReader<R> {
         let read = self.inner.read(&mut buf[..limit])?;
         self.remaining -= read as u64;
         Ok(read)
+    }
+}
+
+/// The decompressing reader for one metadata file: the
+/// compression is the href's suffix (`.zst`, `.gz`, or plain
+/// `.xml`); anything else is an error naming the suffix.
+pub(crate) fn decompress_metadata(
+    reader: impl Read + 'static,
+    href: &str,
+    label: &str,
+    project: &str,
+    repository: &str,
+) -> Result<Box<dyn Read>, GeectlError> {
+    if href.ends_with(".zst") {
+        Ok(Box::new(zstd::Decoder::new(reader).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("cannot decompress the {label} metadata of {project}/{repository}: {err}"),
+            )
+        })?))
+    } else if href.ends_with(".gz") {
+        Ok(Box::new(flate2::read::GzDecoder::new(reader)))
+    } else if href.ends_with(".xml") {
+        Ok(Box::new(reader))
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unsupported {label} metadata compression in {href:?} for {project}/{repository}"
+            ),
+        ))
     }
 }
 
@@ -3341,35 +3420,19 @@ impl<R: Read> Read for CappedReader<R> {
 /// malformed document, a decompression failure, or metadata past
 /// the decompressed cap is an error, never an empty list.
 fn scan_primary_metadata(
-    reader: impl Read,
+    reader: impl Read + 'static,
     href: &str,
     project: &str,
     repository: &str,
     package: &str,
     arch: &str,
 ) -> Result<Vec<PublishedVersion>, GeectlError> {
-    let decoded: Box<dyn Read> = if href.ends_with(".zst") {
-        Box::new(zstd::Decoder::new(reader).map_err(|err| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("cannot decompress the primary metadata of {project}/{repository}: {err}"),
-            )
-        })?)
-    } else if href.ends_with(".gz") {
-        Box::new(flate2::read::GzDecoder::new(reader))
-    } else if href.ends_with(".xml") {
-        Box::new(reader)
-    } else {
-        return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unsupported primary metadata compression in {href:?} for {project}/{repository}"
-            ),
-        ));
-    };
+    let decoded = decompress_metadata(reader, href, "primary", project, repository)?;
     let capped = CappedReader {
         inner: decoded,
         remaining: MAX_PRIMARY_OPEN_BYTES,
+        cap: MAX_PRIMARY_OPEN_BYTES,
+        label: "primary",
     };
     let mut xml = quick_xml::Reader::from_reader(std::io::BufReader::new(capped));
     let mut buf = Vec::new();
@@ -3430,14 +3493,14 @@ fn scan_primary_metadata(
                         )));
                     }
                     root_open = true;
-                    expected_packages = primary_packages_count(&start).map_err(malformed)?;
+                    expected_packages = metadata_packages_count(&start).map_err(malformed)?;
                 } else if depth == 0 {
                     if tag != "package" {
                         return Err(malformed(format!(
                             "unexpected <{tag}> element in <metadata>"
                         )));
                     }
-                    if primary_attr(&start, "type").map_err(malformed)?.as_deref() != Some("rpm") {
+                    if metadata_attr(&start, "type").map_err(malformed)?.as_deref() != Some("rpm") {
                         return Err(malformed(
                             "a package row does not declare type=\"rpm\"".to_string(),
                         ));
@@ -3494,7 +3557,7 @@ fn scan_primary_metadata(
                     }
                     root_open = true;
                     root_closed = true;
-                    expected_packages = primary_packages_count(&empty).map_err(malformed)?;
+                    expected_packages = metadata_packages_count(&empty).map_err(malformed)?;
                 } else if depth == 0 {
                     return Err(malformed(format!(
                         "unexpected <{tag}/> element in <metadata>"
@@ -3513,7 +3576,7 @@ fn scan_primary_metadata(
                                 ));
                             }
                             seen_version = true;
-                            epoch = primary_attr(&empty, "epoch").map_err(malformed)?;
+                            epoch = metadata_attr(&empty, "epoch").map_err(malformed)?;
                             if let Some(epoch_value) = &epoch
                                 && !epoch_value.bytes().all(|byte| byte.is_ascii_digit())
                             {
@@ -3521,8 +3584,8 @@ fn scan_primary_metadata(
                                     "a package row carries a non-numeric epoch {epoch_value:?}"
                                 )));
                             }
-                            version = primary_attr(&empty, "ver").map_err(malformed)?;
-                            release = primary_attr(&empty, "rel").map_err(malformed)?;
+                            version = metadata_attr(&empty, "ver").map_err(malformed)?;
+                            release = metadata_attr(&empty, "rel").map_err(malformed)?;
                         }
                         "location" => {
                             if seen_location {
@@ -3531,7 +3594,7 @@ fn scan_primary_metadata(
                                 ));
                             }
                             seen_location = true;
-                            filename = primary_attr(&empty, "href")
+                            filename = metadata_attr(&empty, "href")
                                 .map_err(malformed)?
                                 .map(|href| href.rsplit('/').next().unwrap_or(&href).to_string());
                         }
@@ -3699,12 +3762,12 @@ fn scan_primary_metadata(
     Ok(rows)
 }
 
-/// The `packages` count a `<metadata>` root declares, when it
+/// The `packages` count a metadata root declares, when it
 /// declares one. An unparsable count is malformed metadata.
-fn primary_packages_count(
+pub(crate) fn metadata_packages_count(
     element: &quick_xml::events::BytesStart<'_>,
 ) -> Result<Option<u64>, String> {
-    match primary_attr(element, "packages")? {
+    match metadata_attr(element, "packages")? {
         None => Ok(None),
         Some(count) => count
             .trim()
@@ -3714,10 +3777,12 @@ fn primary_packages_count(
     }
 }
 
-/// One attribute of a primary-metadata element, unescaped and
+/// One attribute of a repository-metadata element, unescaped and
 /// trimmed. A duplicate or malformed attribute is an error: the
-/// row must not answer with a first-wins guessed value.
-fn primary_attr(
+/// row must not answer with a first-wins guessed value. A value
+/// past the captured-field cap is an error the same way: retained
+/// attribute strings are bounded like captured text.
+pub(crate) fn metadata_attr(
     element: &quick_xml::events::BytesStart<'_>,
     name: &str,
 ) -> Result<Option<String>, String> {
@@ -3731,7 +3796,13 @@ fn primary_attr(
             if !valid_entity_refs(&attr.value) {
                 return Err(format!("an unresolved entity reference in {name}"));
             }
-            found = Some(xml_unescape(&attr.value).trim().to_string());
+            let value = xml_unescape(&attr.value).trim().to_string();
+            if value.len() > MAX_PRIMARY_FIELD_BYTES {
+                return Err(format!(
+                    "the {name} attribute exceeds the {MAX_PRIMARY_FIELD_BYTES}-byte limit"
+                ));
+            }
+            found = Some(value);
         }
     }
     Ok(found.filter(|value| !value.is_empty()))
@@ -6546,16 +6617,11 @@ impl<'a> ObsClient<'a> {
                 // A malformed archfilter token (an unresolved
                 // entity, say) must not read as filtering this
                 // architecture out.
-                if download.archfilter.as_deref().is_some_and(|filter| {
-                    filter.split(',').any(|token| {
-                        let token = token.trim();
-                        let token = token.strip_prefix('-').unwrap_or(token);
-                        token.is_empty()
-                            || !token
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    })
-                }) {
+                if download
+                    .archfilter
+                    .as_deref()
+                    .is_some_and(archfilter_malformed)
+                {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
                         format!(
@@ -6777,15 +6843,17 @@ impl<'a> ObsClient<'a> {
         let primary_path = dir.path().join("primary");
         self.download_mirror_to_file(&primary_url, &primary_path, MAX_PRIMARY_BYTES)?;
         let (checksum_type, expected) = &primary.checksum;
-        verify_metadata_checksum(&primary_path, checksum_type, expected).map_err(|err| {
-            GeectlError::new(
-                err.kind(),
-                format!(
-                    "the primary metadata of {project}/{repository} does not verify: {}",
-                    err.context
-                ),
-            )
-        })?;
+        verify_metadata_checksum(&primary_path, "primary", checksum_type, expected).map_err(
+            |err| {
+                GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "the primary metadata of {project}/{repository} does not verify: {}",
+                        err.context
+                    ),
+                )
+            },
+        )?;
         let file = std::fs::File::open(&primary_path).map_err(|err| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -22928,6 +22996,39 @@ mod tests {
         )
         .is_none());
         assert!(parse_repomd_primary(&format!("junk<repomd>{primary}</repomd>")).is_none());
+    }
+
+    #[test]
+    fn parse_repomd_entries_reads_primary_and_filelists() {
+        let body = "<repomd><data type=\"primary\"><checksum type=\"sha256\">abc</checksum><location href=\"repodata/x-primary.xml.zst\"/><size>10</size></data><data type=\"filelists\"><checksum type=\"sha256\">def</checksum><location href=\"repodata/x-filelists.xml.zst\"/></data><data type=\"other\"><location href=\"repodata/x-other.xml.zst\"/></data></repomd>";
+        let entries = parse_repomd_entries(body, &["primary", "filelists"]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries["primary"].href, "repodata/x-primary.xml.zst");
+        assert_eq!(entries["primary"].size, Some(10));
+        assert_eq!(entries["filelists"].href, "repodata/x-filelists.xml.zst");
+        assert_eq!(entries["filelists"].checksum.1, "def");
+        // A duplicated named entry, or a named entry without a
+        // checksum, is malformed; an unnamed entry is ignored
+        // however it is shaped.
+        let filelists = "<data type=\"filelists\"><checksum type=\"sha256\">def</checksum><location href=\"repodata/x-filelists.xml.zst\"/></data>";
+        assert!(
+            parse_repomd_entries(
+                &format!("<repomd>{filelists}{filelists}</repomd>"),
+                &["filelists"]
+            )
+            .is_none()
+        );
+        assert!(
+            parse_repomd_entries(
+                "<repomd><data type=\"filelists\"><location href=\"a\"/></data></repomd>",
+                &["filelists"]
+            )
+            .is_none()
+        );
+        // A named entry the document does not carry is absent,
+        // not an error: the caller judges.
+        let entries = parse_repomd_entries(body, &["primary", "filelists", "other-db"]).unwrap();
+        assert!(!entries.contains_key("other-db"));
     }
 
     #[test]
