@@ -60,7 +60,7 @@ fn default_devel_packages_credentials() -> Option<Credentials> {
     #[cfg(test)]
     {
         Some(Credentials::Bearer {
-            token: "test-gitea-token".to_string(),
+            token: "test-gitea-token".into(),
         })
     }
     #[cfg(not(test))]
@@ -309,7 +309,7 @@ mod tests {
             ObsClient::with_credentials(
                 &http,
                 Credentials::Bearer {
-                    token: "token".to_string(),
+                    token: "token".into(),
                 },
             )
             .is_ok()

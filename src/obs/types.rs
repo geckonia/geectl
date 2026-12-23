@@ -3,6 +3,7 @@ use super::prjconf::PrjconfInjectResult;
 use super::tag_attr;
 use super::tag_has_duplicate_attr;
 use super::valid_entity_refs;
+use crate::auth::SecretValue;
 use crate::debug::{Debug, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -1339,7 +1340,7 @@ pub struct CreateTokenOptions {
     /// The SCM personal access token OBS uses to talk to the SCM on
     /// the user's behalf. The server's `scm_token`; meaningful only
     /// for workflow tokens.
-    pub scm_token: Option<String>,
+    pub scm_token: Option<SecretValue>,
 }
 
 /// A token just created by [`ObsClient::create_token`]: the id and
@@ -1350,7 +1351,7 @@ pub struct CreatedToken {
     /// The token's id, for listing and deleting it.
     pub id: u64,
     /// The token secret. Shown once, at creation.
-    pub token: String,
+    pub token: SecretValue,
     /// The operation the token authorises.
     pub operation: TokenOperation,
     /// The project of the package the token is scoped to, if any.
@@ -1388,7 +1389,7 @@ pub struct TokenEntry {
     /// The token's id, for deleting it.
     pub id: u64,
     /// The token secret, as the server lists it.
-    pub token: String,
+    pub token: SecretValue,
     /// The kind of token, as the server lists it.
     pub kind: String,
     /// The description identifying the token, if any.

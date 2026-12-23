@@ -371,8 +371,8 @@ fn create_token_plan(options: &CreateTokenOptions) -> String {
     }
     if options
         .scm_token
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty())
+        .as_ref()
+        .is_some_and(|t| !t.expose().trim().is_empty())
     {
         plan.push_str(" (with SCM token)");
     }
@@ -452,7 +452,7 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
         let optional = |name: &str| attr(name).filter(|value| !value.is_empty());
         tokens.push(TokenEntry {
             id,
-            token,
+            token: token.into(),
             kind,
             description: optional("description"),
             enabled,
@@ -9503,8 +9503,8 @@ impl<'a> ObsClient<'a> {
         }
         let scm_token = options
             .scm_token
-            .as_deref()
-            .map(str::trim)
+            .as_ref()
+            .map(|t| t.expose().trim())
             .filter(|t| !t.is_empty());
         if options.scm_token.is_some() && scm_token.is_none() {
             return Err(GeectlError::new(
@@ -9552,8 +9552,8 @@ impl<'a> ObsClient<'a> {
         let description = options.description.as_deref().filter(|d| !d.is_empty());
         let scm_token = options
             .scm_token
-            .as_deref()
-            .map(str::trim)
+            .as_ref()
+            .map(|t| t.expose().trim())
             .filter(|t| !t.is_empty());
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -9588,7 +9588,7 @@ impl<'a> ObsClient<'a> {
         let (id, token) = parse_created_token(&body)?;
         Ok(Some(CreatedToken {
             id,
-            token,
+            token: token.into(),
             operation: options.operation,
             project: options.project.clone(),
             package: options.package.clone(),
@@ -12797,7 +12797,7 @@ mod tests {
             created,
             Some(CreatedToken {
                 id: 1,
-                token: "s3cr3t-token".to_string(),
+                token: "s3cr3t-token".into(),
                 operation: TokenOperation::Rebuild,
                 project: Some("test:factory".to_string()),
                 package: Some("test-pkgA".to_string()),
@@ -12826,7 +12826,7 @@ mod tests {
             created,
             Some(CreatedToken {
                 id: 7,
-                token: "s3cr3t-token".to_string(),
+                token: "s3cr3t-token".into(),
                 operation: TokenOperation::Runservice,
                 project: None,
                 package: None,
@@ -12845,7 +12845,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let options = CreateTokenOptions {
             operation: TokenOperation::Workflow,
-            scm_token: Some("ghp_scm_pat".to_string()),
+            scm_token: Some("ghp_scm_pat".into()),
             ..CreateTokenOptions::default()
         };
         let created = client.create_token(&options, &DryRun::new(false)).unwrap();
@@ -12853,7 +12853,7 @@ mod tests {
             created,
             Some(CreatedToken {
                 id: 9,
-                token: "s3cr3t-token".to_string(),
+                token: "s3cr3t-token".into(),
                 operation: TokenOperation::Workflow,
                 project: None,
                 package: None,
@@ -12871,7 +12871,7 @@ mod tests {
             .create_token(
                 &CreateTokenOptions {
                     operation: TokenOperation::Rebuild,
-                    scm_token: Some("ghp_scm_pat".to_string()),
+                    scm_token: Some("ghp_scm_pat".into()),
                     ..CreateTokenOptions::default()
                 },
                 &DryRun::new(false),
@@ -12889,7 +12889,7 @@ mod tests {
             .create_token(
                 &CreateTokenOptions {
                     operation: TokenOperation::Workflow,
-                    scm_token: Some(String::new()),
+                    scm_token: Some("".into()),
                     ..CreateTokenOptions::default()
                 },
                 &DryRun::new(false),
@@ -12907,7 +12907,7 @@ mod tests {
             .create_token(
                 &CreateTokenOptions {
                     operation: TokenOperation::Workflow,
-                    scm_token: Some("  \t ".to_string()),
+                    scm_token: Some("  \t ".into()),
                     ..CreateTokenOptions::default()
                 },
                 &DryRun::new(false),
@@ -12928,7 +12928,7 @@ mod tests {
             .create_token(
                 &CreateTokenOptions {
                     operation: TokenOperation::Workflow,
-                    scm_token: Some("  ghp_scm_pat\t".to_string()),
+                    scm_token: Some("  ghp_scm_pat\t".into()),
                     ..CreateTokenOptions::default()
                 },
                 &DryRun::new(false),
@@ -12942,7 +12942,7 @@ mod tests {
     fn create_token_plan_names_scm_token_without_the_value() {
         let plan = create_token_plan(&CreateTokenOptions {
             operation: TokenOperation::Workflow,
-            scm_token: Some("ghp_scm_pat".to_string()),
+            scm_token: Some("ghp_scm_pat".into()),
             ..CreateTokenOptions::default()
         });
         assert_eq!(plan, "create workflow token (with SCM token)");
@@ -13183,7 +13183,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "api-key".to_string(),
+                token: "api-key".into(),
             },
         )
         .unwrap();
@@ -13223,7 +13223,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "api-key".to_string(),
+                token: "api-key".into(),
             },
         )
         .unwrap();
@@ -13238,7 +13238,7 @@ mod tests {
     fn created_token_debug_redacts_the_secret() {
         let created = CreatedToken {
             id: 1,
-            token: "tok-fake-179".to_string(),
+            token: "tok-fake-179".into(),
             operation: TokenOperation::Rebuild,
             project: None,
             package: None,
@@ -13263,7 +13263,7 @@ mod tests {
             vec![
                 TokenEntry {
                     id: 12795,
-                    token: "ybtQ9GiEPCyhqQbjaXpYzjzX".to_string(),
+                    token: "ybtQ9GiEPCyhqQbjaXpYzjzX".into(),
                     kind: "token".to_string(),
                     description: None,
                     enabled: true,
@@ -13273,7 +13273,7 @@ mod tests {
                 },
                 TokenEntry {
                     id: 3,
-                    token: "s3cr3t".to_string(),
+                    token: "s3cr3t".into(),
                     kind: "runservice".to_string(),
                     description: Some("nightly".to_string()),
                     enabled: false,
@@ -13375,7 +13375,7 @@ mod tests {
     fn token_entry_debug_redacts_the_secret() {
         let entry = TokenEntry {
             id: 1,
-            token: "tok-fake-179".to_string(),
+            token: "tok-fake-179".into(),
             kind: "runservice".to_string(),
             description: None,
             enabled: true,
@@ -15384,7 +15384,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -15457,7 +15457,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap();
@@ -24862,7 +24862,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();

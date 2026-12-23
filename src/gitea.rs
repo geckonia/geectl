@@ -34,8 +34,9 @@
 //! silently authenticate as someone else.
 
 use crate::auth::{
-    Credentials, EnvGiteaAuth, FileReader, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, VarLookup,
-    alias_for_url, dispatch_for_call, gitea_alias_vars, resolve_gitea_bearer_for_url, same_api_url,
+    Credentials, EnvGiteaAuth, FileReader, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, SecretValue,
+    VarLookup, alias_for_url, dispatch_for_call, gitea_alias_vars, resolve_gitea_bearer_for_url,
+    same_api_url,
 };
 use crate::branch_marker::BranchMarker;
 use crate::branch_marker::format_branch_marker;
@@ -2217,7 +2218,7 @@ impl<'a> GiteaClient<'a> {
     pub(crate) fn git_auth(&self) -> crate::working_copy::GiteaAuth<'_> {
         crate::working_copy::GiteaAuth {
             token: match &self.credentials {
-                Credentials::Bearer { token } => Some(token.as_str()),
+                Credentials::Bearer { token } => Some(token),
                 _ => None,
             },
             url: &self.base,
@@ -2347,9 +2348,9 @@ impl<'a> GiteaClient<'a> {
     /// configured. For a git push only: the token goes into the
     /// push's environment as a scoped header, never into argv, a
     /// log line, or an error message.
-    pub(crate) fn bearer_token(&self) -> Option<&str> {
+    pub(crate) fn bearer_token(&self) -> Option<&SecretValue> {
         match &self.credentials {
-            Credentials::Bearer { token } => Some(token.as_str()),
+            Credentials::Bearer { token } => Some(token),
             _ => None,
         }
     }
@@ -8570,7 +8571,7 @@ mod tests {
 
     fn bearer() -> Credentials {
         Credentials::Bearer {
-            token: "test-token".to_string(),
+            token: "test-token".into(),
         }
     }
 
@@ -18212,7 +18213,7 @@ mod tests {
             &obs_http,
             "https://api.opensuse.org",
             crate::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -20991,7 +20992,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &obs_http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -22384,7 +22385,7 @@ mod tests {
             &obs_http,
             crate::auth::Credentials::Basic {
                 username: "bad user".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
         )
         .unwrap();
@@ -22420,7 +22421,7 @@ mod tests {
             &obs_http,
             crate::auth::Credentials::Basic {
                 username: "bad user".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
         )
         .unwrap();

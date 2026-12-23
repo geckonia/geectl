@@ -1701,12 +1701,12 @@ impl UreqClient {
         match credentials {
             Credentials::None => Ok((request, AppliedAuth::Other)),
             Credentials::Basic { username, password } => {
-                let (username, password) = validate_basic(username, password)?;
+                let (username, password) = validate_basic(username, password.expose())?;
                 let key = self.session_cookie_for(url, &username)?;
                 if let Some((key, Some(cookie))) = key {
                     return Ok((request.header("Cookie", cookie), AppliedAuth::Cookie(key)));
                 }
-                let token = format!("{username}:{password}");
+                let token = format!("{username}:{}", password.expose());
                 use base64::Engine;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
                 let applied = match key {
@@ -1719,9 +1719,9 @@ impl UreqClient {
                 ))
             }
             Credentials::Bearer { token } => {
-                let token = validate_bearer_token(token)?;
+                let token = validate_bearer_token(token.expose())?;
                 Ok((
-                    request.header("Authorization", format!("Bearer {token}")),
+                    request.header("Authorization", format!("Bearer {}", token.expose())),
                     AppliedAuth::Other,
                 ))
             }
@@ -5266,7 +5266,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "user".to_string(),
-                password: "pass".to_string(),
+                password: "pass".into(),
             }))),
             None,
         )
@@ -8334,7 +8334,7 @@ pub(crate) mod tests {
     fn basic(username: &str) -> Credentials {
         Credentials::Basic {
             username: username.to_string(),
-            password: "secret".to_string(),
+            password: "secret".into(),
         }
     }
 
@@ -8365,7 +8365,7 @@ pub(crate) mod tests {
             .get_with(
                 &url,
                 &Credentials::Bearer {
-                    token: "tok".to_string(),
+                    token: "tok".into(),
                 },
             )
             .unwrap();
@@ -8663,7 +8663,7 @@ pub(crate) mod tests {
         // probes once, and its own 401 trips its own breaker.
         let changed = Credentials::Basic {
             username: "alice".to_string(),
-            password: "rotated".to_string(),
+            password: "rotated".into(),
         };
         let _ = client.get_with(&url, &changed).unwrap_err();
         assert_eq!(server.hits(), 2, "a changed credential probes once");
@@ -8687,7 +8687,7 @@ pub(crate) mod tests {
         const SECRET_MARKER: &str = "auth-breaker-secret-marker-7f3b";
         let credential = Credentials::Basic {
             username: "alice".to_string(),
-            password: SECRET_MARKER.to_string(),
+            password: SECRET_MARKER.into(),
         };
         let state = crate::obs::test_support::TestTempDir::new("auth-breaker");
         let _opt_in = RestoreVar::remove("GEECTL_OBS_SESSION_COOKIE");
@@ -8763,7 +8763,7 @@ pub(crate) mod tests {
         let _ = client.get_with(&url, &basic("alice")).unwrap_err();
         assert_eq!(server.hits(), 1, "the GET is refused locally");
         let bearer = Credentials::Bearer {
-            token: "token-one".to_string(),
+            token: "token-one".into(),
         };
         let _ = client.get_with(&url, &bearer).unwrap_err();
         assert_eq!(server.hits(), 2, "the Bearer <redacted> probes once");
@@ -9995,7 +9995,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             }))),
         )
         .unwrap();
@@ -10031,7 +10031,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             }))),
         )
         .unwrap();
@@ -10048,7 +10048,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             }))),
         )
         .unwrap();
@@ -10088,7 +10088,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "tok-123".to_string(),
+                token: "tok-123".into(),
             }))),
         )
         .unwrap();
@@ -10131,13 +10131,13 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "seam-token".to_string(),
+                token: "seam-token".into(),
             }))),
         )
         .unwrap();
         let body = "{\"name\":\"geectl-live\"}";
         let explicit = Credentials::Bearer {
-            token: "explicit-token".to_string(),
+            token: "explicit-token".into(),
         };
         assert_eq!(
             client
@@ -10190,7 +10190,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "fixture-token".to_string(),
+                token: "fixture-token".into(),
             }))),
         )
         .unwrap()
@@ -10217,7 +10217,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "fixture-token".to_string(),
+                token: "fixture-token".into(),
             }))),
         )
         .unwrap()
@@ -10237,7 +10237,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "tok-123".to_string(),
+                token: "tok-123".into(),
             }))),
         )
         .unwrap();
@@ -10273,7 +10273,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             }))),
         )
         .unwrap();
@@ -10338,7 +10338,7 @@ pub(crate) mod tests {
                 "http://example.com/",
                 &Credentials::Basic {
                     username: "alice".to_string(),
-                    password: "s3cr3t".to_string(),
+                    password: "s3cr3t".into(),
                 }
             )
             .is_err()
@@ -10355,7 +10355,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             }))),
         )
         .unwrap();
@@ -10390,7 +10390,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             }))),
         )
         .unwrap();
@@ -10434,7 +10434,7 @@ pub(crate) mod tests {
             .get_to_file_mirror(
                 &redirect.url(),
                 &Credentials::Bearer {
-                    token: "mirror-first-hop".to_string(),
+                    token: "mirror-first-hop".into(),
                 },
                 &path,
                 MAX_MIRROR_RPM_BYTES,
@@ -10911,7 +10911,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             }))),
         )
         .unwrap();
@@ -10923,7 +10923,7 @@ pub(crate) mod tests {
                     body,
                     &Credentials::Basic {
                         username: "alice".to_string(),
-                        password: "s3cr3t".to_string(),
+                        password: "s3cr3t".into(),
                     }
                 )
                 .unwrap(),
@@ -11720,13 +11720,13 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "seam-token".to_string(),
+                token: "seam-token".into(),
             }))),
         )
         .unwrap();
         let body = "{\"permission\":\"write\"}";
         let explicit = Credentials::Bearer {
-            token: "explicit-token".to_string(),
+            token: "explicit-token".into(),
         };
         assert_eq!(
             client
@@ -12111,7 +12111,7 @@ pub(crate) mod tests {
                 "<request/>",
                 &Credentials::Basic {
                     username: "alice".to_string(),
-                    password: "s3cr3t".to_string(),
+                    password: "s3cr3t".into(),
                 },
             )
             .unwrap_err();
@@ -12134,7 +12134,7 @@ pub(crate) mod tests {
                     "superseded by 1397897",
                     &Credentials::Basic {
                         username: "alice".to_string(),
-                        password: "s3cr3t".to_string(),
+                        password: "s3cr3t".into(),
                     }
                 )
                 .unwrap(),
@@ -12160,7 +12160,7 @@ pub(crate) mod tests {
                     &url,
                     &Credentials::Basic {
                         username: "alice".to_string(),
-                        password: "s3cr3t".to_string(),
+                        password: "s3cr3t".into(),
                     }
                 )
                 .unwrap(),
@@ -12306,7 +12306,7 @@ pub(crate) mod tests {
                     &url,
                     "{\"reviewers\":[\"bob\"],\"team_reviewers\":[]}",
                     &Credentials::Bearer {
-                        token: "tok3n".to_string()
+                        token: "tok3n".into()
                     },
                 )
                 .unwrap(),
@@ -12350,7 +12350,7 @@ pub(crate) mod tests {
                     &url,
                     "{\"state\":\"closed\"}",
                     &Credentials::Bearer {
-                        token: "patch-test-token".to_string(),
+                        token: "patch-test-token".into(),
                     },
                 )
                 .unwrap(),
@@ -12400,7 +12400,7 @@ pub(crate) mod tests {
                 "http://example.com/source/home:scarabeus_iv/foo",
                 &Credentials::Basic {
                     username: "alice".to_string(),
-                    password: "s3cr3t".to_string(),
+                    password: "s3cr3t".into(),
                 },
             )
             .unwrap_err();
@@ -12682,7 +12682,7 @@ pub(crate) mod tests {
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             }))),
         )
         .unwrap()
@@ -12711,7 +12711,7 @@ pub(crate) mod tests {
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "fixture-token".to_string(),
+                token: "fixture-token".into(),
             }))),
         )
         .unwrap()

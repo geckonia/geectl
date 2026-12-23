@@ -43,7 +43,7 @@
 //! title (long free text) and no review detail — those are a
 //! `show` call away.
 
-use crate::auth::{Credentials, EnvGiteaAuth, dispatch_for_call};
+use crate::auth::{Credentials, EnvGiteaAuth, SecretValue, dispatch_for_call};
 use crate::cli::CommandOutput;
 use crate::config;
 use crate::debug::{
@@ -1329,7 +1329,7 @@ fn submit(
             let outcome = client.submit_from_checkout(
                 &wc,
                 &filing,
-                Some(token.as_str()),
+                Some(&token),
                 ssh_key.as_deref(),
                 &dry_run,
             )?;
@@ -1489,7 +1489,7 @@ fn gitea_token_for(
     base: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
-) -> Result<String, GeectlError> {
+) -> Result<SecretValue, GeectlError> {
     // The alias is validated before the strict resolution below:
     // an unknown alias must fail as unknown-instance even when
     // nothing is configured — otherwise the refusal would match
@@ -4112,7 +4112,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -5696,7 +5696,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -5763,7 +5763,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -5830,7 +5830,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -5900,7 +5900,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -5974,7 +5974,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6022,7 +6022,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6071,7 +6071,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6294,7 +6294,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6354,7 +6354,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6409,7 +6409,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6459,7 +6459,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6505,7 +6505,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6558,7 +6558,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6615,7 +6615,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6661,7 +6661,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -7180,7 +7180,7 @@ mod tests {
             http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap()

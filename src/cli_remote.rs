@@ -84,8 +84,8 @@
 
 use crate::auth::{
     Credentials, EnvGiteaAuth, FileReader, OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT,
-    SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR, VarLookup, dispatch_for_call, read_secret_file_production,
-    resolve_scm_token, snapshot_env,
+    SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR, SecretValue, VarLookup, dispatch_for_call,
+    read_secret_file_production, resolve_scm_token, snapshot_env,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
@@ -1058,7 +1058,7 @@ pub enum RemoteCommand {
         /// token) supplies it, so the secret stays out of `ps` and
         /// shell history.
         #[arg(long)]
-        scm_token: Option<String>,
+        scm_token: Option<SecretValue>,
     },
     /// List the authenticated user's operation-scoped tokens.
     /// A read, always live.
@@ -3521,10 +3521,10 @@ fn create_package_result(
 /// [`resolve_scm_token`]); the flag is never combined with them, it
 /// replaces them.
 fn effective_scm_token(
-    flag: Option<String>,
+    flag: Option<SecretValue>,
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Option<String>, GeectlError> {
+) -> Result<Option<SecretValue>, GeectlError> {
     match flag {
         Some(flag) => Ok(Some(flag)),
         None => resolve_scm_token(vars, read_file),
@@ -3550,7 +3550,7 @@ fn create_token_result(
         "package": options.package,
         "description": options.description,
         "id": created.map(|created| created.id),
-        "token": created.map(|created| created.token.as_str()),
+        "token": created.map(|created| created.token.expose()),
     });
     let scope = match (&options.project, &options.package) {
         (Some(project), Some(package)) => format!(" for package {package} in project {project}"),
@@ -3563,7 +3563,7 @@ fn create_token_result(
                 options.operation.as_str(),
                 created.id,
             ),
-            Some(format!("token: {}", created.token)),
+            Some(format!("token: {}", created.token.expose())),
         ),
         None => (
             format!(
@@ -3601,7 +3601,7 @@ fn list_tokens_result(tokens: Vec<TokenEntry>) -> Result<(Value, String), Geectl
 fn token_entry_json(entry: &TokenEntry) -> Value {
     json!({
         "id": entry.id,
-        "token": entry.token,
+        "token": entry.token.expose(),
         "kind": entry.kind,
         "description": entry.description,
         "enabled": entry.enabled,
@@ -3622,7 +3622,7 @@ fn render_token_entries(tokens: &[TokenEntry]) -> Result<String, GeectlError> {
         .map(|entry| {
             vec![
                 entry.id.to_string(),
-                entry.token.clone(),
+                entry.token.expose().to_string(),
                 entry.kind.clone(),
                 entry.description.clone().unwrap_or_default(),
                 entry.enabled.to_string(),
@@ -7197,7 +7197,7 @@ fn convert_to_gitea_push_and_wire(
     branch: &str,
     clone_url: &str,
     scmsync_base: Option<&str>,
-    token: &str,
+    token: &SecretValue,
     root: &Path,
     force: bool,
     dry_run: &DryRun,
@@ -9580,7 +9580,7 @@ mod tests {
             &Some("alice".to_string()),
             &Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
         )
         .unwrap();
@@ -9593,7 +9593,7 @@ mod tests {
             &None,
             &Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
         )
         .unwrap();
@@ -9651,7 +9651,7 @@ mod tests {
         let err = resolve_whois_login(
             &None,
             &Credentials::Bearer {
-                token: "api-key".to_string(),
+                token: "api-key".into(),
             },
         )
         .unwrap_err();
@@ -10364,7 +10364,7 @@ mod tests {
     fn create_token_result_omits_scm_token_from_payload_and_text() {
         let created = CreatedToken {
             id: 9,
-            token: "s3cr3t-token".to_string(),
+            token: "s3cr3t-token".into(),
             operation: TokenOperation::Workflow,
             project: None,
             package: None,
@@ -10372,7 +10372,7 @@ mod tests {
         };
         let options = CreateTokenOptions {
             operation: TokenOperation::Workflow,
-            scm_token: Some("ghp_scm_pat".to_string()),
+            scm_token: Some("ghp_scm_pat".into()),
             ..CreateTokenOptions::default()
         };
         let (payload, text) = create_token_result(&options, Some(&created), false, None);
@@ -10403,12 +10403,12 @@ mod tests {
             std::collections::HashMap::from([(SCM_TOKEN_VAR.to_string(), "env-pat".to_string())]);
         let files = std::collections::HashMap::new();
         let token = effective_scm_token(
-            Some("flag-pat".to_string()),
+            Some("flag-pat".into()),
             &scm_lookup(&map),
             &scm_reader(&files),
         )
         .unwrap();
-        assert_eq!(token.as_deref(), Some("flag-pat"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("flag-pat"));
     }
 
     #[test]
@@ -10417,7 +10417,7 @@ mod tests {
             std::collections::HashMap::from([(SCM_TOKEN_VAR.to_string(), "env-pat".to_string())]);
         let files = std::collections::HashMap::new();
         let token = effective_scm_token(None, &scm_lookup(&map), &scm_reader(&files)).unwrap();
-        assert_eq!(token.as_deref(), Some("env-pat"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("env-pat"));
     }
 
     #[test]
@@ -10431,7 +10431,7 @@ mod tests {
             "file-pat\n".to_string(),
         )]);
         let token = effective_scm_token(None, &scm_lookup(&map), &scm_reader(&files)).unwrap();
-        assert_eq!(token.as_deref(), Some("file-pat"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("file-pat"));
     }
 
     #[test]
@@ -10460,7 +10460,7 @@ mod tests {
     fn create_token_result_carries_id_and_secret_in_both_formats() {
         let created = CreatedToken {
             id: 1,
-            token: "s3cr3t-token".to_string(),
+            token: "s3cr3t-token".into(),
             operation: TokenOperation::Rebuild,
             project: Some("test:factory".to_string()),
             package: Some("test-pkgA".to_string()),
@@ -10516,7 +10516,7 @@ mod tests {
         let tokens = vec![
             TokenEntry {
                 id: 12795,
-                token: "ybtQ9GiEPCyhqQbjaXpYzjzX".to_string(),
+                token: "ybtQ9GiEPCyhqQbjaXpYzjzX".into(),
                 kind: "token".to_string(),
                 description: None,
                 enabled: true,
@@ -10526,7 +10526,7 @@ mod tests {
             },
             TokenEntry {
                 id: 3,
-                token: "s3cr3t".to_string(),
+                token: "s3cr3t".into(),
                 kind: "runservice".to_string(),
                 description: Some("nightly".to_string()),
                 enabled: false,
@@ -17057,7 +17057,7 @@ mod tests {
             http,
             "https://example.com",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -17267,7 +17267,7 @@ mod tests {
                 "main",
                 clone_url,
                 base,
-                "token",
+                &SecretValue::from("token"),
                 Path::new("/nonexistent"),
                 false,
                 &dry_run,

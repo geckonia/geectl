@@ -103,7 +103,7 @@ use fs2::FileExt;
 use sha2::Digest;
 
 use crate::auth::{
-    Credentials, MAX_SECRET_FILE_BYTES, open_file_nofollow_nonblocking,
+    Credentials, MAX_SECRET_FILE_BYTES, SecretValue, open_file_nofollow_nonblocking,
     read_bounded_file_production, validate_basic, validate_bearer_token,
     validate_signature_username,
 };
@@ -138,7 +138,7 @@ pub(crate) struct BreakerKey {
     origin: String,
     kind: &'static str,
     username: Option<String>,
-    secret: String,
+    secret: SecretValue,
 }
 
 impl std::fmt::Debug for BreakerKey {
@@ -168,11 +168,11 @@ impl BreakerKey {
         let (kind, username, secret) = match credentials {
             Credentials::None | Credentials::SshKey { .. } => return Ok(None),
             Credentials::Basic { username, password } => {
-                let (username, password) = validate_basic(username, password)?;
+                let (username, password) = validate_basic(username, password.expose())?;
                 ("basic", Some(username), password)
             }
             Credentials::Bearer { token } => {
-                let token = validate_bearer_token(token)?;
+                let token = validate_bearer_token(token.expose())?;
                 ("bearer", None, token)
             }
             Credentials::Signature { username, key } => {
@@ -196,7 +196,7 @@ impl BreakerKey {
                         }
                     }
                 };
-                ("signature", Some(username), identity)
+                ("signature", Some(username), SecretValue::from(identity))
             }
         };
         let Ok(parsed) = url::Url::parse(url) else {
@@ -209,7 +209,7 @@ impl BreakerKey {
             origin,
             kind,
             username,
-            secret: secret.to_string(),
+            secret,
         }))
     }
 
@@ -231,7 +231,7 @@ impl BreakerKey {
             &self.origin,
             self.kind,
             self.username.as_deref().unwrap_or(""),
-            &self.secret,
+            self.secret.expose(),
         ] {
             input.extend_from_slice(&(field.len() as u64).to_be_bytes());
             input.extend_from_slice(field.as_bytes());
@@ -1121,7 +1121,7 @@ mod tests {
             url,
             &Credentials::Basic {
                 username: username.to_string(),
-                password: password.to_string(),
+                password: password.into(),
             },
         )
         .unwrap()
@@ -1142,7 +1142,7 @@ mod tests {
         let bearer = BreakerKey::for_request(
             "https://api.example.org/",
             &Credentials::Bearer {
-                token: "one".to_string(),
+                token: "one".into(),
             },
         )
         .unwrap()
@@ -1180,7 +1180,7 @@ mod tests {
             url,
             &Credentials::Basic {
                 username: "alice".to_string(),
-                password: "one".to_string(),
+                password: "one".into(),
             },
         )
         .unwrap()

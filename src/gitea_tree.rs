@@ -437,7 +437,7 @@ mod tests {
         GiteaClient::new(
             http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap()

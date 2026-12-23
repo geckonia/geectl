@@ -28,7 +28,7 @@
 //! person's identity — and never written into the checkout's config, so a
 //! later real commit in the checkout cannot inherit it.
 
-use crate::auth::{OBS_CREDENTIALS_HINT, alias_for_url, same_api_url};
+use crate::auth::{OBS_CREDENTIALS_HINT, SecretValue, alias_for_url, same_api_url};
 use crate::branch_marker::validate_git_branch_name_for_clone;
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
@@ -2651,7 +2651,7 @@ fn git_status(
 /// origin is an SSH remote. The URL scopes the token (see
 /// `token_env`): git only sends it to that instance.
 pub struct GiteaAuth<'a> {
-    pub token: Option<&'a str>,
+    pub token: Option<&'a SecretValue>,
     pub url: &'a str,
     pub ssh_key: Option<&'a Path>,
 }
@@ -2671,7 +2671,7 @@ pub(crate) fn token_env<'a>(
     let Some(token) = auth.token else {
         return Vec::new();
     };
-    *header = format!("Authorization: token {token}");
+    *header = format!("Authorization: token {}", token.expose());
     *key = format!("http.{}.extraHeader", auth.url);
     vec![
         ("GIT_CONFIG_COUNT", "1"),
@@ -19043,7 +19043,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -19088,7 +19088,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -22380,7 +22380,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -24015,8 +24015,9 @@ mod tests {
     /// The Gitea auth for tests: a token against the default
     /// instance.
     fn test_auth() -> GiteaAuth<'static> {
+        static TOKEN: std::sync::OnceLock<SecretValue> = std::sync::OnceLock::new();
         GiteaAuth {
-            token: Some("token"),
+            token: Some(TOKEN.get_or_init(|| SecretValue::from("token"))),
             url: "https://src.opensuse.org",
             ssh_key: None,
         }
@@ -24063,7 +24064,7 @@ mod tests {
                 http,
                 auth.url,
                 Credentials::Bearer {
-                    token: token.to_string(),
+                    token: token.clone(),
                 },
             )?;
             let pr = PullRequestClient::new(None, Some(&gitea)).show(reference)?;
@@ -24438,7 +24439,7 @@ mod tests {
         let wc = do_git_checkout(&http, &dir);
         let key = Path::new("/home/user/.ssh/id_example");
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: "https://forge.example",
             ssh_key: Some(key),
         };
@@ -24781,7 +24782,7 @@ mod tests {
     #[test]
     fn token_env_scopes_the_header_to_the_gitea_instance() {
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
@@ -25379,7 +25380,7 @@ mod tests {
         // A token clears the gate for either scheme, and no
         // credential at all fails for either.
         let with_token = GiteaAuth {
-            token: Some("abc"),
+            token: Some(&SecretValue::from("abc")),
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
@@ -25427,7 +25428,7 @@ mod tests {
         // looks under the instance URL: Git matches the scoped
         // header against the normalized path.
         let scoped_token = GiteaAuth {
-            token: Some("test-token"),
+            token: Some(&SecretValue::from("test-token")),
             url: "https://forge.example/gitea",
             ssh_key: None,
         };
@@ -26085,7 +26086,7 @@ mod tests {
         // anything is planned. Both the literal `..` and the
         // encoded `%2e%2e` variants.
         let with_token = GiteaAuth {
-            token: Some("test-token"),
+            token: Some(&SecretValue::from("test-token")),
             url: "https://forge.example/gitea",
             ssh_key: None,
         };
@@ -26148,7 +26149,7 @@ mod tests {
         // destination under `/other`, so the gate refuses before
         // anything is planned.
         let with_token = GiteaAuth {
-            token: Some("abc"),
+            token: Some(&SecretValue::from("abc")),
             url: "https://src.opensuse.org/gitea",
             ssh_key: None,
         };
@@ -26225,7 +26226,7 @@ mod tests {
         // judges the coverage of every transport URL, fetch and
         // push alike, before anything is planned.
         let with_token = GiteaAuth {
-            token: Some("gitea-token"),
+            token: Some(&SecretValue::from("gitea-token")),
             url: "https://src.opensuse.org/gitea",
             ssh_key: None,
         };
@@ -26427,7 +26428,7 @@ mod tests {
             ssh_key: Some(key),
         };
         let with_token = GiteaAuth {
-            token: Some("token"),
+            token: Some(&SecretValue::from("token")),
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
@@ -27097,7 +27098,7 @@ mod tests {
             ),
         );
         let auth = GiteaAuth {
-            token: Some("SECRET-TOKEN-123"),
+            token: Some(&SecretValue::from("SECRET-TOKEN-123")),
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
@@ -27129,7 +27130,7 @@ mod tests {
             ),
         );
         let auth = GiteaAuth {
-            token: Some("SECRET-TOKEN-123"),
+            token: Some(&SecretValue::from("SECRET-TOKEN-123")),
             url: &format!("http://127.0.0.1:{port}"),
             ssh_key: None,
         };
@@ -28529,7 +28530,7 @@ mod tests {
             http,
             base,
             Credentials::Bearer {
-                token: "SECRET".to_string(),
+                token: "SECRET".into(),
             },
         )
         .unwrap();
@@ -28544,7 +28545,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -28599,7 +28600,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("test-token"),
+            token: Some(&SecretValue::from("test-token")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -28648,7 +28649,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -28747,7 +28748,7 @@ mod tests {
             );
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -28796,7 +28797,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("pr-update-fixture"),
+            token: Some(&SecretValue::from("pr-update-fixture")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -29017,7 +29018,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -29057,7 +29058,7 @@ mod tests {
         );
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -29097,7 +29098,7 @@ mod tests {
             FakeHttp::new().with_get(&pr_url, &pr_checkout_json_for("bob/foo", "fix#1", &head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -29126,7 +29127,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (_, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -29151,7 +29152,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };
@@ -30312,7 +30313,7 @@ mod tests {
         // With a token the gate clears and the malformed revision
         // fails as InvalidInput, like before.
         let with_token = GiteaAuth {
-            token: Some("token"),
+            token: Some(&SecretValue::from("token")),
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
@@ -36032,7 +36033,7 @@ mod tests {
             http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap()
@@ -38979,7 +38980,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: Some("SECRET"),
+            token: Some(&SecretValue::from("SECRET")),
             url: origin.base.as_str(),
             ssh_key: None,
         };

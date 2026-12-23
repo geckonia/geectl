@@ -9792,7 +9792,7 @@ mod tests {
         ObsClient::with_credentials(
             http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("a Bearer <redacted> builds a client")

@@ -301,7 +301,10 @@ fn live_gitea_client_resolves_credentials_by_alias() {
         _ => panic!("the provisioned Gitea token must resolve to a Bearer"),
     };
     let mut vars = std::collections::HashMap::new();
-    vars.insert("GEECTL_GITEA_TOKEN_LIVE".to_string(), token.clone());
+    vars.insert(
+        "GEECTL_GITEA_TOKEN_LIVE".to_string(),
+        token.expose().to_string(),
+    );
     let instances = vec![("live".to_string(), base.clone())];
     let no_files =
         |_: &std::path::Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no file"));
@@ -409,7 +412,7 @@ fn alias_only_setup_authenticates_a_real_gitea_command() {
     write_live_config(&dir, &base);
     // `config show` reports the alias token; the command must
     // authenticate with the same token.
-    let out = geectl_alias_only(&dir, &token)
+    let out = geectl_alias_only(&dir, token.expose())
         .args(["config", "show"])
         .output()
         .expect("run geectl config show");
@@ -423,9 +426,9 @@ fn alias_only_setup_authenticates_a_real_gitea_command() {
         serde_json::from_str(stdout.trim()).expect("config show prints valid JSON");
     assert_eq!(value["gitea_auth"]["status"], "configured");
     assert_eq!(value["instances"]["live"].as_str(), Some(base.as_str()));
-    assert!(!stdout.contains(&token));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
-    let out = geectl_alias_only(&dir, &token)
+    assert!(!stdout.contains(token.expose()));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(token.expose()));
+    let out = geectl_alias_only(&dir, token.expose())
         .args(["gitea", "repo-get", "pool", "systemd"])
         .output()
         .expect("run geectl gitea repo-get");
@@ -438,8 +441,8 @@ fn alias_only_setup_authenticates_a_real_gitea_command() {
     let value: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("repo-get prints valid JSON");
     assert_eq!(value["full_name"], "pool/systemd");
-    assert!(!stdout.contains(&token));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+    assert!(!stdout.contains(token.expose()));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(token.expose()));
     // The second production caller: `pull-request search` on the
     // Gitea backend builds its client through the shared
     // `gitea_client()`. The search lists the pulls of
@@ -452,7 +455,7 @@ fn alias_only_setup_authenticates_a_real_gitea_command() {
     let repo = unique_repo_name();
     let _guard = LiveRepo::new(&client, &org, &repo);
     let number = setup_org_pull_request(&http, &base, &org, &repo);
-    let out = geectl_alias_only(&dir, &token)
+    let out = geectl_alias_only(&dir, token.expose())
         .args([
             "pull-request",
             "search",
@@ -477,8 +480,8 @@ fn alias_only_setup_authenticates_a_real_gitea_command() {
         value["pull_requests"][0]["reference"].as_str(),
         Some(format!("gitea:{org}/{repo}#{number}").as_str())
     );
-    assert!(!stdout.contains(&token));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+    assert!(!stdout.contains(token.expose()));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(token.expose()));
 }
 
 /// A config file pointing `gitea_url` at `url` and naming it once
@@ -2072,7 +2075,7 @@ fn live_submit_from_checkout_files_a_gitea_pull_request() {
     // printed: assertions name only the command and its status.
     let auth_header = format!(
         "Authorization: Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{}", token.expose()))
     );
     let dir = TempDir::new();
     let git_in = |dir: &PathBuf, args: &[&str]| {
@@ -2426,7 +2429,7 @@ fn create_label_raw(
         &format!("{base}/api/v1/repos/{owner}/{repo}/labels"),
         &body,
         &Credentials::Bearer {
-            token: token.to_string(),
+            token: token.into(),
         },
     )
     .expect("POST the repo labels API on the Gitea instance");
@@ -3060,7 +3063,7 @@ fn create_token_raw(http: &UreqClient, base: &str, name: &str, password: &str) -
             &body,
             &Credentials::Basic {
                 username: name.to_string(),
-                password: password.to_string(),
+                password: password.into(),
             },
         )
         .expect("POST /api/v1/users/{name}/tokens on the Gitea instance");
@@ -3079,7 +3082,7 @@ fn typed_client_with_token<'a>(http: &'a UreqClient, base: &str, token: &str) ->
         http,
         base,
         Credentials::Bearer {
-            token: token.to_string(),
+            token: token.into(),
         },
     )
     .expect("a typed Gitea client for a Bearer token")

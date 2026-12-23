@@ -1171,7 +1171,7 @@ impl HttpClient for FakeHttp {
             .unwrap()
             .push((url.to_string(), authed));
         let bearer = match credentials {
-            Credentials::Bearer { token } => Some(token.clone()),
+            Credentials::Bearer { token } => Some(token.expose().to_string()),
             _ => None,
         };
         self.get_bearer_tokens
@@ -1912,7 +1912,7 @@ impl HttpClient for FakeHttp {
 pub(crate) fn basic_credentials() -> Credentials {
     Credentials::Basic {
         username: "scarabeus_iv".to_string(),
-        password: "secret".to_string(),
+        password: "secret".into(),
     }
 }
 

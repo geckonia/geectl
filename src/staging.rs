@@ -2245,7 +2245,7 @@ mod tests {
             http,
             BASE,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap()
@@ -2848,7 +2848,7 @@ mod tests {
             http,
             base,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap()
