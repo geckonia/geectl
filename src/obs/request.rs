@@ -391,7 +391,10 @@ pub enum RequestStalenessVerdict {
     /// The source changed after the pinned revision.
     Stale,
     /// Nothing was checked: the request is closed, or it carries
-    /// no submit action.
+    /// no submit, maintenance, or release action — the actions
+    /// whose pinned source is judged. A change_devel action
+    /// carries a source but is not judged, so a change-devel-only
+    /// request reads `not_checked` too.
     NotChecked,
     /// A lookup failed, so freshness is unknown: never read as
     /// fresh.
@@ -410,15 +413,18 @@ impl RequestStalenessVerdict {
     }
 }
 
-/// One submit action's staleness: the pinned revision against the
-/// source's current revision, and the refile command when the
-/// source moved on and a refile path exists.
+/// One judged action's staleness — a submit, maintenance, or
+/// release action: the pinned revision
+/// against the source's current revision, and the refile command
+/// when the source moved on and a refile path exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionStaleness {
     /// The project the change comes from.
     pub source_project: String,
-    /// The package in the source project.
-    pub source_package: String,
+    /// The package in the source project, when the action names
+    /// one: a maintenance or release action over a whole project
+    /// names none.
+    pub source_package: Option<String>,
     /// The revision the request pins, when it pins one.
     pub pinned_rev: Option<String>,
     /// The source's current revision number, when it was read.
@@ -428,22 +434,24 @@ pub struct ActionStaleness {
     /// This action's verdict.
     pub verdict: RequestStalenessVerdict,
     /// Why this action is not fresh, when it is not: the lookup
-    /// that failed, or the refile path that does not exist.
+    /// that failed, or why no refile command is given.
     pub reason: Option<String>,
-    /// The `geectl request refile ...` command that refiles this
-    /// action's source over the request, when the action is stale
-    /// and a refile path exists.
+    /// The command that refiles this action's source over the
+    /// request (`geectl request refile ...` for a submit,
+    /// `geectl request refile-maintenance-incident ...` for a
+    /// maintenance incident), when the action is stale and one
+    /// command reproduces the whole request.
     pub refile: Option<String>,
 }
 
 /// A request's staleness: the overall verdict plus one entry per
-/// submit action that carries a source.
+/// submit, maintenance, or release action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestStaleness {
     /// The overall verdict: stale when any action is stale,
     /// unknown when any action is unknown and none is stale.
     pub verdict: RequestStalenessVerdict,
-    /// One entry per submit action that carries a source, in
+    /// One entry per submit, maintenance, or release action, in
     /// request order.
     pub actions: Vec<ActionStaleness>,
     /// Why nothing was checked, when the verdict is `not_checked`.
@@ -454,15 +462,29 @@ pub struct RequestStaleness {
 /// people's commits there, and filing to openSUSE:Factory needs
 /// the source to be the recorded devel project and package. The
 /// target package defaults to the source package when the action
-/// names none. A source in a plain `home:<user>` project keeps
-/// the source on accept: only a `home:<user>:...` branch is
-/// cleaned up.
+/// names none. Cleanup follows the action's actual options, not
+/// the source project spelling: `cleanup` deletes the source on
+/// accept (the refile default), `update` — or no sourceupdate at
+/// all, which keeps the source — carries `--without-cleanup`.
+/// Options one refile filing cannot express (`noupdate`,
+/// `updatelink`, `makeoriginolder`) withhold the command: a
+/// superseding refile would silently drop them.
+/// A submit action's accept options, as one value: what a refile
+/// must reproduce (or withhold its command over).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubmitOptions {
+    pub(crate) sourceupdate: Option<SourceUpdate>,
+    pub(crate) updatelink: bool,
+    pub(crate) makeoriginolder: bool,
+}
+
 pub(crate) fn refile_command(
     request_id: u64,
     source_project: &str,
     source_package: &str,
     target_project: Option<&str>,
     target_package: Option<&str>,
+    options: SubmitOptions,
 ) -> Option<String> {
     if !source_project.starts_with("home:") {
         return None;
@@ -471,15 +493,15 @@ pub(crate) fn refile_command(
     if target_project == FACTORY_PROJECT {
         return None;
     }
-    let target_package = target_package.unwrap_or(source_package);
-    let without_cleanup = if source_project
-        .strip_prefix("home:")
-        .is_some_and(|rest| !rest.contains(':'))
-    {
-        " --without-cleanup"
-    } else {
-        ""
+    if options.updatelink || options.makeoriginolder {
+        return None;
+    }
+    let without_cleanup = match options.sourceupdate {
+        Some(SourceUpdate::Cleanup) => "",
+        Some(SourceUpdate::Update) | None => " --without-cleanup",
+        Some(SourceUpdate::NoUpdate) => return None,
     };
+    let target_package = target_package.unwrap_or(source_package);
     Some(format!(
         "geectl request refile --source-project {} --source-package {} --target-project {} --target-package {} --description MSG --changes-entry MSG --supersede {request_id}{without_cleanup} --live",
         shell_quote(source_project),
@@ -490,7 +512,11 @@ pub(crate) fn refile_command(
 }
 
 /// Why no refile command is given for a stale action.
-fn refile_unavailable_reason(source_project: &str, target_project: Option<&str>) -> String {
+fn refile_unavailable_reason(
+    source_project: &str,
+    target_project: Option<&str>,
+    options: SubmitOptions,
+) -> String {
     if !source_project.starts_with("home:") {
         "source is not a home: branch; a refile would also forward other people's commits there"
             .to_string()
@@ -499,12 +525,228 @@ fn refile_unavailable_reason(source_project: &str, target_project: Option<&str>)
             .to_string()
     } else if target_project.is_none() {
         "the submit action names no target project".to_string()
+    } else if options.updatelink
+        || options.makeoriginolder
+        || options.sourceupdate == Some(SourceUpdate::NoUpdate)
+    {
+        "the submit action carries options one `geectl request refile` filing cannot reproduce: only source cleanup vs update is expressible (--without-cleanup)"
+            .to_string()
     } else {
-        // `refile_command` returns `None` exactly for the three
-        // cases above, and this function is only called when it
-        // returned `None`: a home: source with a non-Factory
-        // target always has a refile command.
+        // `refile_command` returns `None` exactly for the cases
+        // above, and this function is only called when it returned
+        // `None`: a home: source with a non-Factory target and
+        // reproducible options always has a refile command.
         unreachable!("home: source with a non-Factory target has a refile path")
+    }
+}
+
+/// The `geectl request refile-maintenance-incident` command that
+/// refiles a maintenance incident over `request_id`: one
+/// `--source-package` per incident action, `--release-project`
+/// when the incident names its release project explicitly (so the
+/// superseding filing keeps that destination instead of leaving
+/// selection to the server), `--with-cleanup` only when the
+/// incident deletes its source branch on accept, and a `MSG`
+/// description placeholder, like the submit refile command.
+pub(crate) fn refile_maintenance_incident_command(
+    request_id: u64,
+    source_project: &str,
+    source_packages: &[String],
+    target_project: &str,
+    release_project: Option<&str>,
+    with_cleanup: bool,
+) -> String {
+    let packages = source_packages
+        .iter()
+        .map(|package| format!(" --source-package {}", shell_quote(package)))
+        .collect::<String>();
+    let release = match release_project {
+        Some(project) => format!(" --release-project {}", shell_quote(project)),
+        None => String::new(),
+    };
+    let cleanup = if with_cleanup { " --with-cleanup" } else { "" };
+    format!(
+        "geectl request refile-maintenance-incident --source-project {}{packages} --target-project {}{release} --description MSG{cleanup} --supersede {request_id} --live",
+        shell_quote(source_project),
+        shell_quote(target_project),
+    )
+}
+
+/// What a stale action offers instead of a fresh verdict: the
+/// refile command that reproduces the whole request, or why no
+/// single command does.
+enum StaleRefiling {
+    Command(String),
+    Unavailable(String),
+}
+
+/// The refile a stale `action` of `request` offers. A refile
+/// supersedes the whole request, so a command is given only when
+/// it reproduces every action: a submit refile files one pair, a
+/// maintenance-incident refile files one action per named package
+/// from one source to one target with one cleanup choice. A
+/// maintenance-release or release action has no refile at all:
+/// the server refuses a second open release for the target, so
+/// the reason names the decline-and-file-again path.
+fn stale_refiling(request: &Request, action: &RequestAction) -> StaleRefiling {
+    match action {
+        RequestAction::Submit {
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+            sourceupdate,
+            updatelink,
+            makeoriginolder,
+            ..
+        } => {
+            if request.actions.len() != 1 {
+                return StaleRefiling::Unavailable(
+                    "request carries other actions; `geectl request refile` supersedes the whole request with one submit pair and would drop them"
+                        .to_string(),
+                );
+            }
+            let options = SubmitOptions {
+                sourceupdate: *sourceupdate,
+                updatelink: *updatelink,
+                makeoriginolder: *makeoriginolder,
+            };
+            match refile_command(
+                request.id,
+                source_project,
+                source_package,
+                target_project.as_deref(),
+                target_package.as_deref(),
+                options,
+            ) {
+                Some(command) => StaleRefiling::Command(command),
+                None => StaleRefiling::Unavailable(refile_unavailable_reason(
+                    source_project,
+                    target_project.as_deref(),
+                    options,
+                )),
+            }
+        }
+        RequestAction::MaintenanceIncident { .. } => {
+            let mut incidents = Vec::new();
+            for other in &request.actions {
+                match other {
+                    RequestAction::MaintenanceIncident {
+                        source_project,
+                        source_package,
+                        target_project,
+                        target_package,
+                        target_release_project,
+                        sourceupdate,
+                        makeoriginolder,
+                        ..
+                    } => incidents.push((
+                        source_project,
+                        source_package,
+                        target_project,
+                        target_package,
+                        target_release_project,
+                        *sourceupdate,
+                        *makeoriginolder,
+                    )),
+                    _ => {
+                        return StaleRefiling::Unavailable(
+                            "request carries other actions; `geectl request refile-maintenance-incident` supersedes the whole request and would drop them"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            let (source_project, _, target_project, _, release_project, _, _) = incidents[0];
+            if incidents.iter().any(|(source, _, target, _, _, _, _)| {
+                *source != source_project || *target != target_project
+            }) {
+                return StaleRefiling::Unavailable(
+                    "maintenance incident actions name different source or target projects; one `geectl request refile-maintenance-incident` filing carries one source and one target"
+                        .to_string(),
+                );
+            }
+            if incidents
+                .iter()
+                .any(|(_, _, _, _, release, _, _)| *release != release_project)
+            {
+                return StaleRefiling::Unavailable(
+                    "maintenance incident actions name different release projects; one `geectl request refile-maintenance-incident` filing carries one --release-project choice"
+                        .to_string(),
+                );
+            }
+            if incidents
+                .iter()
+                .any(|(_, _, _, target_package, _, _, _)| target_package.is_some())
+            {
+                return StaleRefiling::Unavailable(
+                    "a maintenance incident action names a target package; `geectl request refile-maintenance-incident` cannot preserve it"
+                        .to_string(),
+                );
+            }
+            if incidents.iter().any(|(_, _, _, _, _, sourceupdate, older)| {
+                *older
+                    || !matches!(sourceupdate, None | Some(SourceUpdate::Cleanup))
+            }) {
+                return StaleRefiling::Unavailable(
+                    "a maintenance incident action carries options one `geectl request refile-maintenance-incident` filing cannot reproduce: only source cleanup is expressible (--with-cleanup)"
+                        .to_string(),
+                );
+            }
+            let with_cleanup = incidents[0].5 == Some(SourceUpdate::Cleanup);
+            if incidents
+                .iter()
+                .any(|(_, _, _, _, _, sourceupdate, _)| {
+                    (*sourceupdate == Some(SourceUpdate::Cleanup)) != with_cleanup
+                })
+            {
+                return StaleRefiling::Unavailable(
+                    "maintenance incident actions disagree on source cleanup; one `geectl request refile-maintenance-incident` filing carries one --with-cleanup choice"
+                        .to_string(),
+                );
+            }
+            let mut packages: Vec<String> = Vec::new();
+            for (_, package, _, _, _, _, _) in &incidents {
+                let Some(package) = package else {
+                    return StaleRefiling::Unavailable(
+                        "a maintenance incident action names no source package; `geectl request refile-maintenance-incident` files one action per named package"
+                            .to_string(),
+                    );
+                };
+                if packages.contains(package) {
+                    return StaleRefiling::Unavailable(format!(
+                        "maintenance incident actions name source package {package:?} twice; one `geectl request refile-maintenance-incident` filing refuses a duplicate package"
+                    ));
+                }
+                packages.push(package.clone());
+            }
+            if with_cleanup && !source_project.starts_with("home:") {
+                return StaleRefiling::Unavailable(
+                    "the incident deletes its source branch on accept, but --with-cleanup applies to home projects only; no refile command reproduces it"
+                        .to_string(),
+                );
+            }
+            StaleRefiling::Command(refile_maintenance_incident_command(
+                request.id,
+                source_project,
+                &packages,
+                target_project,
+                release_project.as_deref(),
+                with_cleanup,
+            ))
+        }
+        RequestAction::MaintenanceRelease { .. } => StaleRefiling::Unavailable(
+            "no refile path for a maintenance_release action: decline it (`geectl request decline`) and file again (`geectl request file-maintenance-release`)"
+                .to_string(),
+        ),
+        RequestAction::Release { .. } => StaleRefiling::Unavailable(
+            "no refile path for a release action: decline it (`geectl request decline`) and file again (`geectl request file-release`)"
+                .to_string(),
+        ),
+        _ => StaleRefiling::Unavailable(format!(
+            "no refile path for a {} action",
+            action.type_name()
+        )),
     }
 }
 
@@ -767,6 +1009,11 @@ pub enum RequestAction {
         /// The package in the target project, when the action names
         /// one.
         target_package: Option<String>,
+        /// The release project the update releases into, when the
+        /// action names one explicitly (`releaseproject` on the
+        /// target): the destination the server would otherwise
+        /// resolve from the maintenance project.
+        target_release_project: Option<String>,
         /// What happens to the source branch on accept, when the
         /// request sets it.
         sourceupdate: Option<SourceUpdate>,
@@ -1440,12 +1687,15 @@ fn action_source_opt_package(
 }
 
 /// A target reference: the project, the package (when the action
-/// names one), and the repository (when it pins one).
-type TargetRef = (String, Option<String>, Option<String>);
+/// names one), the repository (when it pins one), and the release
+/// project (when a maintenance incident names one explicitly).
+type TargetRef = (String, Option<String>, Option<String>, Option<String>);
 
 /// Parse the `<target>` child of an action element: the project is
-/// required, the package and repository optional. At most one target;
-/// a duplicated one fails. None when the action carries no target.
+/// required, the package, repository, and release project
+/// optional. At most one target; a duplicated one fails. None
+/// when the action carries no target. An empty release project is
+/// malformed, never a destination to preserve.
 fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
     let mut target: Option<TargetRef> = None;
     for child in child_elements(element.inner)? {
@@ -1459,13 +1709,26 @@ fn action_target(element: &Element<'_>) -> Option<Option<TargetRef>> {
         if project.is_empty() {
             return None;
         }
+        let release_project = attr_value(child.attrs, "releaseproject");
+        if release_project == Some("") {
+            return None;
+        }
         target = Some((
             project.to_string(),
             attr_value(child.attrs, "package").map(str::to_string),
             attr_value(child.attrs, "repository").map(str::to_string),
+            release_project.map(str::to_string),
         ));
     }
     Some(target)
+}
+
+/// A target's release project belongs to a maintenance incident
+/// alone: an action of any other type carrying one names a
+/// destination this library does not model for it, so the
+/// document is refused instead of dropping the attribute.
+fn refuse_release_project(release_project: &Option<String>) -> Option<()> {
+    release_project.is_none().then_some(())
 }
 
 /// Parse an `<acceptinfo>` element: `rev` and `srcmd5` are required
@@ -1563,7 +1826,10 @@ fn parse_submit_action(element: &Element<'_>) -> Option<RequestAction> {
     }
     let (source_project, source_package, source_rev) = action_source(element)?;
     let (target_project, target_package) = match action_target(element)? {
-        Some((project, package, _)) => (Some(project), package),
+        Some((project, package, _, release_project)) => {
+            refuse_release_project(&release_project)?;
+            (Some(project), package)
+        }
         None => (None, None),
     };
     Some(RequestAction::Submit {
@@ -1610,7 +1876,9 @@ fn parse_delete_action(element: &Element<'_>) -> Option<RequestAction> {
             return None;
         }
     }
-    let (target_project, target_package, target_repository) = action_target(element)??;
+    let (target_project, target_package, target_repository, release_project) =
+        action_target(element)??;
+    refuse_release_project(&release_project)?;
     Some(RequestAction::Delete {
         target_project,
         target_package,
@@ -1655,7 +1923,8 @@ fn parse_add_role_action(element: &Element<'_>) -> Option<RequestAction> {
     if person.is_none() && group.is_none() {
         return None;
     }
-    let (target_project, target_package, _) = action_target(element)??;
+    let (target_project, target_package, _, release_project) = action_target(element)??;
+    refuse_release_project(&release_project)?;
     Some(RequestAction::AddRole {
         target_project,
         target_package,
@@ -1699,7 +1968,8 @@ fn parse_set_bugowner_action(element: &Element<'_>) -> Option<RequestAction> {
     if person_name.is_none() && group_name.is_none() {
         return None;
     }
-    let (target_project, target_package, _) = action_target(element)??;
+    let (target_project, target_package, _, release_project) = action_target(element)??;
+    refuse_release_project(&release_project)?;
     Some(RequestAction::SetBugowner {
         target_project,
         target_package,
@@ -1717,7 +1987,8 @@ fn parse_change_devel_action(element: &Element<'_>) -> Option<RequestAction> {
         }
     }
     let (source_project, source_package, _) = action_source(element)?;
-    let (target_project, target_package, _) = action_target(element)??;
+    let (target_project, target_package, _, release_project) = action_target(element)??;
+    refuse_release_project(&release_project)?;
     let target_package = target_package?;
     Some(RequestAction::ChangeDevel {
         source_project,
@@ -1777,7 +2048,10 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         }
     }
     let (source_project, source_package, source_rev) = action_source_opt_package(element)?;
-    let (target_project, target_package, _) = action_target(element)??;
+    let (target_project, target_package, _, target_release_project) = action_target(element)??;
+    if action_type != "maintenance_incident" {
+        refuse_release_project(&target_release_project)?;
+    }
     match action_type {
         "maintenance_incident" => Some(RequestAction::MaintenanceIncident {
             source_project,
@@ -1785,6 +2059,7 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
             source_rev,
             target_project,
             target_package,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -1824,7 +2099,10 @@ fn parse_legacy_submit(element: &Element<'_>) -> Option<RequestAction> {
     }
     let (source_project, source_package, source_rev) = action_source(element)?;
     let (target_project, target_package) = match action_target(element)? {
-        Some((project, package, _)) => (Some(project), package),
+        Some((project, package, _, release_project)) => {
+            refuse_release_project(&release_project)?;
+            (Some(project), package)
+        }
         None => (None, None),
     };
     Some(RequestAction::Submit {
@@ -2032,6 +2310,7 @@ fn action_to_xml(action: &RequestAction) -> String {
                     target_project,
                     target_package.as_deref(),
                     None,
+                    None,
                 ));
             }
             if sourceupdate.is_some() || *updatelink || *makeoriginolder {
@@ -2065,6 +2344,7 @@ fn action_to_xml(action: &RequestAction) -> String {
                 target_project,
                 target_package.as_deref(),
                 target_repository.as_deref(),
+                None,
             ));
             out.push_str("  </action>\n");
         }
@@ -2078,6 +2358,7 @@ fn action_to_xml(action: &RequestAction) -> String {
             out.push_str(&target_to_xml(
                 target_project,
                 target_package.as_deref(),
+                None,
                 None,
             ));
             if let Some((name, role)) = person {
@@ -2107,6 +2388,7 @@ fn action_to_xml(action: &RequestAction) -> String {
                 target_project,
                 target_package.as_deref(),
                 None,
+                None,
             ));
             if let Some(name) = person_name {
                 out.push_str(&format!("    <person name=\"{}\" />\n", xml_escape(name)));
@@ -2124,7 +2406,12 @@ fn action_to_xml(action: &RequestAction) -> String {
         } => {
             out.push_str("  <action type=\"change_devel\">\n");
             out.push_str(&source_to_xml(source_project, Some(source_package), None));
-            out.push_str(&target_to_xml(target_project, Some(target_package), None));
+            out.push_str(&target_to_xml(
+                target_project,
+                Some(target_package),
+                None,
+                None,
+            ));
             out.push_str("  </action>\n");
         }
         RequestAction::MaintenanceIncident {
@@ -2136,6 +2423,7 @@ fn action_to_xml(action: &RequestAction) -> String {
             sourceupdate,
             makeoriginolder,
             acceptinfo,
+            ..
         }
         | RequestAction::MaintenanceRelease {
             source_project,
@@ -2163,10 +2451,18 @@ fn action_to_xml(action: &RequestAction) -> String {
                 source_package.as_deref(),
                 source_rev.as_deref(),
             ));
+            let target_release_project = match action {
+                RequestAction::MaintenanceIncident {
+                    target_release_project,
+                    ..
+                } => target_release_project.as_deref(),
+                _ => None,
+            };
             out.push_str(&target_to_xml(
                 target_project,
                 target_package.as_deref(),
                 None,
+                target_release_project,
             ));
             if sourceupdate.is_some() || *makeoriginolder {
                 out.push_str("    <options>\n");
@@ -2204,15 +2500,26 @@ fn source_to_xml(project: &str, package: Option<&str>, rev: Option<&str>) -> Str
     out
 }
 
-/// Render a `<target>` element: `project`, then `package`, then
-/// `repository`, each only when present.
-fn target_to_xml(project: &str, package: Option<&str>, repository: Option<&str>) -> String {
+/// Render a `<target>` element: `project`, then `package`,
+/// `repository`, and `releaseproject`, each only when present.
+fn target_to_xml(
+    project: &str,
+    package: Option<&str>,
+    repository: Option<&str>,
+    release_project: Option<&str>,
+) -> String {
     let mut out = format!("    <target project=\"{}\"", xml_escape(project));
     if let Some(package) = package {
         out.push_str(&format!(" package=\"{}\"", xml_escape(package)));
     }
     if let Some(repository) = repository {
         out.push_str(&format!(" repository=\"{}\"", xml_escape(repository)));
+    }
+    if let Some(release_project) = release_project {
+        out.push_str(&format!(
+            " releaseproject=\"{}\"",
+            xml_escape(release_project)
+        ));
     }
     out.push_str(" />\n");
     out
@@ -3547,9 +3854,9 @@ impl<'a> ObsClient<'a> {
     /// project. The match mirrors the server's action identity —
     /// delete shapes are compared by subsumption, not by key (a
     /// whole-project target subsumes package/repository targets):
-    /// the incident keys on target and source package — and on the
-    /// release project when one is given, while a filing without one
-    /// matches any stored release project — and change-devel keys on
+    /// the incident keys on target, source package, and the release
+    /// project matched exactly (a filing without one matches only a
+    /// stored action with none) — and change-devel keys on
     /// the target alone. A declined request is closed
     /// and does not block a re-file, so it is not in the state set —
     /// only genuinely open requests block a filing. Requires
@@ -3973,8 +4280,11 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Whether a request's pinned source still matches its source's
-    /// current files, one entry per submit action that carries a
-    /// source. Only open requests (new or review) are checked: a
+    /// current files, one entry per submit, maintenance, or release
+    /// action:
+    /// submit, maintenance-incident, maintenance-release, and
+    /// release actions all pin their source the same way. Only
+    /// open requests (new or review) are checked: a
     /// closed request's source has moved on by design and there is
     /// nothing to refile. A lookup failure reads as `unknown`,
     /// never as fresh, and never fails the read — so `request
@@ -4001,22 +4311,42 @@ impl<'a> ObsClient<'a> {
         }
         let mut actions = Vec::new();
         for action in &request.actions {
-            let RequestAction::Submit {
-                source_project,
-                source_package,
-                source_rev,
-                target_project,
-                target_package,
-                ..
-            } = action
-            else {
-                continue;
+            // Every judged action pins the same way; what
+            // a stale verdict offers (a refile command or the reason
+            // none is given) is judged per action type against the
+            // whole request.
+            let (source_project, source_package, source_rev) = match action {
+                RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    ..
+                } => (source_project, Some(source_package.as_str()), source_rev),
+                RequestAction::MaintenanceIncident {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    ..
+                }
+                | RequestAction::MaintenanceRelease {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    ..
+                }
+                | RequestAction::Release {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    ..
+                } => (source_project, source_package.as_deref(), source_rev),
+                _ => continue,
             };
             let Some(pinned) = source_rev else {
                 // No pin: the request tracks the latest source.
                 actions.push(ActionStaleness {
                     source_project: source_project.clone(),
-                    source_package: source_package.clone(),
+                    source_package: source_package.map(str::to_string),
                     pinned_rev: None,
                     current_rev: None,
                     current_srcmd5: None,
@@ -4026,20 +4356,33 @@ impl<'a> ObsClient<'a> {
                 });
                 continue;
             };
-            actions.push(self.submit_action_staleness(
-                request.id,
+            let Some(source_package) = source_package else {
+                // A pin naming no package cannot be judged against
+                // one source: unknown, never fresh.
+                actions.push(ActionStaleness {
+                    source_project: source_project.clone(),
+                    source_package: None,
+                    pinned_rev: Some(pinned.clone()),
+                    current_rev: None,
+                    current_srcmd5: None,
+                    verdict: RequestStalenessVerdict::Unknown,
+                    reason: Some("pinned revision names no source package".to_string()),
+                    refile: None,
+                });
+                continue;
+            };
+            actions.push(self.pinned_action_staleness(
                 source_project,
                 source_package,
                 pinned,
-                target_project.as_deref(),
-                target_package.as_deref(),
+                stale_refiling(request, action),
             ));
         }
         if actions.is_empty() {
             return RequestStaleness {
                 verdict: RequestStalenessVerdict::NotChecked,
                 actions,
-                reason: Some("no submit actions".to_string()),
+                reason: Some("no submit, maintenance, or release actions".to_string()),
             };
         }
         let verdict = if actions
@@ -4081,23 +4424,22 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// One submit action's staleness: the pinned revision against
+    /// One pinned action's staleness: the pinned revision against
     /// the source's current revision — the current revision, the
     /// current srcmd5, and the listing's expanded md5s — falling
     /// through to the expanded file sets when the pin matches
-    /// none of those.
-    fn submit_action_staleness(
+    /// none of those. A stale verdict carries `refiling`: the
+    /// refile command for the action type, or why none is given.
+    fn pinned_action_staleness(
         &self,
-        request_id: u64,
         source_project: &str,
         source_package: &str,
         pinned: &str,
-        target_project: Option<&str>,
-        target_package: Option<&str>,
+        refiling: StaleRefiling,
     ) -> ActionStaleness {
         let base = ActionStaleness {
             source_project: source_project.to_string(),
-            source_package: source_package.to_string(),
+            source_package: Some(source_package.to_string()),
             pinned_rev: Some(pinned.to_string()),
             current_rev: None,
             current_srcmd5: None,
@@ -4172,17 +4514,9 @@ impl<'a> ObsClient<'a> {
             return action;
         }
         action.verdict = RequestStalenessVerdict::Stale;
-        match refile_command(
-            request_id,
-            source_project,
-            source_package,
-            target_project,
-            target_package,
-        ) {
-            Some(command) => action.refile = Some(command),
-            None => {
-                action.reason = Some(refile_unavailable_reason(source_project, target_project));
-            }
+        match refiling {
+            StaleRefiling::Command(command) => action.refile = Some(command),
+            StaleRefiling::Unavailable(reason) => action.reason = Some(reason),
         }
         action
     }
@@ -10085,6 +10419,55 @@ description</description>
         }
     }
 
+    fn source_target_action(
+        kind: &str,
+        source_project: &str,
+        source_package: Option<&str>,
+        source_rev: Option<&str>,
+    ) -> RequestAction {
+        let source_project = source_project.to_string();
+        let source_package = source_package.map(str::to_string);
+        let source_rev = source_rev.map(str::to_string);
+        let target_project = "openSUSE:Maintenance".to_string();
+        let target_package = Some("foo".to_string());
+        match kind {
+            "maintenance_incident" => RequestAction::MaintenanceIncident {
+                source_project,
+                source_package,
+                source_rev,
+                target_project,
+                // An incident target names a project (and release
+                // project), never a package.
+                target_package: None,
+                target_release_project: None,
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            },
+            "maintenance_release" => RequestAction::MaintenanceRelease {
+                source_project,
+                source_package,
+                source_rev,
+                target_project,
+                target_package,
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            },
+            "release" => RequestAction::Release {
+                source_project,
+                source_package,
+                source_rev,
+                target_project,
+                target_package,
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            },
+            _ => unreachable!("unknown source-target action kind"),
+        }
+    }
+
     #[test]
     fn staleness_fresh_when_pinned_rev_is_current() {
         // One call when nothing changed: the pinned revision is
@@ -10626,7 +11009,7 @@ description</description>
     }
 
     #[test]
-    fn staleness_not_checked_without_submit_actions() {
+    fn staleness_not_checked_without_source_actions() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
@@ -10639,8 +11022,684 @@ description</description>
         );
         let staleness = client.request_staleness(&request);
         assert_eq!(staleness.verdict, RequestStalenessVerdict::NotChecked);
-        assert_eq!(staleness.reason.as_deref(), Some("no submit actions"));
+        assert_eq!(
+            staleness.reason.as_deref(),
+            Some("no submit, maintenance, or release actions")
+        );
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_not_checked_for_change_devel_only_request() {
+        // A change_devel action carries a source project and
+        // package, but it is not a submit, maintenance, or release
+        // action: nothing is checked, and the reason says so
+        // instead of claiming no action carries a source.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![RequestAction::ChangeDevel {
+                source_project: "devel:example".to_string(),
+                source_package: "foo".to_string(),
+                target_project: "openSUSE:Factory".to_string(),
+                target_package: "foo".to_string(),
+            }],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::NotChecked);
+        assert_eq!(
+            staleness.reason.as_deref(),
+            Some("no submit, maintenance, or release actions")
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_stale_maintenance_incident_pin_carries_refile_command() {
+        // A maintenance incident pins its source like a submit: a
+        // source that moved past the pin is stale, and the stale
+        // verdict carries the refile-maintenance-incident command
+        // that supersedes this request.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "maintenance_incident",
+                "home:alice",
+                Some("foo"),
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions.len(), 1);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].pinned_rev.as_deref(), Some("42"));
+        assert_eq!(staleness.actions[0].current_rev.as_deref(), Some("43"));
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some(
+                "geectl request refile-maintenance-incident --source-project 'home:alice' --source-package 'foo' --target-project 'openSUSE:Maintenance' --description MSG --supersede 42 --live"
+            )
+        );
+        assert_eq!(staleness.actions[0].reason, None);
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_fresh_maintenance_release_pin_is_current() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Maintenance:1/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::Review,
+            vec![source_target_action(
+                "maintenance_release",
+                "openSUSE:Maintenance:1",
+                Some("foo"),
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_fresh_release_pin_matches_current_srcmd5() {
+        // The submit equality applies unchanged: a pin naming the
+        // current srcmd5 is fresh even when it is not the rev.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:example/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "release",
+                "devel:example",
+                Some("foo"),
+                Some("cccccccccccccccccccccccccccccccc"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_stale_release_pin_when_files_differ() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:example/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:example/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:example/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "release",
+                "devel:example",
+                Some("foo"),
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some(
+                "no refile path for a release action: decline it (`geectl request decline`) and file again (`geectl request file-release`)"
+            )
+        );
+    }
+
+    fn stale_source_http(source_project: &str, packages: &[&str]) -> FakeHttp {
+        let mut http = FakeHttp::new();
+        for package in packages {
+            http = http
+                .with_get(
+                    &format!("https://api.opensuse.org/source/{source_project}/{package}"),
+                    "<directory rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+                )
+                .with_get(
+                    &format!(
+                        "https://api.opensuse.org/source/{source_project}/{package}?expand=1"
+                    ),
+                    "<directory rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+                )
+                .with_get(
+                    &format!(
+                        "https://api.opensuse.org/source/{source_project}/{package}?expand=1&rev=42"
+                    ),
+                    "<directory rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+                );
+        }
+        http
+    }
+
+    #[test]
+    fn staleness_stale_maintenance_release_names_decline_and_file_again() {
+        // A maintenance release has no refile: the server refuses a
+        // second open release for the target, so the reason names
+        // the decline-and-file-again path instead.
+        let http = stale_source_http("openSUSE:Maintenance:1", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "maintenance_release",
+                "openSUSE:Maintenance:1",
+                Some("foo"),
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some(
+                "no refile path for a maintenance_release action: decline it (`geectl request decline`) and file again (`geectl request file-maintenance-release`)"
+            )
+        );
+    }
+
+    #[test]
+    fn staleness_stale_multi_package_incident_refile_names_every_package() {
+        // One incident action per package: the refile command names
+        // every package, since the refile validation refuses a
+        // payload missing one of the old request's packages.
+        let http = stale_source_http("home:alice", &["foo", "bar"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![
+                source_target_action(
+                    "maintenance_incident",
+                    "home:alice",
+                    Some("foo"),
+                    Some("42"),
+                ),
+                source_target_action(
+                    "maintenance_incident",
+                    "home:alice",
+                    Some("bar"),
+                    Some("42"),
+                ),
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        for action in &staleness.actions {
+            assert_eq!(
+                action.refile.as_deref(),
+                Some(
+                    "geectl request refile-maintenance-incident --source-project 'home:alice' --source-package 'foo' --source-package 'bar' --target-project 'openSUSE:Maintenance' --description MSG --supersede 42 --live"
+                )
+            );
+            assert_eq!(action.reason, None);
+        }
+    }
+
+    #[test]
+    fn staleness_stale_incident_with_cleanup_refile_carries_with_cleanup() {
+        // A cleanup incident keeps its branch deletion on refile:
+        // the command carries --with-cleanup.
+        let http = stale_source_http("home:alice", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mut action = source_target_action(
+            "maintenance_incident",
+            "home:alice",
+            Some("foo"),
+            Some("42"),
+        );
+        if let RequestAction::MaintenanceIncident { sourceupdate, .. } = &mut action {
+            *sourceupdate = Some(SourceUpdate::Cleanup);
+        }
+        let request = staleness_request(RequestState::New, vec![action]);
+        let staleness = client.request_staleness(&request);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some(
+                "geectl request refile-maintenance-incident --source-project 'home:alice' --source-package 'foo' --target-project 'openSUSE:Maintenance' --description MSG --with-cleanup --supersede 42 --live"
+            )
+        );
+    }
+
+    #[test]
+    fn staleness_stale_incident_beside_other_actions_has_no_refile_command() {
+        // A refile supersedes the whole request: beside a delete
+        // action it would drop that action, so no command is given.
+        let http = stale_source_http("home:alice", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![
+                source_target_action(
+                    "maintenance_incident",
+                    "home:alice",
+                    Some("foo"),
+                    Some("42"),
+                ),
+                RequestAction::Delete {
+                    target_project: "deleteme".to_string(),
+                    target_package: None,
+                    target_repository: None,
+                },
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some(
+                "request carries other actions; `geectl request refile-maintenance-incident` supersedes the whole request and would drop them"
+            )
+        );
+    }
+
+    #[test]
+    fn staleness_stale_incident_with_release_project_refile_carries_it() {
+        // An incident naming its release project explicitly keeps
+        // that destination on the suggested refile: the command
+        // carries --release-project instead of leaving destination
+        // selection to the server on a superseding filing.
+        let http = stale_source_http("home:alice", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = parse_request(
+            "<request creator=\"alice\" id=\"42\">\n  <action type=\"maintenance_incident\">\n    <source project=\"home:alice\" package=\"foo\" rev=\"42\" />\n    <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n  </action>\n  <state name=\"new\" who=\"alice\" when=\"2026-12-23T00:00:00\" />\n</request>",
+        )
+        .expect("incident with a release project parses");
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some(
+                "geectl request refile-maintenance-incident --source-project 'home:alice' --source-package 'foo' --target-project 'openSUSE:Maintenance' --release-project 'openSUSE:Backports:SLE-15-SP7:Update' --description MSG --supersede 42 --live"
+            )
+        );
+        assert_eq!(staleness.actions[0].reason, None);
+    }
+
+    #[test]
+    fn staleness_stale_incident_mixed_release_projects_has_no_refile_command() {
+        // One refile filing carries one --release-project choice:
+        // incident actions that disagree — one explicit beside one
+        // naming none, or two different explicit projects — get no
+        // superseding command, since it would change a destination.
+        for second in [
+            "<target project=\"openSUSE:Maintenance\" />",
+            "<target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" />",
+        ] {
+            let http = stale_source_http("home:alice", &["foo", "bar"]);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let xml = format!(
+                "<request creator=\"alice\" id=\"42\">\n  <action type=\"maintenance_incident\">\n    <source project=\"home:alice\" package=\"foo\" rev=\"42\" />\n    <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n  </action>\n  <action type=\"maintenance_incident\">\n    <source project=\"home:alice\" package=\"bar\" rev=\"42\" />\n    {second}\n  </action>\n  <state name=\"new\" who=\"alice\" when=\"2026-12-23T00:00:00\" />\n</request>"
+            );
+            let request = parse_request(&xml).expect("mixed incident parses");
+            let staleness = client.request_staleness(&request);
+            assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+            for action in &staleness.actions {
+                assert_eq!(action.refile, None);
+                assert_eq!(
+                    action.reason.as_deref(),
+                    Some(
+                        "maintenance incident actions name different release projects; one `geectl request refile-maintenance-incident` filing carries one --release-project choice"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staleness_stale_incident_with_unreproducible_options_has_no_refile_command() {
+        // One refile filing expresses only source cleanup
+        // (--with-cleanup): an incident carrying sourceupdate
+        // update/noupdate or makeoriginolder would lose that
+        // option on a superseding refile, so no command is given.
+        for (sourceupdate, makeoriginolder) in [
+            (Some(SourceUpdate::Update), false),
+            (Some(SourceUpdate::NoUpdate), false),
+            (None, true),
+        ] {
+            let http = stale_source_http("home:alice", &["foo"]);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let mut action = source_target_action(
+                "maintenance_incident",
+                "home:alice",
+                Some("foo"),
+                Some("42"),
+            );
+            if let RequestAction::MaintenanceIncident {
+                sourceupdate: update,
+                makeoriginolder: older,
+                ..
+            } = &mut action
+            {
+                *update = sourceupdate;
+                *older = makeoriginolder;
+            }
+            let request = staleness_request(RequestState::New, vec![action]);
+            let staleness = client.request_staleness(&request);
+            assert_eq!(staleness.actions[0].refile, None);
+            assert_eq!(
+                staleness.actions[0].reason.as_deref(),
+                Some(
+                    "a maintenance incident action carries options one `geectl request refile-maintenance-incident` filing cannot reproduce: only source cleanup is expressible (--with-cleanup)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn staleness_stale_submit_beside_other_actions_has_no_refile_command() {
+        // The submit refile files one pair and supersedes the whole
+        // request: beside another action it would drop that action.
+        let http = stale_source_http("home:alice", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![
+                submit_action(
+                    "home:alice",
+                    "foo",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("foo"),
+                ),
+                RequestAction::Delete {
+                    target_project: "deleteme".to_string(),
+                    target_package: None,
+                    target_repository: None,
+                },
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some(
+                "request carries other actions; `geectl request refile` supersedes the whole request with one submit pair and would drop them"
+            )
+        );
+    }
+
+    #[test]
+    fn staleness_stale_submit_refile_cleanup_follows_options_not_spelling() {
+        // Cleanup comes from the action's actual sourceupdate, not
+        // the source project spelling: a branch project with
+        // explicit update keeps its source (--without-cleanup),
+        // and a plain home project with explicit cleanup deletes
+        // it (no flag). No sourceupdate keeps the source too.
+        for (source_project, sourceupdate, without_cleanup) in [
+            (
+                "home:alice:branches:devel:foo",
+                Some(SourceUpdate::Update),
+                true,
+            ),
+            ("home:alice", Some(SourceUpdate::Cleanup), false),
+            ("home:alice:branches:devel:foo", None, true),
+            (
+                "home:alice:branches:devel:foo",
+                Some(SourceUpdate::Cleanup),
+                false,
+            ),
+        ] {
+            let http = stale_source_http(source_project, &["foo"]);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let mut action = submit_action(
+                source_project,
+                "foo",
+                Some("42"),
+                Some("devel:foo"),
+                Some("foo"),
+            );
+            if let RequestAction::Submit {
+                sourceupdate: update,
+                ..
+            } = &mut action
+            {
+                *update = sourceupdate;
+            }
+            let request = staleness_request(RequestState::New, vec![action]);
+            let staleness = client.request_staleness(&request);
+            let refile = staleness.actions[0]
+                .refile
+                .as_deref()
+                .expect("stale submit carries a refile command");
+            assert_eq!(
+                refile.contains(" --without-cleanup"),
+                without_cleanup,
+                "{source_project} {sourceupdate:?}: {refile}"
+            );
+            assert_eq!(staleness.actions[0].reason, None);
+        }
+    }
+
+    #[test]
+    fn staleness_stale_submit_with_unreproducible_options_has_no_refile_command() {
+        // One refile filing expresses only cleanup vs update
+        // (--without-cleanup): noupdate, updatelink, or
+        // makeoriginolder would be lost on a superseding refile,
+        // so no command is given.
+        for (sourceupdate, updatelink, makeoriginolder) in [
+            (Some(SourceUpdate::NoUpdate), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let http = stale_source_http("home:alice", &["foo"]);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let mut action = submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            );
+            if let RequestAction::Submit {
+                sourceupdate: update,
+                updatelink: link,
+                makeoriginolder: older,
+                ..
+            } = &mut action
+            {
+                *update = sourceupdate;
+                *link = updatelink;
+                *older = makeoriginolder;
+            }
+            let request = staleness_request(RequestState::New, vec![action]);
+            let staleness = client.request_staleness(&request);
+            assert_eq!(staleness.actions[0].refile, None);
+            assert_eq!(
+                staleness.actions[0].reason.as_deref(),
+                Some(
+                    "the submit action carries options one `geectl request refile` filing cannot reproduce: only source cleanup vs update is expressible (--without-cleanup)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn staleness_stale_incident_with_target_package_has_no_refile_command() {
+        // The incident refile payload names only a target project
+        // (and release project): a package-qualified target would
+        // lose its package on a superseding refile, so no command
+        // is given.
+        let http = stale_source_http("home:alice", &["foo"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = parse_request(
+            "<request creator=\"alice\" id=\"42\">\n  <action type=\"maintenance_incident\">\n    <source project=\"home:alice\" package=\"foo\" rev=\"42\" />\n    <target project=\"openSUSE:Maintenance\" package=\"foo\" />\n  </action>\n  <state name=\"new\" who=\"alice\" when=\"2026-12-23T00:00:00\" />\n</request>",
+        )
+        .expect("incident with a target package parses");
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some(
+                "a maintenance incident action names a target package; `geectl request refile-maintenance-incident` cannot preserve it"
+            )
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_maintenance_pin_when_source_unreadable() {
+        // A lookup failure on a maintenance pin is unknown, never
+        // fresh and never not_checked.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:alice/foo",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "maintenance_incident",
+                "home:alice",
+                Some("foo"),
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source not readable: home:alice/foo")
+        );
+    }
+
+    #[test]
+    fn staleness_unpinned_maintenance_action_is_fresh_without_reads() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "maintenance_release",
+                "openSUSE:Maintenance:1",
+                Some("foo"),
+                None,
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[0].pinned_rev, None);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_unknown_whole_project_pin_names_no_package() {
+        // A pin on an action naming no package cannot be judged
+        // against one source: unknown, never fresh, no read.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action(
+                "maintenance_release",
+                "openSUSE:Maintenance:1",
+                None,
+                Some("42"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(staleness.actions.len(), 1);
+        assert_eq!(staleness.actions[0].source_package, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("pinned revision names no source package")
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_unpinned_whole_project_action_is_fresh_without_reads() {
+        // No pin: the action tracks the project's latest sources,
+        // like an unpinned submit tracks its source.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![source_target_action("release", "devel:example", None, None)],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions.len(), 1);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_overall_stale_when_maintenance_action_stale_beside_fresh_submit() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/bar",
+                "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/bar?expand=1",
+                "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/bar?expand=1&rev=42",
+                "<directory name=\"bar\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![
+                submit_action(
+                    "home:alice",
+                    "foo",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("foo"),
+                ),
+                source_target_action(
+                    "maintenance_incident",
+                    "home:alice",
+                    Some("bar"),
+                    Some("42"),
+                ),
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions.len(), 2);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[1].verdict, RequestStalenessVerdict::Stale);
     }
 
     #[test]
@@ -11208,8 +12267,9 @@ description</description>
 
     #[test]
     fn staleness_stale_refile_cleans_up_branch_subproject() {
-        // A stale source in a home:<user>:... branch subproject is
-        // a branch: the refile cleans it up on accept.
+        // A stale branch-subproject submit carrying explicit
+        // cleanup: the refile cleans it up on accept (no
+        // --without-cleanup).
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice:branches:foo/foo",
@@ -11224,16 +12284,17 @@ description</description>
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let request = staleness_request(
-            RequestState::New,
-            vec![submit_action(
-                "home:alice:branches:foo",
-                "foo",
-                Some("42"),
-                Some("devel:example"),
-                Some("foo"),
-            )],
+        let mut action = submit_action(
+            "home:alice:branches:foo",
+            "foo",
+            Some("42"),
+            Some("devel:example"),
+            Some("foo"),
         );
+        if let RequestAction::Submit { sourceupdate, .. } = &mut action {
+            *sourceupdate = Some(SourceUpdate::Cleanup);
+        }
+        let request = staleness_request(RequestState::New, vec![action]);
         let staleness = client.request_staleness(&request);
         assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
         assert_eq!(
@@ -11638,12 +12699,52 @@ description</description>
                 source_rev: Some("abc123".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: Some("openSUSE:Backports:SLE-15-SP7:Update".to_string(),),
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
                 acceptinfo: None,
             }
         );
         assert_eq!(parse_request(&request.to_xml()), Some(request));
+    }
+
+    #[test]
+    fn request_incident_release_project_survives_parse_and_round_trip() {
+        // The target's releaseproject is part of the incident's
+        // destination: parsing preserves it and serialising writes
+        // it back, instead of dropping it on either leg.
+        let xml = request_document_with_action(
+            "<action type=\"maintenance_incident\">\n  <source package=\"foo\" project=\"home:alice\" rev=\"abc123\" />\n  <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n</action>",
+        );
+        let request = parse_request(&xml).expect("incident with a release project parses");
+        assert!(
+            request.to_xml().contains(
+                "<target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />"
+            ),
+            "round trip keeps the release project: {}",
+            request.to_xml()
+        );
+        assert_eq!(parse_request(&request.to_xml()), Some(request));
+    }
+
+    #[test]
+    fn request_parse_rejects_release_project_on_other_action_types() {
+        // A release project belongs to a maintenance incident
+        // alone: on any other action it names a destination the
+        // model does not carry for that type, so the document is
+        // refused instead of dropping the attribute. An empty
+        // release project on an incident is malformed too.
+        for action in [
+            "<action type=\"submit\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"devel:example\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
+            "<action type=\"maintenance_release\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
+            "<action type=\"release\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
+            "<action type=\"delete\">\n  <target project=\"devel:example\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
+            "<action type=\"change_devel\">\n  <source project=\"devel:example\" package=\"foo\" />\n  <target project=\"openSUSE:Factory\" package=\"foo\" releaseproject=\"openSUSE:Leap:15.6:Update\" />\n</action>",
+            "<action type=\"maintenance_incident\">\n  <source project=\"home:alice\" package=\"foo\" />\n  <target project=\"openSUSE:Maintenance\" releaseproject=\"\" />\n</action>",
+        ] {
+            let xml = request_document_with_action(action);
+            assert!(parse_request(&xml).is_none(), "must be refused: {action}");
+        }
     }
 
     #[test]
@@ -11664,6 +12765,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -11746,6 +12848,7 @@ description</description>
                 source_rev: Some("e11aab1e0b5b71331e16c00cb0c2eb34".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: Some("openSUSE:12.1:Update".to_string()),
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -11792,6 +12895,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: None,
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: Some(AcceptInfo {
@@ -15166,6 +16270,7 @@ description</description>
                 source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
+                target_release_project: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
                 makeoriginolder: false,
                 acceptinfo: None,
