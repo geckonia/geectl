@@ -1077,6 +1077,32 @@ pub trait HttpClient: Sync {
         self.get_to_file(url, credentials, path)
     }
 
+    /// [`HttpClient::get_to_file`] with a byte cap enforced
+    /// during the stream: a body over `max_bytes` fails with
+    /// [`ErrorKind::ContentTooLarge`] instead of filling the
+    /// disk, whether or not the response declares its length
+    /// honestly. A declared `Content-Length` over the cap
+    /// fails before the file is created; a body that grows
+    /// past the cap fails mid-stream, leaving a partial file
+    /// of at most `max_bytes` for the caller to delete. The
+    /// cap failure does not retry: the body is over the cap on
+    /// every attempt. The default implementation refuses, like
+    /// [`HttpClient::get_to_file`]. [`UreqClient`] overrides
+    /// it.
+    fn get_to_file_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        let _ = (url, credentials, path, max_bytes);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot stream capped downloads to disk",
+        ))
+    }
+
     /// GET a URL and return the response body as a streaming
     /// reader, for server-sent event feeds: a single attempt, no
     /// retries, no body cap — the caller reads until the stream
@@ -1962,15 +1988,21 @@ impl UreqClient {
         )
     }
 
-    /// One streamed GET, ordinary or designated recovery:
-    /// the shared body of [`HttpClient::get_to_file`] and
-    /// [`HttpClient::get_to_file_recovery`].
+    /// One streamed GET, ordinary, designated recovery, or
+    /// capped: the shared body of [`HttpClient::get_to_file`],
+    /// [`HttpClient::get_to_file_recovery`], and
+    /// [`HttpClient::get_to_file_capped`]. A cap is enforced
+    /// during the stream, like the mirror download's: a
+    /// declared length over the cap fails before the file is
+    /// created, and a body growing past it fails mid-stream
+    /// with the partial file bounded by the cap.
     fn get_to_file_inner(
         &self,
         url: &str,
         credentials: &Credentials,
         path: &Path,
         recovery: bool,
+        max_bytes: Option<u64>,
     ) -> Result<u64, GeectlError> {
         self.get_with_body(
             url,
@@ -1981,6 +2013,22 @@ impl UreqClient {
             true,
             recovery,
             |resp, attempt| {
+                if let Some(max_bytes) = max_bytes
+                    && let Some(content_length) = resp
+                        .headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                    && content_length > max_bytes
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::ContentTooLarge,
+                        format!(
+                            "download of {} exceeds the {max_bytes}-byte cap (Content-Length: {content_length})",
+                            sanitize_url_for_error(url),
+                        ),
+                    ));
+                }
                 let mut file = std::fs::File::options()
                     .write(true)
                     .create_new(true)
@@ -2027,6 +2075,23 @@ impl UreqClient {
                     };
                     if n == 0 {
                         break;
+                    }
+                    if let Some(max_bytes) = max_bytes
+                        && bytes + n as u64 > max_bytes
+                    {
+                        // The chunk that crosses the cap is not
+                        // written: the partial file stays bounded
+                        // by the cap however large the body is.
+                        // `ContentTooLarge` is not a retryable
+                        // body error, so the over-cap body is not
+                        // downloaded again.
+                        return Err(GeectlError::new(
+                            ErrorKind::ContentTooLarge,
+                            format!(
+                                "download of {} exceeds the {max_bytes}-byte cap",
+                                sanitize_url_for_error(url),
+                            ),
+                        ));
                     }
                     file.write_all(&buf[..n])
                         .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
@@ -4636,7 +4701,7 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_to_file_inner(url, credentials, path, false)
+        self.get_to_file_inner(url, credentials, path, false, None)
     }
 
     fn get_to_file_recovery(
@@ -4645,7 +4710,17 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_to_file_inner(url, credentials, path, true)
+        self.get_to_file_inner(url, credentials, path, true, None)
+    }
+
+    fn get_to_file_capped(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<u64, GeectlError> {
+        self.get_to_file_inner(url, credentials, path, false, Some(max_bytes))
     }
 
     fn get_event_stream(
@@ -5550,6 +5625,58 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
         let _ = std::fs::remove_file(&path);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn get_to_file_capped_bounds_the_stream_by_the_cap() {
+        // A chunked body declares no length to pre-check: the
+        // cap still bounds the stream, the partial file holds
+        // at most the cap, and the failure is the typed kind.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let response = raw_chunked_response(
+            "200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            &vec![b'a'; 4096],
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let path = crate::env::temp_dir().join(format!(
+            "geectl-get-to-file-capped-{}.rpm",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = client
+            .get_to_file_capped(&server.url(), &Credentials::None, &path, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= 1024,
+            "the partial file is bounded by the cap"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = server.request();
+        // A declared length over the cap fails before the file
+        // is created.
+        let response = raw_response("200 OK", &[("Content-Length", "4096")], &vec![b'a'; 4096]);
+        let server = LoopbackServer::serve_raw(response);
+        let err = client
+            .get_to_file_capped(&server.url(), &Credentials::None, &path, 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(
+            !path.exists(),
+            "no file is created for a declared over-cap body"
+        );
+        let _ = server.request();
+        // A body at the cap downloads whole.
+        let response = raw_response("200 OK", &[("Content-Length", "1024")], &vec![b'a'; 1024]);
+        let server = LoopbackServer::serve_raw(response);
+        let written = client
+            .get_to_file_capped(&server.url(), &Credentials::None, &path, 1024)
+            .unwrap();
+        assert_eq!(written, 1024);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![b'a'; 1024]);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.request();
     }
 
     #[test]

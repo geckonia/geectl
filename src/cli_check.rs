@@ -821,7 +821,9 @@ fn package_file_list(
     let rpms: Vec<&str> = files
         .iter()
         .map(|file| file.name.as_str())
-        .filter(|name| name.ends_with(".rpm") && !name.ends_with(".src.rpm"))
+        .filter(|name| {
+            name.ends_with(".rpm") && !name.ends_with(".src.rpm") && !name.ends_with(".nosrc.rpm")
+        })
         .collect();
     if rpms.is_empty() {
         return Err(GeectlError::new(
@@ -1090,7 +1092,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo",
-                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.noarch.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.nosrc.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.noarch.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
             )
             .with_get_to_file(
                 "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",

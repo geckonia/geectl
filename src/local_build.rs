@@ -8161,7 +8161,7 @@ fn multibuild_flavors(source_dir: &Path) -> Result<Option<Vec<String>>, GeectlEr
 /// to resolve, so it never matches. None when the filename is not a
 /// shaped RPM name at all.
 fn rpm_package_name(filename: &str) -> Option<String> {
-    if filename.ends_with(".src.rpm") {
+    if filename.ends_with(".src.rpm") || filename.ends_with(".nosrc.rpm") {
         return None;
     }
     let stem = filename.strip_suffix(".rpm")?;
@@ -14830,6 +14830,7 @@ mod tests {
         );
         // A source RPM has no binary name to resolve.
         assert_eq!(rpm_package_name("foo-1.0-1.src.rpm"), None);
+        assert_eq!(rpm_package_name("foo-1.0-1.nosrc.rpm"), None);
         assert_eq!(rpm_package_name("not-an-rpm"), None);
         assert_eq!(rpm_package_name("foo.rpm"), None);
     }

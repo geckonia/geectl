@@ -153,8 +153,10 @@ pub struct MergedRepoCell {
     /// The whole published target repository binaries, in
     /// source order: multilib architectures and duplicate
     /// name-and-architecture versions are kept, and only an
-    /// exact duplicate binary (the same pkgid in two sources)
-    /// is deduplicated, first source winning.
+    /// exact duplicate binary (the same pkgid in two sources,
+    /// with identical metadata) is deduplicated, first source
+    /// winning; the same pkgid with differing metadata is an
+    /// error.
     pub target: Vec<RepoBinary>,
 }
 
@@ -184,9 +186,10 @@ const MAX_PACKAGE_CAPABILITIES: usize = 100_000;
 /// read refuses.
 const MAX_CANDIDATE_BINARIES: usize = 10_000;
 
-/// The byte cap on one candidate RPM download, by the size the
-/// binary listing reports: a larger candidate is an error,
-/// never a partial candidate side. Debuginfo and debugsource
+/// The byte cap on one candidate RPM download, enforced
+/// during the stream: a larger candidate is an error, never a
+/// partial candidate side, whatever size the binary listing
+/// reports (or does not report). Debuginfo and debugsource
 /// binaries are excluded before any download (they publish to
 /// the separate debug repository, not the target repository),
 /// so the cap bounds ordinary binaries only.
@@ -224,6 +227,105 @@ fn valid_name_component(value: &str) -> bool {
             .any(|ch| ch.is_whitespace() || ch == '/' || ch == ':')
 }
 
+/// Whether a capability name is well-formed for the
+/// `name [operator EVR]` spelling: a valid component whose
+/// parentheses balance, with no whitespace or operator
+/// spelling outside a parenthesised rich-dependency
+/// expression. A rich dependency is the whole name
+/// parenthesised — `(bash or zsh)`, `(foo >= 1.0 or bar)` —
+/// and legitimately carries spaces and operators inside the
+/// parentheses. A parenthesised non-rich name
+/// (`perl(Foo::Bar)`, `libc.so.6()(64bit)`) carries neither:
+/// whitespace or an operator anywhere in it would make the
+/// emitted string parse as a different capability.
+fn valid_capability_name(name: &str) -> bool {
+    if !valid_component(name) {
+        return false;
+    }
+    // A name opening with a parenthesis is a rich-dependency
+    // expression or malformed: the opening parenthesis must
+    // close at the final character, the inside must be
+    // non-empty, and the parentheses must balance. Spaces and
+    // operators inside are the expression itself.
+    if name.starts_with('(') {
+        let mut depth = 0usize;
+        for (index, ch) in name.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && index + ch.len_utf8() != name.len() {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return depth == 0 && name.len() > 2;
+    }
+    let mut depth = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ if ch.is_whitespace() || matches!(ch, '<' | '>' | '=') => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Whether an EVR string is well-formed: an optional numeric
+/// epoch, a version, and an optional release, each component
+/// unambiguous in the `epoch:version-release` spelling.
+fn valid_evr_string(evr: &str) -> bool {
+    let rest = match evr.split_once(':') {
+        Some((epoch, rest)) => {
+            if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            rest
+        }
+        None => evr,
+    };
+    match rest.split_once('-') {
+        Some((version, release)) => {
+            valid_version_component(version) && valid_version_component(release)
+        }
+        None => valid_version_component(rest),
+    }
+}
+
+/// Whether a whole capability string, as the fileinfo
+/// dependency lists spell it, is well-formed: a capability
+/// name alone, a rich-dependency expression, or
+/// `name operator EVR` with single spaces. Anything else —
+/// a name carrying whitespace or an operator, a second
+/// operator, a malformed EVR — would parse as a different
+/// capability than the one reported.
+fn valid_capability_string(capability: &str) -> bool {
+    if !valid_component(capability) {
+        return false;
+    }
+    if valid_capability_name(capability) {
+        return true;
+    }
+    let mut parts = capability.split(' ');
+    let (Some(name), Some(operator), Some(evr), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    valid_capability_name(name)
+        && matches!(operator, "=" | "<" | ">" | "<=" | ">=")
+        && valid_evr_string(evr)
+}
+
 /// An epoch-version-release string: a non-zero epoch rides in
 /// front, a zero or absent epoch does not.
 fn format_evr(epoch: Option<&str>, version: &str, release: &str) -> String {
@@ -245,7 +347,7 @@ fn format_capability(
     version: Option<&str>,
     release: Option<&str>,
 ) -> Result<String, String> {
-    if !valid_component(name) {
+    if !valid_capability_name(name) {
         return Err(format!(
             "a capability entry carries a malformed name {name:?}"
         ));
@@ -607,7 +709,7 @@ fn parse_primary_full(
             .map_err(|err| malformed(err.to_string()))?;
         match event {
             quick_xml::events::Event::Start(start) => {
-                check_element_attrs(&start).map_err(&malformed)?;
+                check_element_attrs(&start).map_err(malformed)?;
                 if state.capturing.is_some() {
                     return Err(malformed(
                         "a nested element inside a captured field".to_string(),
@@ -626,19 +728,14 @@ fn parse_primary_full(
                         )));
                     }
                     state.root_open = true;
-                    state.expected_packages =
-                        metadata_packages_count(&start).map_err(&malformed)?;
+                    state.expected_packages = metadata_packages_count(&start).map_err(malformed)?;
                 } else if !state.in_package {
                     if tag != "package" {
                         return Err(malformed(format!(
                             "unexpected <{tag}> element in <metadata>"
                         )));
                     }
-                    if metadata_attr(&start, "type")
-                        .map_err(&malformed)?
-                        .as_deref()
-                        != Some("rpm")
-                    {
+                    if metadata_attr(&start, "type").map_err(malformed)?.as_deref() != Some("rpm") {
                         return Err(malformed(
                             "a package row does not declare type=\"rpm\"".to_string(),
                         ));
@@ -681,8 +778,7 @@ fn parse_primary_full(
                                     )));
                                 }
                             } else if tag == "file" {
-                                row.file_kind =
-                                    metadata_attr(&start, "type").map_err(&malformed)?;
+                                row.file_kind = metadata_attr(&start, "type").map_err(malformed)?;
                                 state.capturing = Some(Capture::File);
                             }
                         }
@@ -700,7 +796,7 @@ fn parse_primary_full(
                 }
             }
             quick_xml::events::Event::Empty(empty) => {
-                check_element_attrs(&empty).map_err(&malformed)?;
+                check_element_attrs(&empty).map_err(malformed)?;
                 if state.capturing.is_some() {
                     return Err(malformed(
                         "a nested element inside a captured field".to_string(),
@@ -720,8 +816,7 @@ fn parse_primary_full(
                     }
                     state.root_open = true;
                     state.root_closed = true;
-                    state.expected_packages =
-                        metadata_packages_count(&empty).map_err(&malformed)?;
+                    state.expected_packages = metadata_packages_count(&empty).map_err(malformed)?;
                 } else if !state.in_package {
                     return Err(malformed(format!(
                         "unexpected <{tag}/> element in <metadata>"
@@ -750,9 +845,9 @@ fn parse_primary_full(
                                     ));
                                 }
                                 row.seen_version = true;
-                                row.epoch = metadata_attr(&empty, "epoch").map_err(&malformed)?;
-                                row.version = metadata_attr(&empty, "ver").map_err(&malformed)?;
-                                row.release = metadata_attr(&empty, "rel").map_err(&malformed)?;
+                                row.epoch = metadata_attr(&empty, "epoch").map_err(malformed)?;
+                                row.version = metadata_attr(&empty, "ver").map_err(malformed)?;
+                                row.release = metadata_attr(&empty, "rel").map_err(malformed)?;
                             }
                             "location" => {
                                 if row.seen_location {
@@ -760,7 +855,7 @@ fn parse_primary_full(
                                         "a package row carries two <location> elements".to_string(),
                                     ));
                                 }
-                                if metadata_attr(&empty, "href").map_err(&malformed)?.is_none() {
+                                if metadata_attr(&empty, "href").map_err(malformed)?.is_none() {
                                     return Err(malformed(
                                         "a package row carries a <location> with no href"
                                             .to_string(),
@@ -793,19 +888,19 @@ fn parse_primary_full(
                             let section = capability_section(section).unwrap();
                             let capability = format_capability(
                                 metadata_attr(&empty, "name")
-                                    .map_err(&malformed)?
+                                    .map_err(malformed)?
                                     .as_deref()
                                     .unwrap_or(""),
                                 metadata_attr(&empty, "flags")
-                                    .map_err(&malformed)?
+                                    .map_err(malformed)?
                                     .as_deref(),
                                 metadata_attr(&empty, "epoch")
-                                    .map_err(&malformed)?
+                                    .map_err(malformed)?
                                     .as_deref(),
-                                metadata_attr(&empty, "ver").map_err(&malformed)?.as_deref(),
-                                metadata_attr(&empty, "rel").map_err(&malformed)?.as_deref(),
+                                metadata_attr(&empty, "ver").map_err(malformed)?.as_deref(),
+                                metadata_attr(&empty, "rel").map_err(malformed)?.as_deref(),
                             )
-                            .map_err(&malformed)?;
+                            .map_err(malformed)?;
                             let list = row.capabilities(section);
                             if list.len() >= MAX_PACKAGE_CAPABILITIES {
                                 return Err(malformed(format!(
@@ -828,9 +923,9 @@ fn parse_primary_full(
                 if state.capturing.is_some() {
                     state
                         .capture_text(&xml_unescape(text.as_ref()))
-                        .map_err(&malformed)?;
+                        .map_err(malformed)?;
                 } else {
-                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                    state.stray_text(text.as_ref()).map_err(malformed)?;
                 }
             }
             quick_xml::events::Event::GeneralRef(reference) => {
@@ -841,7 +936,7 @@ fn parse_primary_full(
                             reference.as_ref()
                         ))
                     })?;
-                    state.capture_text(&resolved).map_err(&malformed)?;
+                    state.capture_text(&resolved).map_err(malformed)?;
                 } else if !state.in_package {
                     return Err(malformed(
                         "text outside a package row in <metadata>".to_string(),
@@ -850,9 +945,9 @@ fn parse_primary_full(
             }
             quick_xml::events::Event::CData(text) => {
                 if state.capturing.is_some() {
-                    state.capture_text(text.as_ref()).map_err(&malformed)?;
+                    state.capture_text(text.as_ref()).map_err(malformed)?;
                 } else {
-                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                    state.stray_text(text.as_ref()).map_err(malformed)?;
                 }
             }
             quick_xml::events::Event::End(end) => {
@@ -872,7 +967,7 @@ fn parse_primary_full(
                             "more than {MAX_REPO_PACKAGES} package rows"
                         )));
                     }
-                    rows.push(std::mem::take(&mut row).finish().map_err(&malformed)?);
+                    rows.push(std::mem::take(&mut row).finish().map_err(malformed)?);
                 } else if state.in_package {
                     let Some(open) = state.stack.pop() else {
                         return Err(malformed(format!("an unmatched </{tag}> element")));
@@ -920,10 +1015,10 @@ fn parse_primary_full(
                                     )));
                                 }
                                 let file = repodata_file(value, row.file_kind.as_deref())
-                                    .map_err(&malformed)?;
+                                    .map_err(malformed)?;
                                 row.file_kind = None;
                                 merge_file(&mut row.files, &mut row.file_index, file)
-                                    .map_err(&malformed)?;
+                                    .map_err(malformed)?;
                             }
                         }
                     }
@@ -938,7 +1033,7 @@ fn parse_primary_full(
         }
         buf.clear();
     }
-    state.finish("metadata").map_err(&malformed)?;
+    state.finish("metadata").map_err(malformed)?;
     Ok(rows)
 }
 
@@ -1003,7 +1098,7 @@ fn parse_filelists(
             .map_err(|err| malformed(err.to_string()))?;
         match event {
             quick_xml::events::Event::Start(start) => {
-                check_element_attrs(&start).map_err(&malformed)?;
+                check_element_attrs(&start).map_err(malformed)?;
                 if state.capturing.is_some() {
                     return Err(malformed(
                         "a nested element inside a captured field".to_string(),
@@ -1022,8 +1117,7 @@ fn parse_filelists(
                         )));
                     }
                     state.root_open = true;
-                    state.expected_packages =
-                        metadata_packages_count(&start).map_err(&malformed)?;
+                    state.expected_packages = metadata_packages_count(&start).map_err(malformed)?;
                 } else if !state.in_package {
                     if tag != "package" {
                         return Err(malformed(format!(
@@ -1031,9 +1125,9 @@ fn parse_filelists(
                         )));
                     }
                     row = FilelistsRow {
-                        pkgid: metadata_attr(&start, "pkgid").map_err(&malformed)?,
-                        name: metadata_attr(&start, "name").map_err(&malformed)?,
-                        arch: metadata_attr(&start, "arch").map_err(&malformed)?,
+                        pkgid: metadata_attr(&start, "pkgid").map_err(malformed)?,
+                        name: metadata_attr(&start, "name").map_err(malformed)?,
+                        arch: metadata_attr(&start, "arch").map_err(malformed)?,
                         ..FilelistsRow::default()
                     };
                     state.in_package = true;
@@ -1041,7 +1135,7 @@ fn parse_filelists(
                 } else if state.stack.is_empty() {
                     match tag.as_str() {
                         "file" => {
-                            row.file_kind = metadata_attr(&start, "type").map_err(&malformed)?;
+                            row.file_kind = metadata_attr(&start, "type").map_err(malformed)?;
                             state.capturing = Some(Capture::File);
                             state.captured.clear();
                         }
@@ -1064,7 +1158,7 @@ fn parse_filelists(
                 }
             }
             quick_xml::events::Event::Empty(empty) => {
-                check_element_attrs(&empty).map_err(&malformed)?;
+                check_element_attrs(&empty).map_err(malformed)?;
                 if state.capturing.is_some() {
                     return Err(malformed(
                         "a nested element inside a captured field".to_string(),
@@ -1084,8 +1178,7 @@ fn parse_filelists(
                     }
                     state.root_open = true;
                     state.root_closed = true;
-                    state.expected_packages =
-                        metadata_packages_count(&empty).map_err(&malformed)?;
+                    state.expected_packages = metadata_packages_count(&empty).map_err(malformed)?;
                 } else if !state.in_package {
                     return Err(malformed(format!(
                         "unexpected <{tag}/> element in <filelists>"
@@ -1097,9 +1190,9 @@ fn parse_filelists(
                         ));
                     }
                     row.seen_version = true;
-                    row.epoch = metadata_attr(&empty, "epoch").map_err(&malformed)?;
-                    row.version = metadata_attr(&empty, "ver").map_err(&malformed)?;
-                    row.release = metadata_attr(&empty, "rel").map_err(&malformed)?;
+                    row.epoch = metadata_attr(&empty, "epoch").map_err(malformed)?;
+                    row.version = metadata_attr(&empty, "ver").map_err(malformed)?;
+                    row.release = metadata_attr(&empty, "rel").map_err(malformed)?;
                 } else {
                     return Err(malformed(format!(
                         "unexpected <{tag}/> element in a package row"
@@ -1110,9 +1203,9 @@ fn parse_filelists(
                 if state.capturing.is_some() {
                     state
                         .capture_text(&xml_unescape(text.as_ref()))
-                        .map_err(&malformed)?;
+                        .map_err(malformed)?;
                 } else {
-                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                    state.stray_text(text.as_ref()).map_err(malformed)?;
                 }
             }
             quick_xml::events::Event::GeneralRef(reference) => {
@@ -1123,7 +1216,7 @@ fn parse_filelists(
                             reference.as_ref()
                         ))
                     })?;
-                    state.capture_text(&resolved).map_err(&malformed)?;
+                    state.capture_text(&resolved).map_err(malformed)?;
                 } else if !state.in_package {
                     return Err(malformed(
                         "text outside a package row in <filelists>".to_string(),
@@ -1132,9 +1225,9 @@ fn parse_filelists(
             }
             quick_xml::events::Event::CData(text) => {
                 if state.capturing.is_some() {
-                    state.capture_text(text.as_ref()).map_err(&malformed)?;
+                    state.capture_text(text.as_ref()).map_err(malformed)?;
                 } else {
-                    state.stray_text(text.as_ref()).map_err(&malformed)?;
+                    state.stray_text(text.as_ref()).map_err(malformed)?;
                 }
             }
             quick_xml::events::Event::End(end) => {
@@ -1217,10 +1310,9 @@ fn parse_filelists(
                             return Err(malformed(format!("more than {MAX_REPO_FILES} files")));
                         }
                         let file =
-                            repodata_file(value, row.file_kind.as_deref()).map_err(&malformed)?;
+                            repodata_file(value, row.file_kind.as_deref()).map_err(malformed)?;
                         row.file_kind = None;
-                        merge_file(&mut row.files, &mut row.file_index, file)
-                            .map_err(&malformed)?;
+                        merge_file(&mut row.files, &mut row.file_index, file).map_err(malformed)?;
                     }
                 } else {
                     return Err(malformed(format!(
@@ -1233,7 +1325,7 @@ fn parse_filelists(
         }
         buf.clear();
     }
-    state.finish("filelists").map_err(&malformed)?;
+    state.finish("filelists").map_err(malformed)?;
     Ok(rows)
 }
 
@@ -1317,7 +1409,7 @@ fn join_repodata(
             .map(|(at, file)| (file.path.clone(), at))
             .collect();
         for file in package.files {
-            merge_file(&mut binary.files, &mut index, file).map_err(&malformed)?;
+            merge_file(&mut binary.files, &mut index, file).map_err(malformed)?;
         }
     }
     if let Some(at) = joined.iter().position(|joined| !joined) {
@@ -1346,11 +1438,13 @@ impl<'a> ObsClient<'a> {
     /// where the package, or one of its multibuild flavours,
     /// succeeded in `candidate_project`, carrying the candidate
     /// binaries beside the whole published target repository of
-    /// the same name in `target_project`. No succeeded cell
+    /// the same name in `target_project`. Results naming
+    /// another project never select a cell. No succeeded cell
     /// reads as an empty list.
     ///
     /// Candidate binaries are the cell's `.rpm` files excluding
-    /// `.src.rpm` and the debuginfo/debugsource binaries, which
+    /// the source RPMs (`.src.rpm` and `.nosrc.rpm`) and the
+    /// debuginfo/debugsource binaries, which
     /// publish to the separate debug repository rather than the
     /// target repository and are not part of the judged set.
     /// Each candidate is read through the fileinfo file list
@@ -1368,10 +1462,13 @@ impl<'a> ObsClient<'a> {
     /// repository: the union of the published repodata of the
     /// rpmmd download-on-demand sources reachable through the
     /// target repository's paths and downloads that serve the
-    /// cell. Every architecture row is kept, multilib and
-    /// duplicate name-and-architecture versions included; only
+    /// cell. Every architecture row its download's archfilter
+    /// allows is kept, multilib and duplicate
+    /// name-and-architecture versions included; only
     /// an exact duplicate binary (the same pkgid in two
-    /// sources) is deduplicated, first source winning. Primary
+    /// sources, with identical metadata) is deduplicated,
+    /// first source winning; the same pkgid with differing
+    /// metadata is an error. Primary
     /// and filelists are checksum-verified, parsed whole under
     /// caps, and joined by pkgid, so target files carry their
     /// directory/ghost kind. Per-file digest, link target,
@@ -1414,6 +1511,13 @@ impl<'a> ObsClient<'a> {
         // package and its flavours) that succeeded in each.
         let mut cells: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for result in &results.results {
+            // A result naming another project never selects a
+            // cell: the candidate binaries are read from
+            // `candidate_project`, so a foreign project's
+            // success cannot establish success for this one.
+            if result.project != candidate_project {
+                continue;
+            }
             for status in &result.statuses {
                 let matches = status.package == package
                     || status
@@ -1453,7 +1557,8 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The candidate binaries of one succeeded cell: the
-    /// `.rpm` files (excluding `.src.rpm` and the
+    /// `.rpm` files (excluding the `.src.rpm` and
+    /// `.nosrc.rpm` source RPMs and the
     /// debuginfo/debugsource binaries that publish to the
     /// separate debug repository) of each succeeded package
     /// name, each read through the fileinfo file list and its
@@ -1479,6 +1584,7 @@ impl<'a> ObsClient<'a> {
             for file in self.list_binaries(project, Some(package), repository, arch)? {
                 if file.name.ends_with(".rpm")
                     && !file.name.ends_with(".src.rpm")
+                    && !file.name.ends_with(".nosrc.rpm")
                     && filenames
                         .insert(file.name.clone(), (package.clone(), file.size))
                         .is_some()
@@ -1575,7 +1681,7 @@ impl<'a> ObsClient<'a> {
                 &info.obsoletes,
             ] {
                 for capability in list {
-                    if !valid_component(capability) {
+                    if !valid_capability_string(capability) {
                         return Err(malformed(format!("a malformed capability {capability:?}")));
                     }
                 }
@@ -1584,18 +1690,34 @@ impl<'a> ObsClient<'a> {
             // file (a single binary can pass the transport's
             // in-memory body cap) and only its header is parsed.
             // The destination name is ours, never the server's
-            // filename.
+            // filename. The byte cap is enforced during the
+            // stream, so an absent or understated listing size
+            // cannot stream unbounded to disk; the listing size
+            // check above only fails the read before the
+            // download when it already proves the candidate too
+            // large.
             let dest = dir.path().join(format!("candidate-{index}.rpm"));
-            let downloaded = self
-                .download_binary_to_file(project, &package, repository, arch, &filename, &dest)?;
-            if downloaded > MAX_CANDIDATE_RPM_BYTES {
-                return Err(GeectlError::new(
-                    ErrorKind::ContentTooLarge,
-                    format!(
-                        "the candidate binary {filename:?} in {project}/{repository}/{arch} exceeds the {MAX_CANDIDATE_RPM_BYTES}-byte limit: the candidate side did not fully read"
-                    ),
-                ));
-            }
+            self.download_binary_to_file_capped(
+                project,
+                &package,
+                repository,
+                arch,
+                &filename,
+                &dest,
+                MAX_CANDIDATE_RPM_BYTES,
+            )
+            .map_err(|err| {
+                if err.kind() == ErrorKind::ContentTooLarge {
+                    GeectlError::new(
+                        ErrorKind::ContentTooLarge,
+                        format!(
+                            "the candidate binary {filename:?} in {project}/{repository}/{arch} exceeds the {MAX_CANDIDATE_RPM_BYTES}-byte limit: the candidate side did not fully read"
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
             let header = crate::rpm::read_rpm(&dest).map_err(|err| {
                 if err.kind() == ErrorKind::InternalError {
                     err
@@ -1685,7 +1807,7 @@ impl<'a> ObsClient<'a> {
                         Some(file.owner.clone())
                     },
                 };
-                merge_file(&mut files, &mut file_index, merged).map_err(&malformed)?;
+                merge_file(&mut files, &mut file_index, merged).map_err(malformed)?;
             }
             let header_paths: BTreeSet<&str> =
                 files.iter().map(|file| file.path.as_str()).collect();
@@ -1724,11 +1846,12 @@ impl<'a> ObsClient<'a> {
     /// sources reachable through the repository's paths and
     /// downloads that serve the cell (breadth-first in path
     /// order). Every architecture row a serving source carries
-    /// is kept, multilib and duplicate name-and-architecture
-    /// versions included; only an exact duplicate binary (the
-    /// same pkgid in two sources) is deduplicated, first source
-    /// winning, and the same pkgid naming different binaries in
-    /// two sources is an error. A download for another
+    /// that its archfilter allows is kept, multilib and
+    /// duplicate name-and-architecture versions included; only an exact duplicate binary (the
+    /// same pkgid in two sources, with identical metadata) is
+    /// deduplicated, first source winning, and the same pkgid
+    /// naming a different binary or differing metadata in two
+    /// sources is an error. A download for another
     /// architecture contributes its `noarch` rows only, which
     /// count for every architecture. An archfilter-allowed
     /// source of an unsupported repotype is an error, never
@@ -1749,11 +1872,17 @@ impl<'a> ObsClient<'a> {
             BTreeSet::from([(target_project.to_string(), repository.to_string())]);
         let mut explored = 0usize;
         let mut sources_read = 0usize;
-        // pkgid to the identity it first named: deduplication is
-        // on the exact binary only, and a pkgid that names a
-        // different binary in a later source is contradictory
-        // published metadata, not a first-source guess.
-        let mut seen: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        // pkgid to the index in `binaries` of the binary it
+        // first named: deduplication is on the exact binary
+        // only, and a pkgid that names a different binary —
+        // another identity, or the same identity with
+        // different capability or file metadata — in a later
+        // source is contradictory published metadata, not a
+        // first-source guess that drops a conflict or file
+        // row. The index keeps `seen` from holding a third
+        // copy of every binary beside the source cache and
+        // the output.
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut binaries: Vec<RepoBinary> = Vec::new();
         while let Some((node_project, node_repository)) = queue.pop_front() {
             explored += 1;
@@ -1821,10 +1950,13 @@ impl<'a> ObsClient<'a> {
                 // The archfilter decides whether the source
                 // serves this cell: a source filtered to other
                 // architectures (and not serving `noarch`) is not
-                // part of this cell's published repository. A
-                // serving source's rows are kept whole below,
-                // multilib included: the archfilter gates the
-                // source, not the rows it publishes.
+                // part of this cell's published repository. It
+                // also gates each row below, as in
+                // `published_version`: a negated architecture
+                // (e.g. `x86_64,-noarch`) excludes that
+                // architecture's rows even from a serving
+                // source, while allowed multilib rows are
+                // retained.
                 if !archfilter_allows(download.archfilter.as_deref(), arch)
                     && !archfilter_allows(download.archfilter.as_deref(), "noarch")
                 {
@@ -1862,26 +1994,28 @@ impl<'a> ObsClient<'a> {
                     if !whole && binary.arch != "noarch" {
                         continue;
                     }
-                    let identity = (binary.name.clone(), binary.arch.clone(), binary.evr.clone());
+                    if !archfilter_allows(download.archfilter.as_deref(), &binary.arch) {
+                        continue;
+                    }
                     match seen.get(&source.pkgid) {
-                        Some(first) if *first != identity => {
+                        Some(&first) if binaries[first] != *binary => {
                             return Err(GeectlError::new(
                                 ErrorKind::ServerError,
                                 format!(
-                                    "the published target repository carries pkgid {:?} as both {} {} {} and {} {} {}: the union is contradictory",
+                                    "the published target repository carries pkgid {:?} as both {} {} {} and {} {} {} with differing metadata: the union is contradictory",
                                     source.pkgid,
-                                    first.0,
-                                    first.1,
-                                    first.2,
-                                    identity.0,
-                                    identity.1,
-                                    identity.2
+                                    binaries[first].name,
+                                    binaries[first].arch,
+                                    binaries[first].evr,
+                                    binary.name,
+                                    binary.arch,
+                                    binary.evr
                                 ),
                             ));
                         }
                         Some(_) => {}
                         None => {
-                            seen.insert(source.pkgid.clone(), identity);
+                            seen.insert(source.pkgid.clone(), binaries.len());
                             binaries.push(binary.clone());
                         }
                     }
@@ -2171,6 +2305,36 @@ mod tests {
             format_capability("(bash or zsh)", None, None, None, None).unwrap(),
             "(bash or zsh)"
         );
+        // Whitespace or an operator outside a parenthesised
+        // rich-dependency expression makes the spelling
+        // ambiguous: a judge parsing `name [operator EVR]`
+        // would read a different capability.
+        assert!(format_capability("foo bar", None, None, None, None).is_err());
+        assert!(format_capability("foo = 1", None, None, None, None).is_err());
+        assert!(format_capability("foo=1", None, None, None, None).is_err());
+        assert!(format_capability("foo<2", Some("EQ"), None, Some("1"), None).is_err());
+        assert!(format_capability("perl(Foo Bar)", None, None, None, None).is_err());
+        assert!(format_capability("(bash or zsh", None, None, None, None).is_err());
+        assert!(format_capability("bash)", None, None, None, None).is_err());
+        // Parenthesised non-rich names, sonames, and file names
+        // stay valid, as does a rich expression carrying
+        // operators inside the parentheses.
+        assert_eq!(
+            format_capability("perl(Foo::Bar)", None, None, None, None).unwrap(),
+            "perl(Foo::Bar)"
+        );
+        assert_eq!(
+            format_capability("libc.so.6()(64bit)", None, None, None, None).unwrap(),
+            "libc.so.6()(64bit)"
+        );
+        assert_eq!(
+            format_capability("/bin/bash", None, None, None, None).unwrap(),
+            "/bin/bash"
+        );
+        assert_eq!(
+            format_capability("(foo >= 1.0 or bar)", None, None, None, None).unwrap(),
+            "(foo >= 1.0 or bar)"
+        );
     }
 
     #[test]
@@ -2416,7 +2580,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
-                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-5.3.21-1.1.src.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-5.3.21-1.1.src.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"bash-5.3.21-1.1.nosrc.rpm\" size=\"100\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
             )
             .with_get(
                 "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
@@ -2705,6 +2869,55 @@ mod tests {
                 ("zsh", "noarch", "5.9-1.1"),
             ]
         );
+    }
+
+    #[test]
+    fn merged_repo_same_pkgid_with_differing_metadata_is_an_error() {
+        // The same pkgid with the same identity but different
+        // capability or file metadata in a second source is
+        // contradictory published metadata for one exact
+        // binary, never a first-source guess that drops a
+        // conflict or file row from the judged target.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let build = |primary_b: String, filelists_b: String| {
+            let http = candidate_http().with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(
+                    "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/><download arch=\"x86_64\" url=\"https://download.example.com/b\" repotype=\"rpmmd\"/>",
+                ),
+            );
+            let http = with_source(
+                http,
+                "https://download.example.com/a",
+                &primary_doc(&rows),
+                &filelists_doc(&rows),
+            );
+            with_source(
+                http,
+                "https://download.example.com/b",
+                &primary_b,
+                &filelists_b,
+            )
+        };
+        // A conflicts entry only the second source carries.
+        let primary_b = primary_doc(&rows).replace(
+            "<format/>",
+            "<format><rpm:conflicts><rpm:entry name=\"oldbash\"/></rpm:conflicts></format>",
+        );
+        let http = build(primary_b, filelists_doc(&rows));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("contradictory"), "{}", err.context);
+        // A file only the second source carries.
+        let filelists_b = filelists_doc(&rows).replace("/usr/share/bash", "/usr/share/other");
+        let http = build(primary_doc(&rows), filelists_b);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap_err();
+        assert!(err.context.contains("contradictory"), "{}", err.context);
     }
 
     #[test]
@@ -3017,6 +3230,178 @@ mod tests {
             .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
             .unwrap_err();
         assert!(err.context.contains("outside the cell"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_candidate_download_cap_bounds_absent_or_understated_size() {
+        // The listing size is absent in one cell and understated
+        // in the other; the download itself is capped during
+        // the stream (the fake models the transport refusing an
+        // over-cap body), so the candidate read fails with the
+        // typed kind naming the binary instead of streaming
+        // unbounded to disk.
+        for listing in [
+            "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" mtime=\"1\"/></binarylist>",
+            "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                    "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                    listing,
+                )
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                    CANDIDATE_FILEINFO,
+                )
+                .with_get_to_file_cap_error(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+            assert!(
+                err.context.contains("bash-5.3.21-1.1.x86_64.rpm")
+                    && err.context.contains("exceeds"),
+                "{}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn merged_repo_candidate_malformed_capability_is_an_error() {
+        // A fileinfo capability carrying whitespace outside a
+        // rich-dependency expression (or a second operator)
+        // would parse as a different capability: malformed,
+        // never passed through to the judge.
+        for requires in ["foo bar", "foo = 1 = 2", "foo = 1-2-3"] {
+            let fileinfo = CANDIDATE_FILEINFO.replace(
+                "<requires>libc.so.6()(64bit)</requires>",
+                &format!("<requires>{requires}</requires>"),
+            );
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                    "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                    "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                    &fileinfo,
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+                .unwrap_err();
+            assert!(
+                err.context.contains("malformed capability"),
+                "{requires}: {}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn merged_repo_foreign_project_result_does_not_select_a_cell() {
+        // A succeeded status in a foreign project must not
+        // establish success for the candidate project: the
+        // candidate binaries are read from the candidate
+        // project, so only its own results select cells. The
+        // foreign aarch64 success beside the local x86_64
+        // success selects no second cell (no aarch64 listing
+        // is registered, so grouping it would error), and a
+        // foreign success alone is an empty answer.
+        let rows = [("bash", "x86_64", "5.3.20", "11.1")];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result><result project=\"home:bob\" repository=\"standard\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash",
+                "<binarylist><binary filename=\"bash-5.3.21-1.1.x86_64.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                CANDIDATE_FILEINFO,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/home:alice/standard/x86_64/bash/bash-5.3.21-1.1.x86_64.rpm",
+                &candidate_rpm(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                &target_meta(
+                    "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+                ),
+            );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        assert_eq!(cells[0].arch, "x86_64");
+        // Foreign success alone: no cell, target never read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/home:alice/_result?package=bash&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:bob\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"bash\" code=\"succeeded\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn merged_repo_archfilter_applies_per_binary_row() {
+        // A mixed source under `x86_64,i586,-noarch`: the
+        // explicitly excluded noarch row must not enter the
+        // target (it could supply an unavailable dependency
+        // to installcheck), while the allowed i586 multilib
+        // row is retained beside x86_64.
+        let rows = [
+            ("bash", "x86_64", "5.3.20", "11.1"),
+            ("bash-doc", "noarch", "5.3.20", "11.1"),
+            ("bash", "i586", "5.3.20", "11.1"),
+        ];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"><archfilter>x86_64,i586,-noarch</archfilter></download>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        let target: Vec<(&str, &str)> = cells[0]
+            .target
+            .iter()
+            .map(|binary| (binary.name.as_str(), binary.arch.as_str()))
+            .collect();
+        assert_eq!(target, vec![("bash", "x86_64"), ("bash", "i586")]);
     }
 
     #[test]
