@@ -245,10 +245,9 @@ fn render_services(services: &Option<Vec<ServiceDef>>) -> Result<String, GeectlE
                 .map(|service| {
                     vec![
                         service.name.clone(),
-                        if service.mode.is_empty() {
-                            "-".to_string()
-                        } else {
-                            service.mode.clone()
+                        match service.mode.as_deref() {
+                            None | Some("") => "-".to_string(),
+                            Some(mode) => mode.to_string(),
                         },
                         if service.params.is_empty() {
                             "-".to_string()
@@ -460,7 +459,7 @@ mod tests {
         vec![
             ServiceDef {
                 name: "download_url".to_string(),
-                mode: String::new(),
+                mode: None,
                 params: vec![ServiceParam {
                     name: "url".to_string(),
                     value: "https://example.com/foo-1.0.tar.gz".to_string(),
@@ -469,7 +468,13 @@ mod tests {
             },
             ServiceDef {
                 name: "set_version".to_string(),
-                mode: "manual".to_string(),
+                mode: Some("manual".to_string()),
+                params: vec![],
+                comments: vec![],
+            },
+            ServiceDef {
+                name: "tar_scm".to_string(),
+                mode: Some(String::new()),
                 params: vec![],
                 comments: vec![],
             },
@@ -492,6 +497,10 @@ mod tests {
             "https://example.com/foo-1.0.tar.gz"
         );
         assert_eq!(payload["services"][1]["mode"], "manual");
+        // An absent mode is JSON null, not an empty string;
+        // a stored empty mode is the empty string, not null.
+        assert_eq!(payload["services"][0]["mode"], serde_json::Value::Null);
+        assert_eq!(payload["services"][2]["mode"], "");
         assert_eq!(
             payload["services"][0]["comments"],
             json!(["fetched upstream\nfrom the mirror"])
@@ -512,7 +521,7 @@ mod tests {
     fn list_renders_multiline_comment_with_indented_continuation() {
         let services = vec![ServiceDef {
             name: "download_url".to_string(),
-            mode: String::new(),
+            mode: None,
             params: vec![],
             comments: vec!["first line\nsecond line".to_string()],
         }];
@@ -524,7 +533,7 @@ mod tests {
     fn list_skips_whitespace_only_comments() {
         let services = vec![ServiceDef {
             name: "download_url".to_string(),
-            mode: String::new(),
+            mode: None,
             params: vec![],
             comments: vec!["   ".to_string()],
         }];
@@ -696,13 +705,19 @@ mod tests {
         for service in &payload {
             let name = service["name"].as_str().expect("name is a string");
             assert!(text.contains(name), "list text misses name {name}:\n{text}");
-            // An empty mode renders as `-`, not as an empty field:
-            // only a non-empty mode is an identifying field the text
-            // must carry, so the contains-check skips it; the `-`
-            // itself is pinned by the exact-row asserts below.
-            let mode = service["mode"].as_str().expect("mode is a string");
-            if !mode.is_empty() {
-                assert!(text.contains(mode), "list text misses mode {mode}:\n{text}");
+            // An absent mode is JSON null and a stored empty
+            // mode is `""`; both render as `-`, not as an empty
+            // field. Only a stored non-empty mode is an
+            // identifying field the text must carry, so the
+            // contains-check skips the other two; the `-` itself
+            // is pinned by the exact-row asserts below.
+            match service["mode"].as_str() {
+                Some(mode) if !mode.is_empty() => {
+                    assert!(text.contains(mode), "list text misses mode {mode}:\n{text}");
+                }
+                Some("") => {}
+                None => assert!(service["mode"].is_null(), "absent mode is null: {service}"),
+                Some(_) => unreachable!(),
             }
             for param in service["params"].as_array().expect("params is an array") {
                 let pair = format!(
@@ -731,14 +746,16 @@ mod tests {
                 }
             }
         }
-        // Empty mode and empty params render as `-`: the rows pin it
-        // exactly, so a renderer dropping the placeholder fails here.
+        // Absent mode, empty mode, and empty params render as
+        // `-`: the rows pin it exactly, so a renderer dropping
+        // the placeholder fails here.
         let rows: Vec<&str> = text.lines().collect();
         assert_eq!(
             rows[1],
             "download_url -      url=https://example.com/foo-1.0.tar.gz"
         );
         assert_eq!(rows[2], "set_version  manual -");
+        assert_eq!(rows[3], "tar_scm      -      -");
 
         let state = ServiceState {
             code: ServiceCode::Failed,
