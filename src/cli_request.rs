@@ -49,9 +49,11 @@
 //! `request show <id>`. In `show`, the accepted revision renders but
 //! the acceptinfo hashes and origin project/package do not — they stay
 //! in the JSON payload. `show` also reports the request's staleness:
-//! whether each submit action's pinned source still matches its
-//! source's current files, with the `geectl request refile ...`
-//! command when a source moved on and a refile path exists. The
+//! whether each judged action's pinned source still matches
+//! its source's current files, with the refile command
+//! (`geectl request refile ...` or
+//! `geectl request refile-maintenance-incident ...`) when a source
+//! moved on and one command reproduces the whole request. The
 //! staleness `current_srcmd5` stays in the JSON payload, like the
 //! acceptinfo hashes. `--with-history` enriches the JSON payload
 //! only; the table never renders history. Action texts are one-line
@@ -4424,6 +4426,7 @@ fn action_json(action: &RequestAction) -> Value {
             source_rev,
             target_project,
             target_package,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -4434,6 +4437,7 @@ fn action_json(action: &RequestAction) -> Value {
             "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
+            "target_release_project": target_release_project,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
             "makeoriginolder": makeoriginolder,
             "acceptinfo": acceptinfo.as_ref().map(accept_info_json),
@@ -4542,7 +4546,7 @@ fn comment_json(comment: &RequestComment) -> Value {
 }
 
 /// The staleness object of `request show`: the overall verdict plus
-/// one entry per submit action that carries a source.
+/// one entry per submit, maintenance, or release action.
 fn staleness_json(staleness: &RequestStaleness) -> Value {
     json!({
         "verdict": staleness.verdict.as_str(),
@@ -4651,9 +4655,9 @@ fn render_request_text(request: &Request) -> String {
 }
 
 /// The staleness lines of `request show`: the overall verdict, then
-/// one line per submit action that carries a source — the pinned and
-/// current revisions, and the refile command when the source moved
-/// on and a refile path exists.
+/// one line per submit, maintenance, or release action — the pinned and
+/// current revisions, and the refile command when a source moved
+/// on and one command reproduces the whole request.
 fn render_staleness_text(staleness: &RequestStaleness) -> String {
     let mut lines = vec![match staleness.verdict {
         RequestStalenessVerdict::NotChecked => match &staleness.reason {
@@ -4663,7 +4667,10 @@ fn render_staleness_text(staleness: &RequestStaleness) -> String {
         verdict => format!("staleness: {}", verdict.as_str()),
     }];
     for action in &staleness.actions {
-        let coords = format!("{}/{}", action.source_project, action.source_package);
+        let coords = match &action.source_package {
+            Some(package) => format!("{}/{}", action.source_project, package),
+            None => action.source_project.clone(),
+        };
         let mut line = match action.verdict {
             RequestStalenessVerdict::Unknown => {
                 let reason = action.reason.as_deref().unwrap_or("lookup failed");
@@ -4803,6 +4810,7 @@ fn action_text(action: &RequestAction) -> String {
             source_rev,
             target_project,
             target_package,
+            target_release_project,
             sourceupdate,
             makeoriginolder,
             acceptinfo,
@@ -4812,6 +4820,9 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(release_project) = target_release_project {
+                line.push_str(&format!(" (release project {release_project})"));
+            }
             if let Some(rev) = source_rev {
                 line.push_str(&format!(" (source rev {rev})"));
             }
@@ -5905,7 +5916,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::obs::payload::change_devel_command;
-    use crate::obs::request::refile_command;
+    use crate::obs::request::{SubmitOptions, refile_command, refile_maintenance_incident_command};
     use crate::obs::test_support::{FakeHttp, RestoreVar, basic_credentials};
     use crate::obs::{ActionStaleness, FreshnessOutcome, parse_comments, parse_request};
     use clap::Parser;
@@ -6000,15 +6011,26 @@ mod tests {
         // carries the same values.
         // The refile command comes from the real generator, so
         // the golden can never drift from what `request show`
-        // emits for these inputs (a plain home:<user> source
-        // keeps the source: --without-cleanup).
-        let refile = refile_command(42, "home:alice", "foo", Some("devel:example"), Some("foo"))
-            .expect("fixture has a refile path");
+        // emits for these inputs (no sourceupdate keeps the
+        // source: --without-cleanup).
+        let refile = refile_command(
+            42,
+            "home:alice",
+            "foo",
+            Some("devel:example"),
+            Some("foo"),
+            SubmitOptions {
+                sourceupdate: None,
+                updatelink: false,
+                makeoriginolder: false,
+            },
+        )
+        .expect("fixture has a refile path");
         let staleness = RequestStaleness {
             verdict: RequestStalenessVerdict::Stale,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: Some("43".to_string()),
                 current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
@@ -6050,7 +6072,7 @@ mod tests {
             verdict: RequestStalenessVerdict::Fresh,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: Some("42".to_string()),
                 current_srcmd5: Some("ffffffffffffffffffffffffffffffff".to_string()),
@@ -6070,7 +6092,7 @@ mod tests {
             verdict: RequestStalenessVerdict::Fresh,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: Some("42".to_string()),
                 current_srcmd5: Some("ffffffffffffffffffffffffffffffff".to_string()),
@@ -6104,7 +6126,7 @@ mod tests {
             verdict: RequestStalenessVerdict::Unknown,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: Some("43".to_string()),
                 current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
@@ -6122,7 +6144,7 @@ mod tests {
             verdict: RequestStalenessVerdict::Unknown,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: None,
                 current_srcmd5: None,
@@ -6139,6 +6161,33 @@ mod tests {
     }
 
     #[test]
+    fn staleness_whole_project_pin_renders_project_without_package() {
+        // A whole-project maintenance pin names no package: the
+        // JSON package is null and the text line names the project
+        // alone, never a fabricated package.
+        let staleness = RequestStaleness {
+            verdict: RequestStalenessVerdict::Unknown,
+            actions: vec![ActionStaleness {
+                source_project: "openSUSE:Maintenance:1".to_string(),
+                source_package: None,
+                pinned_rev: Some("42".to_string()),
+                current_rev: None,
+                current_srcmd5: None,
+                verdict: RequestStalenessVerdict::Unknown,
+                reason: Some("pinned revision names no source package".to_string()),
+                refile: None,
+            }],
+            reason: None,
+        };
+        let payload = staleness_json(&staleness);
+        assert_eq!(payload["actions"][0]["source_package"], Value::Null);
+        assert_eq!(
+            render_staleness_text(&staleness),
+            "staleness: unknown\nstaleness openSUSE:Maintenance:1: unknown (pinned rev 42; pinned revision names no source package)"
+        );
+    }
+
+    #[test]
     fn staleness_text_for_stale_action_with_reason_is_one_parenthetical() {
         // The no-refile reason joins the revisions in the one
         // parenthetical, not a second one after it.
@@ -6146,7 +6195,7 @@ mod tests {
             verdict: RequestStalenessVerdict::Stale,
             actions: vec![ActionStaleness {
                 source_project: "home:alice".to_string(),
-                source_package: "foo".to_string(),
+                source_package: Some("foo".to_string()),
                 pinned_rev: Some("42".to_string()),
                 current_rev: Some("43".to_string()),
                 current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
@@ -6194,6 +6243,25 @@ mod tests {
         assert!(
             text.contains("action 1: maintenance_incident home:adrianSuSE:branches:OBS_Maintained:build -> openSUSE:Maintenance (source rev abc123) (cleanup)"),
             "text must show the project alone: {text}"
+        );
+    }
+
+    #[test]
+    fn maintenance_incident_release_project_renders_in_json_and_text() {
+        // The incident's explicit release project is part of its
+        // destination: the JSON carries it and the text names it,
+        // so neither format drops where the update releases into.
+        let xml = "<request creator=\"alice\" id=\"107539\">\n  <action type=\"maintenance_incident\">\n    <source project=\"home:alice\" package=\"foo\" rev=\"abc123\" />\n    <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n  </action>\n  <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" />\n</request>";
+        let request = parse_request(xml).expect("incident with a release project parses");
+        let payload = request_json(&request);
+        assert_eq!(
+            payload["actions"][0]["target_release_project"],
+            "openSUSE:Backports:SLE-15-SP7:Update"
+        );
+        let text = render_request_text(&request);
+        assert!(
+            text.contains("action 1: maintenance_incident home:alice/foo -> openSUSE:Maintenance (release project openSUSE:Backports:SLE-15-SP7:Update) (source rev abc123)"),
+            "text must name the release project: {text}"
         );
     }
 
@@ -8146,17 +8214,35 @@ mod tests {
         // The exact argv the staleness refile renders parses with
         // the real top-level clap definition — including the global
         // `--live` trailing the subcommand — and yields the
-        // coordinates it was rendered from. A plain home:<user>
-        // source keeps the source; a branch subproject cleans up.
-        for (source_project, without_cleanup) in
-            [("home:alice", true), ("home:alice:branches:foo", false)]
-        {
+        // coordinates it was rendered from. Cleanup follows the
+        // action options: update (or none) keeps the source, even
+        // from a branch subproject; cleanup deletes it, even from
+        // a plain home:<user> source.
+        for (source_project, sourceupdate, without_cleanup) in [
+            ("home:alice", None, true),
+            (
+                "home:alice:branches:devel:example",
+                Some(crate::obs::SourceUpdate::Update),
+                true,
+            ),
+            ("home:alice", Some(crate::obs::SourceUpdate::Cleanup), false),
+            (
+                "home:alice:branches:foo",
+                Some(crate::obs::SourceUpdate::Cleanup),
+                false,
+            ),
+        ] {
             let command = refile_command(
                 42,
                 source_project,
                 "foo",
                 Some("devel:example"),
                 Some("foo"),
+                SubmitOptions {
+                    sourceupdate,
+                    updatelink: false,
+                    makeoriginolder: false,
+                },
             )
             .expect("refile path exists");
             let argv = shell_split(&command);
@@ -8177,6 +8263,48 @@ mod tests {
                     other => panic!("unexpected request command: {other:?}"),
                 },
                 other => panic!("unexpected top-level command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_refile_maintenance_incident_command_parses_as_refile() {
+        // The exact argv a stale maintenance incident renders parses
+        // with the real top-level clap definition — every package,
+        // the release project when the incident names one, the
+        // cleanup choice, the supersede id, and the global
+        // `--live` trailing the subcommand.
+        for with_cleanup in [false, true] {
+            for release_project in [None, Some("openSUSE:Backports:SLE-15-SP7:Update")] {
+                let command = refile_maintenance_incident_command(
+                    42,
+                    "home:alice",
+                    &["foo".to_string(), "bar".to_string()],
+                    "openSUSE:Maintenance",
+                    release_project,
+                    with_cleanup,
+                );
+                let argv = shell_split(&command);
+                let cli = crate::cli::Cli::try_parse_from(argv).expect("rendered command parses");
+                assert!(cli.live, "rendered command carries --live");
+                match cli.command {
+                    Some(crate::cli::Command::Request { command }) => match *command {
+                        RequestCommand::RefileMaintenanceIncident {
+                            incident,
+                            supersede,
+                        } => {
+                            assert_eq!(incident.source_project, "home:alice");
+                            assert_eq!(incident.source_package, ["foo", "bar"]);
+                            assert_eq!(incident.target_project, "openSUSE:Maintenance");
+                            assert_eq!(incident.release_project.as_deref(), release_project);
+                            assert_eq!(incident.description, "MSG");
+                            assert_eq!(incident.with_cleanup, with_cleanup);
+                            assert_eq!(supersede, "42");
+                        }
+                        other => panic!("unexpected request command: {other:?}"),
+                    },
+                    other => panic!("unexpected top-level command: {other:?}"),
+                }
             }
         }
     }

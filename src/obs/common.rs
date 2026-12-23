@@ -2506,13 +2506,14 @@ mod tests {
 
     #[test]
     fn parse_request_ids_for_action_filters_release_project() {
-        let body = "<collection matches=\"2\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let body = "<collection matches=\"3\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"3\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.5:Update\" /></action><state name=\"new\" /></request></collection>";
         // The server's incident identity includes the release project:
-        // only the same one counts for a filing that names one. A
-        // filing without a release project matches only a stored
-        // action with no release project: request 1 carries another
-        // release project, so it is a different incident, not a
-        // duplicate to supersede.
+        // only the same one counts for a filing that names one —
+        // request 3 names a different explicit project, so presence
+        // alone never matches it. A filing without a release project
+        // matches only a stored action with no release project:
+        // requests 1 and 3 carry one, so they are different
+        // incidents, not duplicates to supersede.
         assert_eq!(
             parse_request_ids_for_action(
                 body,
@@ -2532,6 +2533,16 @@ mod tests {
             )
             .unwrap(),
             vec!["2".to_string()]
+        );
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_incident",
+                ActionShape::ReleaseProject(Some("openSUSE:Leap:15.5:Update")),
+                None
+            )
+            .unwrap(),
+            vec!["3".to_string()]
         );
     }
 

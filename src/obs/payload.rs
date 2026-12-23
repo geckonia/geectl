@@ -4998,16 +4998,17 @@ impl<'a> SrFiling<'a> {
     /// Check the named request a maintenance refile supersedes names
     /// the payload's target: it must be an open (`new` or `review`)
     /// maintenance incident request whose incident actions all name
-    /// the payload's target project and one of its source packages.
-    /// Anything else — another target, another package, another action
-    /// type, a closed state — refuses the refile before anything is
-    /// filed, so a refile can never supersede a request aimed at
-    /// another incident with it. The source project may differ: a
-    /// refile from a re-branched source names the same target. The
-    /// release project cannot be checked here: the parsed action
-    /// carries none, so the target and source package are the check.
-    /// Live-only: the read runs after the dry-run branch, so a dry-run
-    /// plan lists the supersede without reading the old request.
+    /// the payload's target project, its release project exactly
+    /// (an explicit one beside none is another destination: the
+    /// server would resolve the unnamed side itself), and one of
+    /// its source packages. Anything else — another target, another
+    /// release project, another package, another action type, a
+    /// closed state — refuses the refile before anything is filed,
+    /// so a refile can never supersede a request aimed at another
+    /// incident with it. The source project may differ: a refile
+    /// from a re-branched source names the same target. Live-only:
+    /// the read runs after the dry-run branch, so a dry-run plan
+    /// lists the supersede without reading the old request.
     fn validate_refile_maintenance_old_id(
         &self,
         payload: &MaintenanceIncidentPayload,
@@ -5018,19 +5019,23 @@ impl<'a> SrFiling<'a> {
             RequestAction::MaintenanceIncident {
                 source_package,
                 target_project,
+                target_release_project,
                 ..
-            } => Some((source_package, target_project)),
+            } => Some((source_package, target_project, target_release_project)),
             _ => None,
         });
         let names_target = {
             let mut any = false;
             let mut all = true;
-            for (source_package, target_project) in incident_actions {
+            for (source_package, target_project, target_release_project) in incident_actions {
                 any = true;
                 let package_matches = source_package
                     .as_deref()
                     .is_some_and(|package| payload.source_packages.iter().any(|p| p == package));
-                if target_project != &payload.target_project || !package_matches {
+                if target_project != &payload.target_project
+                    || target_release_project.as_deref() != payload.target_releaseproject()
+                    || !package_matches
+                {
                     all = false;
                 }
             }
@@ -5040,28 +5045,48 @@ impl<'a> SrFiling<'a> {
             &request,
             old_id,
             "maintenance incident",
-            &format!(
-                "from {}/{} to {}",
-                payload.source_project,
-                payload.source_packages.join(", "),
-                payload.target_project
-            ),
+            &match payload.target_releaseproject() {
+                Some(release_project) => format!(
+                    "from {}/{} to {} (release project {release_project})",
+                    payload.source_project,
+                    payload.source_packages.join(", "),
+                    payload.target_project
+                ),
+                None => format!(
+                    "from {}/{} to {}",
+                    payload.source_project,
+                    payload.source_packages.join(", "),
+                    payload.target_project
+                ),
+            },
             names_target,
             || match request.actions.iter().find_map(|action| match action {
                 RequestAction::MaintenanceIncident {
                     source_project,
                     source_package,
                     target_project,
+                    target_release_project,
                     ..
-                } => Some((source_project, source_package, target_project)),
+                } => Some((
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_release_project,
+                )),
                 _ => None,
             }) {
-                Some((source_project, source_package, target_project)) => match source_package {
-                    Some(source_package) => {
-                        format!("{source_project}/{source_package} to {target_project}")
+                Some((source_project, source_package, target_project, target_release_project)) => {
+                    let source = match source_package {
+                        Some(source_package) => format!("{source_project}/{source_package}"),
+                        None => source_project.clone(),
+                    };
+                    match target_release_project {
+                        Some(release_project) => format!(
+                            "{source} to {target_project} (release project {release_project})"
+                        ),
+                        None => format!("{source} to {target_project}"),
                     }
-                    None => format!("{source_project} to {target_project}"),
-                },
+                }
                 None => "no maintenance incident action".to_string(),
             },
         )
@@ -7011,11 +7036,9 @@ impl<'a> SrFiling<'a> {
     /// An open maintenance incident request already targeting any
     /// of the payload's sources is superseded with the
     /// new one, like osc — but only the authenticated user's own
-    /// (one check per source package); a filing without a release
-    /// project supersedes any open incident for the same source
-    /// package and target, whatever release project it resolved
-    /// to — that over-supersedes the narrow cases where the
-    /// link-derived release project differs. A foreign open incident
+    /// (one check per source package). The release project is
+    /// matched exactly: a filing without one matches only a stored
+    /// incident with no release project. A foreign open incident
     /// still refuses the filing, and with token credentials (no
     /// username) any open incident refuses. After the create the
     /// sweep re-reads the open incidents and supersedes any own
@@ -23965,6 +23988,105 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("1397357"), "error names the old id");
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_old_id_for_another_release_project() {
+        // The release project is part of the incident's
+        // destination: a refile naming none beside an explicit one,
+        // an explicit one beside none, or a different explicit one
+        // would supersede the old incident with a filing whose
+        // destination selection differs, so it refuses before
+        // anything is filed. The matching release project refiles.
+        // The two-explicit row pins the guard to comparing project
+        // names, not only presence.
+        for (payload, old_release, refused) in [
+            (incident_payload(), Some("openSUSE:Leap:15.6:Update"), true),
+            (incident_payload_with_release_project(), None, true),
+            (
+                incident_payload_with_release_project(),
+                Some("openSUSE:Leap:15.5:Update"),
+                true,
+            ),
+            (
+                incident_payload_with_release_project(),
+                Some("openSUSE:Leap:15.6:Update"),
+                false,
+            ),
+        ] {
+            let release = match old_release {
+                Some(project) => format!(" releaseproject=\"{project}\""),
+                None => String::new(),
+            };
+            let search_url = action_match_url(
+                "maintenance_incident",
+                &[
+                    "source/@package='foo'",
+                    "target/@project='openSUSE:Maintenance'",
+                ],
+            );
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/request/1397357?withhistory=1",
+                    &format!(
+                        "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\"{release} /></action><state name=\"new\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>"
+                    ),
+                )
+                .with_get(
+                    &search_url,
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with_post(
+                    "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                    "<request id=\"1400001\" creator=\"alice\"></request>",
+                )
+                .with_post(
+                    "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                    "<status code=\"ok\" />",
+                );
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let registry = ValidatorRegistry::new();
+            let filing = SrFiling::new(&obs, &dry, registry);
+            let result = filing.refile_maintenance_incident(&payload, "1397357");
+            if refused {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                // The diagnostic names both destinations' release
+                // projects: the filing's when it names one, the old
+                // request's when it carries one — two mentions only
+                // when both sides name one explicitly.
+                if let Some(project) = payload.target_releaseproject() {
+                    assert!(
+                        err.context.contains(&format!(
+                            "to openSUSE:Maintenance (release project {project}): request 1397357"
+                        )),
+                        "error names the filing release project: {}",
+                        err.context
+                    );
+                }
+                if let Some(project) = old_release {
+                    assert!(
+                        err.context.contains(&format!(
+                            "is new for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance (release project {project})"
+                        )),
+                        "error names the old release project: {}",
+                        err.context
+                    );
+                }
+                let mentions = err.context.matches("(release project").count();
+                let expected = usize::from(payload.target_releaseproject().is_some())
+                    + usize::from(old_release.is_some());
+                assert_eq!(mentions, expected, "diagnostic: {}", err.context);
+                // Refused on the old-id read alone: no dedup search,
+                // no filing POST, no supersede.
+                assert_eq!(http.get_calls().len(), 1);
+                assert!(http.post_calls().is_empty(), "nothing filed: {err}");
+            } else {
+                assert!(result.is_ok(), "matching release project refiles");
+                assert_eq!(http.post_calls().len(), 2);
+            }
+        }
     }
 
     #[test]
