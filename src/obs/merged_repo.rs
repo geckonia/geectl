@@ -218,9 +218,9 @@ pub struct RepoSnapshot {
 /// One judged merged-repo cell: the candidate binaries built for
 /// one repository/architecture cell beside the whole published
 /// target repository of the same name in the target project:
-/// every architecture row the published repodata carries,
-/// multilib and duplicate name-and-architecture versions
-/// included.
+/// every installable architecture row the published repodata
+/// carries (source `src`/`nosrc` rows excluded), multilib and
+/// duplicate name-and-architecture versions included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MergedRepoCell {
@@ -564,8 +564,14 @@ fn merge_file(
 
 /// The file a repodata `<file>` element reports: the `type`
 /// attribute names the kind (`dir`, `ghost`, or absent for a
-/// plain file); any other type is malformed.
+/// plain file); any other type is malformed. The path itself
+/// must be a valid component, the same check the candidate
+/// fileinfo and header paths pass: an embedded control
+/// character is malformed metadata, never a judged file.
 fn repodata_file(path: String, kind: Option<&str>) -> Result<RepoFile, String> {
+    if !valid_component(&path) {
+        return Err(format!("a file carries a malformed path {path:?}"));
+    }
     let (is_dir, ghost) = match kind {
         None => (Some(false), Some(false)),
         Some("dir") => (Some(true), Some(false)),
@@ -1655,8 +1661,10 @@ impl<'a> ObsClient<'a> {
     /// repository: the union of the published repodata of the
     /// rpmmd download-on-demand sources reachable through the
     /// target repository's paths and downloads that serve the
-    /// cell. Every architecture row its download's archfilter
-    /// allows is kept, multilib and duplicate
+    /// cell. Every installable architecture row its download's
+    /// archfilter allows is kept (source `src`/`nosrc` rows are
+    /// not installable and never enter the target set),
+    /// multilib and duplicate
     /// name-and-architecture versions included; only
     /// an exact duplicate binary (the same pkgid in two
     /// sources, with identical metadata) is deduplicated,
@@ -1950,12 +1958,13 @@ impl<'a> ObsClient<'a> {
                     header.name, header.arch, header_evr
                 )));
             }
+            // Prerequires merge into requires, first occurrence
+            // winning and output order preserved: the set-based
+            // `dedup` below does both, so extending is the whole
+            // merge — a membership scan of the growing vector
+            // would be quadratic in the prerequire count.
             let mut requires = info.requires;
-            for prerequire in info.prerequires {
-                if !requires.contains(&prerequire) {
-                    requires.push(prerequire);
-                }
-            }
+            requires.extend(info.prerequires);
             // The fileinfo paths and the header paths must be
             // the same set. An empty fileinfo file list beside a
             // non-empty header list is the signature of a server
@@ -2124,8 +2133,9 @@ impl<'a> ObsClient<'a> {
     /// the repository's paths and downloads that serve `arch`,
     /// with the snapshot identity attached from the same
     /// repomd documents whose checksums this read verified.
-    /// Every architecture row a serving source carries that
-    /// its archfilter allows is kept, multilib and duplicate
+    /// Every installable architecture row a serving source
+    /// carries that its archfilter allows is kept (source
+    /// `src`/`nosrc` rows excluded), multilib and duplicate
     /// name-and-architecture versions included; only an exact
     /// duplicate binary (the same pkgid in two sources, with
     /// identical metadata) is deduplicated, first source
@@ -2168,8 +2178,9 @@ impl<'a> ObsClient<'a> {
     /// published repodata of the download-on-demand sources
     /// reachable through the repository's paths and downloads
     /// that serve the cell (breadth-first in path order).
-    /// Every architecture row a serving source carries that
-    /// its archfilter allows is kept, multilib and duplicate
+    /// Every installable architecture row a serving source
+    /// carries that its archfilter allows is kept (source
+    /// `src`/`nosrc` rows excluded), multilib and duplicate
     /// name-and-architecture versions included; only an exact
     /// duplicate binary (the same pkgid in two sources, with
     /// identical metadata) is deduplicated, first source
@@ -2232,6 +2243,13 @@ impl<'a> ObsClient<'a> {
                 .is_none_or(|download_arch| download_arch == arch);
             for source_binary in &cached.binaries {
                 let binary = &source_binary.binary;
+                // Source rows are not installable: their
+                // provides must not satisfy installcheck, so
+                // they never enter the target set, whatever
+                // the download architecture or archfilter says.
+                if binary.arch == "src" || binary.arch == "nosrc" {
+                    continue;
+                }
                 if !whole && binary.arch != "noarch" {
                     continue;
                 }
@@ -2934,6 +2952,23 @@ mod tests {
             )
             .is_err()
         );
+        // A file path carrying an embedded control character,
+        // on either side: the candidate paths refuse these, and
+        // a malformed target path must not enter the judged
+        // file set either.
+        assert!(
+            parse_primary(
+                &primary_fixture().replace("<file>/bin/bash</file>", "<file>/usr/bin/a\nb</file>")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_lists(
+                &filelists_fixture()
+                    .replace("<file>/bin/bash</file>", "<file>/usr/bin/a\nb</file>")
+            )
+            .is_err()
+        );
         // A package name carrying whitespace.
         assert!(
             parse_primary(
@@ -2976,7 +3011,7 @@ mod tests {
         )
     }
 
-    const CANDIDATE_FILEINFO: &str = "<fileinfo filename=\"bash-5.3.21-1.1.x86_64.rpm\"><name>bash</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch><provides>bash = 5.3.21-1.1</provides><requires>libc.so.6()(64bit)</requires><prerequires>/bin/sh</prerequires><conflicts>oldbash</conflicts><filelist>/bin/bash</filelist><filelist>/etc/bash.bashrc</filelist><filelist>/etc/bash_completion.d</filelist><filelist>/run/bash.pid</filelist><filelist>/usr/bin/bash-link</filelist></fileinfo>";
+    const CANDIDATE_FILEINFO: &str = "<fileinfo filename=\"bash-5.3.21-1.1.x86_64.rpm\"><name>bash</name><version>5.3.21</version><release>1.1</release><arch>x86_64</arch><provides>bash = 5.3.21-1.1</provides><requires>libc.so.6()(64bit)</requires><prerequires>libc.so.6()(64bit)</prerequires><prerequires>/bin/sh</prerequires><prerequires>/bin/sh</prerequires><conflicts>oldbash</conflicts><filelist>/bin/bash</filelist><filelist>/etc/bash.bashrc</filelist><filelist>/etc/bash_completion.d</filelist><filelist>/run/bash.pid</filelist><filelist>/usr/bin/bash-link</filelist></fileinfo>";
 
     /// The candidate side of the merged-repo fake: `home:alice`
     /// built `bash` successfully for standard/x86_64 (and
@@ -3578,6 +3613,48 @@ mod tests {
             .unwrap_err();
         assert!(err.context.contains("deb repository"), "{}", err.context);
         assert!(err.context.contains("not established"), "{}", err.context);
+    }
+
+    #[test]
+    fn merged_repo_target_excludes_source_rows() {
+        // A matching download architecture with no archfilter
+        // serves the whole repository, but `src` and `nosrc`
+        // rows are not installable: their provides must not
+        // satisfy installcheck, so they never enter the target
+        // set beside the binary rows.
+        let rows = [
+            ("bash", "x86_64", "5.3.20", "11.1"),
+            ("bash", "src", "5.3.20", "11.1"),
+            ("bash", "nosrc", "5.3.20", "11.1"),
+            ("bash-doc", "noarch", "5.3.20", "11.1"),
+        ];
+        let http = candidate_http().with_get(
+            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+            &target_meta(
+                "<download arch=\"x86_64\" url=\"https://download.example.com/a\" repotype=\"rpmmd\"/>",
+            ),
+        );
+        let http = with_source(
+            http,
+            "https://download.example.com/a",
+            &primary_doc(&rows),
+            &filelists_doc(&rows),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cells = client
+            .merged_repo_cells("home:alice", "bash", "openSUSE:Tumbleweed")
+            .unwrap();
+        let target: Vec<(&str, &str)> = cells[0]
+            .target
+            .iter()
+            .map(|binary| (binary.name.as_str(), binary.arch.as_str()))
+            .collect();
+        assert_eq!(target, vec![("bash", "x86_64"), ("bash-doc", "noarch")]);
+        // The standalone snapshot excludes them the same way.
+        let snapshot = client
+            .target_repo_snapshot("openSUSE:Tumbleweed", "standard", "x86_64")
+            .unwrap();
+        assert_eq!(snapshot.binaries.len(), 2);
     }
 
     #[test]
