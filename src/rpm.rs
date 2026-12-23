@@ -65,6 +65,11 @@ const MAX_HEADER_TAG_COUNT: u32 = 1_000_000;
 
 /// Header tags the audit reads.
 const TAG_NAME: u32 = 1000;
+const TAG_VERSION: u32 = 1001;
+const TAG_RELEASE: u32 = 1002;
+const TAG_EPOCH: u32 = 1003;
+const TAG_ARCH: u32 = 1022;
+const TAG_FILEDIGESTS: u32 = 1035;
 const TAG_PROVIDENAME: u32 = 1047;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
@@ -90,7 +95,7 @@ const RPM_TYPE_STRING_ARRAY: u32 = 8;
 const RPM_TYPE_I18NSTRING: u32 = 9;
 
 /// The ghost bit of the file flags (`RPMFILE_GHOST`).
-const FLAG_GHOST: u32 = 64;
+pub(crate) const FLAG_GHOST: u32 = 64;
 
 fn invalid(message: String) -> GeectlError {
     GeectlError::new(ErrorKind::InvalidInput, message)
@@ -120,6 +125,11 @@ pub struct RpmFile {
     pub owner: String,
     /// The file group (the `FILEGROUPNAME` value).
     pub group: String,
+    /// The file digest (the `FILEDIGESTS` value as recorded,
+    /// without its algorithm tag), when the header carries one
+    /// for this file. Directories and symlinks record an empty
+    /// digest, which reads as `None`.
+    pub digest: Option<String>,
 }
 
 /// An RPM read from disk: the header data the audit needs.
@@ -127,6 +137,17 @@ pub struct RpmFile {
 pub struct RpmPackage {
     /// The package name (`%{NAME}`).
     pub name: String,
+    /// The package architecture (`%{ARCH}`), when the header
+    /// carries it.
+    pub arch: Option<String>,
+    /// The package epoch, when the header carries it.
+    pub epoch: Option<String>,
+    /// The package version (`%{VERSION}`), when the header
+    /// carries it.
+    pub version: Option<String>,
+    /// The package release (`%{RELEASE}`), when the header
+    /// carries it.
+    pub release: Option<String>,
     /// The file it was read from.
     pub path: PathBuf,
     /// The SONAMEs rpm recorded, sorted and deduplicated.
@@ -701,6 +722,26 @@ fn read_tag<T>(
     }
 }
 
+/// Read one optional string tag: absent (or empty) is `None`, a
+/// present tag the crate cannot decode is an error, like the
+/// file-list tags `read_tag` reads.
+fn read_string_tag(
+    path: &Path,
+    name: &str,
+    tag: u32,
+    read: impl FnOnce() -> Result<String, rpm::Error>,
+) -> Result<Option<String>, GeectlError> {
+    match read() {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(rpm::Error::TagNotFound(_)) => Ok(None),
+        Err(_) => Err(invalid(format!(
+            "{}: RPM tag {name} ({tag}) is present but unparsable",
+            path.display()
+        ))),
+    }
+}
+
 /// The name of a file-list tag, for error messages.
 fn file_list_tag_name(tag: u32) -> &'static str {
     match tag {
@@ -714,6 +755,11 @@ fn file_list_tag_name(tag: u32) -> &'static str {
         TAG_FILEGROUPNAME => "groupnames",
         TAG_NAME => "name",
         TAG_PROVIDENAME => "provides",
+        TAG_FILEDIGESTS => "file digests",
+        TAG_VERSION => "version",
+        TAG_RELEASE => "release",
+        TAG_EPOCH => "epoch",
+        TAG_ARCH => "arch",
         _ => "file list",
     }
 }
@@ -1025,6 +1071,40 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             .get_entry_data_as_string_array(IndexTag::RPMTAG_FILEGROUPNAME)
             .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
     })?;
+    let digests: Vec<String> = read_tag(path, "FILEDIGESTS", TAG_FILEDIGESTS, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_FILEDIGESTS)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
+    // The identity tags are optional in this read (the audit
+    // needs only the name), but a present one must decode: a
+    // caller cross-checking the header identity against another
+    // source must not read a corrupt tag as an absent one.
+    let arch = read_string_tag(path, "ARCH", TAG_ARCH, || {
+        meta.header
+            .get_entry_data_as_string(IndexTag::RPMTAG_ARCH)
+            .map(str::to_owned)
+    })?;
+    let version = read_string_tag(path, "VERSION", TAG_VERSION, || {
+        meta.header
+            .get_entry_data_as_string(IndexTag::RPMTAG_VERSION)
+            .map(str::to_owned)
+    })?;
+    let release = read_string_tag(path, "RELEASE", TAG_RELEASE, || {
+        meta.header
+            .get_entry_data_as_string(IndexTag::RPMTAG_RELEASE)
+            .map(str::to_owned)
+    })?;
+    let epoch = match meta.header.get_entry_data_as_u32(IndexTag::RPMTAG_EPOCH) {
+        Ok(epoch) => Some(epoch.to_string()),
+        Err(rpm::Error::TagNotFound(_)) => None,
+        Err(_) => {
+            return Err(invalid(format!(
+                "{}: RPM tag EPOCH ({TAG_EPOCH}) is present but unparsable",
+                path.display()
+            )));
+        }
+    };
     // Any file-list tag without basenames is a partial tag set,
     // not a package with no files: DIRNAMES is never compared to
     // anything else, so a lone DIRNAMES would otherwise read as
@@ -1037,7 +1117,8 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             || !flags.is_empty()
             || !linktos.is_empty()
             || !usernames.is_empty()
-            || !groupnames.is_empty())
+            || !groupnames.is_empty()
+            || !digests.is_empty())
     {
         return Err(invalid(format!(
             "{}: RPM file list tags present without basenames",
@@ -1073,6 +1154,16 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             path.display()
         )));
     }
+    // The digest tag is optional the same way: absent reads as
+    // no digests, a present tag must agree on length.
+    if meta.header.entry_is_present(IndexTag::RPMTAG_FILEDIGESTS)
+        && digests.len() != basenames.len()
+    {
+        return Err(invalid(format!(
+            "{}: RPM file list tags disagree on length",
+            path.display()
+        )));
+    }
     if basenames.len() > 1_000_000 {
         return Err(invalid(format!(
             "{}: RPM file list implausibly large ({} files)",
@@ -1095,6 +1186,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             flags: flags[index],
             owner: usernames.get(index).cloned().unwrap_or_default(),
             group: groupnames.get(index).cloned().unwrap_or_default(),
+            digest: digests
+                .get(index)
+                .filter(|digest| !digest.is_empty())
+                .cloned(),
             is_dir: false,
             is_symlink: false,
             link_target: linktos[index].clone(),
@@ -1106,6 +1201,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     }
     Ok(RpmPackage {
         name: name.to_owned(),
+        arch,
+        epoch,
+        version,
+        release,
         path: path.to_path_buf(),
         sonames: sonames_from_provides(&provides),
         files,
@@ -1794,7 +1893,7 @@ pub(crate) fn build_rpm(name: &str, provides: &[&str], files: &[(&str, u16, &str
         .iter()
         .map(|(path, mode, target)| (*path, *mode, 0, *target, "root", "root"))
         .collect();
-    build_rpm_impl(name, provides, &full, false, true)
+    build_rpm_impl(name, provides, &full, false, true, None, None)
 }
 
 /// Build a minimal RPM with a non-empty signature header, so the
@@ -1810,7 +1909,7 @@ pub(crate) fn build_rpm_signed(
         .iter()
         .map(|(path, mode, target)| (*path, *mode, 0, *target, "root", "root"))
         .collect();
-    build_rpm_impl(name, provides, &full, true, true)
+    build_rpm_impl(name, provides, &full, true, true, None, None)
 }
 
 /// Build a minimal RPM file in memory carrying file flags: a lead,
@@ -1830,7 +1929,43 @@ pub(crate) fn build_rpm_with_flags(
         .iter()
         .map(|(path, mode, flag, target)| (*path, *mode, *flag, *target, "root", "root"))
         .collect();
-    build_rpm_impl(name, provides, &full, false, true)
+    build_rpm_impl(name, provides, &full, false, true, None, None)
+}
+
+/// Build a minimal RPM carrying the identity tags (arch, epoch,
+/// version, release) and per-file digests beside the file list:
+/// the merged-repo candidate cross-check reads those. The file
+/// tuple is path, mode, flags, link target, digest.
+///
+/// Test-only: the merged-repo tests reuse it for candidate
+/// fixtures.
+#[cfg(test)]
+pub(crate) fn build_rpm_with_identity(
+    name: &str,
+    arch: &str,
+    epoch: Option<u32>,
+    version: &str,
+    release: &str,
+    provides: &[&str],
+    files: &[(&str, u16, u32, &str, &str)],
+) -> Vec<u8> {
+    let full: Vec<(&str, u16, u32, &str, &str, &str)> = files
+        .iter()
+        .map(|(path, mode, flag, target, _digest)| (*path, *mode, *flag, *target, "root", "root"))
+        .collect();
+    let digests: Vec<String> = files
+        .iter()
+        .map(|(_path, _mode, _flag, _target, digest)| (*digest).to_string())
+        .collect();
+    build_rpm_impl(
+        name,
+        provides,
+        &full,
+        false,
+        true,
+        Some((arch, epoch, version, release)),
+        Some(digests),
+    )
 }
 
 /// Build a minimal RPM with no file-list tags at all: only the
@@ -1838,7 +1973,7 @@ pub(crate) fn build_rpm_with_flags(
 /// a package that ships no files.
 #[cfg(test)]
 pub(crate) fn build_rpm_without_file_tags(name: &str, provides: &[&str]) -> Vec<u8> {
-    build_rpm_impl(name, provides, &[], false, false)
+    build_rpm_impl(name, provides, &[], false, false, None, None)
 }
 
 #[cfg(test)]
@@ -1848,6 +1983,8 @@ fn build_rpm_impl(
     files: &[(&str, u16, u32, &str, &str, &str)],
     signed: bool,
     file_tags: bool,
+    identity: Option<(&str, Option<u32>, &str, &str)>,
+    digests: Option<Vec<String>>,
 ) -> Vec<u8> {
     let mut dirnames: Vec<String> = Vec::new();
     let mut basenames: Vec<String> = Vec::new();
@@ -1954,6 +2091,17 @@ fn build_rpm_impl(
         put_string_array(&mut store, &mut entries, TAG_FILELINKTOS, &linktos);
         put_string_array(&mut store, &mut entries, TAG_FILEUSERNAME, &usernames);
         put_string_array(&mut store, &mut entries, TAG_FILEGROUPNAME, &groupnames);
+        if let Some(digests) = &digests {
+            put_string_array(&mut store, &mut entries, TAG_FILEDIGESTS, digests);
+        }
+    }
+    if let Some((arch, epoch, version, release)) = identity {
+        put_string(&mut store, &mut entries, TAG_ARCH, arch);
+        put_string(&mut store, &mut entries, TAG_VERSION, version);
+        put_string(&mut store, &mut entries, TAG_RELEASE, release);
+        if let Some(epoch) = epoch {
+            put_i32_array(&mut store, &mut entries, TAG_EPOCH, &[epoch as i32]);
+        }
     }
     let mut out: Vec<u8> = Vec::new();
     let mut lead = [0u8; 96];
@@ -2098,6 +2246,38 @@ mod tests {
         assert!(package.files[1].is_symlink);
         assert_eq!(package.files[1].mode, SYMLINK);
         assert_eq!(package.files[1].link_target, "libmupdf.so.28.1");
+    }
+
+    #[test]
+    fn rpm_round_trip_reads_identity_and_digests() {
+        let bytes = build_rpm_with_identity(
+            "bash",
+            "x86_64",
+            Some(2),
+            "5.3.21",
+            "1.1",
+            &["bash = 5.3.21-1.1"],
+            &[
+                ("/bin/bash", REGULAR, 0, "", "abc123"),
+                ("/etc/bash_completion.d", DIRECTORY, 0, "", ""),
+            ],
+        );
+        let package = read_bytes(&bytes).unwrap();
+        assert_eq!(package.arch.as_deref(), Some("x86_64"));
+        assert_eq!(package.epoch.as_deref(), Some("2"));
+        assert_eq!(package.version.as_deref(), Some("5.3.21"));
+        assert_eq!(package.release.as_deref(), Some("1.1"));
+        assert_eq!(package.files[0].digest.as_deref(), Some("abc123"));
+        // An empty recorded digest (directories, symlinks) is
+        // no digest, never an empty-string digest.
+        assert_eq!(package.files[1].digest, None);
+        // A header without the identity tags reads them absent.
+        let plain = round_trip("bash", &[], &[("/bin/bash", REGULAR, "")]);
+        assert_eq!(plain.arch, None);
+        assert_eq!(plain.epoch, None);
+        assert_eq!(plain.version, None);
+        assert_eq!(plain.release, None);
+        assert_eq!(plain.files[0].digest, None);
     }
 
     #[test]
@@ -2939,6 +3119,7 @@ mod tests {
             flags,
             owner: owner.to_string(),
             group: group.to_string(),
+            digest: None,
             is_dir: (mode as u32 & 0o170000) == 0o040000,
             is_symlink: (mode as u32 & 0o170000) == 0o120000,
             link_target: link.to_string(),
