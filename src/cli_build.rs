@@ -5798,6 +5798,7 @@ mod tests {
                 required_by: vec![],
             }],
             recommends_ext: vec![],
+            filelist: vec![],
             supplements_ext: vec![ExtDependency {
                 dep: "foo-base".to_string(),
                 provided_by: vec![],

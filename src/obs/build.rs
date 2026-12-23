@@ -1578,6 +1578,14 @@ pub struct FileInfo {
     /// The dependencies the file supplements, with the package
     /// providing each one (`fileinfo_ext` view only).
     pub supplements_ext: Vec<ExtDependency>,
+    /// The paths the file carries, one `<filelist>` element per
+    /// path. Only present when the read requested the file list
+    /// ([`ObsClient::fileinfo_with_filelist`]); a plain
+    /// [`ObsClient::fileinfo`] read leaves it empty, which does
+    /// not mean the file carries no paths. The server reports
+    /// plain paths only: no directory, ghost, digest, mode, link
+    /// target, or owner metadata rides along.
+    pub filelist: Vec<String>,
 }
 
 /// One dependency in a `fileinfo_ext` view, with its resolution.
@@ -1835,9 +1843,10 @@ fn parse_ext_dependency(element: &str, name: &str) -> Result<ExtDependency, Geec
 /// dependency without a `dep`, or a non-numeric size/mtime — is a
 /// server error, never an empty fileinfo. The `provided_by` element
 /// is read under both spellings: the backend writes `<providedby>`,
-/// the API docs name it `<provided_by>`. `filelist` is only present
-/// with `withfilelist`, which geectl never requests, so it is not
-/// read.
+/// the API docs name it `<provided_by>`. With `withfilelist=1` the
+/// document also carries one `<filelist>` element per path the
+/// file carries, plain paths only; those read into
+/// [`FileInfo::filelist`].
 pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
     let body = body.trim();
     // A malformed fileinfo response still fails closed, but the error
@@ -1915,6 +1924,7 @@ pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
             requires_ext: Vec::new(),
             recommends_ext: Vec::new(),
             supplements_ext: Vec::new(),
+            filelist: Vec::new(),
         });
     }
     let inner = &after_open[end + 1..];
@@ -1995,6 +2005,7 @@ pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
         requires_ext,
         recommends_ext,
         supplements_ext,
+        filelist: list("filelist")?,
     })
 }
 
@@ -5132,6 +5143,38 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         ext: bool,
     ) -> Result<FileInfo, GeectlError> {
+        self.fileinfo_inner(project, package, repository, arch, filename, ext, false)
+    }
+
+    /// [`ObsClient::fileinfo`] with the file list: the plain view
+    /// plus `withfilelist=1`, so [`FileInfo::filelist`] carries
+    /// one plain path per entry the file carries. The paths carry
+    /// no directory, ghost, digest, mode, link target, or owner
+    /// metadata — the server reports none of it here. Requires
+    /// OBS credentials. A 404 is an error (the file does not
+    /// exist).
+    pub fn fileinfo_with_filelist(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+    ) -> Result<FileInfo, GeectlError> {
+        self.fileinfo_inner(project, package, repository, arch, filename, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fileinfo_inner(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        ext: bool,
+        with_filelist: bool,
+    ) -> Result<FileInfo, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
@@ -5141,10 +5184,14 @@ impl<'a> ObsClient<'a> {
         }
         self.require_build_credentials()?;
         let view = if ext { "fileinfo_ext" } else { "fileinfo" };
+        let mut pairs: Vec<(&str, &str)> = vec![("view", view)];
+        if with_filelist {
+            pairs.push(("withfilelist", "1"));
+        }
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, filename],
-            &[("view", view)],
+            &pairs,
         );
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_fileinfo(&body)
@@ -14531,6 +14578,25 @@ mod tests {
         assert!(parsed.requires_ext.is_empty());
         assert!(parsed.recommends_ext.is_empty());
         assert!(parsed.supplements_ext.is_empty());
+        assert!(parsed.filelist.is_empty());
+    }
+
+    #[test]
+    fn parse_fileinfo_reads_the_filelist_paths() {
+        // `withfilelist=1` carries one `<filelist>` element per
+        // path, plain paths only.
+        let parsed = parse_fileinfo(
+            "<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><name>foo</name><filelist>/usr/bin/foo</filelist><filelist>/etc/foo.conf</filelist><filelist>/usr/share/doc/packages/foo</filelist></fileinfo>",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.filelist,
+            vec![
+                "/usr/bin/foo".to_string(),
+                "/etc/foo.conf".to_string(),
+                "/usr/share/doc/packages/foo".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -14998,6 +15064,25 @@ mod tests {
         assert_eq!(info.requires_ext.len(), 1);
         assert_eq!(info.requires_ext[0].provided_by.len(), 1);
         assert_eq!(info.requires_ext[0].provided_by[0].name, "glibc");
+    }
+
+    #[test]
+    fn fileinfo_with_filelist_requests_the_paths() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm?view=fileinfo&withfilelist=1",
+            "<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><name>foo</name><filelist>/usr/bin/foo</filelist></fileinfo>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let info = client
+            .fileinfo_with_filelist(
+                "testproject",
+                "foo",
+                "standard",
+                "x86_64",
+                "foo-1.0-1.x86_64.rpm",
+            )
+            .unwrap();
+        assert_eq!(info.filelist, vec!["/usr/bin/foo".to_string()]);
     }
 
     #[test]
