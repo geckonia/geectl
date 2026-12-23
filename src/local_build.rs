@@ -18310,7 +18310,7 @@ exit 0
             let client = ObsClient::with_credentials(
                 &http,
                 Credentials::Bearer {
-                    token: "test-token".to_string(),
+                    token: "test-token".into(),
                 },
             )
             .unwrap();

@@ -409,7 +409,10 @@ fn live_credentials() -> Credentials {
         std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
     let password =
         std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
-    Credentials::Basic { username, password }
+    Credentials::Basic {
+        username,
+        password: password.into(),
+    }
 }
 
 /// A client for the live instance, authenticated with the
@@ -458,7 +461,7 @@ fn gitea_token() -> String {
         .credentials()
         .expect("reading the Gitea token from the environment")
     {
-        Credentials::Bearer { token } => token,
+        Credentials::Bearer { token } => token.expose().to_string(),
         _ => panic!("the provisioned Gitea token must resolve to a Bearer"),
     }
 }
@@ -1169,7 +1172,7 @@ fn create_user_token_raw(http: &UreqClient, base: &str, username: &str, password
             &body,
             &Credentials::Basic {
                 username: username.to_string(),
-                password: password.to_string(),
+                password: password.into(),
             },
         )
         .expect("POST /api/v1/users/{username}/tokens on the Gitea instance");
@@ -1188,7 +1191,7 @@ fn delete_user_raw(http: &UreqClient, base: &str, username: &str, admin_token: &
     let _ = http.delete(
         &format!("{base}/api/v1/admin/users/{username}"),
         &Credentials::Bearer {
-            token: admin_token.to_string(),
+            token: admin_token.into(),
         },
     );
 }
@@ -1210,7 +1213,7 @@ impl<'a> LiveUser<'a> {
             http,
             base: base.to_string(),
             username: username.to_string(),
-            admin_token: admin_token.to_string(),
+            admin_token: admin_token.into(),
         }
     }
 }
@@ -1277,7 +1280,7 @@ fn live_geectl_both(
     let mut cmd = common::geectl_isolated(dir.path());
     if let Some(base) = obs_base {
         let (username, password) = match live_credentials() {
-            Credentials::Basic { username, password } => (username, password),
+            Credentials::Basic { username, password } => (username, password.expose().to_string()),
             _ => unreachable!("live credentials are Basic"),
         };
         cmd.env("GEECTL_OBS_URL", base)
@@ -1786,7 +1789,7 @@ fn create_commit_raw(
     );
     let created = if existing_sha.is_some() {
         let credentials = Credentials::Bearer {
-            token: gitea_token(),
+            token: gitea_token().into(),
         };
         http.put_json_with(&url, &body.to_string(), &credentials)
             .expect("PUT the contents API on the Gitea instance")
@@ -3544,7 +3547,7 @@ fn e2e_flow_gitea_submit_from_a_renamed_fork() {
         &format!("{base}/api/v1/repos/{owner}/{target}"),
         &format!(r#"{{"name": "{renamed}"}}"#),
         &Credentials::Bearer {
-            token: gitea_token(),
+            token: gitea_token().into(),
         },
     )
     .expect("rename the fork on the Gitea instance");

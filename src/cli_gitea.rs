@@ -3231,7 +3231,7 @@ mod tests {
             http,
             "https://example.com",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -4953,7 +4953,10 @@ mod tests {
             crate::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
         let password =
             crate::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
-        let credentials = Credentials::Basic { username, password };
+        let credentials = Credentials::Basic {
+            username,
+            password: password.into(),
+        };
         let http: &'static UreqClient =
             Box::leak(Box::new(UreqClient::new(Timeout::default()).ok()?));
         let obs = ObsClient::with_base_and_credentials(http, &base, credentials.clone()).ok()?;
@@ -5246,7 +5249,7 @@ mod tests {
         }
         let credentials = Credentials::Basic {
             username: "Admin".to_string(),
-            password: "opensuse".to_string(),
+            password: "opensuse".into(),
         };
         let http: &'static UreqClient =
             Box::leak(Box::new(UreqClient::new(Timeout::default()).unwrap()));

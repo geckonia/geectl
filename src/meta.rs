@@ -520,7 +520,7 @@ mod tests {
 
     fn bearer() -> Credentials {
         Credentials::Bearer {
-            token: ["test", "token"].join("-"),
+            token: ["test", "token"].join("-").into(),
         }
     }
 

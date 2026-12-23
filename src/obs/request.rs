@@ -9900,7 +9900,7 @@ mod tests {
         let client = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();

@@ -73,6 +73,84 @@ use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::sync::OnceLock;
 
+/// A secret credential value: a password, a token, an API key.
+///
+/// The wrapper is the boundary that keeps a secret out of logs,
+/// errors, and debug output by construction: it has no `Display`,
+/// its `Debug` is always `[redacted]`, it does not serialize, and
+/// the value is reachable only through [`SecretValue::expose`],
+/// called where the credential crosses the wire (an
+/// `Authorization` header, a token query parameter the API
+/// requires) or where the user explicitly asked to see a token
+/// they just created. Everything else — descriptors, errors,
+/// warnings — carries variable names and logins, never this type.
+///
+/// Constructing one from a `String` or `&str` is allowed (a caller
+/// handing geectl a credential it already holds); formatting one
+/// is not.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SecretValue(String);
+
+impl SecretValue {
+    /// The secret itself, for the wire boundary only. Every call
+    /// site is a place the value leaves the process or is shown
+    /// to the user on request; a new call site needs that
+    /// justification in review.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the secret is empty, without exposing it.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[redacted]")
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(value: String) -> Self {
+        SecretValue(value)
+    }
+}
+
+impl From<&str> for SecretValue {
+    fn from(value: &str) -> Self {
+        SecretValue(value.to_string())
+    }
+}
+
+/// Comparison without exposure: a test (or a caller checking a
+/// credential it already holds) can compare against a known value
+/// without the secret entering a format string — a failed
+/// `assert_eq!` prints the redacted `Debug`, never the value.
+impl PartialEq<str> for SecretValue {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SecretValue {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Parsing a secret from a command-line flag: infallible, the
+/// value is validated where it is used, and the wrapper keeps it
+/// out of the derived `Debug` of the parsed command.
+impl std::str::FromStr for SecretValue {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(SecretValue(value.to_string()))
+    }
+}
+
 /// The credentials a provider supplies, as data. The HTTP client applies
 /// them to a request; the provider never touches a request itself.
 ///
@@ -85,9 +163,12 @@ pub enum Credentials {
     /// No credentials configured.
     None,
     /// Username and password, sent as HTTP Basic auth.
-    Basic { username: String, password: String },
+    Basic {
+        username: String,
+        password: SecretValue,
+    },
     /// An API token, sent as a Bearer token.
-    Bearer { token: String },
+    Bearer { token: SecretValue },
     /// An SSH key, for git operations only. It cannot authenticate an
     /// HTTP request — the HTTP client refuses it (see `http.rs`).
     SshKey { path: PathBuf },
@@ -1005,7 +1086,7 @@ fn has_control_chars(value: &str) -> bool {
 /// corrupt a token that ends in one (and empty a whitespace-only
 /// token). The token itself is never included in the error — it is a
 /// secret.
-pub fn validate_bearer_token(token: &str) -> Result<String, GeectlError> {
+pub fn validate_bearer_token(token: &str) -> Result<SecretValue, GeectlError> {
     let token = token.trim_end_matches(['\r', '\n']);
     if token.trim().is_empty() {
         return Err(GeectlError::new(
@@ -1019,13 +1100,13 @@ pub fn validate_bearer_token(token: &str) -> Result<String, GeectlError> {
             "bearer token contains control characters",
         ));
     }
-    Ok(token.to_string())
+    Ok(SecretValue(token.to_string()))
 }
 
 /// Validate an SCM personal access token: surrounding whitespace is
 /// trimmed (a paste artifact, not part of the token); what remains
 /// must be non-empty and free of control characters.
-fn validate_scm_token(token: &str) -> Result<String, GeectlError> {
+fn validate_scm_token(token: &str) -> Result<SecretValue, GeectlError> {
     let token = token.trim();
     if token.is_empty() {
         return Err(GeectlError::new(
@@ -1039,7 +1120,7 @@ fn validate_scm_token(token: &str) -> Result<String, GeectlError> {
             "SCM token contains control characters",
         ));
     }
-    Ok(token.to_string())
+    Ok(SecretValue(token.to_string()))
 }
 
 /// Validate a Basic username: non-empty, no control characters, no
@@ -1075,7 +1156,7 @@ fn validate_basic_username(username: &str) -> Result<String, GeectlError> {
 /// and is kept. An empty (or whitespace-only) password is never a real
 /// credential: fail fast here instead of sending "user:" and getting a
 /// 401 at the first request.
-fn validate_basic_password(password: &str) -> Result<String, GeectlError> {
+fn validate_basic_password(password: &str) -> Result<SecretValue, GeectlError> {
     let password = password.trim_end_matches(['\r', '\n']);
     if password.trim().is_empty() {
         return Err(GeectlError::new(
@@ -1089,13 +1170,16 @@ fn validate_basic_password(password: &str) -> Result<String, GeectlError> {
             "basic auth password contains control characters",
         ));
     }
-    Ok(password.to_string())
+    Ok(SecretValue(password.to_string()))
 }
 
 /// Validate Basic credentials (username + password). The two fields
 /// are validated separately so a failure names the field that failed;
 /// see the per-field validators.
-pub fn validate_basic(username: &str, password: &str) -> Result<(String, String), GeectlError> {
+pub fn validate_basic(
+    username: &str,
+    password: &str,
+) -> Result<(String, SecretValue), GeectlError> {
     Ok((
         validate_basic_username(username)?,
         validate_basic_password(password)?,
@@ -1597,7 +1681,7 @@ fn read_secret_file(path: &Path, read_file: FileReader<'_>) -> Result<String, Ge
 /// descriptor can never name a source the resolver did not
 /// read.
 struct SecretSource {
-    value: String,
+    value: SecretValue,
     source_var: String,
     file_path: Option<PathBuf>,
 }
@@ -1624,7 +1708,7 @@ fn resolve_secret_source(
     }
     if let Some(value) = value {
         return Ok(Some(SecretSource {
-            value,
+            value: SecretValue(value),
             source_var: value_var.to_string(),
             file_path: None,
         }));
@@ -1633,7 +1717,7 @@ fn resolve_secret_source(
         let path = PathBuf::from(&file);
         let value = read_secret_file(&path, read_file)?;
         return Ok(Some(SecretSource {
-            value,
+            value: SecretValue(value),
             source_var: file_var.to_string(),
             file_path: Some(path),
         }));
@@ -1836,7 +1920,7 @@ fn resolve_obs_basic_with(
                 None,
                 None,
             );
-            let password = validate_basic_password(&password.value)
+            let password = validate_basic_password(password.value.expose())
                 .map_err(|e| config_error(&password.source_var, e))?;
             Ok((Credentials::Basic { username, password }, Some(descriptor)))
         }
@@ -1952,7 +2036,7 @@ fn resolve_obs_bearer_with(
                 None,
                 None,
             );
-            let token = validate_bearer_token(&token.value)
+            let token = validate_bearer_token(token.value.expose())
                 .map_err(|e| config_error(&token.source_var, e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
@@ -3722,7 +3806,7 @@ fn resolve_gitea_bearer_with(
                 None,
                 None,
             );
-            let token = validate_bearer_token(&token.value)
+            let token = validate_bearer_token(token.value.expose())
                 .map_err(|e| config_error(&token.source_var, e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
@@ -3740,7 +3824,7 @@ fn resolve_gitea_bearer_with(
 pub fn resolve_scm_token(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<Option<String>, GeectlError> {
+) -> Result<Option<SecretValue>, GeectlError> {
     Ok(resolve_scm_token_with_descriptor(vars, read_file)?.0)
 }
 
@@ -3761,7 +3845,7 @@ pub fn resolve_scm_token_descriptor(
 pub fn resolve_scm_token_with_descriptor(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
-) -> Result<(Option<String>, Option<ResolvedCredential>), GeectlError> {
+) -> Result<(Option<SecretValue>, Option<ResolvedCredential>), GeectlError> {
     let token = resolve_secret_source(SCM_TOKEN_VAR, SCM_TOKEN_FILE_VAR, vars, read_file)?;
     match token {
         None => Ok((None, None)),
@@ -3778,8 +3862,8 @@ pub fn resolve_scm_token_with_descriptor(
                 None,
                 None,
             );
-            let token =
-                validate_scm_token(&token.value).map_err(|e| config_error(&token.source_var, e))?;
+            let token = validate_scm_token(token.value.expose())
+                .map_err(|e| config_error(&token.source_var, e))?;
             Ok((Some(token), Some(descriptor)))
         }
     }
@@ -5703,7 +5787,7 @@ mod tests {
         // manual impl must never let a secret reach a log line.
         let basic = Credentials::Basic {
             username: "user".to_string(),
-            password: "s3cr3t".to_string(),
+            password: "s3cr3t".into(),
         };
         // Exact rendering, not a substring check: a contains() check
         // passes even if the secret leaks in a field the test never
@@ -5714,7 +5798,7 @@ mod tests {
         );
 
         let bearer = Credentials::Bearer {
-            token: "tok3n".to_string(),
+            token: "tok3n".into(),
         };
         assert_eq!(format!("{bearer:?}"), r#"Bearer { token: "[redacted]" }"#);
 
@@ -6989,7 +7073,7 @@ mod tests {
     fn scm_token_resolves_from_env() {
         let map = vars(&[(SCM_TOKEN_VAR, "ghp_scm_pat")]);
         let token = resolve_scm_token(&lookup(&map), &reader(&empty_files())).unwrap();
-        assert_eq!(token.as_deref(), Some("ghp_scm_pat"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("ghp_scm_pat"));
     }
 
     #[test]
@@ -6997,7 +7081,7 @@ mod tests {
         let map = vars(&[(SCM_TOKEN_FILE_VAR, "/run/secrets/scm-token")]);
         let files = files(&[("/run/secrets/scm-token", "ghp_file_pat\r\n")]);
         let token = resolve_scm_token(&lookup(&map), &reader(&files)).unwrap();
-        assert_eq!(token.as_deref(), Some("ghp_file_pat"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("ghp_file_pat"));
     }
 
     #[test]
@@ -10653,7 +10737,7 @@ mod tests {
         let map = vars(&[(SCM_TOKEN_VAR, "tok")]);
         let (token, descriptor) =
             resolve_scm_token_with_descriptor(&lookup(&map), &reader(&empty_files())).unwrap();
-        assert_eq!(token.as_deref(), Some("tok"));
+        assert_eq!(token.as_ref().map(|t| t.expose()), Some("tok"));
         assert_eq!(descriptor.unwrap().winning_form(), CredentialForm::ScmToken);
 
         let table = instances(&[("example", "https://gitea.example.org")]);

@@ -275,7 +275,10 @@ fn live_credentials() -> Credentials {
         std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
     let password =
         std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
-    Credentials::Basic { username, password }
+    Credentials::Basic {
+        username,
+        password: password.into(),
+    }
 }
 
 /// A client for the live instance, authenticated with the
@@ -5194,7 +5197,7 @@ mod tests {
             &format!("http://{addr}"),
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "s3cr3t".to_string(),
+                password: "s3cr3t".into(),
             },
         )
         .unwrap();
@@ -7012,7 +7015,7 @@ fn live_username() -> String {
 /// flags (rather than the library) use this.
 fn live_geectl(dir: &std::path::Path, base: &str) -> Command {
     let (username, password) = match live_credentials() {
-        Credentials::Basic { username, password } => (username, password),
+        Credentials::Basic { username, password } => (username, password.expose().to_string()),
         _ => unreachable!("live credentials are Basic"),
     };
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));

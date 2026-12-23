@@ -364,7 +364,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials())
             .unwrap()
             .with_gitea_credentials(Credentials::Bearer {
-                token: "gitea-token".to_string(),
+                token: "gitea-token".into(),
             })
             .unwrap();
         assert_eq!(

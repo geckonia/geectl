@@ -21664,7 +21664,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();
@@ -22966,7 +22966,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "abc".to_string(),
+                token: "abc".into(),
             },
         )
         .unwrap();
@@ -23206,7 +23206,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "abc".to_string(),
+                token: "abc".into(),
             },
         )
         .unwrap();
@@ -23273,7 +23273,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -23396,7 +23396,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();
@@ -25649,7 +25649,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "secret".to_string(),
+                token: "secret".into(),
             },
         )
         .unwrap();

@@ -21,7 +21,9 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey, dispatch_for_call};
+use crate::auth::{
+    AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey, SecretValue, dispatch_for_call,
+};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -86,7 +88,7 @@ fn obs_client<'a>(
 /// `working_copy::ssh_key_for_origin`); a foreign origin keeps the
 /// agent and the default keys.
 struct GiteaCredentials {
-    token: Option<String>,
+    token: Option<SecretValue>,
     url: String,
     ssh_key: Option<PathBuf>,
 }
@@ -171,7 +173,7 @@ pub(crate) fn gitea_ssh_key_path(
 /// when a token or a key is set.
 fn gitea_auth_ref(auth: &Option<GiteaCredentials>) -> Option<working_copy::GiteaAuth<'_>> {
     auth.as_ref().map(|creds| working_copy::GiteaAuth {
-        token: creds.token.as_deref(),
+        token: creds.token.as_ref(),
         url: creds.url.as_str(),
         ssh_key: creds.ssh_key.as_deref(),
     })
@@ -1236,7 +1238,7 @@ pub fn update(
             &http,
             auth.url,
             Credentials::Bearer {
-                token: token.to_string(),
+                token: token.clone(),
             },
         )?;
         let pr = PullRequestClient::new(None, Some(&gitea)).show(reference)?;
@@ -3846,7 +3848,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();

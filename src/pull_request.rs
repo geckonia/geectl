@@ -6,7 +6,7 @@
 //! backends, with a unified status ([`PullRequestStatus`]). This module
 //! carries the handle, the shapes, and the status mappings.
 
-use crate::auth::{OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT};
+use crate::auth::{OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT, SecretValue};
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
 };
@@ -4204,7 +4204,7 @@ impl<'a> PullRequestClient<'a> {
         &self,
         wc: &WorkingCopy,
         filing: &SubmitFiling,
-        gitea_token: Option<&str>,
+        gitea_token: Option<&SecretValue>,
         gitea_ssh_key: Option<&Path>,
         dry_run: &DryRun,
     ) -> Result<SubmitOutcome, GeectlError> {
@@ -6444,7 +6444,7 @@ mod tests {
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -6589,7 +6589,7 @@ mod tests {
         GiteaClient::new(
             http,
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap()
@@ -8771,7 +8771,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();
@@ -8801,7 +8801,7 @@ mod tests {
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();
@@ -11573,7 +11573,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string(),
+                token: "tok3n".into(),
             },
         )
         .unwrap();
@@ -13507,7 +13507,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             &http,
             "https://src.opensuse.org:443",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -16009,7 +16009,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_from_checkout(
                 &wc,
                 &gitea_submit_filing(),
-                Some("test-token"),
+                Some(&SecretValue::from("test-token")),
                 None,
                 &DryRun::new(true),
             )
@@ -16143,7 +16143,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .submit_from_checkout(
                 &wc,
                 &gitea_submit_filing(),
-                Some("test-token"),
+                Some(&SecretValue::from("test-token")),
                 None,
                 &DryRun::new(false),
             )
@@ -16756,7 +16756,13 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let mut filing = gitea_submit_filing();
         filing.head = Some("scarabeus_iv:main:extra".to_string());
         let err = act_client(None, Some(&gitea))
-            .submit_from_checkout(&wc, &filing, Some("test-token"), None, &DryRun::new(true))
+            .submit_from_checkout(
+                &wc,
+                &filing,
+                Some(&SecretValue::from("test-token")),
+                None,
+                &DryRun::new(true),
+            )
             .expect_err("a malformed qualified --head with a checkout must report the shape");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("expected owner:branch"));

@@ -210,7 +210,10 @@ fn live_credentials() -> Credentials {
         std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
     let password =
         std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
-    Credentials::Basic { username, password }
+    Credentials::Basic {
+        username,
+        password: password.into(),
+    }
 }
 
 /// A client for the live instance, authenticated with the
