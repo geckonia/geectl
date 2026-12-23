@@ -4443,6 +4443,7 @@ fn action_json(action: &RequestAction) -> Value {
         RequestAction::MaintenanceIncident {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4452,6 +4453,7 @@ fn action_json(action: &RequestAction) -> Value {
             "type": "maintenance_incident",
             "source_project": source_project,
             "source_package": source_package,
+            "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
@@ -4461,6 +4463,7 @@ fn action_json(action: &RequestAction) -> Value {
         RequestAction::MaintenanceRelease {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4470,6 +4473,7 @@ fn action_json(action: &RequestAction) -> Value {
             "type": "maintenance_release",
             "source_project": source_project,
             "source_package": source_package,
+            "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
@@ -4479,6 +4483,7 @@ fn action_json(action: &RequestAction) -> Value {
         RequestAction::Release {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4488,6 +4493,7 @@ fn action_json(action: &RequestAction) -> Value {
             "type": "release",
             "source_project": source_project,
             "source_package": source_package,
+            "source_rev": source_rev,
             "target_project": target_project,
             "target_package": target_package,
             "sourceupdate": sourceupdate.map(|update| update.as_str()),
@@ -4816,6 +4822,7 @@ fn action_text(action: &RequestAction) -> String {
         RequestAction::MaintenanceIncident {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4827,6 +4834,9 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(rev) = source_rev {
+                line.push_str(&format!(" (source rev {rev})"));
+            }
             if let Some(update) = sourceupdate {
                 line.push_str(&format!(" ({})", update.as_str()));
             }
@@ -4841,6 +4851,7 @@ fn action_text(action: &RequestAction) -> String {
         RequestAction::MaintenanceRelease {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4852,6 +4863,9 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(rev) = source_rev {
+                line.push_str(&format!(" (source rev {rev})"));
+            }
             if let Some(update) = sourceupdate {
                 line.push_str(&format!(" ({})", update.as_str()));
             }
@@ -4866,6 +4880,7 @@ fn action_text(action: &RequestAction) -> String {
         RequestAction::Release {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -4877,6 +4892,9 @@ fn action_text(action: &RequestAction) -> String {
                 target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
+            if let Some(rev) = source_rev {
+                line.push_str(&format!(" (source rev {rev})"));
+            }
             if let Some(update) = sourceupdate {
                 line.push_str(&format!(" ({})", update.as_str()));
             }
@@ -6177,7 +6195,7 @@ mod tests {
         // alone, so both formats agree on the missing package.
         let xml = r#"<request creator="creator" id="107538">
   <action type="maintenance_incident">
-    <source project="home:adrianSuSE:branches:OBS_Maintained:build" />
+    <source project="home:adrianSuSE:branches:OBS_Maintained:build" rev="abc123" />
     <target project="openSUSE:Maintenance" />
     <options>
       <sourceupdate>cleanup</sourceupdate>
@@ -6188,6 +6206,7 @@ mod tests {
         let request = parse_request(xml).expect("project-only incident parses");
         let payload = request_json(&request);
         assert_eq!(payload["actions"][0]["type"], "maintenance_incident");
+        assert_eq!(payload["actions"][0]["source_rev"], "abc123");
         assert!(
             payload["actions"][0]["source_package"].is_null(),
             "source_package must be null for a project-only source: {}",
@@ -6195,9 +6214,35 @@ mod tests {
         );
         let text = render_request_text(&request);
         assert!(
-            text.contains("action 1: maintenance_incident home:adrianSuSE:branches:OBS_Maintained:build -> openSUSE:Maintenance (cleanup)"),
+            text.contains("action 1: maintenance_incident home:adrianSuSE:branches:OBS_Maintained:build -> openSUSE:Maintenance (source rev abc123) (cleanup)"),
             "text must show the project alone: {text}"
         );
+    }
+
+    #[test]
+    fn maintenance_release_and_release_render_pinned_source_rev() {
+        for (kind, rev) in [("maintenance_release", "def456"), ("release", "def456")] {
+            let xml = format!(
+                "<request creator=\"alice\" id=\"107540\">\n  <action type=\"{kind}\">\n    <source project=\"home:alice\" package=\"foo\" rev=\"{rev}\" />\n    <target project=\"openSUSE:Maintenance\" package=\"foo\" />\n  </action>\n  <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" />\n</request>"
+            );
+            let request = parse_request(&xml).expect("pinned release parses");
+            let payload = request_json(&request);
+            assert_eq!(payload["actions"][0]["type"], kind);
+            assert_eq!(payload["actions"][0]["source_rev"], rev);
+            let text = render_request_text(&request);
+            assert!(
+                text.contains(&format!(
+                    "action 1: {kind} home:alice/foo -> openSUSE:Maintenance/foo (source rev {rev})"
+                )),
+                "text must show exact pin for {kind}: {text}"
+            );
+        }
+        // Unpinned sibling: null in JSON, no pin suffix in text.
+        let xml = "<request creator=\"alice\" id=\"107541\">\n  <action type=\"release\">\n    <source project=\"home:alice\" package=\"foo\" />\n    <target project=\"openSUSE:Maintenance\" package=\"foo\" />\n  </action>\n  <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" />\n</request>";
+        let request = parse_request(xml).expect("unpinned release parses");
+        let payload = request_json(&request);
+        assert!(payload["actions"][0]["source_rev"].is_null());
+        assert!(!render_request_text(&request).contains("source rev"));
     }
 
     #[test]

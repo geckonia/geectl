@@ -568,11 +568,12 @@ pub fn request_checkout_sources(
             RequestAction::MaintenanceRelease {
                 source_project,
                 source_package: Some(source_package),
+                source_rev,
                 ..
             } => Some(RequestCheckoutSource {
                 source_project: source_project.clone(),
                 source_package: source_package.clone(),
-                source_rev: None,
+                source_rev: source_rev.clone(),
             }),
             _ => None,
         };
@@ -759,6 +760,8 @@ pub enum RequestAction {
         /// names one: an incident over a whole project names no
         /// package.
         source_package: Option<String>,
+        /// The source revision, when the request pins one.
+        source_rev: Option<String>,
         /// The maintenance project the incident goes to.
         target_project: String,
         /// The package in the target project, when the action names
@@ -780,6 +783,8 @@ pub enum RequestAction {
         /// names one: a release over a whole project names no
         /// package.
         source_package: Option<String>,
+        /// The source revision, when the request pins one.
+        source_rev: Option<String>,
         /// The project the release goes to.
         target_project: String,
         /// The package in the target project, when the action names
@@ -800,6 +805,8 @@ pub enum RequestAction {
         /// The package being released, when the action names one:
         /// a release over a whole project names no package.
         source_package: Option<String>,
+        /// The source revision, when the request pins one.
+        source_rev: Option<String>,
         /// The project the release goes to.
         target_project: String,
         /// The package in the target project, when the action names
@@ -1769,12 +1776,13 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
             _ => return None,
         }
     }
-    let (source_project, source_package, _) = action_source_opt_package(element)?;
+    let (source_project, source_package, source_rev) = action_source_opt_package(element)?;
     let (target_project, target_package, _) = action_target(element)??;
     match action_type {
         "maintenance_incident" => Some(RequestAction::MaintenanceIncident {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -1784,6 +1792,7 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         "maintenance_release" => Some(RequestAction::MaintenanceRelease {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -1793,6 +1802,7 @@ fn parse_source_target_action(element: &Element<'_>, action_type: &str) -> Optio
         "release" => Some(RequestAction::Release {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -2120,6 +2130,7 @@ fn action_to_xml(action: &RequestAction) -> String {
         RequestAction::MaintenanceIncident {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -2129,6 +2140,7 @@ fn action_to_xml(action: &RequestAction) -> String {
         | RequestAction::MaintenanceRelease {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -2138,6 +2150,7 @@ fn action_to_xml(action: &RequestAction) -> String {
         | RequestAction::Release {
             source_project,
             source_package,
+            source_rev,
             target_project,
             target_package,
             sourceupdate,
@@ -2148,7 +2161,7 @@ fn action_to_xml(action: &RequestAction) -> String {
             out.push_str(&source_to_xml(
                 source_project,
                 source_package.as_deref(),
-                None,
+                source_rev.as_deref(),
             ));
             out.push_str(&target_to_xml(
                 target_project,
@@ -11564,7 +11577,7 @@ description</description>
         // `<options>` on the action; a search result holding such a
         // request parses with the options in it.
         let xml = request_document_with_action(
-            "<action type=\"maintenance_incident\">\n  <source package=\"foo\" project=\"home:alice:branches:openSUSE:Maintenance\" />\n  <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n  <options>\n    <sourceupdate>cleanup</sourceupdate>\n  </options>\n</action>",
+            "<action type=\"maintenance_incident\">\n  <source package=\"foo\" project=\"home:alice:branches:openSUSE:Maintenance\" rev=\"abc123\" />\n  <target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Backports:SLE-15-SP7:Update\" />\n  <options>\n    <sourceupdate>cleanup</sourceupdate>\n  </options>\n</action>",
         );
         let request = parse_request(&xml).expect("incident with options parses");
         assert_eq!(
@@ -11572,6 +11585,7 @@ description</description>
             RequestAction::MaintenanceIncident {
                 source_project: "home:alice:branches:openSUSE:Maintenance".to_string(),
                 source_package: Some("foo".to_string()),
+                source_rev: Some("abc123".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
@@ -11597,6 +11611,7 @@ description</description>
             RequestAction::MaintenanceIncident {
                 source_project: "home:adrianSuSE:branches:OBS_Maintained:build".to_string(),
                 source_package: None,
+                source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
@@ -11621,6 +11636,7 @@ description</description>
             RequestAction::Release {
                 source_project: "home:alice".to_string(),
                 source_package: None,
+                source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: None,
@@ -11645,6 +11661,7 @@ description</description>
             RequestAction::MaintenanceRelease {
                 source_project: "home:alice".to_string(),
                 source_package: None,
+                source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: None,
@@ -11676,6 +11693,7 @@ description</description>
             RequestAction::MaintenanceIncident {
                 source_project: "home:jmcdough:branches:openSUSE:12.1:Update".to_string(),
                 source_package: Some("libssh".to_string()),
+                source_rev: Some("e11aab1e0b5b71331e16c00cb0c2eb34".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: None,
@@ -11689,7 +11707,7 @@ description</description>
     #[test]
     fn request_action_from_xml_release_with_makeoriginolder_parses_and_round_trips() {
         let xml = request_document_with_action(
-            "<action type=\"release\">\n  <source package=\"foo\" project=\"home:alice\" />\n  <target package=\"foo\" project=\"openSUSE:Maintenance\" />\n  <options>\n    <makeoriginolder>true</makeoriginolder>\n  </options>\n</action>",
+            "<action type=\"release\">\n  <source package=\"foo\" project=\"home:alice\" rev=\"def456\" />\n  <target package=\"foo\" project=\"openSUSE:Maintenance\" />\n  <options>\n    <makeoriginolder>true</makeoriginolder>\n  </options>\n</action>",
         );
         let request = parse_request(&xml).expect("release with options parses");
         assert_eq!(
@@ -11697,6 +11715,7 @@ description</description>
             RequestAction::Release {
                 source_project: "home:alice".to_string(),
                 source_package: Some("foo".to_string()),
+                source_rev: Some("def456".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: Some("foo".to_string()),
                 sourceupdate: None,
@@ -11720,6 +11739,7 @@ description</description>
             RequestAction::MaintenanceIncident {
                 source_project: "home:alice:branches:openSUSE:Maintenance".to_string(),
                 source_package: Some("foo".to_string()),
+                source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: None,
@@ -11744,7 +11764,7 @@ description</description>
         // `<acceptinfo>` parses with both in it: the release arm
         // wires the options and the acceptinfo like the incident arm.
         let xml = request_document_with_action(
-            "<action type=\"maintenance_release\">\n  <source package=\"foo\" project=\"home:alice\" />\n  <target package=\"foo\" project=\"openSUSE:Maintenance\" />\n  <options>\n    <sourceupdate>cleanup</sourceupdate>\n    <makeoriginolder>true</makeoriginolder>\n  </options>\n  <acceptinfo rev=\"5\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />\n</action>",
+            "<action type=\"maintenance_release\">\n  <source package=\"foo\" project=\"home:alice\" rev=\"789abc\" />\n  <target package=\"foo\" project=\"openSUSE:Maintenance\" />\n  <options>\n    <sourceupdate>cleanup</sourceupdate>\n    <makeoriginolder>true</makeoriginolder>\n  </options>\n  <acceptinfo rev=\"5\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />\n</action>",
         );
         let request = parse_request(&xml).expect("release with options and acceptinfo parses");
         assert_eq!(
@@ -11752,6 +11772,7 @@ description</description>
             RequestAction::MaintenanceRelease {
                 source_project: "home:alice".to_string(),
                 source_package: Some("foo".to_string()),
+                source_rev: Some("789abc".to_string()),
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: Some("foo".to_string()),
                 sourceupdate: Some(SourceUpdate::Cleanup),
@@ -14419,8 +14440,19 @@ description</description>
             RequestAction::MaintenanceRelease {
                 source_project: "home:alice:incident".to_string(),
                 source_package: Some("bar".to_string()),
+                source_rev: Some("7".to_string()),
                 target_project: "devel:example".to_string(),
                 target_package: Some("bar".to_string()),
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            },
+            RequestAction::MaintenanceRelease {
+                source_project: "home:alice:incident".to_string(),
+                source_package: Some("baz".to_string()),
+                source_rev: None,
+                target_project: "devel:example".to_string(),
+                target_package: Some("baz".to_string()),
                 sourceupdate: None,
                 makeoriginolder: false,
                 acceptinfo: None,
@@ -14429,10 +14461,12 @@ description</description>
             checkout_submit_action("home:alice", "foo", Some("3")),
         ]);
         let sources = request_checkout_sources(&request).expect("sources collect");
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 3);
         assert_eq!(sources[0].source_rev.as_deref(), Some("3"));
         assert_eq!(sources[1].source_package, "bar");
-        assert_eq!(sources[1].source_rev, None);
+        assert_eq!(sources[1].source_rev.as_deref(), Some("7"));
+        assert_eq!(sources[2].source_package, "baz");
+        assert_eq!(sources[2].source_rev, None);
     }
 
     #[test]
@@ -15079,6 +15113,7 @@ description</description>
             RequestAction::MaintenanceIncident {
                 source_project: "home:alice:branches:openSUSE:Maintenance".to_string(),
                 source_package: Some("foo".to_string()),
+                source_rev: None,
                 target_project: "openSUSE:Maintenance".to_string(),
                 target_package: None,
                 sourceupdate: Some(SourceUpdate::Cleanup),
