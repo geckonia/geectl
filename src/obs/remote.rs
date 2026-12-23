@@ -33,6 +33,7 @@ use super::ProductVersion;
 use super::ProjectMatch;
 use super::ProjectMeta;
 use super::PublishedBinary;
+use super::PublishedBinarySearch;
 use super::PublishedVersion;
 use super::PublishedVersionSource;
 use super::ReleaseOptions;
@@ -2652,15 +2653,41 @@ fn is_past_end_search_page(body: &str, offset: usize) -> bool {
         && parse_search_matches(body).is_some_and(|total| offset >= total as usize)
 }
 
+/// Whether a search collection says the server truncated the
+/// result set (`limited` on the collection, any value but an
+/// explicit false): OBS records `matches` before truncating and
+/// marks a truncated set, and an unrecognised spelling must not
+/// read as complete.
+fn collection_limited(body: &str) -> bool {
+    collection_opening_tag(body)
+        .and_then(|tag| quoted_attr_value(tag, "limited"))
+        .is_some_and(|value| {
+            let value = xml_unescape(&value);
+            let value = value.trim();
+            value != "false" && value != "0"
+        })
+}
+
+/// Whether a parsed search page is the whole result set: not
+/// truncated, and the parsed rows are exactly the advertised
+/// `matches` total. A non-paged search whose page is not
+/// complete cannot prove the absence of a row class, so its
+/// caller errors instead of returning a partial list as whole.
+fn search_page_is_complete(body: &str, rows: usize) -> bool {
+    !collection_limited(body)
+        && parse_search_matches(body).is_some_and(|total| rows == total as usize)
+}
+
 /// Parse a package search response (`<collection matches="N">` of
 /// `<package name project>` elements with `<title>` and
 /// `<description>` children). None when the response is not a
 /// collection at all, carries no `matches` count, or says there are
 /// matches but none parsed: an unexpected response is an error,
 /// never an empty list. An empty collection (with its count) reads
-/// as an empty list. A package element without a `name` or `project`
-/// attribute is skipped, not an error: only the collection envelope
-/// itself is validated here.
+/// as an empty list. A package element without a `name` or
+/// `project` attribute fails the parse: a skipped row could hide
+/// exactly the package a caller judges absent, so a partial list
+/// never reads as whole.
 pub(crate) fn parse_package_search(body: &str) -> Option<Vec<PackageMatch>> {
     if !is_search_collection(body) {
         return None;
@@ -2677,7 +2704,7 @@ pub(crate) fn parse_package_search(body: &str) -> Option<Vec<PackageMatch>> {
         let (Some(name), Some(project)) =
             (tag_attr(&element, "name"), tag_attr(&element, "project"))
         else {
-            continue;
+            return None;
         };
         if !valid_entity_refs(&name) || !valid_entity_refs(&project) {
             return None;
@@ -2734,9 +2761,7 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
         if tag_has_duplicate_attr(&element) {
             return None;
         }
-        let Some(name) = tag_attr(&element, "name") else {
-            continue;
-        };
+        let name = tag_attr(&element, "name")?;
         if !valid_entity_refs(&name) {
             return None;
         }
@@ -2769,16 +2794,20 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
     Some(matches)
 }
 
-/// A parsed published-binary search response: the rows that parsed,
-/// and whether the response was incomplete — a malformed row was
-/// skipped, the server truncated the result set (`limited="true"` on
-/// the collection), or the advertised `matches` count exceeds the
-/// parsed rows. An incomplete response never proves absence on its
-/// own: a skipped or truncated row may have held the binary that
-/// would resolve the lookup.
-pub(crate) struct PublishedBinarySearch {
-    pub(crate) binaries: Vec<PublishedBinary>,
-    pub(crate) incomplete: bool,
+/// Parse a package search response that must be the whole
+/// result set: [`parse_package_search`] plus the completeness
+/// judgement ([`search_page_is_complete`]). None when the page
+/// is truncated or its rows contradict the advertised total —
+/// a non-paged caller cannot prove absence from it.
+pub(crate) fn parse_package_search_complete(body: &str) -> Option<Vec<PackageMatch>> {
+    let matches = parse_package_search(body)?;
+    search_page_is_complete(body, matches.len()).then_some(matches)
+}
+
+/// The project form of [`parse_package_search_complete`].
+pub(crate) fn parse_project_search_complete(body: &str) -> Option<Vec<ProjectMatch>> {
+    let matches = parse_project_search(body)?;
+    search_page_is_complete(body, matches.len()).then_some(matches)
 }
 
 /// Parse a published-binary search response (`<collection
@@ -2811,13 +2840,7 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinar
     // truncated: the attribute only ever means the set was cut
     // short, and an unrecognised spelling must not read as
     // complete.
-    let limited = collection_opening_tag(body)
-        .and_then(|tag| quoted_attr_value(tag, "limited"))
-        .is_some_and(|value| {
-            let value = xml_unescape(&value);
-            let value = value.trim();
-            value != "false" && value != "0"
-        });
+    let limited = collection_limited(body);
     let mut matches = Vec::new();
     let mut skipped = 0usize;
     let mut incomplete = limited;
@@ -3789,20 +3812,24 @@ fn person_or_groups_match(userid: &str, groups: &[String]) -> Result<String, Gee
 /// `userid`). None when the response is not a collection at all, or
 /// when a `matches` count is present but does not parse: an
 /// unexpected response is an error, never an empty list. An owner
-/// element without its `project` attribute is skipped, not an error:
-/// only the collection envelope itself is validated here. A missing
+/// element without its `project` attribute, or a person/group
+/// without name or role, fails the parse: a skipped row could hide
+/// exactly the maintainer judged absent. When `complete` (every
+/// form but the binary search, whose server default limit is 1),
+/// a present `matches` count must equal the parsed rows and a
+/// `limited` flag fails the parse. A missing
 /// or empty `rootproject` reads as an empty root project: the
 /// server's owner template assigns `rootproject` unconditionally
 /// (unlike `package`, which it emits only when present), so a
 /// missing attribute is a malformed element, not a distinct
 /// root-project state — and the real Container response carries
 /// `rootproject=""` for real owners, so dropping them would
-/// under-report the search. `project` is the owner's identity (an
-/// element without it is skipped); `rootproject` is provenance only.
+/// under-report the search. `project` is the owner's identity;
+/// `rootproject` is provenance only.
 /// The `matches` count
 /// is not required: the owner search renders a collection either way,
 /// and refusing on a missing count would refuse a valid empty answer.
-pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
+pub(crate) fn parse_owners(body: &str, complete: bool) -> Option<Vec<Owner>> {
     if collection_has_duplicate_attr(body) {
         return None;
     }
@@ -3819,9 +3846,7 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
         if tag_has_duplicate_attr(&element) {
             return None;
         }
-        let Some(project) = tag_attr(&element, "project") else {
-            continue;
-        };
+        let project = tag_attr(&element, "project")?;
         if !valid_entity_refs(&project) {
             return None;
         }
@@ -3849,10 +3874,13 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
             if tag_has_duplicate_attr(&person_element) {
                 return None;
             }
-            if let (Some(name), Some(role)) = (
+            let (Some(name), Some(role)) = (
                 tag_attr(&person_element, "name"),
                 tag_attr(&person_element, "role"),
-            ) {
+            ) else {
+                return None;
+            };
+            {
                 if !valid_entity_refs(&name) || !valid_entity_refs(&role) {
                     return None;
                 }
@@ -3875,10 +3903,13 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
             if tag_has_duplicate_attr(&group_element) {
                 return None;
             }
-            if let (Some(name), Some(role)) = (
+            let (Some(name), Some(role)) = (
                 tag_attr(&group_element, "name"),
                 tag_attr(&group_element, "role"),
-            ) {
+            ) else {
+                return None;
+            };
+            {
                 if !valid_entity_refs(&name) || !valid_entity_refs(&role) {
                     return None;
                 }
@@ -3898,6 +3929,25 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
             persons,
             groups,
         });
+    }
+    if let Some(matches) = parse_search_matches(body) {
+        // Over-return contradicts the envelope in every form; an
+        // unpaged form must also return exactly the total.
+        if owners.len() > matches as usize || (complete && owners.len() != matches as usize) {
+            return None;
+        }
+    }
+    if complete && collection_limited(body) {
+        return None;
+    }
+    // Zero rows never prove absence from a contradictory
+    // envelope: the binary form's limit of 1 explains one of
+    // many, never zero of many.
+    if owners.is_empty()
+        && (parse_search_matches(body).is_some_and(|matches| matches > 0)
+            || collection_limited(body))
+    {
+        return None;
     }
     Some(owners)
 }
@@ -6239,7 +6289,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -6284,6 +6334,29 @@ impl<'a> ObsClient<'a> {
             ));
         }
         Ok(parsed.binaries)
+    }
+
+    /// The published-binary search with its completeness: the
+    /// parsed rows and whether the response was incomplete (a
+    /// malformed row skipped, the result set truncated, or the
+    /// advertised match count contradicting the parsed rows).
+    /// Unlike [`ObsClient::search_published_binaries`], which
+    /// judges incompleteness only for the "any installable
+    /// binary" question and returns the rows when one is
+    /// confirmed, this leaf makes no absence judgement: a
+    /// caller whose question is the absence of a row class the
+    /// parsed rows do not show (for example a binary built by
+    /// another source package) reads `incomplete` and fails
+    /// closed on it, because a skipped or truncated row may
+    /// have held exactly that class. Requires credentials; an
+    /// unexpected response is an error, never an empty result.
+    pub fn search_published_binaries_checked(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<PublishedBinarySearch, GeectlError> {
+        self.search_published_binaries_parsed(project, repository, binary)
     }
 
     /// The published-binary search without the absence judgement:
@@ -6333,8 +6406,13 @@ impl<'a> ObsClient<'a> {
 
     /// Read the version of `package` published in
     /// `project`/`repository` for `arch` (a `noarch` binary counts
-    /// for every architecture): one row per published version, an
-    /// empty list when the repository carries no such binary.
+    /// for every architecture): the published-version rows the
+    /// search confirms for that arch, an empty list when the
+    /// repository carries no such binary. An incomplete search
+    /// response that confirms a row returns the confirmed rows;
+    /// the absence of another version is not proven by them, so
+    /// a caller judging another version absent must not read
+    /// this list as exhaustive.
     /// This is the read a caller polls while a dependent
     /// submission waits for a version to reach a distribution
     /// repository; build results carry no answer there (a
@@ -6739,7 +6817,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_project_search(&body).ok_or_else(|| {
+        parse_project_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -6781,7 +6859,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_project_search(&body).ok_or_else(|| {
+        parse_project_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS project search response for person {userid:?}"),
@@ -6820,7 +6898,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for person {userid:?}"),
@@ -6928,10 +7006,23 @@ impl<'a> ObsClient<'a> {
                     ));
                 }
             };
+            let total = parse_search_matches(&body);
             let full = page.len() == 1000;
             offset += page.len();
             all.extend(page);
             if !full {
+                // The pages together must be the advertised
+                // total: a short or overlong accumulation is a
+                // truncated or contradictory read, never a
+                // complete list.
+                if total.is_none_or(|total| all.len() != total as usize) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "incomplete OBS search response for person {userid:?}: pages do not add up to the advertised total"
+                        ),
+                    ));
+                }
                 break;
             }
         }
@@ -6972,10 +7063,23 @@ impl<'a> ObsClient<'a> {
                     ));
                 }
             };
+            let total = parse_search_matches(&body);
             let full = page.len() == 1000;
             offset += page.len();
             all.extend(page);
             if !full {
+                // The pages together must be the advertised
+                // total: a short or overlong accumulation is a
+                // truncated or contradictory read, never a
+                // complete list.
+                if total.is_none_or(|total| all.len() != total as usize) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "incomplete OBS search response for person {userid:?}: pages do not add up to the advertised total"
+                        ),
+                    ));
+                }
                 break;
             }
         }
@@ -7029,7 +7133,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let mut matches = parse_package_search(&body).ok_or_else(|| {
+        let mut matches = parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for devel project {project:?}"),
@@ -7118,7 +7222,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let mut matches = parse_package_search(&body).ok_or_else(|| {
+        let mut matches = parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -7218,7 +7322,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for scmsync URL {repo_url:?}"),
@@ -7254,7 +7358,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        parse_package_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -7347,7 +7451,8 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["search", "owner"], params);
         let body = self.http.get_with(&url, &self.credentials)?;
-        let mut owners = parse_owners(&body).ok_or_else(|| {
+        let complete = !params.iter().any(|(key, _)| *key == "binary");
+        let mut owners = parse_owners(&body, complete).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS owner search response for {label}"),
@@ -7451,6 +7556,19 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         };
+        // Over-return contradicts the page contract: a page holds
+        // at most `limit` rows and ends at or before the total.
+        if matches.len() > limit as usize
+            || (!matches.is_empty() && offset as usize + matches.len() > total as usize)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS scmsync search response for {:?}: page over-returns its window",
+                    crate::url::sanitize_url_for_error(url_prefix)
+                ),
+            ));
+        }
         Ok(ScmsyncProjectList {
             projects: matches.into_iter().map(|match_| match_.name).collect(),
             matches: total,
@@ -7491,7 +7609,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let projects = parse_project_search(&body).ok_or_else(|| {
+        let projects = parse_project_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS maintenance search response for {target_project:?}"),
@@ -7535,7 +7653,7 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        let projects = parse_project_search(&body).ok_or_else(|| {
+        let projects = parse_project_search_complete(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 "unexpected OBS maintenance-project search response",
@@ -21394,18 +21512,43 @@ mod tests {
             parse_project_search("<collection matches=\"1\"></collection>"),
             None
         );
-        // An element without its name is skipped, not an error.
+        // An element without its name fails the parse: a skipped
+        // row could hide exactly the package judged absent.
         assert_eq!(
             parse_package_search(
-                "<collection matches=\"2\"><package project=\"y\"/><package name=\"x\" project=\"y\"/></collection>"
+                r#"<collection matches="2"><package project="y"/><package name="x" project="y"/></collection>"#
             ),
-            Some(vec![PackageMatch {
-                name: "x".to_string(),
-                project: "y".to_string(),
-                title: None,
-                description: None,
-            }])
+            None
         );
+        assert_eq!(
+            parse_project_search(
+                r#"<collection matches="2"><project/><project name="x"/></collection>"#
+            ),
+            None
+        );
+        // A non-paged page must be the whole result set: a
+        // truncated flag or rows contradicting the advertised
+        // total fail the complete parse, never read as absence.
+        assert_eq!(
+            parse_package_search_complete(
+                r#"<collection matches="2" limited="true"><package name="x" project="y"/></collection>"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_package_search_complete(
+                r#"<collection matches="2"><package name="x" project="y"/></collection>"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_project_search_complete(
+                r#"<collection matches="1" limited="true"><project name="x"/></collection>"#
+            ),
+            None
+        );
+        assert!(parse_package_search_complete(PACKAGE_SEARCH_FIXTURE).is_some());
+        assert!(parse_project_search_complete(PROJECT_SEARCH_FIXTURE).is_some());
     }
 
     #[test]
@@ -22066,6 +22209,59 @@ mod tests {
                 epoch: None,
             }]
         );
+    }
+
+    #[test]
+    fn search_published_binaries_checked_exposes_incompleteness_with_installable_row() {
+        // The checked leaf makes no absence judgement: an
+        // incomplete response that confirms an installable
+        // binary still reports `incomplete`, so a caller asking
+        // after a row class the parsed rows do not show (a
+        // binary from another source) fails closed instead of
+        // reading the truncated set as complete.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\" limited=\"true\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\" package=\"alts\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search = client
+            .search_published_binaries_checked("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert!(search.incomplete, "{search:?}");
+        assert_eq!(search.binaries.len(), 1);
+        assert_eq!(search.binaries[0].package.as_deref(), Some("alts"));
+    }
+
+    #[test]
+    fn search_published_binaries_checked_complete_response_is_not_incomplete() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\" package=\"alts\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search = client
+            .search_published_binaries_checked("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert!(!search.incomplete, "{search:?}");
+        assert_eq!(search.binaries.len(), 1);
+    }
+
+    #[test]
+    fn search_published_binaries_checked_incomplete_without_installable_row_reports_it() {
+        // The other direction the checked leaf differs: where
+        // `search_published_binaries` errors on an incomplete
+        // response confirming no installable binary, the checked
+        // leaf returns the rows with `incomplete` set.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\" limited=\"true\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search = client
+            .search_published_binaries_checked("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert!(search.incomplete, "{search:?}");
+        assert_eq!(search.binaries.len(), 1);
     }
 
     #[test]
@@ -23617,6 +23813,33 @@ mod tests {
     }
 
     #[test]
+    fn list_scmsync_projects_over_returning_page_is_an_error() {
+        // More rows than the requested limit, or a page ending
+        // past the advertised total, contradicts the page window.
+        for (limit, url, body) in [
+            (
+                1,
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1&offset=0",
+                "<collection matches=\"3\"><project name=\"a\"/><project name=\"b\"/></collection>",
+            ),
+            (
+                5,
+                "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=5&offset=0",
+                "<collection matches=\"1\"><project name=\"a\"/><project name=\"b\"/></collection>",
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(url, body);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            assert!(
+                client
+                    .list_scmsync_projects("https://github.com/openSUSE/", Some(limit), Some(0))
+                    .is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn list_scmsync_projects_mid_page_is_truncated() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=2&offset=0",
@@ -23759,24 +23982,19 @@ mod tests {
     }
 
     #[test]
-    fn list_scmsync_projects_skips_a_project_without_a_name() {
+    fn list_scmsync_projects_with_a_project_without_a_name_is_an_error() {
+        // A nameless row fails the parse: skipping it would hide
+        // exactly the project a caller judges absent.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=100&offset=0",
-            "<collection matches=\"2\"><project name=\"home:alice:branches:foo\"/><project/></collection>",
+            r#"<collection matches="2"><project name="home:alice:branches:foo"/><project/></collection>"#,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let list = client
-            .list_scmsync_projects("https://github.com/openSUSE/", None, None)
-            .unwrap();
-        assert_eq!(
-            list,
-            ScmsyncProjectList {
-                projects: vec!["home:alice:branches:foo".to_string()],
-                matches: 2,
-                offset: 0,
-            }
+        assert!(
+            client
+                .list_scmsync_projects("https://github.com/openSUSE/", None, None)
+                .is_err()
         );
-        assert!(list.truncated());
     }
 
     #[test]
@@ -24060,7 +24278,7 @@ mod tests {
 
     #[test]
     fn owner_search_parses_owners() {
-        let owners = parse_owners(OWNER_SEARCH_FIXTURE).unwrap();
+        let owners = parse_owners(OWNER_SEARCH_FIXTURE, true).unwrap();
         assert_eq!(
             owners,
             vec![
@@ -24113,6 +24331,7 @@ mod tests {
         // only — they round-trip to the server on a role grant.)
         let owners = parse_owners(
             "<collection><owner rootproject=\"openSUSE:Factory\" project=\"devel:languages:python\"><person name=\"Ad\u{1b}[2Jmin\" role=\"maintainer\"/><group name=\"factory\u{7}-maintainers\" role=\"maintainer\"/></owner></collection>",
+            true,
         )
         .unwrap();
         assert_eq!(owners[0].persons[0].name, "Admin");
@@ -24121,22 +24340,65 @@ mod tests {
 
     #[test]
     fn owner_search_parsers_are_fail_closed() {
-        assert_eq!(parse_owners(""), None);
-        assert_eq!(parse_owners("<directory></directory>"), None);
+        assert_eq!(parse_owners("", true), None);
+        assert_eq!(parse_owners("<directory></directory>", true), None);
         // A `matches` count that does not parse is unexpected.
         assert_eq!(
-            parse_owners("<collection matches=\"many\"></collection>"),
+            parse_owners("<collection matches=\"many\"></collection>", true),
             None
         );
         // An empty collection reads as an empty list.
         assert_eq!(
-            parse_owners("<collection matches=\"0\"></collection>"),
+            parse_owners("<collection matches=\"0\"></collection>", true),
             Some(vec![])
         );
-        // An owner without its project is skipped, not an error.
+        // An owner without its project fails the parse: a skipped
+        // row could hide exactly the maintainer judged absent.
         assert_eq!(
-            parse_owners("<collection><owner rootproject=\"p\"/></collection>"),
-            Some(vec![])
+            parse_owners("<collection><owner rootproject=\"p\"/></collection>", true),
+            None
+        );
+        // A person without a role fails the parse.
+        assert_eq!(
+            parse_owners(
+                "<collection><owner project=\"p\"><person name=\"alice\"/></owner></collection>",
+                true
+            ),
+            None
+        );
+        // An unpaged form returning fewer rows than the advertised
+        // total, or a truncated flag, fails the parse; the binary
+        // form (server limit 1) may return one of many.
+        assert_eq!(
+            parse_owners(
+                "<collection matches=\"2\"><owner project=\"p\"/></collection>",
+                true
+            ),
+            None
+        );
+        assert!(
+            parse_owners(
+                "<collection matches=\"2\"><owner project=\"p\"/></collection>",
+                false
+            )
+            .is_some()
+        );
+        assert_eq!(
+            parse_owners(
+                "<collection matches=\"1\" limited=\"true\"><owner project=\"p\"/></collection>",
+                true
+            ),
+            None
+        );
+        // Zero rows with a positive total or a truncated flag
+        // fail in the binary form too.
+        assert_eq!(
+            parse_owners("<collection matches=\"2\"></collection>", false),
+            None
+        );
+        assert_eq!(
+            parse_owners("<collection limited=\"true\"></collection>", false),
+            None
         );
     }
 

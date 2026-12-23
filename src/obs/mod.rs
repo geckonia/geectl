@@ -367,6 +367,7 @@ pub use self::types::ProductVersion;
 pub use self::types::ProjectMatch;
 pub use self::types::ProjectMeta;
 pub use self::types::PublishedBinary;
+pub use self::types::PublishedBinarySearch;
 pub use self::types::PublishedVersion;
 pub use self::types::PublishedVersionSource;
 pub use self::types::ReleaseOptions;

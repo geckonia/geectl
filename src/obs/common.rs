@@ -756,10 +756,10 @@ pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
 /// (with its count) reads as an empty list. A non-numeric id anywhere
 /// in the collection is also unexpected: dropping it silently could
 /// hide a request that blocks a delete. The ids are the returned
-/// page: the count is required so a malformed collection cannot read
-/// as empty, but it is not compared against the number of ids — a
-/// search that paginates would return fewer elements than the total,
-/// and refusing on that would be a false refusal. The id is read
+/// page: every caller searches unpaged (no limit/offset), so the
+/// parsed rows must be exactly the advertised total — a truncated
+/// or contradictory page cannot prove the absence of a blocking
+/// request. The id is read
 /// from inside each request tag, so the attribute order does not
 /// matter and either quote style works.
 pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
@@ -793,7 +793,7 @@ pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
     // The count says there are requests but none parsed: the server
     // changed shape underneath us, and an empty list here would let
     // the filing dedup pass and the delete pre-check proceed.
-    if matches > 0 && ids.is_empty() {
+    if ids.len() != matches as usize {
         return None;
     }
     Some(ids)
@@ -923,7 +923,7 @@ pub(crate) fn parse_request_ids_with_creators(
         }
         rest = &inner[close + "</request>".len()..];
     }
-    if matches > 0 && parsed == 0 {
+    if parsed != matches as usize {
         return None;
     }
     Some(ids)
@@ -1085,7 +1085,7 @@ pub(crate) fn parse_request_ids_with_targets(
         }
         rest = &inner[close + "</request>".len()..];
     }
-    if matches > 0 && parsed == 0 {
+    if parsed != matches as usize {
         return None;
     }
     Some(ids)
@@ -1914,6 +1914,18 @@ mod tests {
         assert_eq!(
             parse_request_ids(
                 "<collection matches=\"1\"><request creator=\"scarabeus_iv\" /></collection>"
+            ),
+            None
+        );
+        // A truncated page (fewer rows than the advertised total)
+        // cannot prove the absence of a blocking request.
+        assert_eq!(
+            parse_request_ids("<collection matches=\"2\"><request id=\"1\"/></collection>"),
+            None
+        );
+        assert_eq!(
+            parse_request_ids(
+                "<collection matches=\"1\"><request id=\"1\"/><request id=\"2\"/></collection>"
             ),
             None
         );
