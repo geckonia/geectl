@@ -319,7 +319,7 @@ const MAX_HEADER_STORE_BYTES: u32 = 64 * 1024 * 1024;
 /// (all four bytes, version included), the zero reserved bytes,
 /// the per-header size caps, the 16 MiB total cap, one million
 /// values per tag, an entry offset inside the store, and no
-/// duplicated name, provides, or file-list tag. The crate has
+/// duplicated name, identity, provides, or file-list tag. The crate has
 /// none of these — it ignores the reserved bytes, allocates from
 /// the declared sizes unchecked, and indexes the store with the
 /// entry's signed offset, so a negative offset panics and a huge
@@ -466,8 +466,8 @@ fn read_one_header(
 
 /// Validate one header's index entries: every count within the
 /// million-value bound, every offset inside the store, and — for
-/// the main header — no duplicated name, provides, or file-list
-/// tag, and no file-list string-array tag stored as a plain
+/// the main header — no duplicated name, identity, provides, or
+/// file-list tag, and no file-list string-array tag stored as a plain
 /// string. PROVIDENAME is excepted from that refusal in the
 /// audit read: a non-array provides tag degrades to empty there
 /// instead — see sanitise_provides. An exact read patches
@@ -530,6 +530,7 @@ fn scan_index(
                 tag,
                 TAG_BASENAMES
                     | TAG_DIRNAMES
+                    | TAG_FILEDIGESTS
                     | TAG_FILELINKTOS
                     | TAG_FILEUSERNAME
                     | TAG_FILEGROUPNAME
@@ -545,6 +546,11 @@ fn scan_index(
         if main
             && [
                 TAG_NAME,
+                TAG_VERSION,
+                TAG_RELEASE,
+                TAG_EPOCH,
+                TAG_ARCH,
+                TAG_FILEDIGESTS,
                 TAG_PROVIDENAME,
                 TAG_BASENAMES,
                 TAG_DIRNAMES,
@@ -981,6 +987,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
                     TAG_FILELINKTOS,
                     TAG_FILEUSERNAME,
                     TAG_FILEGROUPNAME,
+                    TAG_FILEDIGESTS,
+                    TAG_ARCH,
+                    TAG_VERSION,
+                    TAG_RELEASE,
                 ]
                 .into_iter()
                 .find(|tag| main_string_tag_terminates(&bytes, *tag) == Some(false));
@@ -3313,6 +3323,52 @@ mod tests {
             error
                 .to_string()
                 .contains("RPM tag basenames (1117) is present but unparsable"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_duplicate_identity_and_digest_tags() {
+        // A duplicated identity or digest tag is malformed the
+        // same way a duplicated file-list tag is: the first
+        // copy would silently win when checking candidate
+        // identity or file digests, so refuse instead of
+        // guessing which one the packager meant.
+        for (tag, typ, data, name) in [
+            (
+                TAG_FILEDIGESTS,
+                TYPE_STRING_ARRAY,
+                b"aaa\0".to_vec(),
+                "file digests",
+            ),
+            (TAG_ARCH, TYPE_STRING, b"x86_64\0".to_vec(), "arch"),
+            (TAG_VERSION, TYPE_STRING, b"1.0\0".to_vec(), "version"),
+            (TAG_RELEASE, TYPE_STRING, b"1\0".to_vec(), "release"),
+            (TAG_EPOCH, TYPE_INT32, 1u32.to_be_bytes().to_vec(), "epoch"),
+        ] {
+            let main = build_header(&[name_tag(), (tag, typ, data.clone()), (tag, typ, data)]);
+            let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("RPM header carries a duplicate {name} tag")),
+                "tag {tag}: got: {error}"
+            );
+        }
+        // FILEDIGESTS stored as a plain string is refused like
+        // the other file-list string arrays, not read leniently
+        // as a one-element array.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_FILEDIGESTS, TYPE_STRING, b"aaa\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("RPM tag file digests (1035) is present but unparsable"),
             "got: {error}"
         );
     }
