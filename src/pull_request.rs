@@ -15,7 +15,7 @@ use crate::gitea::{
     GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
     GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncRef, ScmsyncUrl,
     parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir, validate_gitea_base,
-    validate_gitea_name, validate_head_sha, validate_scmsync_base,
+    validate_gitea_name, validate_head_sha, validate_scmsync_base, validated_review_commit_id,
 };
 use crate::gitea_tree::GiteaTreeView;
 use crate::obs::request::{
@@ -179,6 +179,15 @@ pub struct ReviewOpinion {
     /// `<review>` carries no id.
     #[serde(default)]
     pub event_id: Option<i64>,
+    /// The head commit the review was recorded against, when
+    /// the backend records one: the Gitea review `commit_id`.
+    /// A verdict is current only while the pull request head
+    /// still carries this commit; `None` — an outstanding ask,
+    /// an unpinned review, and always on OBS, whose reviews
+    /// are not pinned to a commit (the pinned source revision
+    /// lives on the request action) — is never current.
+    #[serde(default)]
+    pub commit_id: Option<String>,
     /// The review's state.
     pub state: OpinionState,
     /// The review's comment, when it carries one.
@@ -491,6 +500,7 @@ impl PullRequest {
                 team_id: None,
                 group: review.by_group.clone(),
                 event_id: None,
+                commit_id: None,
                 state: OpinionState::from(review.state),
                 comment: review.comment.clone(),
                 when: review.when.clone(),
@@ -4484,6 +4494,7 @@ impl<'a> PullRequestClient<'a> {
                     team_id: None,
                     group: target.by_group.clone(),
                     event_id: None,
+                    commit_id: None,
                     state: OpinionState::from(state),
                     comment: message.unwrap_or_default().to_string(),
                     when: None,
@@ -5014,6 +5025,7 @@ fn opinion_from_gitea_review(review: &GiteaReview) -> Result<ReviewOpinion, Geec
         team_id: review.team.as_ref().map(|team| team.id),
         group: None,
         event_id: review.id,
+        commit_id: validated_review_commit_id(review.commit_id.as_deref())?,
         state: OpinionState::from_gitea(&review.state, review.dismissed)?,
         // Terminal control characters are stripped from the
         // review comment: reviewer text, rendered to the terminal.
@@ -6324,11 +6336,71 @@ mod tests {
     }
 
     #[test]
+    fn gitea_review_commit_id_judges_current_and_stale() {
+        // The verdict a consumer judges head-aware: a review
+        // recorded at the current head is current, the same
+        // review after the head moves is stale, and a review
+        // with no recorded commit is never current.
+        let head = "e490820bfabf010f5f267335067a52757aca72af";
+        let reviews: Vec<GiteaReview> = serde_json::from_str(&format!(
+            r#"[{{"id": 1, "user": {{"login": "plusky"}}, "state": "APPROVED", "body": "Looks good.", "commit_id": "{head}", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}}, {{"id": 2, "user": {{"login": "mimi1vx"}}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}}]"#
+        ))
+        .expect("fixture reviews parse");
+        assert_eq!(reviews[0].commit_id.as_deref(), Some(head));
+        assert_eq!(reviews[1].commit_id, None);
+        let opinion = opinion_from_gitea_review(&reviews[0]).unwrap();
+        assert_eq!(opinion.commit_id.as_deref(), Some(head));
+        // Current: recorded at the head being judged.
+        assert_eq!(opinion.commit_id.as_deref(), Some(head));
+        // Stale: the head moved past the recorded commit.
+        assert_ne!(
+            opinion.commit_id.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        let unpinned = opinion_from_gitea_review(&reviews[1]).unwrap();
+        assert_eq!(unpinned.commit_id, None);
+    }
+
+    #[test]
+    fn gitea_review_commit_id_normalizes_and_refuses_malformed() {
+        // An uppercase spelling reads back lowercase, an empty
+        // one reads as no recorded commit, and a malformed one
+        // is a server error — never silently dropped, which
+        // would read as unpinned forever.
+        let review = |commit_id: &str| -> GiteaReview {
+            serde_json::from_str(&format!(
+                r#"{{"id": 1, "user": {{"login": "plusky"}}, "state": "APPROVED", "body": "", "commit_id": "{commit_id}", "dismissed": false}}"#
+            ))
+            .expect("fixture review parses")
+        };
+        let upper =
+            opinion_from_gitea_review(&review("E490820BFABF010F5F267335067A52757ACA72AF")).unwrap();
+        assert_eq!(
+            upper.commit_id.as_deref(),
+            Some("e490820bfabf010f5f267335067a52757aca72af")
+        );
+        let empty = opinion_from_gitea_review(&review("")).unwrap();
+        assert_eq!(empty.commit_id, None);
+        for malformed in [
+            "e490820b",
+            "not-a-commit",
+            "e490820bfabf010f5f267335067a52757aca72ag",
+        ] {
+            let err = opinion_from_gitea_review(&review(malformed))
+                .expect_err("a malformed commit_id must fail");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{malformed}");
+        }
+    }
+
+    #[test]
     fn obs_reviews_carry_no_event_id() {
         let request = crate::obs::parse_request(REQUEST_XML).expect("fixture request parses");
         let pull_request = PullRequest::from_obs(&request).expect("fixture request maps");
         assert_eq!(pull_request.reviews.len(), 1);
         assert_eq!(pull_request.reviews[0].event_id, None);
+        // OBS reviews are not pinned to a commit: the pinned
+        // source revision lives on the request action.
+        assert_eq!(pull_request.reviews[0].commit_id, None);
     }
 
     #[test]
@@ -6371,6 +6443,7 @@ mod tests {
                 team_id: None,
                 group: None,
                 event_id: None,
+                commit_id: None,
                 state: OpinionState::Approved,
                 comment: String::new(),
                 when: None,
@@ -6390,6 +6463,7 @@ mod tests {
         assert_eq!(json["reviews"][0]["team_id"], serde_json::Value::Null);
         assert_eq!(json["reviews"][0]["group"], serde_json::Value::Null);
         assert_eq!(json["reviews"][0]["event_id"], serde_json::Value::Null);
+        assert_eq!(json["reviews"][0]["commit_id"], serde_json::Value::Null);
         assert_eq!(json["action_count"], 1);
         assert_eq!(json["actions"].as_array().map(Vec::len), Some(1));
         assert_eq!(json["actions"][0]["kind"], "submit");
@@ -6414,6 +6488,7 @@ mod tests {
         });
         let opinion: ReviewOpinion = serde_json::from_value(json).unwrap();
         assert_eq!(opinion.event_id, None);
+        assert_eq!(opinion.commit_id, None);
     }
 
     #[test]

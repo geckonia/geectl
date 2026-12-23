@@ -2330,6 +2330,7 @@ mod tests {
             team: None,
             state: state.to_string(),
             body: None,
+            commit_id: None,
             dismissed: false,
             submitted_at: None,
         };

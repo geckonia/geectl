@@ -225,6 +225,13 @@ membership read that proves the acting identity holds a team ask),
 `group: Option<String>` (the OBS group the review is asked of),
 `event_id: Option<i64>` (the server-side review-event id: the Gitea
 review id; always `None` on OBS, whose `<review>` carries no id),
+`commit_id: Option<String>` (the head commit the review was recorded
+against: the Gitea review `commit_id`, validated as a full hex commit
+id and normalized to lowercase, a malformed value a server error;
+`None` for an outstanding ask or unpinned review, and always `None`
+on OBS, whose reviews are not pinned to a commit — the pinned source
+revision lives on the request action. A verdict is current only
+while the pull request head still carries this commit),
 `state: OpinionState`, `comment: String`, `when: Option<String>`.
 `OpinionState` is the union of the per-review states:
 
