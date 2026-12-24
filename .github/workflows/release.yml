@@ -1,5 +1,5 @@
 ---
-# Release: build binaries, sign them, create the GitHub release, publish the crate to crates.io.
+# Release: build binaries, sign them, create the GitHub release, publish the crates to crates.io.
 #
 # Triggered by a bare `v`-prefixed tag (vX.Y.Z only; suffixed tags are
 # ignored at the trigger). The version is the tag minus the `v` and must
@@ -230,9 +230,11 @@ jobs:
           gpg-public-key: ${{ vars.GPG_PUBLIC_KEY }}
           gpg-signing-fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
 
-  # Publish the crate to crates.io after the GitHub release is out, so a
+  # Publish the crates to crates.io after the GitHub release is out, so a
   # failed registry publish never burns a version without a release
-  # behind it. A re-run skips a version already on the registry.
+  # behind it. A re-run skips a version already on the registry. The
+  # validator publishes first: geectl's published manifest depends on
+  # it at the same lockstep version.
   publish-crates-io:
     if: github.event_name == 'push'
     needs: [check-version, release]
@@ -256,7 +258,9 @@ jobs:
       # unknown registry state instead of publishing over it.
       - uses: geckonia/shared-ci-actions/crates-publish@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
-          crates: geectl
+          crates: |
+            opensuse-source-validator
+            geectl
           version: ${{ needs.check-version.outputs.version }}
           token: ${{ secrets.CRATES_IO_TOKEN }}
 
@@ -299,11 +303,13 @@ jobs:
           released: ${{ needs.check-version.outputs.version }}
           paths: |
             Cargo.toml
+            crates/opensuse-source-validator/Cargo.toml
             Cargo.lock
             man
             packaging/obs/_service
           allowed: |
             ^Cargo\.toml$
+            ^crates/opensuse-source-validator/Cargo\.toml$
             ^Cargo\.lock$
             ^man/[^/]*\.1$
             ^packaging/obs/_service$
