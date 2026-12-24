@@ -233,8 +233,9 @@ jobs:
   # Publish the crates to crates.io after the GitHub release is out, so a
   # failed registry publish never burns a version without a release
   # behind it. A re-run skips a version already on the registry. The
-  # validator publishes first: geectl's published manifest depends on
-  # it at the same lockstep version.
+  # Dependency order: the spec model first, then the validator
+  # (its published manifest depends on the spec model), then geectl
+  # (depends on the validator), all at the same lockstep version.
   publish-crates-io:
     if: github.event_name == 'push'
     needs: [check-version, release]
@@ -259,6 +260,7 @@ jobs:
       - uses: geckonia/shared-ci-actions/crates-publish@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           crates: |
+            opensuse-spec-model
             opensuse-source-validator
             geectl
           version: ${{ needs.check-version.outputs.version }}
@@ -304,12 +306,14 @@ jobs:
           paths: |
             Cargo.toml
             crates/opensuse-source-validator/Cargo.toml
+            crates/opensuse-spec-model/Cargo.toml
             Cargo.lock
             man
             packaging/obs/_service
           allowed: |
             ^Cargo\.toml$
             ^crates/opensuse-source-validator/Cargo\.toml$
+            ^crates/opensuse-spec-model/Cargo\.toml$
             ^Cargo\.lock$
             ^man/[^/]*\.1$
             ^packaging/obs/_service$
