@@ -169,7 +169,7 @@ pub(crate) mod remote_url;
 pub mod rpm;
 pub(crate) mod session_cookie;
 pub(crate) mod signature_auth;
-pub mod spec;
+pub use opensuse_source_validator::spec;
 pub mod staging;
 pub mod url;
 pub mod validators;
