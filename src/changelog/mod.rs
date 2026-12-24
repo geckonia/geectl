@@ -27,15 +27,59 @@
 //! `changes-lint.sh` / `changes-guard.sh` / `changes-patches.sh` —
 //! and this module ports the mechanical parts.
 
-pub mod changes;
-pub mod files;
+/// The `.changes` parser lives in `opensuse-source-validator`;
+/// re-exported so `geectl::changelog::changes` paths compile
+/// unchanged. The doc-hidden seam items stay crate-internal.
+pub mod changes {
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::changelog::changes::{
+        ARCHIVE_SUFFIXES, added_entry_spans,
+    };
+    pub use opensuse_source_validator::changelog::changes::{
+        ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, is_separator,
+        normalize_changes_content, normalize_changes_content_checked, parse_changes, parse_header,
+        separator_line, weekday_abbr,
+    };
+}
+/// The file-classification helpers live in
+/// `opensuse-source-validator`; re-exported so
+/// `geectl::changelog::files` paths compile unchanged.
+pub mod files {
+    pub use opensuse_source_validator::changelog::files::needs_no_source_line;
+}
+/// The validation rules live in `opensuse-source-validator`;
+/// re-exported so `geectl::changelog::validate` paths compile
+/// unchanged. The doc-hidden seam items stay crate-internal.
+pub mod validate {
+    #[cfg(all(test, target_os = "linux"))]
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::changelog::validate::proc_fd_listing_error;
+    pub use opensuse_source_validator::changelog::validate::{
+        ExpectedRefs, Finding, MAX_VALIDATOR_FILE_BYTES, PackageSnapshot, Rule, Skipped,
+        ValidateOptions, ValidationReport, parse_expected_bug_ref, validate,
+        validate_with_expected_refs,
+    };
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::changelog::validate::{
+        PreparedValidation, archive_stem, entry_sequence_finding_refuses, is_archive_file,
+        is_mechanical_bullet, is_missing_procfs, mentions_signal_handling, validate_prepared,
+    };
+}
 pub mod generate;
 pub mod news;
 pub use crate::spec;
 pub mod target;
-pub mod upstream;
-pub mod validate;
+pub(crate) mod upstream_fetch;
 pub use crate::version;
+
+/// The upstream types and detection live in the validator
+/// crate; `list_releases` is the geectl fetch adapter.
+pub mod upstream {
+    pub use super::upstream_fetch::list_releases;
+    pub use opensuse_source_validator::changelog::upstream::{
+        Release, UpstreamKind, UpstreamReleases, UpstreamSource, detect_source,
+    };
+}
 
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 pub use validate::{

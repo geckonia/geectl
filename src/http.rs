@@ -156,7 +156,8 @@ pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const EVENT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum response body accepted: 100 MiB. A body over this fails with
 /// `ServerError` instead of growing the process without bound.
-pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize =
+    opensuse_source_validator::changelog::validate::MAX_VALIDATOR_FILE_BYTES;
 /// Maximum number of redirects a mirror download follows: the
 /// download mirror answers one redirect to its backing store, and a
 /// chain longer than this is a loop or a misconfiguration, never a

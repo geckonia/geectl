@@ -30,7 +30,7 @@ use crate::changelog::changes::{
 };
 use crate::changelog::spec::{SpecInfo, parse_spec, source_value_matches};
 use crate::changelog::upstream::{Release, UpstreamReleases};
-use crate::error::{ErrorKind, GeectlError};
+use crate::error::{Error, ErrorKind};
 use crate::text::{
     canonical_ref_id, canonicalize_ref_tokens, has_suffix_ci, mentions_standalone_id,
 };
@@ -138,11 +138,11 @@ pub struct PackageSnapshot {
 /// cap refuses on both sides instead of one. Real files stay far
 /// under it: the largest Factory `.changes` file measured,
 /// kernel-source, is ~11 MiB.
-pub const MAX_VALIDATOR_FILE_BYTES: usize = crate::http::MAX_BODY_BYTES;
+pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
 
 /// Read one validator content file (`.spec` or `.changes`) from a
 /// package directory, bounded and symlink-safe: the shared guarded
-/// read ([`crate::auth::read_bounded_file_production`]) capped at
+/// read ([`crate::support::read_bounded_file_production`]) capped at
 /// [`MAX_VALIDATOR_FILE_BYTES`]. A symlink — a `.spec` pointing
 /// outside the package directory, say — is refused, not followed;
 /// a non-regular file (a FIFO, a device) is refused before any
@@ -154,7 +154,7 @@ pub const MAX_VALIDATOR_FILE_BYTES: usize = crate::http::MAX_BODY_BYTES;
 /// file that cannot be read.
 #[cfg(not(target_os = "linux"))]
 fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    crate::auth::read_bounded_file_production(path, MAX_VALIDATOR_FILE_BYTES)
+    crate::support::read_bounded_file_production(path, MAX_VALIDATOR_FILE_BYTES)
         .map(|(_, bytes)| bytes)
 }
 
@@ -196,7 +196,8 @@ impl std::error::Error for MissingProcfs {
 /// cause the listing error carries. False on platforms without
 /// the procfs listing, where the snapshot read never produces
 /// this failure.
-pub(crate) fn is_missing_procfs(e: &std::io::Error) -> bool {
+#[doc(hidden)]
+pub fn is_missing_procfs(e: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
         e.get_ref().is_some_and(|cause| cause.is::<MissingProcfs>())
@@ -220,7 +221,8 @@ pub(crate) fn is_missing_procfs(e: &std::io::Error) -> bool {
 /// kind: a file that vanishes between the listing and the read
 /// fails with `NotFound` too.
 #[cfg(target_os = "linux")]
-pub(crate) fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::io::Error {
+#[doc(hidden)]
+pub fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         std::io::Error::new(
             e.kind(),
@@ -307,7 +309,7 @@ impl PackageSnapshot {
     /// exposes the index and serial only behind the unstable
     /// `windows_by_handle` feature, so the safe `winapi-util`
     /// wrapper supplies them (see
-    /// `crate::auth::windows_path_information`). That is a real
+    /// `crate::support::windows_path_information`). That is a real
     /// identity like the unix pair, with the same check-then-use
     /// window; the creation time keeps a filesystem without a
     /// file index (a zero index, such as FAT) from matching
@@ -333,7 +335,7 @@ impl PackageSnapshot {
         dir: &std::path::Path,
         expected: (u64, u64, Option<u64>),
     ) -> std::io::Result<()> {
-        let info = crate::auth::windows_path_information(dir)?;
+        let info = crate::support::windows_path_information(dir)?;
         if (
             info.volume_serial_number(),
             info.file_index(),
@@ -412,7 +414,7 @@ impl PackageSnapshot {
             // `O_DIRECTORY` refuses a non-directory at open time
             // (ENOTDIR); map that refusal to the invalid-input
             // result the callers pin for a non-directory path.
-            crate::auth::open_dir_nonblocking(dir).map_err(|e| {
+            crate::support::open_dir_nonblocking(dir).map_err(|e| {
                 if e.raw_os_error() == Some(libc::ENOTDIR) {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a directory")
                 } else {
@@ -439,7 +441,7 @@ impl PackageSnapshot {
                     "not a directory",
                 ));
             }
-            let info = crate::auth::windows_path_information(dir)?;
+            let info = crate::support::windows_path_information(dir)?;
             (
                 info.volume_serial_number(),
                 info.file_index(),
@@ -484,7 +486,7 @@ impl PackageSnapshot {
         let read_content = |file_name: &std::ffi::OsStr| -> std::io::Result<Vec<u8>> {
             #[cfg(target_os = "linux")]
             {
-                crate::auth::read_bounded_file_at(&dir_file, file_name, MAX_VALIDATOR_FILE_BYTES)
+                crate::support::read_bounded_file_at(&dir_file, file_name, MAX_VALIDATOR_FILE_BYTES)
                     .map(|(_, bytes)| bytes)
                     .map_err(|e| named_read_error(file_name, e))
             }
@@ -885,7 +887,8 @@ fn newest_timestamp(file: &ParsedChanges<'_>) -> Option<i64> {
     newest_entry(file).and_then(|e| e.header.as_ref().map(|h| h.timestamp))
 }
 
-pub(crate) struct PreparedValidation<'a> {
+#[doc(hidden)]
+pub struct PreparedValidation<'a> {
     local: &'a PackageSnapshot,
     target: Option<&'a PackageSnapshot>,
     parsed: Parsed<'a>,
@@ -893,7 +896,8 @@ pub(crate) struct PreparedValidation<'a> {
 }
 
 impl<'a> PreparedValidation<'a> {
-    pub(crate) fn new(local: &'a PackageSnapshot, target: Option<&'a PackageSnapshot>) -> Self {
+    #[doc(hidden)]
+    pub fn new(local: &'a PackageSnapshot, target: Option<&'a PackageSnapshot>) -> Self {
         Self {
             local,
             target,
@@ -902,7 +906,8 @@ impl<'a> PreparedValidation<'a> {
         }
     }
 
-    pub(crate) fn has_version_delta(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_version_delta(&self) -> bool {
         self.target_parsed
             .as_ref()
             .is_some_and(|target| needs_releases(&self.parsed, target))
@@ -944,7 +949,8 @@ pub fn validate_with_expected_refs(
     )
 }
 
-pub(crate) fn validate_prepared(
+#[doc(hidden)]
+pub fn validate_prepared(
     prepared: PreparedValidation<'_>,
     options: &ValidateOptions,
     expected: &ExpectedRefs,
@@ -1339,7 +1345,8 @@ fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut Val
 /// header's format — no time, a zone the canonical shape does not know, a garbage
 /// zone, a separator-less Meego form. Old entries change only through the
 /// whole-file normalization, which already ran on the snapshots.
-pub(crate) fn entry_sequence_finding_refuses(finding: &Finding, spans: &[(usize, usize)]) -> bool {
+#[doc(hidden)]
+pub fn entry_sequence_finding_refuses(finding: &Finding, spans: &[(usize, usize)]) -> bool {
     if spans
         .iter()
         .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
@@ -1926,7 +1933,8 @@ fn mentions_review_status(text: &str) -> bool {
 /// it; reword to the gerund form (`Fix SIGTERM cutting the run
 /// off`), which does not contain the phrasing. Returns the matched
 /// entry, for the message.
-pub(crate) fn mentions_signal_handling(text: &str) -> Option<&'static str> {
+#[doc(hidden)]
+pub fn mentions_signal_handling(text: &str) -> Option<&'static str> {
     const DENYLIST: [&str; 5] = [
         "sigterm cuts the run off",
         "sigterm terminates the run",
@@ -1961,7 +1969,8 @@ pub(crate) fn mentions_signal_handling(text: &str) -> Option<&'static str> {
 /// suffixes are the shared [`ARCHIVE_SUFFIXES`]; `.zip` is the one
 /// extra — an archive, not a tarball — so it is added here, not in
 /// the shared list.
-pub(crate) fn is_archive_file(name: &str) -> bool {
+#[doc(hidden)]
+pub fn is_archive_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     ARCHIVE_SUFFIXES
         .iter()
@@ -1972,7 +1981,8 @@ pub(crate) fn is_archive_file(name: &str) -> bool {
 /// The archive filename minus its archive suffix: `foo-2.0` for
 /// `foo-2.0.tar.zst`. The longest suffix wins, so a `.tar.gz`
 /// keeps its `.tar` out of the stem.
-pub(crate) fn archive_stem(archive: &str) -> &str {
+#[doc(hidden)]
+pub fn archive_stem(archive: &str) -> &str {
     let lower = archive.to_lowercase();
     for suffix in ARCHIVE_SUFFIXES {
         if lower.ends_with(suffix) {
@@ -3156,7 +3166,8 @@ fn check_patch_claims(
 /// add/drop (G4), dependency add/drop (G3), license change (G5).
 /// A file add/drop is a single filename token (it carries an
 /// extension); a multi-word addition is a real statement.
-pub(crate) fn is_mechanical_bullet(text: &str) -> bool {
+#[doc(hidden)]
+pub fn is_mechanical_bullet(text: &str) -> bool {
     let trimmed = text.trim_start();
     // The marker is `- ` or `* `: mechanical lines nest under the
     // version header now, so both read the same.
@@ -3941,25 +3952,25 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
 /// or `bsc#` (SUSE) instead. Anything else is refused as invalid
 /// input, so a misspelled `--expect-bug` fails at the boundary
 /// instead of never matching.
-pub fn parse_expected_bug_ref(value: &str) -> Result<String, GeectlError> {
+pub fn parse_expected_bug_ref(value: &str) -> Result<String, Error> {
     let (prefix, number) = value.split_once('#').unwrap_or(("", ""));
     let prefix = prefix.to_ascii_lowercase();
     if !matches!(prefix.as_str(), "boo" | "bsc" | "gh") {
         if prefix == "bnc" {
-            return Err(GeectlError::new(
+            return Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!(
                     "invalid bug reference {value:?}: bnc# is the old abbreviation — use boo# or bsc#"
                 ),
             ));
         }
-        return Err(GeectlError::new(
+        return Err(Error::new(
             ErrorKind::InvalidInput,
             format!("invalid bug reference {value:?}: expected boo#N, bsc#N or gh#N"),
         ));
     }
     if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-        return Err(GeectlError::new(
+        return Err(Error::new(
             ErrorKind::InvalidInput,
             format!("invalid bug reference {value:?}: expected boo#N, bsc#N or gh#N"),
         ));
@@ -3969,7 +3980,7 @@ pub fn parse_expected_bug_ref(value: &str) -> Result<String, GeectlError> {
     // of canonicalizing to the unmatchable boo#0.
     let number = number.trim_start_matches('0');
     if number.is_empty() {
-        return Err(GeectlError::new(
+        return Err(Error::new(
             ErrorKind::InvalidInput,
             format!("invalid bug reference {value:?}: bug number must not be zero"),
         ));
@@ -9273,6 +9284,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // test-only mkfifo; the crate has no env seam
     fn from_dir_refuses_a_fifo_spec() {
         // A FIFO named `foo.spec` with no writer blocks a plain
         // open forever; the non-blocking open returns at once, and
@@ -9281,7 +9293,7 @@ mod tests {
         // the signal.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.spec");
-        let status = crate::env::command("mkfifo")
+        let status = std::process::Command::new("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");
@@ -9304,6 +9316,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)] // test-only mkfifo; the crate has no env seam
     fn from_dir_refuses_a_fifo_snapshot_path() {
         // A FIFO as the snapshot path must not block the open:
         // the directory open refuses it at once, before any read.
@@ -9311,7 +9324,7 @@ mod tests {
         // than fail — that is the signal.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fifo-dir");
-        let status = crate::env::command("mkfifo")
+        let status = std::process::Command::new("mkfifo")
             .arg(&path)
             .status()
             .expect("mkfifo must be available to create the test FIFO");
@@ -9509,7 +9522,7 @@ mod tests {
         let path = base.path().join("pkg");
         std::fs::create_dir(&path).unwrap();
         let identity = {
-            let info = crate::auth::windows_path_information(&path).unwrap();
+            let info = crate::support::windows_path_information(&path).unwrap();
             (
                 info.volume_serial_number(),
                 info.file_index(),

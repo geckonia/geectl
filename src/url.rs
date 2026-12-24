@@ -2870,15 +2870,7 @@ fn is_soft_delimiter_byte(byte: u8) -> bool {
     )
 }
 
-/// Decode `%XX` sequences in a branch value (the fragment or the
-/// `trackingbranch` value may carry an encoded branch name). A
-/// malformed sequence is left as-is rather than failing the whole
-/// parse — the branch is validated again by the server.
-pub(crate) fn percent_decode(value: &str) -> String {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8_lossy()
-        .into_owned()
-}
+pub(crate) use opensuse_source_validator::support::percent_decode;
 
 #[cfg(test)]
 mod tests {
