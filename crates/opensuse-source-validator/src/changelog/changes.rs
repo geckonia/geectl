@@ -222,15 +222,27 @@ pub struct Entry {
     pub end_line: usize,
 }
 
-/// A bullet marker (`-`, `*`, `+`) followed by whitespace: the
-/// run after the marker is any whitespace, so `-\tTODO` heads the
-/// same bullet `- TODO` does and is never a continuation of the
-/// bullet above it. A marker glued to its word (`-foo`) is no
-/// bullet.
+/// A bullet marker (`-`, `*`, `+`) followed by whitespace, and
+/// the content after the whitespace run: the run is any
+/// whitespace, so `-\tTODO` heads the same bullet `- TODO`
+/// does and is never a continuation of the bullet above it. A
+/// marker glued to its word (`-foo`) is no bullet. The one
+/// marker read every predicate shares — a predicate stripping
+/// only `- ` loses the tab bullet the parser headed.
+#[doc(hidden)]
+pub fn bullet_marker(text: &str) -> Option<(char, &str)> {
+    let trimmed = text.trim_start();
+    let marker = trimmed.chars().next()?;
+    if !matches!(marker, '-' | '*' | '+') {
+        return None;
+    }
+    let rest = &trimmed[marker.len_utf8()..];
+    rest.starts_with(char::is_whitespace)
+        .then(|| (marker, rest.trim_start()))
+}
+
 fn starts_bullet(trimmed: &str, markers: &[char]) -> bool {
-    trimmed
-        .strip_prefix(markers)
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    bullet_marker(trimmed).is_some_and(|(marker, _)| markers.contains(&marker))
 }
 
 impl Entry {

@@ -33,7 +33,7 @@
 pub mod changes {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::changelog::changes::{
-        ARCHIVE_SUFFIXES, added_entry_spans,
+        ARCHIVE_SUFFIXES, added_entry_spans, bullet_marker,
     };
     pub use opensuse_source_validator::changelog::changes::{
         ChangesFile, Entry, Header, NormalizeReport, SEPARATOR_LEN, is_separator,
@@ -62,7 +62,7 @@ pub mod validate {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::changelog::validate::{
         PreparedValidation, archive_stem, entry_sequence_finding_refuses, is_archive_file,
-        is_mechanical_bullet, is_missing_procfs, is_todo_marker, is_todo_marker_line,
+        is_mechanical_bullet, is_missing_procfs, is_substantive_bullet, is_todo_marker,
         mentions_signal_handling, validate_prepared,
     };
 }

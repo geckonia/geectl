@@ -23,13 +23,13 @@
 
 use super::version::{VersionKey, is_version_token, normalize_version_token};
 use crate::changelog::changes::{
-    Header, SEPARATOR_LEN, normalize_changes_content_checked, parse_changes, separator_line,
-    weekday_abbr,
+    Header, SEPARATOR_LEN, bullet_marker, normalize_changes_content_checked, parse_changes,
+    separator_line, weekday_abbr,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
-    PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, is_todo_marker,
-    is_todo_marker_line, mentions_signal_handling,
+    PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, is_substantive_bullet,
+    is_todo_marker, mentions_signal_handling,
 };
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError};
@@ -122,7 +122,8 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
 /// Render one `-m` message into entry lines: one bullet, with
 /// embedded newlines as indented continuation lines of that bullet
 /// and blank lines as paragraph breaks inside it. A leading bullet
-/// marker on any line (`- `, `* `, `+ `, or the bare marker alone)
+/// marker on any line (a `-`/`*`/`+` marker plus any whitespace,
+/// or the bare marker alone)
 /// is stripped first — the entry renders with `- ` throughout —
 /// following the NEWS-line precedent below, and because changes-file-format
 /// forbids `* ` at the top level and `+ ` anywhere.
@@ -152,17 +153,14 @@ fn message_bullets_prefixed(text: &str, first_prefix: &str, cont_prefix: &str) -
             lines.push(String::new());
             continue;
         }
-        // A leading bullet marker (`- `, `* `, `+ `, or the bare
-        // marker alone — `trim()` above already took the space)
-        // is stripped, never double-bulleted.
+        // A leading bullet marker (marker plus any whitespace —
+        // a tab strips like a space — or the bare marker alone,
+        // `trim()` above already took the space) is stripped,
+        // never double-bulleted.
         let clean = if trimmed == "-" || trimmed == "*" || trimmed == "+" {
             ""
         } else {
-            trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-                .or_else(|| trimmed.strip_prefix("+ "))
-                .unwrap_or(trimmed)
+            bullet_marker(trimmed).map_or(trimmed, |(_, content)| content)
         };
         if clean.is_empty() {
             continue;
@@ -189,13 +187,18 @@ fn message_bullets_prefixed(text: &str, first_prefix: &str, cont_prefix: &str) -
 
 /// The version a bullet documents, if it documents one: `- Update to`, `- Version`, or `- <name> <version>:` — gated so prose cannot read as a baseline. Normalised the way the validator's claim reader normalises it, so the same bullet reads as the same version on both sides.
 fn update_bullet_version(text: &str) -> Option<String> {
-    let rest = ["- update to ", "- updated to "].iter().find_map(|marker| {
-        text.get(..marker.len())
-            .filter(|head| head.eq_ignore_ascii_case(marker))
-            .map(|_| &text[marker.len()..])
-    });
-    if let Some(rest) = rest {
-        let mut words = rest.split_whitespace();
+    // A tab after the marker or between the words heads the
+    // same bullet a space does, at every joint.
+    let (marker, body) = bullet_marker(text)?;
+    if marker != '-' {
+        return None;
+    }
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.len() >= 2
+        && (words[0].eq_ignore_ascii_case("update") || words[0].eq_ignore_ascii_case("updated"))
+        && words[1].eq_ignore_ascii_case("to")
+    {
+        let mut words = words[2..].iter().copied();
         let mut version = words.next()?;
         if version.eq_ignore_ascii_case("version") {
             version = words.next()?;
@@ -210,7 +213,6 @@ fn update_bullet_version(text: &str) -> Option<String> {
         }
         return Some(version);
     }
-    let body = text.strip_prefix("- ")?;
     // `- Version X` (trailing colon tolerated), nothing after it: `- Version 2.0 branch is EOL` is prose, not a record.
     if body
         .get(.."version".len())
@@ -234,17 +236,13 @@ fn update_bullet_version(text: &str) -> Option<String> {
     // Prose shaped exactly like a header (`- Release Notes 2.0:`) still reads as a version: the shapes are identical.
     // The single-token case is the same: a lone generic header word (`- Release 2.0:`, `- Changes 2.4:`) is prose, not a record —
     // only those words are excluded, any other single token still reads as a package name.
-    let without_colon = text.trim_end().strip_suffix(':')?.trim_end();
+    let without_colon = body.trim_end().strip_suffix(':')?.trim_end();
     let token = without_colon.split_whitespace().last()?;
     let version = normalize_version_token(token);
     if !is_version_token(&version) {
         return None;
     }
-    let name = without_colon
-        .strip_suffix(token)?
-        .trim_end()
-        .strip_prefix("- ")
-        .unwrap_or("");
+    let name = without_colon.strip_suffix(token)?.trim_end();
     let name_words: Vec<&str> = name.split_whitespace().collect();
     if name_words.len() == 1 {
         // A lone generic header word is prose, not a package name.
@@ -311,47 +309,70 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
     }
 }
 
-/// The detail and slot counts of the `-m` messages, judged with
-/// the one marker predicate on each message joined the way it
-/// renders — one bullet, its physical lines as continuations:
-/// a marker-shaped bullet is a slot, any other bullet is detail.
-/// Judging physical lines instead let a wrap (or a written break)
-/// landing `TODO:` at a continuation's start read as a slot in
-/// prose, and a marker's continuation line read as detail; the
-/// validator judges the rendered bullet joined, so this side
-/// must too or the two disagree on the same entry.
-fn message_detail_and_slots(messages: &[String]) -> (bool, usize) {
-    let mut has_detail = false;
-    let mut slots = 0;
-    for message in messages {
-        let text = strip_terminal_controls(message);
-        let mut parts: Vec<&str> = Vec::new();
-        for physical in text.lines() {
-            let trimmed = physical.trim();
-            let clean = if trimmed == "-" || trimmed == "*" || trimmed == "+" {
-                ""
-            } else {
-                trimmed
-                    .strip_prefix("- ")
-                    .or_else(|| trimmed.strip_prefix("* "))
-                    .or_else(|| trimmed.strip_prefix("+ "))
-                    .unwrap_or(trimmed)
-                    .trim()
-            };
-            if !clean.is_empty() {
-                parts.push(clean);
+/// How one `-m` message reads, judged on the message joined
+/// the way it renders — one bullet, its physical lines as
+/// continuations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageKind {
+    /// Substantive detail by the validator's one predicate.
+    Detail,
+    /// An unfilled TODO slot.
+    Slot,
+    /// Text that renders but is not detail: a mechanical line,
+    /// an update line, a bare URL, a degenerate marker.
+    Other,
+    /// Nothing renders.
+    Blank,
+}
+
+/// The kind of each `-m` message. Judging physical lines
+/// instead let a wrap (or a written break) landing `TODO:` at
+/// a continuation's start read as a slot in prose, and a
+/// marker's continuation line read as detail; the validator
+/// judges the rendered bullet joined, so this side must too or
+/// the two disagree on the same entry. Detail is the
+/// validator's substantive predicate, not merely "not a
+/// marker": a mechanical or update-line message the validator
+/// would not count must not clear needs-detail here either.
+/// The one slot joining hides — a `reason: TODO` continuation
+/// under a mechanical parent — reads as a slot here too, the
+/// same shape the validator flags on its physical line.
+fn message_kinds(messages: &[String]) -> Vec<MessageKind> {
+    messages
+        .iter()
+        .map(|message| {
+            let text = strip_terminal_controls(message);
+            let mut parts: Vec<&str> = Vec::new();
+            for physical in text.lines() {
+                let trimmed = physical.trim();
+                let clean = if trimmed == "-" || trimmed == "*" || trimmed == "+" {
+                    ""
+                } else {
+                    bullet_marker(trimmed)
+                        .map_or(trimmed, |(_, content)| content)
+                        .trim()
+                };
+                if !clean.is_empty() {
+                    parts.push(clean);
+                }
             }
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        if is_todo_marker(&parts.join(" ")) {
-            slots += 1;
-        } else {
-            has_detail = true;
-        }
-    }
-    (has_detail, slots)
+            if parts.is_empty() {
+                return MessageKind::Blank;
+            }
+            let joined = parts.join(" ");
+            if is_todo_marker(&joined)
+                || (parts.len() > 1
+                    && is_todo_marker(parts[parts.len() - 1])
+                    && is_mechanical_bullet(&parts[..parts.len() - 1].join(" ")))
+            {
+                MessageKind::Slot
+            } else if is_substantive_bullet(&joined) {
+                MessageKind::Detail
+            } else {
+                MessageKind::Other
+            }
+        })
+        .collect()
 }
 
 /// Generate the skeleton entry for a local snapshot, optionally
@@ -540,19 +561,15 @@ pub fn generate(
     // file/dependency/license lines are not substantive either: a
     // version line plus a tarball rename is still a bare entry.
     let news_found = news.is_some();
-    let has_substantive_beyond_version = bullets.iter().any(|bullet| {
-        !bullet.starts_with("- Update to")
-            && !is_todo_marker_line(bullet)
-            && !is_mechanical_bullet(bullet)
-    });
+    let has_substantive_beyond_version = bullets.iter().any(|bullet| is_substantive_bullet(bullet));
     // Messages nest under the version header when there is one,
     // and stay flat when the version is unchanged. A blank message
     // (or a bare bullet marker) renders no bullet and is no detail
     // at all — the CLI guards that, and the library must not clear
     // entry-needs-detail for it either.
-    let rendered_messages: Vec<String> = messages
+    let rendered_messages: Vec<Vec<String>> = messages
         .iter()
-        .flat_map(|message| {
+        .map(|message| {
             if version_changed {
                 message_bullets_nested(message)
             } else {
@@ -560,11 +577,17 @@ pub fn generate(
             }
         })
         .collect();
-    // A message of TODO markers alone is not detail: it must not
-    // clear needs-detail or replace the highlights slot. Detail
-    // and slots share the one marker-shaped predicate, judged on
-    // each message joined as the bullet it renders.
-    let (has_message_detail, message_slots) = message_detail_and_slots(messages);
+    // A message that is not substantive detail — TODO markers
+    // alone, a mechanical line, an update line, a bare URL —
+    // must not clear needs-detail or replace the highlights
+    // slot. Detail and slots share the validator's predicates,
+    // judged on each message joined as the bullet it renders.
+    let kinds = message_kinds(messages);
+    let has_message_detail = kinds.contains(&MessageKind::Detail);
+    let message_slots = kinds
+        .iter()
+        .filter(|kind| **kind == MessageKind::Slot)
+        .count();
     if has_message_detail {
         // A TODO marker beside real detail is still an unfilled
         // slot, so `--write` refuses until it is filled.
@@ -573,41 +596,61 @@ pub fn generate(
         // TODO summary slot (the highlights slot below, or the
         // no-news summarize slot), so the extracted NEWS lines go
         // with it — the message is the distilled summary.
-        bullets.extend(rendered_messages);
-    } else if let Some(news) = news {
-        bullets.push(format!(
+        bullets.extend(rendered_messages.into_iter().flatten());
+    } else {
+        // Non-slot text the human supplied still renders — it
+        // is their words, just not detail — beside the slot
+        // that still has to be filled. A slot message itself
+        // does not render: the highlights/summarize slot below
+        // is the one unfilled slot the entry carries.
+        for (kind, rendered) in kinds.iter().zip(rendered_messages) {
+            if *kind == MessageKind::Other {
+                bullets.extend(rendered);
+            }
+        }
+        if let Some(news) = news {
+            bullets.push(format!(
             "{detail_first}Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):"
         ));
-        slots += 1;
-        let mut taken = 0;
-        for line in news.text.lines() {
-            if taken >= 15 {
-                break;
+            slots += 1;
+            let mut taken = 0;
+            for line in news.text.lines() {
+                if taken >= 15 {
+                    break;
+                }
+                // Strip before judging, like message bullets: a
+                // control-only line is empty, never a bare marker
+                // consuming the highlights cap.
+                let stripped = strip_terminal_controls(line);
+                let trimmed = stripped.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let clean = bullet_marker(trimmed)
+                    .map_or(trimmed, |(_, content)| content)
+                    .trim_start_matches(['-', '*', ' ', '\t'])
+                    .trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                bullets.extend(wrap_bullet(clean, "  * ", "    "));
+                taken += 1;
             }
-            // Strip before judging, like message bullets: a
-            // control-only line is empty, never a bare marker
-            // consuming the highlights cap.
-            let stripped = strip_terminal_controls(line);
-            let trimmed = stripped.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let clean = trimmed.trim_start_matches(['-', '*', ' ']).trim();
-            if clean.is_empty() {
-                continue;
-            }
-            bullets.extend(wrap_bullet(clean, "  * ", "    "));
-            taken += 1;
+        } else if version_changed {
+            // No NEWS section was found: the human still has to look.
+            // This is a slot, not an entry-needs-detail flag — upstream may maintain no
+            // changelog at all.
+            bullets.push(
+                "  * TODO: summarize the upstream changes, or state '* No user-visible changes' if the release truly has none"
+                    .to_string(),
+            );
+            slots += 1;
+        } else {
+            // No replacement slot renders (version unchanged):
+            // a supplied slot message still counts, so `--write`
+            // refuses the draft it was part of.
+            slots += message_slots;
         }
-    } else if version_changed {
-        // No NEWS section was found: the human still has to look.
-        // This is a slot, not an entry-needs-detail flag — upstream may maintain no
-        // changelog at all.
-        bullets.push(
-            "  * TODO: summarize the upstream changes, or state '* No user-visible changes' if the release truly has none"
-                .to_string(),
-        );
-        slots += 1;
     }
 
     // Nothing to generate: the version is unchanged, no target
@@ -625,10 +668,10 @@ pub fn generate(
     }
 
     // entry-needs-detail: upstream news exists and the draft has no substantive line
-    // beyond the version line. A custom message that renders a
-    // bullet is substantive human detail: it satisfies the
-    // message part, so the flag clears. A blank message renders
-    // nothing and clears nothing.
+    // beyond the version line. A custom message that is
+    // substantive detail by the validator's predicate satisfies
+    // the message part, so the flag clears. A blank, mechanical,
+    // update-line, URL-only, or TODO message clears nothing.
     let needs_detail =
         news_found && version_changed && !has_substantive_beyond_version && !has_message_detail;
 
@@ -2405,6 +2448,111 @@ mod tests {
             generated.entry
         );
         assert!(wrap_bullet("\u{202e}", "  * ", "    ").is_empty());
+    }
+
+    #[test]
+    fn non_detail_message_does_not_clear_needs_detail() {
+        // A `-m` message the validator would not count as
+        // substantive detail — a mechanical line, an update line,
+        // a bare URL, a degenerate marker — must not clear
+        // needs-detail or replace the highlights slot on the
+        // generate side either: the two sides judge detail by
+        // the one predicate.
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix a crash\n".to_string(),
+        };
+        for message in [
+            "Add fix.patch",
+            "Update to 2.0",
+            "https://example.com/release-notes",
+            "1.",
+            "Change License: MIT -> Apache-2.0",
+            "-\ttodo: fill in",
+            "todo : fill in",
+            "Add fix.patch\nreason: TODO",
+        ] {
+            let generated = generate(
+                &local,
+                Some(&target),
+                "Jane Packager <jane@example.com>",
+                Some(&news),
+                &[message.to_string()],
+            )
+            .expect("generation runs");
+            assert!(
+                generated.needs_detail,
+                "message {message:?} entry: {}",
+                generated.entry
+            );
+            assert!(
+                generated.entry.contains("Upstream highlights"),
+                "message {message:?} entry: {}",
+                generated.entry
+            );
+        }
+        for message in [
+            "No user-visible changes",
+            "Add Requires: libfoo for the new parser backend",
+            "Fix a crash",
+        ] {
+            let generated = generate(
+                &local,
+                Some(&target),
+                "Jane Packager <jane@example.com>",
+                Some(&news),
+                &[message.to_string()],
+            )
+            .expect("generation runs");
+            assert!(
+                !generated.needs_detail,
+                "message {message:?} entry: {}",
+                generated.entry
+            );
+            assert_eq!(
+                generated.slots, 0,
+                "message {message:?} entry: {}",
+                generated.entry
+            );
+            assert!(
+                !generated.entry.contains("Upstream highlights"),
+                "message {message:?} entry: {}",
+                generated.entry
+            );
+        }
+        // A tab after a message's bullet marker strips like a
+        // space: never a double bullet in the entry.
+        assert_eq!(message_bullets("-\tFix a crash"), ["- Fix a crash"]);
+        assert_eq!(message_bullets("*\tFix a crash"), ["- Fix a crash"]);
+        assert_eq!(message_bullets("+\tFix a crash"), ["- Fix a crash"]);
+        assert_eq!(
+            update_bullet_version("-\tUpdate\tto\t2.0").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            update_bullet_version("-\tVersion\t2.0").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(update_bullet_version("-\tfoo 2.0:").as_deref(), Some("2.0"));
+        // A non-detail message with no version change still
+        // renders: it is the human's words, just not detail.
+        let generated = generate(
+            &target,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &["Add fix.patch".to_string()],
+        )
+        .expect("generation runs");
+        assert!(
+            generated.entry.contains("- Add fix.patch"),
+            "entry: {}",
+            generated.entry
+        );
+        assert_eq!(generated.slots, 0, "entry: {}", generated.entry);
     }
 
     #[test]
