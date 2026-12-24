@@ -12601,6 +12601,7 @@ fn serve_obs_aliased_submit(
     );
     let listing = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.changes\" size=\"10\" />\
         </directory>";
     let empty_collection = "<collection matches=\"0\"></collection>";
     std::thread::spawn(move || {
@@ -12629,7 +12630,9 @@ fn serve_obs_aliased_submit(
             } else if target.contains("search/request") {
                 (200, empty_collection.to_string())
             } else if target.contains("/source/home:alice/foo/foo.spec") {
-                (200, "Name: foo\nVersion: 2.0\n".to_string())
+                (200, "Name: foo\nVersion: 2.0\n%changelog\n".to_string())
+            } else if target.contains("/source/home:alice/foo/foo.changes") {
+                (200, "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n".to_string())
             } else if target.contains("/source/home:devel/foo/foo.spec") {
                 (200, "Name: foo\nVersion: 1.0\n".to_string())
             } else if target.contains("/source/home:alice/foo") {
@@ -13983,12 +13986,17 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
     let addr = serve_routes(&[
         (
             "/source/home:alice/foo/foo.spec",
-            "Name: foo\nVersion: 1.1\n",
+            "Name: foo\nVersion: 1.1\n%changelog\n",
+        ),
+        (
+            "/source/home:alice/foo/foo.changes",
+            "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
         ),
         (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.changes\" size=\"10\" />\
         </directory>",
         ),
         (
@@ -14142,12 +14150,17 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
     let addr = serve_routes(&[
         (
             "/source/home:alice/foo/foo.spec",
-            "Name: foo\nVersion: 1.1\n",
+            "Name: foo\nVersion: 1.1\n%changelog\n",
+        ),
+        (
+            "/source/home:alice/foo/foo.changes",
+            "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
         ),
         (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.changes\" size=\"10\" />
         </directory>",
         ),
         (
@@ -14207,12 +14220,17 @@ fn pull_request_submit_obs_text_dry_run_prints_plan() {
     let addr = serve_routes(&[
         (
             "/source/home:alice/foo/foo.spec",
-            "Name: foo\nVersion: 1.1\n",
+            "Name: foo\nVersion: 1.1\n%changelog\n",
+        ),
+        (
+            "/source/home:alice/foo/foo.changes",
+            "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
         ),
         (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.changes\" size=\"10\" />\
         </directory>",
         ),
         (
@@ -18188,8 +18206,7 @@ fn changelog_validate_clean_fixture_exits_zero() {
         skipped
             .iter()
             .any(|s| s["rule"] == "submission-carries-entry"
-                && s["reason"]
-                    == "no target given — pass --target-project/--target-package to compare"),
+                && s["reason"] == "no base given — nothing to compare against"),
         "skipped: {skipped:?}"
     );
     // The text rendering opens with the coordinate header and ends
@@ -18205,7 +18222,7 @@ fn changelog_validate_clean_fixture_exits_zero() {
     assert!(text.contains("OK: clean"));
     assert!(
         text.contains(
-            "skipped submission-carries-entry: no target given — pass --target-project/--target-package to compare"
+            "skipped submission-carries-entry: no base given — nothing to compare against"
         ),
         "text: {text}"
     );

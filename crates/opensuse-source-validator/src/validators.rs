@@ -602,6 +602,27 @@ impl SourceValidator for CopyrightHolderValidator {
             })
             .collect()
     }
+
+    fn skipped(
+        &self,
+        _new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        match base_files {
+            None => vec![
+                "skipped: copyright-holder: no base given — nothing to compare against".to_string(),
+            ],
+            // A spec-less base carries no holders by
+            // construction, so no comparison ran; a base spec
+            // with no holders did compare and stays quiet.
+            Some(base) if !base.has_spec() => vec![
+                "skipped: copyright-holder: the base set carries no .spec file, so no holder comparison ran"
+                    .to_string(),
+            ],
+            Some(_) => Vec::new(),
+        }
+    }
 }
 
 /// Validate the `.changes` files against the base: the whole
@@ -4458,7 +4479,7 @@ impl SourceValidator for VersionDowngradeValidator {
     ) -> Vec<String> {
         if ctx.target_kind.is_none() {
             return vec![
-                "skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+                "skipped: version-downgrade: no submission target kind known — the downgrade was not judged"
                     .to_string(),
             ];
         }
@@ -5053,7 +5074,7 @@ impl SourceValidator for SourceUrlValidator {
                         let pending = !scan.pending.is_empty();
                         let mut lines = pure_skip_lines(&scan);
                         if pending {
-                            lines.push("skipped: source-urls: no downloader".to_string());
+                            lines.push("skipped: source-urls: no downloader supplied — fetching checks do not run here".to_string());
                         }
                         lines
                     }
@@ -5102,7 +5123,7 @@ impl SourceValidator for SourceUrlValidator {
                 }
                 if downloadable {
                     lines.push(if ctx.downloader.is_none() {
-                        "skipped: source-urls: no downloader".to_string()
+                        "skipped: source-urls: no downloader or committed files supplied — URL sources are not downloaded and referenced archives are not read or digest-checked here".to_string()
                     } else {
                         "skipped: source-urls: no committed files".to_string()
                     });
@@ -5397,7 +5418,7 @@ mod tests {
         assert!(
             skipped
                 .iter()
-                .any(|line| line == "skipped: source-urls: no downloader"),
+                .any(|line| line == "skipped: source-urls: no downloader supplied — fetching checks do not run here"),
             "the missing downloader is recorded: {skipped:?}"
         );
     }
@@ -5432,7 +5453,7 @@ mod tests {
         assert!(
             skipped
                 .iter()
-                .any(|line| line == "skipped: source-urls: no downloader"),
+                .any(|line| line == "skipped: source-urls: no downloader or committed files supplied — URL sources are not downloaded and referenced archives are not read or digest-checked here"),
             "the missing inputs are recorded: {skipped:?}"
         );
     }
@@ -7728,7 +7749,7 @@ mod tests {
         );
         assert_eq!(
             VersionDowngradeValidator.skipped(&new, Some(&base), ValidationCtx::default()),
-            vec!["skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+            vec!["skipped: version-downgrade: no submission target kind known — the downgrade was not judged"
                 .to_string()]
         );
     }

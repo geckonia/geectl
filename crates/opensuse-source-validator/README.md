@@ -11,3 +11,22 @@ Pure checks over typed inputs (`EffectivePackage` /
 the caller behind the `UrlDownloader` / `CommittedFiles` seams.
 Versioned in lockstep with geectl, which re-exports this crate as
 `geectl::validators` / `geectl::changelog`.
+
+## Standalone check
+
+`opensuse-source-check` runs the registry over a local package
+directory before submission — no geectl, OBS client, or auth:
+
+    opensuse-source-check [--base DIR] [--entries N] [--force]
+                          [--target tumbleweed|release] DIR
+
+Findings print one per line; rules that could not run print as
+`skipped: ...`. Exit status: 0 clean, 1 error findings, 2 usage
+or read failure. No network, no auth: URL sources are not
+downloaded, and referenced archives are not read or
+digest-checked, so a clean pass does not establish that they
+can be read or match upstream. For downloadable HTTP(S)
+sources this is reported as skipped; a plain local archive
+source emits no such notice.
+This is the packager-facing pre-submission check, not a
+server-side service.

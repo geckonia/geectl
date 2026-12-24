@@ -1,0 +1,284 @@
+//! The standalone packager-facing check binary: exit status and
+//! findings over a local package directory, no network, no auth.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+// The binary under test is the subject; no test pins to reach it.
+#[allow(clippy::disallowed_methods)]
+fn run(args: &[&Path]) -> Output {
+    let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_os_str()).collect();
+    run_os(&args)
+}
+
+// The binary under test is the subject; no test pins to reach it.
+#[allow(clippy::disallowed_methods)]
+fn run_os(args: &[&OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_opensuse-source-check"))
+        .args(args)
+        .output()
+        .expect("run opensuse-source-check")
+}
+
+fn package(dir: &Path, spec: &str) {
+    fs::create_dir_all(dir).expect("create package dir");
+    fs::write(dir.join("foo.spec"), spec).expect("write spec");
+    fs::write(dir.join("foo-1.0.tar.gz"), b"tarball").expect("write tarball");
+    fs::write(
+        dir.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Mon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Initial package\n",
+    )
+    .expect("write changes");
+}
+
+const GOOD_SPEC: &str = "\
+Name:           foo
+Version:        1.0
+Release:        0
+Summary:        Foo
+License:        MIT
+Source0:        foo-%{version}.tar.gz
+
+%description
+Foo.
+
+%prep
+%setup -q
+
+%files
+%license LICENSE
+
+%changelog
+";
+
+#[test]
+fn clean_package_passes_and_reports_skipped() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        stdout.contains("skipped:"),
+        "skipped rules surface: {stdout}"
+    );
+    // A plain local archive source is not downloadable, so it
+    // emits no archive-read skip notice; that notice is for
+    // downloadable HTTP(S) sources only.
+    assert!(
+        !stdout.contains("referenced archives are not read"),
+        "no archive notice for a local source: {stdout}"
+    );
+}
+
+#[test]
+fn missing_source_file_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(
+        &dir,
+        &GOOD_SPEC.replace("foo-%{version}.tar.gz", "bar-%{version}.tar.gz"),
+    );
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert!(stdout.contains("error:"), "error finding: {stdout}");
+}
+
+#[test]
+fn unreadable_directory_is_usage_failure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp.path().join("nope");
+    let out = run(&[&missing]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_entry_refuses() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("evil.spec")).expect("symlink");
+    let out = run(&[&dir]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn specless_directory_refuses() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    fs::create_dir_all(&dir).expect("create");
+    fs::write(dir.join("_link"), "<link/>").expect("write");
+    let out = run(&[&dir]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_parent_directory_works_positional_and_base() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut parent_name = b"bad-".to_vec();
+    parent_name.push(0xff);
+    parent_name.extend_from_slice(b"-parent");
+    let parent = tmp.path().join(OsString::from_vec(parent_name));
+    let dir = parent.join("foo");
+    package(&dir, GOOD_SPEC);
+    let base = parent.join("base");
+    package(&base, GOOD_SPEC);
+    // The base carries an older entry, so the package entry is a
+    // real submission diff rather than an identical .changes.
+    fs::write(
+        base.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write base changes");
+    fs::write(
+        dir.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Mon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Initial package\n\n\
+         -------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write package changes");
+
+    let positional = run(&[&dir]);
+    assert_eq!(
+        positional.status.code(),
+        Some(0),
+        "positional stdout: {} stderr: {}",
+        String::from_utf8_lossy(&positional.stdout),
+        String::from_utf8_lossy(&positional.stderr)
+    );
+
+    let with_base = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(
+        with_base.status.code(),
+        Some(0),
+        "--base stdout: {} stderr: {}",
+        String::from_utf8_lossy(&with_base.stdout),
+        String::from_utf8_lossy(&with_base.stderr)
+    );
+}
+
+#[test]
+fn url_source_reports_archives_not_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(
+        &dir,
+        &GOOD_SPEC.replace(
+            "foo-%{version}.tar.gz",
+            "https://example.com/foo-%{version}.tar.gz",
+        ),
+    );
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        stdout.contains("referenced archives are not read or digest-checked"),
+        "offline scope is explicit: {stdout}"
+    );
+}
+
+#[test]
+fn specless_base_compares_against_existing_changes() {
+    // A submission adding the first spec compares against the
+    // base .changes: the no-spec gate is head-only, as in the
+    // geectl comparison.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().join("base");
+    fs::create_dir_all(&base).expect("create base");
+    fs::write(
+        base.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write base changes");
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    fs::write(
+        dir.join("foo.changes"),
+        "-------------------------------------------------------------------\n\
+         Mon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Initial package\n\n\
+         -------------------------------------------------------------------\n\
+         Sun Dec 21 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n\
+         - Older package\n",
+    )
+    .expect("write package changes");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout} stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The spec-less base has no holders to compare, and says so.
+    assert!(
+        stdout.contains("skipped: copyright-holder: the base set carries no .spec file"),
+        "copyright skip surfaces: {stdout}"
+    );
+    // Pin that the base was actually read: identical .changes
+    // against the spec-less base carries no new entry. Dropping
+    // or filtering a spec-less base would pass this clean.
+    fs::copy(base.join("foo.changes"), dir.join("foo.changes")).expect("copy changes");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("submission-carries-entry"),
+        "base comparison ran: {stdout}"
+    );
+}
+
+#[test]
+fn missing_changes_file_fails_without_base() {
+    // No --base: the whole package is the submission, so a spec
+    // with no .changes must not pass clean.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("foo");
+    package(&dir, GOOD_SPEC);
+    fs::remove_file(dir.join("foo.changes")).expect("remove changes");
+    let out = run(&[&dir]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("spec-has-changes-file"),
+        "missing changes reported: {stdout}"
+    );
+}
+
+#[test]
+fn help_does_not_mask_invalid_args() {
+    let out = run_os(&[OsStr::new("--bogus"), OsStr::new("--help")]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = run_os(&[OsStr::new("--help")]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn specless_head_refuses_even_with_base() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().join("base");
+    package(&base, GOOD_SPEC);
+    let dir = tmp.path().join("foo");
+    fs::create_dir_all(&dir).expect("create");
+    fs::write(dir.join("_link"), "<link/>").expect("write");
+    let out = run_os(&[OsStr::new("--base"), base.as_os_str(), dir.as_os_str()]);
+    assert_eq!(out.status.code(), Some(2));
+}

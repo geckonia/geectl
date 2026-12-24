@@ -2607,6 +2607,9 @@ fn e2e_flow_home_to_devel_accept_creates_new_package() {
     let branch_project = branched.target_project;
     upload_spec_version(&client, &branch_project, &package, "2.0");
     let (description, changes_entry) = flow_description(&package, "2.0");
+    // First submission into devel: the whole package is the
+    // submission, so the spec needs its matching changes file.
+    upload_changes(&client, &branch_project, &package, &changes_entry);
     let dir = LiveTempDir::new();
     let output = live_geectl_both(&dir, Some(&base), None)
         .args([

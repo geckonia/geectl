@@ -32293,7 +32293,12 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: alpha.out\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: alpha.out\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.changes"),
+                "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
             )
             .unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");

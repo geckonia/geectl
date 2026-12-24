@@ -2580,7 +2580,7 @@ mod tests {
                 "warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net Sàrl\" has no line in the new spec".to_string(),
             ],
             skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
             ],
             dry_run: false,
         };
