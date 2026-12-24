@@ -2549,10 +2549,11 @@ impl<'a> ObsClient<'a> {
     /// [`ObsClient::wait_for_results`] does not treat that absence as
     /// settled: it keeps polling until the package appears or the
     /// deadline passes.
-    /// Requires OBS credentials. That is a client policy, not
-    /// something the endpoint forces: the endpoint allows anonymous
-    /// reads when the instance permits them, so without credentials
-    /// the call fails closed instead of reading anonymously.
+    /// The read is authenticated, like every OBS read on this
+    /// client: that is a client policy, not something the
+    /// endpoint forces — the endpoint allows anonymous reads
+    /// when the instance permits them, and this client never
+    /// reads anonymously.
     /// A failed lookup is an error, never an empty matrix.
     pub fn results(
         &self,
