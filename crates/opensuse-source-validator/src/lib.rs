@@ -10,9 +10,13 @@
 //! - [`text`]: mixed-encoding text decoding shared with the
 //!   checks; only the two helpers geectl also uses are public
 //!   API, the rest is crate-internal.
+//! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`)
+//!   the checks judge; scanner internals are doc-hidden seam
+//!   items for geectl, not stable API.
 //! - [`version`]: the one RPM version ordering and the typed
 //!   EVR parsed fail-closed over it.
 
 pub mod error;
+pub mod spec;
 pub mod text;
 pub mod version;

@@ -114,7 +114,8 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// is not that tag. `parse_spec_meta` reads Summary/Url through
 /// it, so its tag read agrees with `parse_spec` about the same
 /// spec, indented spellings included.
-pub(crate) fn spec_tag(line: &str, tag: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn spec_tag(line: &str, tag: &str) -> Option<String> {
     tag_value(line, tag).map(str::to_string)
 }
 
@@ -162,7 +163,8 @@ fn version_line_value(line: &str) -> Option<&str> {
 /// single token only) and any # in the value, so the first token
 /// is the version on every spec rpm accepts, and a trailing
 /// comment never reaches the comparison.
-pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn extract_spec_version(spec_text: &str) -> Option<String> {
     // Tags live in a preamble: a `Version:` in `%description`
     // prose or a comment is not the version, the same section
     // rule `parse_spec` reads tags by.
@@ -443,7 +445,8 @@ impl SpecInfo {
 /// Whether a directive token opens a spec section, ending any
 /// open `%sourcelist` / `%patchlist` list. File-trigger
 /// scriptlets carry the trigger kind as a suffix.
-pub(crate) fn is_spec_section_directive(token: &str) -> bool {
+#[doc(hidden)]
+pub fn is_spec_section_directive(token: &str) -> bool {
     matches!(
         token,
         "%package"
@@ -1917,7 +1920,8 @@ fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
 /// through it, and the precommit refusal matches a service's `file`
 /// parameter against an archive name through it — the service
 /// expands the value the same way, so the refusal must too.
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+#[doc(hidden)]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     glob_here(&pat, 0, &txt, 0)
@@ -2257,7 +2261,8 @@ pub(crate) fn has_unresolved_macro(value: &str, name: Option<&str>, version: Opt
 /// A value the spec cannot pin (no `Name:`/`Version:`, or only
 /// unknown macros) falls back to the plain glob, and is never failed
 /// over a macro the leaf cannot resolve.
-pub(crate) fn source_value_matches_expanded(
+#[doc(hidden)]
+pub fn source_value_matches_expanded(
     value: &str,
     file: &str,
     name: Option<&str>,
@@ -2272,7 +2277,8 @@ pub(crate) fn source_value_matches_expanded(
 /// The `check source-files` probe shares this list: a buildtime
 /// service generates any of these from a committed `.obscpio`, so
 /// a `Source:`/`Patch:` naming one resolves against the archive.
-pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
+#[doc(hidden)]
+pub const TARBALL_SUFFIXES: &[&str] = &[
     ".tar",
     ".tar.gz",
     ".tar.bz2",
@@ -2303,7 +2309,8 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
 /// package carries a `_service` file: without a service definition
 /// a committed `.obscpio` names no generated tarball, and a bare
 /// stem match would let a spoofed archive stand in for one.
-pub(crate) fn resolves_via_obscpio(
+#[doc(hidden)]
+pub fn resolves_via_obscpio(
     value: &str,
     name: Option<&str>,
     version: Option<&str>,
