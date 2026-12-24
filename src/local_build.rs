@@ -2647,7 +2647,7 @@ impl<'a> LocalBuild<'a> {
                 &sccache_base,
                 &sccache_dir,
                 "sccache store",
-                ErrorKind::CacheCorrupt,
+                ErrorKind::DerivedDirectoryRedirected,
             )?;
         }
         // The store the engine reads: under the engine root for a
@@ -4499,7 +4499,7 @@ impl<'a> LocalBuild<'a> {
             &self.cache_dir.join("pkg"),
             &dir,
             "package cache",
-            ErrorKind::CacheCorrupt,
+            ErrorKind::DerivedDirectoryRedirected,
         ) {
             self.debug
                 .emit(&format!("local-build: {e}; dropping the preinstall image"));
@@ -5271,7 +5271,7 @@ impl<'a> LocalBuild<'a> {
             &self.cache_dir.join("pkg"),
             &dir,
             "package cache",
-            ErrorKind::CacheCorrupt,
+            ErrorKind::DerivedDirectoryRedirected,
         )?;
         // The download path takes the project-repo-arch lock
         // shared: eviction takes it exclusive while deleting that
@@ -9696,7 +9696,7 @@ impl<'a> LocalBuild<'a> {
                 &self.cache_dir.join("pkg"),
                 parent,
                 "package cache",
-                ErrorKind::CacheCorrupt,
+                ErrorKind::DerivedDirectoryRedirected,
             )?;
         }
         // The lock leaf itself must be a regular file, like the
@@ -10277,8 +10277,11 @@ impl<'a> LocalBuild<'a> {
     /// go. `bytes_after` is re-read after the deletes so it states
     /// the cache as it stands, not as the plan assumed. The plan is
     /// stale by the time it applies, so every item's planned
-    /// identity is revalidated (an intermediate symlink to a
-    /// sibling is a failure, never a delete of the sibling),
+    /// identity is revalidated before any lock is taken (an
+    /// intermediate symlink to a sibling is a failure, never a
+    /// lock created in — let alone a delete of — the sibling;
+    /// for a sccache store that covers both the store spelling
+    /// and the derived build-root spelling it locks),
     /// every root's lock is held
     /// across its delete (a root locked between plan and apply is
     /// never deleted under a running build), every sccache store's
@@ -10398,6 +10401,38 @@ impl<'a> LocalBuild<'a> {
                         ));
                         continue;
                     };
+                    // Identity first, before any lock: the store
+                    // spelling and the derived root spelling are
+                    // separate lexical paths, and an intermediate
+                    // link in either redirects the lock's
+                    // create(true) into a sibling root even when
+                    // the other spelling is valid. Both planned
+                    // identities are judged before locking; a
+                    // legitimately missing root (its ancestors
+                    // resolve to itself) still deletes unguarded,
+                    // and the store is revalidated under the lock
+                    // at delete time below.
+                    if self
+                        .verified_cache_path("sccache", store_path, 3, true)
+                        .is_none()
+                    {
+                        report.failures.push(format!(
+                            "cannot delete {}: its store path failed containment revalidation",
+                            item.path
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = check_derived_identity(
+                        &self.cache_dir.join("build-roots"),
+                        &root,
+                        "build root",
+                        ErrorKind::NotAGeectlBuildRoot,
+                    ) {
+                        report
+                            .failures
+                            .push(format!("cannot delete {}: {e}", item.path));
+                        continue;
+                    }
                     let held = if root.exists() {
                         match try_hold_root_lock(&root) {
                             Ok(held) => held,
@@ -13405,7 +13440,7 @@ fn mount_source_symlink(cache_dir: &Path, source_dir: &Path) -> Result<PathBuf, 
             cache_dir,
             parent,
             "mount-link directory",
-            ErrorKind::CacheCorrupt,
+            ErrorKind::DerivedDirectoryRedirected,
         )?;
     }
     if let Ok(metadata) = fs::symlink_metadata(&link) {
@@ -35935,6 +35970,80 @@ exit 0
                 store_b.join("sccache.tar").exists(),
                 "sibling store deleted"
             );
+            assert!(
+                !root_b.join(ROOT_LOCK).exists(),
+                "sibling root gained a lock through the redirected spelling"
+            );
+            // Store valid, derived root redirected: the root's
+            // planned identity is judged before locking, so the
+            // sibling root gains no lock and the valid store is
+            // not deleted under a lock taken in the sibling.
+            let store_valid = cache
+                .join("sccache")
+                .join("validproject")
+                .join("foo")
+                .join(&root_name);
+            fs::create_dir_all(&store_valid).unwrap();
+            fs::write(store_valid.join("sccache.tar"), b"kept").unwrap();
+            std::os::unix::fs::symlink(
+                cache.join("build-roots").join("otherproject"),
+                cache.join("build-roots").join("validproject"),
+            )
+            .unwrap();
+            let mut report = EvictionReport {
+                evicted: vec![EvictedItem {
+                    kind: EvictedKind::Sccache,
+                    path: store_valid.display().to_string(),
+                    bytes: 1,
+                    reason: "lru".to_string(),
+                }],
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty(), "valid store deleted");
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(store_valid.join("sccache.tar").exists());
+            assert!(
+                !root_b.join(ROOT_LOCK).exists(),
+                "sibling root gained a lock for a valid store"
+            );
+            // Store redirected, derived root valid: the store's
+            // planned identity is judged before locking, so even
+            // the store's own root gains no lock.
+            let root_c = cache
+                .join("build-roots")
+                .join("storeproject")
+                .join("foo")
+                .join(&root_name);
+            fs::create_dir_all(&root_c).unwrap();
+            std::os::unix::fs::symlink(
+                cache.join("sccache").join("otherproject"),
+                cache.join("sccache").join("storeproject"),
+            )
+            .unwrap();
+            let mut report = EvictionReport {
+                evicted: vec![EvictedItem {
+                    kind: EvictedKind::Sccache,
+                    path: cache
+                        .join("sccache")
+                        .join("storeproject")
+                        .join("foo")
+                        .join(&root_name)
+                        .display()
+                        .to_string(),
+                    bytes: 1,
+                    reason: "lru".to_string(),
+                }],
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty(), "sibling store deleted");
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(store_b.join("sccache.tar").exists());
+            assert!(
+                !root_c.join(ROOT_LOCK).exists(),
+                "own root gained a lock for a redirected store"
+            );
         }
 
         #[test]
@@ -36306,6 +36415,7 @@ exit 0
                 let req = BuildRequest::new(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
                 assert!(sibling.join("kept").exists());
                 assert!(
                     !sibling.join(ROOT_LOCK).exists(),
@@ -36333,6 +36443,11 @@ exit 0
                 let req = BuildRequest::new(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
+                assert!(
+                    !err.to_string().contains("hdrmd5"),
+                    "redirected store reported as a package check: {err}"
+                );
             }
             // Pkg downloads: pkg/testproject links to a sibling
             // group; nothing may land there, bypassing its lock.
@@ -36350,6 +36465,7 @@ exit 0
                 let req = BuildRequest::new(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
                 assert_eq!(
                     fs::read_dir(pkg.join("otherproject")).unwrap().count(),
                     0,
@@ -36375,6 +36491,7 @@ exit 0
                 req.root = Some(custom);
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
                 assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
             }
             // Area-base links pass: every area may live on another
@@ -36515,11 +36632,10 @@ exit 0
                 fs::create_dir_all(pkg.join("otherproject")).unwrap();
                 std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
                     .unwrap();
-                assert!(
-                    vertical
-                        .open_pkg_lock("testproject", "standard", host_arch())
-                        .is_err()
-                );
+                let err = vertical
+                    .open_pkg_lock("testproject", "standard", host_arch())
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
                 assert_eq!(
                     fs::read_dir(pkg.join("otherproject")).unwrap().count(),
                     0,
@@ -36621,7 +36737,8 @@ exit 0
                 std::os::unix::fs::symlink(&outside, cache.join("mount-links")).unwrap();
                 let source = dir.path().join("src,with,commas");
                 fs::create_dir_all(&source).unwrap();
-                assert!(mount_source(&cache, &source).is_err());
+                let err = mount_source(&cache, &source).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
                 assert_eq!(
                     fs::read_dir(&outside).unwrap().count(),
                     0,

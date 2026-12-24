@@ -157,6 +157,15 @@ pub enum ErrorKind {
     BuildRootInUse,
     /// The directory is not a geectl build root (no marker file).
     NotAGeectlBuildRoot,
+    /// A derived cache directory resolves to a different
+    /// directory than the one named: an intermediate or leaf
+    /// component is a planted link to a sibling or outside tree,
+    /// so the operation refuses rather than create, lock or write
+    /// through it. Distinct from [`ErrorKind::CacheCorrupt`]: no
+    /// cached package failed a check and deleting a cache file
+    /// fixes nothing — the link redirecting the named directory
+    /// is the problem.
+    DerivedDirectoryRedirected,
     /// A source service run failed (a service binary exited
     /// non-zero, or its package install failed).
     ServiceFailed,
@@ -275,6 +284,7 @@ impl ErrorKind {
             ErrorKind::CacheCorrupt => "cache_corrupt",
             ErrorKind::BuildRootInUse => "build_root_in_use",
             ErrorKind::NotAGeectlBuildRoot => "not_a_geectl_build_root",
+            ErrorKind::DerivedDirectoryRedirected => "derived_directory_redirected",
             ErrorKind::ServiceFailed => "service_failed",
             ErrorKind::SpecCleanerFailed => "spec_cleaner_failed",
             ErrorKind::PrecheckinFailed => "precheckin_failed",
@@ -336,6 +346,7 @@ impl ErrorKind {
             "cache_corrupt" => Some(ErrorKind::CacheCorrupt),
             "build_root_in_use" => Some(ErrorKind::BuildRootInUse),
             "not_a_geectl_build_root" => Some(ErrorKind::NotAGeectlBuildRoot),
+            "derived_directory_redirected" => Some(ErrorKind::DerivedDirectoryRedirected),
             "service_failed" => Some(ErrorKind::ServiceFailed),
             "spec_cleaner_failed" => Some(ErrorKind::SpecCleanerFailed),
             "precheckin_failed" => Some(ErrorKind::PrecheckinFailed),
@@ -410,6 +421,9 @@ impl ErrorKind {
             ErrorKind::CacheCorrupt => "a cached package failed its hdrmd5 check",
             ErrorKind::BuildRootInUse => "the build root is in use",
             ErrorKind::NotAGeectlBuildRoot => "the directory is not a geectl build root",
+            ErrorKind::DerivedDirectoryRedirected => {
+                "a derived directory resolves to a different directory than the one named"
+            }
             ErrorKind::ServiceFailed => "a source service failed",
             ErrorKind::SpecCleanerFailed => "spec-cleaner failed",
             ErrorKind::PrecheckinFailed => "pre_checkin.sh failed",
@@ -521,6 +535,9 @@ impl ErrorKind {
             ErrorKind::NotAGeectlBuildRoot => {
                 "pass a directory created by a geectl build (it carries the marker file)"
             }
+            ErrorKind::DerivedDirectoryRedirected => {
+                "remove the link redirecting the named directory — not its target — then retry"
+            }
             ErrorKind::ServiceFailed => {
                 "read the failing service's output in the run record; fix the service or its inputs and retry"
             }
@@ -611,6 +628,7 @@ impl ErrorKind {
             ErrorKind::CacheCorrupt => 19,
             ErrorKind::BuildRootInUse => 20,
             ErrorKind::NotAGeectlBuildRoot => 21,
+            ErrorKind::DerivedDirectoryRedirected => 58,
             ErrorKind::ServiceFailed => 22,
             ErrorKind::SpecCleanerFailed => 36,
             ErrorKind::PrecheckinFailed => 37,
@@ -672,6 +690,7 @@ impl ErrorKind {
             ErrorKind::CacheCorrupt,
             ErrorKind::BuildRootInUse,
             ErrorKind::NotAGeectlBuildRoot,
+            ErrorKind::DerivedDirectoryRedirected,
             ErrorKind::ServiceFailed,
             ErrorKind::SpecCleanerFailed,
             ErrorKind::PrecheckinFailed,
@@ -1469,7 +1488,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 53);
+        assert_eq!(ErrorKind::all().len(), 54);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
