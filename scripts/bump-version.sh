@@ -3,8 +3,11 @@
 #
 # Usage: scripts/bump-version.sh X.Y.Z
 #
-# The version surfaces in this repo are four: the [package] version
-# in Cargo.toml, the geectl entry in Cargo.lock, the man pages
+# The version surfaces in this repo are: the [package] versions in
+# Cargo.toml and crates/opensuse-source-validator/Cargo.toml (the
+# validator crate versions in lockstep with geectl), the
+# opensuse-source-validator dependency requirement in Cargo.toml,
+# both packages' entries in Cargo.lock, the man pages
 # under man/, which stamp the version in their `.TH` header, and the
 # OBS package `_service` under packaging/obs/, which names the release
 # tag in the tar_scm revision and the release tarball in the
@@ -55,6 +58,7 @@ cleanup() {
     # One file at a time: a single checkout naming a surface that is
     # not in the index (no Cargo.lock yet, say) restores neither.
     git checkout -- Cargo.toml 2>/dev/null || true
+    git checkout -- crates/opensuse-source-validator/Cargo.toml 2>/dev/null || true
     git checkout -- Cargo.lock 2>/dev/null || true
     git checkout -- packaging/obs/_service 2>/dev/null || true
     # The regenerated pages are restored the same way. The tree was
@@ -76,6 +80,11 @@ manifest_version() {
 old=$(manifest_version Cargo.toml)
 if ! [[ "$old" =~ $semver ]]; then
   echo "no X.Y.Z [package] version found in Cargo.toml (got '$old')" >&2
+  exit 1
+fi
+validator_old=$(manifest_version crates/opensuse-source-validator/Cargo.toml)
+if [ "$validator_old" != "$old" ]; then
+  echo "validator crate version '$validator_old' is not in lockstep with geectl '$old'" >&2
   exit 1
 fi
 
@@ -117,20 +126,25 @@ subst() { # sed-script file
 old_re=${old//./\\.}
 
 subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\".*/\1\"$new\"/" Cargo.toml
+subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\".*/\1\"$new\"/" crates/opensuse-source-validator/Cargo.toml
+subst "s/^\(opensuse-source-validator[[:space:]]*=[[:space:]]*{[[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"/\1\"$new\"/" Cargo.toml
 
-# -p geectl re-resolves only the local package's lock entry;
-# dependencies stay put. Anything more (a newer cargo rewriting the
-# lock format, say) does not belong in a version bump.
-cargo update -p geectl --quiet
+# -p for both workspace packages re-resolves only their lock
+# entries; dependencies stay put. Anything more (a newer cargo
+# rewriting the lock format, say) does not belong in a version bump.
+cargo update -p geectl -p opensuse-source-validator --quiet
 # Compare against HEAD, not the worktree: a staged pre-existing edit
-# would otherwise evade the check. Both surfaces must move exactly
-# one line each (the version line); anything more does not belong in
-# a version bump.
+# would otherwise evade the check. The root manifest moves exactly
+# two lines (its [package] version and the validator dependency
+# requirement), the validator manifest one, and the lockfile two
+# (one entry per package); anything more does not belong in a
+# version bump.
 toml_diff=$(git diff HEAD --numstat -- Cargo.toml | cut -f1-2)
+validator_toml_diff=$(git diff HEAD --numstat -- crates/opensuse-source-validator/Cargo.toml | cut -f1-2)
 lock_diff=$(git diff HEAD --numstat -- Cargo.lock | cut -f1-2)
-if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$lock_diff" != "$(printf '1\t1')" ]; then
-  echo "version surfaces changed beyond one line each (Cargo.toml=$toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml Cargo.lock >&2
+if [ "$toml_diff" != "$(printf '2\t2')" ] || [ "$validator_toml_diff" != "$(printf '1\t1')" ] || [ "$lock_diff" != "$(printf '2\t2')" ]; then
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/opensuse-source-validator/Cargo.toml=$validator_toml_diff Cargo.lock=$lock_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/opensuse-source-validator/Cargo.toml Cargo.lock >&2
   exit 1
 fi
 
@@ -183,12 +197,15 @@ for page in man/*.1; do
   [ -f "$gen_tmp/man/$(basename "$page")" ] || rm -f "$page"
 done
 
-# Verify both surfaces carry the new version, and that no other
+# Verify every surface carries the new version, and that no other
 # tracked file still carries the old one.
 manifest=$(manifest_version Cargo.toml)
+validator_manifest=$(manifest_version crates/opensuse-source-validator/Cargo.toml)
+requirement=$(sed -n 's/^opensuse-source-validator[[:space:]]*=[[:space:]]*{[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"geectl"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
-if [ "$manifest" != "$new" ] || [ "$locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest Cargo.lock=$locked (expected $new)" >&2
+validator_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"opensuse-source-validator"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
+if [ "$manifest" != "$new" ] || [ "$validator_manifest" != "$new" ] || [ "$requirement" != "$new" ] || [ "$locked" != "$new" ] || [ "$validator_locked" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest validator Cargo.toml=$validator_manifest requirement=$requirement Cargo.lock geectl=$locked validator=$validator_locked (expected $new)" >&2
   exit 1
 fi
 # The `_service` must name the new tag and the new tarball in both
@@ -242,7 +259,7 @@ stale_rc=0
 # or quoted occurrence still matches while the longer one does not.
 # Scoped to release surfaces: .github/, src/ and tests/ carry other
 # tools' and fixture versions, not geectl's.
-git grep -E -l "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' ':!.github/' ':!src/' ':!tests/' >"$stale_tmp" || stale_rc=$?
+git grep -E -l "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' ':!crates/opensuse-source-validator/Cargo.toml' ':!.github/' ':!src/' ':!tests/' ':!crates/opensuse-source-validator/src/' >"$stale_tmp" || stale_rc=$?
 if [ "$stale_rc" -gt 1 ]; then
   echo "stale-version check failed (git grep exit $stale_rc)" >&2
   exit 1
