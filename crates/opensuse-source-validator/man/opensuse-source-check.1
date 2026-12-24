@@ -27,7 +27,9 @@ Findings print one per line as
 Rules that could not run print as
 \fBskipped:\fR
 lines, so a clean pass never hides them.
-This is a pre-submission check, not a server-side service.
+This is the packager-facing pre-submission check; the OBS
+source service entry over the same validators is
+.BR source_validator (1).
 .SH OPTIONS
 .TP
 \fB\-\-base\fR \fIDIR\fR
@@ -73,4 +75,5 @@ pass does not establish that they can be read or match upstream.
 For downloadable HTTP(S) sources this is reported as skipped; a
 plain local archive source emits no such notice.
 .SH "SEE ALSO"
+.BR source_validator (1),
 .BR geectl (1)

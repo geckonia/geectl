@@ -1,0 +1,4 @@
+<service name="source_validator">
+  <summary>Validate sources</summary>
+  <description>Run the openSUSE source validators over the package sources and fail on error findings. No parameters; checks that need a base package report as skipped, and URL sources are not downloaded.</description>
+</service>

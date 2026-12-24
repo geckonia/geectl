@@ -274,6 +274,10 @@ zypper. Containers fetch the released version — no building random hashes.
 The release tarballs also carry `opensuse-source-check`, the standalone
 sibling binary: it runs the source validators over a local package
 directory before submission, without geectl, an OBS client, or auth.
+The Linux tarballs also carry `source_validator`, the OBS source
+service entry over the same validators, with its man page and the
+`source_validator.service` definition for installation under
+`/usr/lib/obs/service/`.
 See [crates/opensuse-source-validator/README.md](crates/opensuse-source-validator/README.md).
 
 ## Keeping dependencies fresh

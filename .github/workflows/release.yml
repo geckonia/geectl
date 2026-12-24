@@ -8,7 +8,10 @@
 # (dry-run): artifacts land on the run, no release is created. Each
 # tarball carries both shipped binaries (geectl and the standalone
 # opensuse-source-check), the opensuse-source-check man page,
-# LICENSE and README.md. After a release is published, the
+# LICENSE and README.md. The Linux tarballs also carry the
+# source_validator OBS source service binary with its man page
+# and service definition; the service install surface is
+# /usr/lib/obs/service, so the Windows tarball omits them. After a release is published, the
 # post-release-bump job opens the X.Y.(Z+1)
 # development bump PR.
 #
@@ -131,8 +134,9 @@ jobs:
       # Releases are built hermetically — no cargo cache, so restored build
       # state can never influence published artifacts.
       - name: Build
-        # Both shipped binaries: geectl (the default member) and
-        # opensuse-source-check from the validator crate.
+        # The shipped binaries: geectl (the default member) and
+        # opensuse-source-check plus source_validator from the
+        # validator crate.
         run: cargo build --release --locked --target ${{ matrix.target }} -p geectl -p opensuse-source-validator --bins
       # Packaging stays local: the shared release-package action
       # supports macOS and Linux runners, and the Windows leg builds
@@ -152,9 +156,17 @@ jobs:
           # The Windows binaries carry the .exe suffix.
           bin="geectl"
           check_bin="opensuse-source-check"
+          service_files=()
           if [[ "$target" == *windows* ]]; then
             bin="geectl.exe"
             check_bin="opensuse-source-check.exe"
+          else
+            service_files=(source_validator source_validator.1 \
+              source_validator.service)
+            cp "target/$target/release/source_validator" "$stage/"
+            cp crates/opensuse-source-validator/man/source_validator.1 \
+              crates/opensuse-source-validator/obs/source_validator.service \
+              "$stage/"
           fi
           cp "target/$target/release/$bin" "$stage/"
           cp "target/$target/release/$check_bin" "$stage/"
@@ -163,7 +175,8 @@ jobs:
             "$stage/"
           out="geectl-${version}-${target}.tar.gz"
           tar -czf "$out" -C "$stage" "$bin" "$check_bin" \
-            opensuse-source-check.1 LICENSE README.md
+            opensuse-source-check.1 LICENSE README.md \
+            "${service_files[@]}"
           sha256sum "$out" > "$out.sha256"
           echo "asset=$out" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

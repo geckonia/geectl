@@ -52,3 +52,7 @@ winapi-util = "0.1"
 name = "opensuse-source-check"
 path = "src/bin/opensuse-source-check.rs"
 
+
+[[bin]]
+name = "source_validator"
+path = "src/bin/source_validator.rs"
