@@ -75,7 +75,7 @@ pub struct CreateArgs {
     /// Changelog author as Name <email>.
     #[arg(long)]
     pub author: String,
-    /// Seconds to wait for the verdict; 0 judges once.
+    /// Seconds to wait for the verdict (at most 604800); 0 judges once.
     #[arg(long, default_value_t = 0)]
     pub wait_secs: u64,
 }
@@ -181,9 +181,11 @@ fn run_create(
     let effective = config::effective_config(&file_config)?;
     let mode = plan::dry_run_for(live, debug);
     let created = cli_arms::with_obs(debug, instance, |client| {
-        // The revision parses after the gate: a malformed
-        // revision fails as InvalidInput once credentials
-        // resolve.
+        // The wait bound and the revision parse run after the
+        // gate: both fail as InvalidInput once credentials
+        // resolve (auth precedes validation), before any wait
+        // is minted from --wait-secs.
+        crate::cli::validate_timeout_secs("--wait-secs", args.wait_secs, true)?;
         let revision = crate::obs::RevisionSpec::parse(&args.revision)?;
         ptf::create(
             client,

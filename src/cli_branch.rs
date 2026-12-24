@@ -119,8 +119,8 @@ pub struct BranchArgs {
     #[arg(long)]
     target_package: Option<String>,
     /// Seconds to wait for the first build of the forked package in
-    /// the fork's test project; 0 skips the wait and reports the
-    /// branch without a build. No wait by default.
+    /// the fork's test project (at most 604800); 0 skips the wait
+    /// and reports the branch without a build. No wait by default.
     #[arg(long, default_value_t = 0)]
     first_build_deadline_secs: u64,
 }
@@ -477,26 +477,6 @@ pub fn run_branch(
     }
 }
 
-/// An `ObsClient` for the call's OBS base (`--instance` when
-/// flagged, else config file / env / default) with the environment
-/// OBS credentials for that URL, reporting on the debug channel.
-/// Credentials resolve strictly (`cli_arms::resolve_obs`): a
-/// missing credential fails closed with `MissingCredentials`
-/// before any backend is contacted, in dry-run as in live, and a
-/// half-configured pair fails fast here, even in dry-run; with
-/// `--instance`, a missing credential for the flagged instance
-/// fails fast here too.
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
-
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
-}
-
 /// An `ObsClient` for another OBS instance (`--to-api-url`) with
 /// that instance's own credentials, resolved by URL from the
 /// environment (the matching instance alias's variables, else a clear error naming them —
@@ -658,8 +638,13 @@ fn branch(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let obs = obs_client(&http, debug, instance)?;
+    let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let gitea = gitea_client(&http, debug, instance)?;
+    crate::cli::validate_timeout_secs(
+        "--first-build-deadline-secs",
+        args.first_build_deadline_secs,
+        true,
+    )?;
     match gitea.branch(&obs, &args.project, &args.package, &options, &dry_run)? {
         // Dry-run: the guard returned None and recorded the plan.
         // The target is the requested one when the flags named it,
@@ -688,7 +673,7 @@ fn branch(
         }
         Some(result) => Ok(finish(
             fork_result_json(&args, &result),
-            render_fork_result_text(&args, &result),
+            render_fork_result_text(&args, &result)?,
             false,
             None,
         )),
@@ -738,7 +723,10 @@ fn first_build_json(first_build: &FirstBuild) -> Value {
 /// results matrix when one was read. Text omission: the clone URLs
 /// are JSON-only — the agent clones from the payload, the text names
 /// the fork.
-fn render_fork_result_text(args: &BranchArgs, result: &ForkResult) -> Vec<String> {
+fn render_fork_result_text(
+    args: &BranchArgs,
+    result: &ForkResult,
+) -> Result<Vec<String>, GeectlError> {
     let mut lines = vec![
         header(
             "branch",
@@ -751,18 +739,18 @@ fn render_fork_result_text(args: &BranchArgs, result: &ForkResult) -> Vec<String
     match &result.first_build {
         FirstBuild::Settled(results) => {
             lines.push("first build: settled".to_string());
-            lines.extend(render_results_text(results).lines().map(str::to_string));
+            lines.extend(render_results_text(results)?.lines().map(str::to_string));
         }
         FirstBuild::StillRunning(results) => {
             lines.push("first build: still running".to_string());
-            lines.extend(render_results_text(results).lines().map(str::to_string));
+            lines.extend(render_results_text(results)?.lines().map(str::to_string));
         }
         FirstBuild::NotWaited => lines.push("first build: not waited".to_string()),
         FirstBuild::NoRepositories => lines.push("first build: no repositories".to_string()),
         FirstBuild::ProjectFork => lines.push("first build: project fork".to_string()),
         FirstBuild::Unreadable(error) => lines.push(format!("first build: unreadable: {error}")),
     }
-    lines
+    Ok(lines)
 }
 
 fn branch_package(
@@ -790,7 +778,7 @@ fn branch_package(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match client.branch_package(
         &args.project,
         &args.package,
@@ -906,7 +894,7 @@ fn copy_package(
     // built after it when --to-api-url is set, so its URL
     // validation (a malformed or same-instance URL fails as
     // InvalidInput) runs once source credentials resolve.
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let target = match &args.to_apiurl {
         Some(api_url) => Some(target_client(&http, debug, api_url, instance)?),
         None => None,
@@ -1008,7 +996,7 @@ fn copy_project(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     client.copy_project(
         &args.source_project,
         &args.target_project,
@@ -1042,7 +1030,7 @@ fn set_devel_project(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     client.set_devel_project(
         &args.project,
         &args.package,
@@ -1090,7 +1078,7 @@ fn link_package(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let target_package = &args.target_package;
     client.link_package(
         &args.source_project,
@@ -1130,7 +1118,7 @@ fn repair_link(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     client.repair_link(
         &args.project,
         &args.package,
@@ -1164,7 +1152,7 @@ fn set_link_rev(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     // The revision parses after the gate: a bad --revision fails
     // as InvalidInput once credentials resolve.
     let revision = parse_link_revision(&args.revision)?;
@@ -1207,7 +1195,7 @@ fn set_link_rev_project(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     // The revision parses after the gate: a bad --revision fails
     // as InvalidInput once credentials resolve.
     let revision = parse_link_revision(&args.revision)?;
@@ -1273,7 +1261,7 @@ fn link_to_branch(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     client.link_to_branch(
         &args.project,
         &args.package,
@@ -1307,7 +1295,7 @@ fn detach_branch(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let detached = client.detach_branch(
         &args.project,
         &args.package,

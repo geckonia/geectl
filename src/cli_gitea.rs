@@ -536,7 +536,7 @@ pub fn run_gitea(
     // non-production host, or a non-bare --web-base override,
     // fails as InvalidInput once credentials resolve.
     let build_comment_link = if let GiteaCommand::BuildComment(args) = &command {
-        let (base, _, _) = crate::cli_build::obs_endpoint(instance)?;
+        let (base, _, _) = crate::cli_arms::obs_endpoint(instance)?;
         Some(package_show_url(
             &args.project,
             &args.package,
@@ -652,7 +652,7 @@ pub fn run_gitea(
                     ),
                 ));
             }
-            let (base, default_url, instances) = crate::cli_build::obs_endpoint(instance)?;
+            let (base, default_url, instances) = crate::cli_arms::obs_endpoint(instance)?;
             // Formed after the client build above, so an invalid
             // --web-base fails as InvalidInput once credentials
             // resolve.
@@ -782,7 +782,7 @@ pub fn run_gitea(
                 // The OBS client resolves before the guard's first
                 // request: a forced production deletion without OBS
                 // credentials fails closed before any read.
-                let obs = obs_client_for_delete(&http, debug)?;
+                let obs = crate::cli_arms::production_obs_client_from(&http, debug)?;
                 let existing = client.repo_get(&owner, &repo)?;
                 if owner.eq_ignore_ascii_case("pool") {
                     refuse_pool_repo_delete_if_shipped(&obs, &existing.name, bypass)?;
@@ -887,7 +887,7 @@ pub fn run_gitea(
             ))
         }
         GiteaCommand::PoolCreate(args) => {
-            let obs = obs_client(&http, debug, instance)?;
+            let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
             pool_create(&client, &obs, &args, &dry_run)
         }
         GiteaCommand::RawFile {
@@ -1418,47 +1418,6 @@ fn is_production_gitea_base(base: &str) -> bool {
         .unwrap_or(DEFAULT_GITEA_URL);
     normalize_authority(authority, scheme)
         .eq_ignore_ascii_case(&normalize_authority(default_authority, scheme))
-}
-
-/// An `ObsClient` for the production OBS base with the
-/// production scope's environment credentials. The deletion
-/// guards read production OBS state, so the base is pinned:
-/// `--instance` selects the Gitea account only, never the
-/// host, and must not redirect the guard reads to another
-/// OBS. The live delete resolves strictly
-/// (`discards=false`): a half-configured pair fails fast
-/// here, and a run with nothing configured yields no
-/// credentials, so the guard reads fail closed themselves
-/// when they need them. Both deletion guards use this — the
-/// `gitea` group otherwise talks to Gitea alone.
-fn obs_client_for_delete<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_production_obs()?;
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
-}
-
-/// An `ObsClient` for the call's OBS base (`--instance` when
-/// flagged, else config file / env / default) with the environment
-/// OBS credentials for that URL, reporting on the debug channel.
-/// Credentials resolve through the shared strict resolution
-/// ([`cli_arms::resolve_obs`]): a missing credential fails closed
-/// before any backend is contacted — a half-configured pair fails
-/// fast here, even in dry-run, and with `--instance`, a missing
-/// credential for the flagged instance fails fast here too.
-/// Only `pool-create` uses this — the `gitea` group otherwise
-/// talks to Gitea alone (the deletion guards use the
-/// production-pinned client above).
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
 }
 
 /// Refuse deleting a pool repo whose package is still shipped: still

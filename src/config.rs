@@ -1398,22 +1398,29 @@ pub fn write_config_template(path: &Path) -> Result<(), GeectlError> {
 }
 
 /// Create a unique temp file next to `path`, write `contents`
-/// into it (0600 from the first byte on unix, `O_EXCL`), and fsync
-/// it. Returns the temp path; on failure the temp file is removed.
-/// The caller publishes it (rename or hard link) and fsyncs the
-/// directory. A killed process never leaves a world-readable file
-/// behind. The parent directory is created 0700 (unix) when missing.
-fn write_secure_temp(path: &Path, contents: &[u8]) -> Result<PathBuf, GeectlError> {
-    let parent = path.parent().ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("{}: no parent directory", path.display()),
-        )
-    })?;
-    ensure_dir_0700(parent)?;
+/// into it (0600 from the first byte on unix, `O_EXCL`), and
+/// fsync it. Returns the temp path; on failure the temp file is
+/// removed. The caller publishes it (rename or hard link) and
+/// fsyncs the directory. A killed process never leaves a
+/// world-readable file behind, and a pre-planted path at a
+/// guessed temp name is never followed: creation is exclusive
+/// and a collision retries under a fresh name. The parent
+/// directory must already exist; [`write_secure_temp`] creates
+/// it for the config-shaped callers.
+fn write_unique_temp(path: &Path, contents: &[u8]) -> std::io::Result<PathBuf> {
+    write_unique_temp_with_candidates(contents, std::iter::repeat_with(|| unique_tmp_path(path)))
+}
+
+/// [`write_unique_temp`] over an explicit candidate source:
+/// production passes fresh [`unique_tmp_path`] names, tests pass
+/// a planted first candidate so the collision retry itself is
+/// exercised. At most ten candidates are tried.
+fn write_unique_temp_with_candidates(
+    contents: &[u8],
+    candidates: impl Iterator<Item = PathBuf>,
+) -> std::io::Result<PathBuf> {
     let mut last_error: Option<std::io::Error> = None;
-    for _ in 0..10 {
-        let tmp = unique_tmp_path(path);
+    for tmp in candidates.take(10) {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1422,28 +1429,87 @@ fn write_secure_temp(path: &Path, contents: &[u8]) -> Result<PathBuf, GeectlErro
             Ok(mut file) => {
                 if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
                     let _ = fs::remove_file(&tmp);
-                    return Err(io_error(path, e));
+                    return Err(e);
                 }
                 drop(file);
                 return Ok(tmp);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(e);
-                break;
+                continue;
             }
+            Err(e) => return Err(e),
         }
     }
-    let reason = last_error
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| "all temp file names collided".to_string());
-    Err(GeectlError::new(
-        ErrorKind::ConfigError,
-        format!(
-            "{}: cannot create a secure temp file: {reason}",
-            path.display()
-        ),
-    ))
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "all temp file names collided",
+        )
+    }))
+}
+
+/// [`write_unique_temp`] for the config-shaped callers: the
+/// parent directory is created 0700 (unix) when missing, and
+/// failures read as config errors naming the destination.
+fn write_secure_temp(path: &Path, contents: &[u8]) -> Result<PathBuf, GeectlError> {
+    let parent = parent_dir(path).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{}: no parent directory", path.display()),
+        )
+    })?;
+    ensure_dir_0700(parent)?;
+    write_unique_temp(path, contents).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{}: cannot create a secure temp file: {e}", path.display()),
+        )
+    })
+}
+
+/// Write bytes to `path` atomically, preserving the destination's
+/// permissions: a unique temp file in the same directory
+/// (`O_EXCL`, 0600 from the first byte on unix), fsynced, given
+/// the existing destination's mode when there is one (a fresh
+/// destination keeps 0600), renamed into place, and the
+/// directory fsynced so the rename itself is durable. The
+/// rename replaces the destination itself — a symlink at the
+/// destination is replaced, never followed — and a pre-planted
+/// symlink at a guessed temp name is never written through. A
+/// failed write removes the temp file. The parent directory
+/// must already exist. Callers map the `io::Error` into their
+/// own error kind and wording; [`secure_write`] is the
+/// config-shaped form (forced 0600, parent created).
+pub(crate) fn atomic_write_preserving_mode(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    atomic_write_preserving_mode_with_candidates(
+        path,
+        contents,
+        std::iter::repeat_with(|| unique_tmp_path(path)),
+    )
+}
+
+/// [`atomic_write_preserving_mode`] over an explicit temp
+/// candidate source; see [`write_unique_temp_with_candidates`].
+fn atomic_write_preserving_mode_with_candidates(
+    path: &Path,
+    contents: &[u8],
+    candidates: impl Iterator<Item = PathBuf>,
+) -> std::io::Result<()> {
+    let existing = fs::metadata(path).ok().map(|m| m.permissions());
+    let tmp = write_unique_temp_with_candidates(contents, candidates)?;
+    let publish = (|| -> std::io::Result<()> {
+        if let Some(permissions) = existing {
+            fs::set_permissions(&tmp, permissions)?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = publish {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fsync_parent_dir(path);
+    Ok(())
 }
 
 /// Fsync the directory containing `path`, so a publish into it is
@@ -1451,10 +1517,23 @@ fn write_secure_temp(path: &Path, contents: &[u8]) -> Result<PathBuf, GeectlErro
 /// the file itself is already fsynced, and a directory fsync
 /// failure must not fail the write.
 fn fsync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
+    if let Some(parent) = parent_dir(path)
         && let Ok(dir) = fs::File::open(parent)
     {
         let _ = dir.sync_all();
+    }
+}
+
+/// The directory containing `path`: a bare relative filename's
+/// parent is the empty path, which names the current directory
+/// — opening or creating `""` fails, so it reads as `"."` here
+/// and the directory fsync / creation never silently skips or
+/// refuses a bare relative destination. `None` only for a path
+/// with no parent at all (the root).
+fn parent_dir(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+        parent => parent,
     }
 }
 
@@ -2589,6 +2668,111 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_preserving_mode_keeps_mode_and_fresh_destination_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.0.join("foo.changes");
+        fs::write(&path, "original\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        atomic_write_preserving_mode(&path, b"new\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // A fresh destination is 0600.
+        let fresh = dir.0.join("fresh.changes");
+        atomic_write_preserving_mode(&fresh, b"new\n").unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_retries_past_a_planted_temp_symlink() {
+        // The first temp candidate is a planted symlink at a
+        // current-shape name (`.tmp-PID-nanos-counter`): exclusive
+        // creation must refuse it, retry under the next candidate,
+        // and never write through to the victim. Replacing
+        // `create_new(true)` with `create(true)` fails this test.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.0.join("foo.changes");
+        fs::write(&path, "original\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let victim = dir.0.join("victim");
+        fs::write(&victim, "victim\n").unwrap();
+        let planted = dir.0.join(".foo.changes.tmp-1-2-3");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let retry = dir.0.join(".foo.changes.tmp-1-2-4");
+        atomic_write_preserving_mode_with_candidates(
+            &path,
+            b"new\n",
+            [planted.clone(), retry.clone()].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new\n");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
+        assert_eq!(fs::read_link(&planted).unwrap(), victim);
+        assert!(!retry.exists(), "retry temp is renamed into place");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_refuses_when_every_temp_candidate_collides() {
+        // Every candidate is a planted symlink: the write refuses
+        // with AlreadyExists instead of following any of them, and
+        // the destination keeps its original content.
+        let dir = TempDir::new();
+        let path = dir.0.join("foo.changes");
+        fs::write(&path, "original\n").unwrap();
+        let victim = dir.0.join("victim");
+        fs::write(&victim, "victim\n").unwrap();
+        let candidates: Vec<PathBuf> = (0..10)
+            .map(|n| {
+                let planted = dir.0.join(format!(".foo.changes.tmp-1-2-{n}"));
+                std::os::unix::fs::symlink(&victim, &planted).unwrap();
+                planted
+            })
+            .collect();
+        let err =
+            atomic_write_preserving_mode_with_candidates(&path, b"new\n", candidates.into_iter())
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"original\n");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
+    }
+
+    #[test]
+    fn bare_relative_paths_write_and_sync_the_current_directory() {
+        // A bare relative filename has an empty parent: the
+        // directory fsync and the secure-temp parent creation
+        // must treat it as the current directory, not skip the
+        // fsync or refuse the write.
+        assert_eq!(parent_dir(Path::new("foo.changes")), Some(Path::new(".")));
+        assert_eq!(
+            parent_dir(Path::new("sub/foo.changes")),
+            Some(Path::new("sub"))
+        );
+        assert_eq!(parent_dir(Path::new("/")), None);
+        let name = format!(".geectl-bare-relative-test-{}", std::process::id());
+        let path = Path::new(&name);
+        let _ = fs::remove_file(path);
+        secure_write(path, b"secure\n").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"secure\n");
+        atomic_write_preserving_mode(path, b"atomic\n").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"atomic\n");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

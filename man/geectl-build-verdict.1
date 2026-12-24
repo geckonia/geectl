@@ -31,7 +31,7 @@ Return GREEN only when every judged cell is green from the current sources, or a
 The submit target, PROJECT[/PACKAGE]: when it is openSUSE:Factory or a Factory staging target, Leap 16 repositories drop out of the judged scope. When the package has no link origin, the target is also the comparison reference: reds the target has too read as pre\-existing, under the same rules as the origin. The package defaults to the judged package. Cannot combine with `\-\-repo`, `\-\-arch`, or `\-\-all`: those judge one repository on every architecture, one architecture in every repository, or every cell, where the Leap drop\-out never applies
 .TP
 \fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR [default: 80]
-Deadline in seconds: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
+Deadline in seconds (at most 604800): the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
 .TP
 \fB\-\-event\-bus\fR
 Wake the wait on the OBS event bus between polls

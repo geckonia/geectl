@@ -127,6 +127,273 @@ fn ptf_set_release_validates_bug_before_detecting_base_build() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--bug must contain only digits"));
 }
 
+#[test]
+fn ptf_create_wait_secs_is_bounded_after_auth() {
+    // --wait-secs is a local wait like every --deadline-secs leaf:
+    // past the 7-day bound it is refused as InvalidInput, but only
+    // after the client resolves (auth precedes validation), so
+    // with no credentials the run fails closed first.
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "ptf",
+        "create",
+        "openSUSE:Maintenance:1",
+        "widget",
+        "--revision",
+        "1",
+        "--repository",
+        "standard",
+        "--arch",
+        "x86_64",
+        "--bug",
+        "42",
+        "--patch",
+        "fix.patch",
+        "--message",
+        "fix",
+        "--author",
+        "A U Thor <a@example.com>",
+        "--wait-secs",
+        "604801",
+    ];
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("--wait-secs must be between 0 and 604800 seconds (got 604801)"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn timeout_bounds_are_checked_at_every_dispatch_site() {
+    // The shared bound helper is unit-tested in cli.rs; these
+    // cases pin the dispatch calls themselves: deleting any one
+    // `validate_timeout_secs` call lets its leaf run past the
+    // bound (here: into a refused loopback connection, or the
+    // local leaf's own failure) instead of refusing as
+    // InvalidInput naming the flag. Auth precedes validation
+    // where the leaf resolves a client: with no credentials the
+    // run fails closed (51) first. The local-build service-run,
+    // spec-cleaner, and chroot leaves resolve no client, so
+    // their bound fires unconditionally. (`ptf create
+    // --wait-secs` above and `request forward-check
+    // --deadline-secs` in cli_request.rs carry their own
+    // cases.)
+    let dir = tempfile::tempdir().unwrap();
+    let obs: &[(&str, &str)] = &[
+        ("GEECTL_OBS_URL", "http://127.0.0.1:9"),
+        ("GEECTL_OBS_USERNAME", "test"),
+        ("GEECTL_OBS_PASSWORD", "test"),
+    ];
+    let both: &[(&str, &str)] = &[
+        ("GEECTL_OBS_URL", "http://127.0.0.1:9"),
+        ("GEECTL_OBS_USERNAME", "test"),
+        ("GEECTL_OBS_PASSWORD", "test"),
+        ("GEECTL_GITEA_URL", "http://127.0.0.1:9"),
+        ("GEECTL_GITEA_TOKEN", "tok-fake"),
+    ];
+    // (args, credentials, missing-credentials-first, bound message)
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], bool, &'a str);
+    let cases: &[Case<'_>] = &[
+        (
+            &[
+                "branch",
+                "create",
+                "--project",
+                "games",
+                "--package",
+                "descent3",
+                "--first-build-deadline-secs",
+                "604801",
+            ],
+            both,
+            true,
+            "--first-build-deadline-secs must be between 0 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "build",
+                "wait-for-results",
+                "home:alice",
+                "--deadline-secs",
+                "604801",
+            ],
+            obs,
+            true,
+            "--deadline-secs must be between 0 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "build",
+                "verdict",
+                "home:alice",
+                "foo",
+                "--deadline-secs",
+                "604801",
+            ],
+            obs,
+            true,
+            "--deadline-secs must be between 0 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "pull-request",
+                "pr-build-status",
+                "gitea:owner/repo#1",
+                "--deadline-secs",
+                "604801",
+            ],
+            both,
+            true,
+            "--deadline-secs must be between 0 and 604800 seconds (got 604801)",
+        ),
+        // Every local-build leaf arm of the one dispatch match:
+        // precommit and build resolve credentials first, the
+        // other three resolve no client.
+        (
+            &[
+                "local-build",
+                "service-run",
+                "src",
+                "--timeout-secs",
+                "604801",
+            ],
+            &[],
+            false,
+            "--timeout-secs must be between 1 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "local-build",
+                "precommit",
+                "src",
+                "--timeout-secs",
+                "604801",
+            ],
+            obs,
+            true,
+            "--timeout-secs must be between 1 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "local-build",
+                "spec-cleaner",
+                "src",
+                "foo.spec",
+                "--timeout-secs",
+                "604801",
+            ],
+            &[],
+            false,
+            "--timeout-secs must be between 1 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "local-build",
+                "build",
+                "src",
+                "--project",
+                "home:alice",
+                "--repository",
+                "standard",
+                "--timeout-secs",
+                "604801",
+            ],
+            obs,
+            true,
+            "--timeout-secs must be between 1 and 604800 seconds (got 604801)",
+        ),
+        (
+            &[
+                "local-build",
+                "chroot",
+                "src",
+                "--project",
+                "home:alice",
+                "--repository",
+                "standard",
+                "--timeout-secs",
+                "604801",
+            ],
+            &[],
+            false,
+            "--timeout-secs must be between 1 and 604800 seconds (got 604801)",
+        ),
+        // Zero is not a local-build timeout: the chroot leaf
+        // refuses it at the same dispatch check, before the
+        // leaf reads stdin or touches the root.
+        (
+            &[
+                "local-build",
+                "chroot",
+                "src",
+                "--project",
+                "home:alice",
+                "--repository",
+                "standard",
+                "--timeout-secs",
+                "0",
+            ],
+            &[],
+            false,
+            "--timeout-secs must be between 1 and 604800 seconds (got 0)",
+        ),
+    ];
+    for (args, credentials, missing_first, bound) in cases {
+        if *missing_first {
+            let out = geectl_isolated(dir.path())
+                .current_dir(dir.path())
+                .args(*args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(51), "args: {args:?}");
+            let value: serde_json::Value =
+                serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+            assert_eq!(
+                value["error"]["code"], "missing_credentials",
+                "args: {args:?}"
+            );
+        }
+        let mut cmd = geectl_isolated(dir.path());
+        cmd.current_dir(dir.path()).args(*args);
+        for (name, value) in *credentials {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args: {args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_input", "args: {args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(bound),
+            "args: {args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn ptf_set_release_refuses_a_symlink_spec() {
@@ -15491,7 +15758,7 @@ fn build_results_all_instances_merges_two_stub_instances() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!(
-            "project: testproject\ninstance: default (http://{factory})\nREPOSITORY  ARCH    PACKAGE  CODE\nstandard    x86_64  foo      succeeded\n1 succeeded\nstate: aaa\ninstance: local (http://{local})\nREPOSITORY  ARCH    PACKAGE  CODE\nstandard    x86_64  foo      failed\n1 failed\nstate: bbb"
+            "project: testproject\ninstance: default (http://{factory})\nREPOSITORY ARCH   PACKAGE CODE\nstandard   x86_64 foo     succeeded\n1 succeeded\nstate: aaa\ninstance: local (http://{local})\nREPOSITORY ARCH   PACKAGE CODE\nstandard   x86_64 foo     failed\n1 failed\nstate: bbb"
         )
     );
     let out = run("json");

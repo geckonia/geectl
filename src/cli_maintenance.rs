@@ -36,7 +36,7 @@ use crate::gitea::{
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
-    MaintenanceIncidentPayload, MaintenanceIncidentResult, ObsClient,
+    MaintenanceIncidentPayload, MaintenanceIncidentResult,
 };
 use crate::plan::dry_run_for;
 use crate::pull_request::{
@@ -321,32 +321,13 @@ fn branch_options(
     Ok(options)
 }
 
-/// An `ObsClient` for the effective OBS base (config file / env /
-/// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. Credentials resolve strictly
-/// through the shared resolver (`cli_arms::resolve_obs`): a
-/// half-configured pair fails fast here, even in dry-run (see the
-/// module docs), and a missing credential fails closed before any
-/// backend is contacted. The instances listing never plans, so it
-/// always resolves here: the listing needs credentials to read.
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
-
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
-}
-
 fn maintained_instances(
     args: InstancesArgs,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     // The options validate after the gate: a bad attribute
     // fails as InvalidInput once credentials resolve.
     let options = branch_options(
@@ -527,7 +508,7 @@ fn maintenance_branch_obs(
     http: &dyn HttpClient,
     dry_run: &DryRun,
 ) -> Result<(Value, String), GeectlError> {
-    let client = obs_client(http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(http, debug, instance)?;
     // The flag refusals run after the gate: a bad flag fails as
     // InvalidInput (or UnsupportedFlagForBackend) once credentials
     // resolve.
@@ -574,7 +555,7 @@ fn create_incident(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match client.create_maintenance_incident(
         args.project.as_deref(),
         args.attribute.as_deref(),
@@ -612,7 +593,7 @@ fn patchinfo_create(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match client.patchinfo_create(&args.project, args.force, &dry_run)? {
         // Dry-run: the guard returned None and recorded the plan —
         // the plan is the payload.
@@ -652,7 +633,7 @@ fn patchinfo_update(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match client.patchinfo_update(&args.project, &args.package, &dry_run)? {
         // Dry-run: the guard returned None and recorded the plan —
         // the plan is the payload.
@@ -751,7 +732,7 @@ fn maintenance_branch_version(
     instance: Option<&str>,
     http: &dyn HttpClient,
 ) -> Result<(Value, String), GeectlError> {
-    let client = obs_client(http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(http, debug, instance)?;
     // The options validate after the gate: a bad attribute or
     // target fails as InvalidInput once credentials resolve.
     let options = branch_options(
@@ -830,7 +811,7 @@ fn maintenance_branch_gitea(
         target_project: args.target_project.clone(),
         scmsync_base: args.scmsync_base.clone(),
     };
-    let obs = obs_client(http, debug, instance)?;
+    let obs = crate::cli_arms::obs_client_from(http, debug, instance)?;
     let gitea = crate::cli_gitea::gitea_client(http, debug, instance)?;
     // The flag refusals and the required --release run after both
     // clients resolve: a bad flag fails once credentials resolve.
@@ -1044,7 +1025,7 @@ fn submit(
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (target, submitted) = match backend {
         PullRequestBackend::Obs => {
-            let client = obs_client(&http, debug, instance)?;
+            let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
             let target = submit_target_obs(&args)?;
             let client = PullRequestClient::new(Some(&client), None).with_debug(debug.clone());
             let submitted = client.submit_maintenance(&target, &dry_run)?;

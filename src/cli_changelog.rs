@@ -41,7 +41,6 @@ use crate::text::has_suffix_ci;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The `changelog` command group: `.changes` validation, generation,
@@ -283,7 +282,7 @@ pub fn run_changelog_with_expected(
             // A generate with no target needs no client at all.
             let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             let obs = if target_project.is_some() || target_package.is_some() {
-                Some(obs_client(&http, debug, instance)?)
+                Some(crate::cli_arms::obs_client_from(&http, debug, instance)?)
             } else {
                 None
             };
@@ -1018,7 +1017,7 @@ fn run_validate(
     // target needs no client at all.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = if target_project.is_some() || target_package.is_some() {
-        Some(obs_client(&http, debug, instance)?)
+        Some(crate::cli_arms::obs_client_from(&http, debug, instance)?)
     } else {
         None
     };
@@ -1279,20 +1278,6 @@ pub(crate) fn resolve_changelog_identity(
     }
 }
 
-/// The strict OBS client for the changelog group: a
-/// half-configured, conflicting, or malformed set fails fast
-/// here, and a missing credential fails closed with
-/// `MissingCredentials` before any backend is contacted.
-fn obs_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
-    ObsClient::with_base_and_credentials(http, &base, credentials)
-        .map(|client| client.with_debug(debug.clone()))
-}
-
 /// The OBS-account level of the identity chain: the authenticated
 /// user's real name and email from `whois`. With a gate-resolved
 /// client given, the lookup runs on it. Without one, no username
@@ -1315,7 +1300,7 @@ fn obs_identity(
         return identity_from_obs_client(client);
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, default_url, instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let (base, default_url, instances) = crate::cli_arms::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(None);
     }
@@ -1361,7 +1346,7 @@ pub fn show_identity(
         // with no credentials fails closed with MissingCredentials
         // before any level reports.
         let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-        let obs = obs_client(&http, debug, instance)?;
+        let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
         return resolve_identity_with_source(
             config,
             Ok(env_identity),
@@ -1396,7 +1381,7 @@ pub fn show_identity(
 /// not configured and fall through to git. A half-set alias
 /// errors either way.
 fn obs_username_available(instance: Option<&str>) -> Result<bool, GeectlError> {
-    let (base, default_url, instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let (base, default_url, instances) = crate::cli_arms::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(false);
     }
@@ -1538,71 +1523,15 @@ fn write_generated_entry(
     } else {
         None
     };
-    write_file_atomically(changes_path, prepended.content.as_bytes())?;
+    crate::config::atomic_write_preserving_mode(changes_path, prepended.content.as_bytes())
+        .map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot write {}: {err}", changes_path.display()),
+            )
+        })?;
     Ok(warning)
 }
-
-/// Write `content` to `path` atomically: a temp file in the same
-/// directory, then a rename over the destination. The rename
-/// replaces the destination itself — even if the path became a
-/// symlink after the refusal check, the link is replaced, never
-/// followed. The temp file is hidden (dot-prefixed) so a leftover
-/// is never picked up as a package file.
-fn write_file_atomically(path: &Path, content: &[u8]) -> Result<(), GeectlError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    // Pid + counter, so two writes in one process never share a name.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp_path = parent.join(format!(
-        ".{file_name}.tmp.{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp_path)?;
-        // Keep the destination's permissions: a fresh temp file is
-        // 0666 & ~umask, which would silently widen a 0600
-        // `.changes` to 0644 on rename.
-        if let Ok(metadata) = std::fs::metadata(path) {
-            std::fs::set_permissions(&temp_path, metadata.permissions())?;
-        }
-        file.write_all(content)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            format!("cannot write {}: {err}", path.display()),
-        ));
-    }
-    if let Err(err) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            format!("cannot write {}: {err}", path.display()),
-        ));
-    }
-    // Sync the directory so the rename itself is durable, not just
-    // the file's contents.
-    sync_dir_after_rename(parent);
-    Ok(())
-}
-
-/// Sync `dir` after a rename so the rename itself is durable.
-/// Unix-only: opening a directory is not portable. Best-effort:
-/// the rename already happened, so a failure here must not report
-/// the write as failed.
-#[cfg(unix)]
-fn sync_dir_after_rename(dir: &Path) {
-    if let Ok(dir) = std::fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir_after_rename(_dir: &Path) {}
 
 /// Refuse a `--write` destination that is a symlink: the write
 /// would follow it out of the checkout (`foo.changes` linked at
@@ -1692,9 +1621,7 @@ fn run_resolve_target(
         return Ok(resolve_target_output(dir, &target));
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let target = resolve_changelog_target(&client, dir, explicit)?;
     Ok(resolve_target_output(dir, &target))
 }
@@ -2564,6 +2491,31 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_never_follows_a_legacy_planted_temp_symlink() {
+        // Legacy regression: the retired predictable
+        // `.tmp.PID-counter` temp names must never be followed
+        // when pre-planted as symlinks to a victim file. The
+        // current-shape collision retry is covered in `config`
+        // (`atomic_write_retries_past_a_planted_temp_symlink`).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.changes");
+        std::fs::write(&path, "original\n").unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "victim\n").unwrap();
+        for counter in 0..5000 {
+            let planted = dir
+                .path()
+                .join(format!(".foo.changes.tmp.{}-{counter}", std::process::id()));
+            let _ = std::os::unix::fs::symlink(&victim, &planted);
+        }
+        crate::config::atomic_write_preserving_mode(&path, b"new content\n")
+            .expect("write succeeds");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new content\n");
     }
 
     #[test]

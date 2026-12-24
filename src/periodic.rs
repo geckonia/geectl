@@ -37,7 +37,6 @@ use crate::error::{ErrorKind, GeectlError};
 use fs2::FileExt;
 use serde::Serialize;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -770,57 +769,20 @@ fn unique_suffix() -> String {
     )
 }
 
-/// Write `content` to `path` atomically: a temp file in the same
-/// directory, created with O_EXCL, fsynced, then renamed over the
+/// Write `content` to `path` atomically through the shared
+/// primitive ([`config::atomic_write_preserving_mode`]): a
+/// unique `O_EXCL` temp file, fsynced, renamed over the
 /// destination, with the directory fsynced so the rename itself
 /// is durable. A crash or a full disk never leaves a truncated
-/// destination, and a planted temp name fails the write instead
-/// of being followed. The temp file is removed on every failure
-/// path, so a retry never trips over this run's leftover.
+/// destination, and a planted temp name is never followed.
 fn write_file_atomically(path: &Path, content: &str) -> Result<(), GeectlError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp_path = parent.join(format!(".{file_name}.tmp-{}", unique_suffix()));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write {
-        let _ = fs::remove_file(&temp_path);
-        return Err(GeectlError::new(
+    config::atomic_write_preserving_mode(path, content.as_bytes()).map_err(|err| {
+        GeectlError::new(
             ErrorKind::ConfigError,
             format!("cannot write {}: {err}", path.display()),
-        ));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("cannot write {}: {err}", path.display()),
-        ));
-    }
-    sync_dir_after_rename(parent);
-    Ok(())
+        )
+    })
 }
-
-/// Sync `dir` after a rename so the rename itself is durable.
-/// Unix-only: opening a directory is not portable. Best-effort:
-/// the rename already happened, so a failure here must not report
-/// the write as failed.
-#[cfg(unix)]
-fn sync_dir_after_rename(dir: &Path) {
-    if let Ok(dir) = fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_dir_after_rename(_dir: &Path) {}
 
 /// An exclusive lock on the file `path` would write, held while
 /// the write runs: two concurrent installs serialize instead of
