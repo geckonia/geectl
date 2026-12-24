@@ -65,7 +65,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   value's basename).
 - files-referenced-in-spec — every file in the directory is referenced in the spec as a
   `Source:` or `Patch:` (glob; `%{...}` is a wildcard); files needing
-  no entry are the shared exemption set in `src/changelog/files.rs`.
+  no entry are the shared exemption set in `crates/opensuse-source-validator/src/changelog/files.rs`.
 - version-tag — `Version:` is present and a single token.
 - entry-needs-detail — a bare `Update to <version>` entry with no other substantive
   line is a finding, whether or not the upstream NEWS section for
