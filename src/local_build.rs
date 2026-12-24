@@ -34329,6 +34329,263 @@ exit 0
             );
         }
 
+
+        #[test]
+        fn cache_safety_wipe_refuses_outside_and_markerless_roots() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            // Outside the cache, even with a parseable marker: the
+            // cache wipe entry must not delete under any path.
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            fs::write(outside.join("kept"), b"kept").unwrap();
+            assert!(vertical.wipe_root_contents(&outside).is_err());
+            assert!(outside.join("kept").exists());
+            // Inside the cache at root depth but markerless with
+            // files: unverified, refuse.
+            let root = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("kept"), b"kept").unwrap();
+            assert!(vertical.wipe_root_contents(&root).is_err());
+            assert!(root.join("kept").exists());
+            // A symlinked leaf pointing outside, marker planted at
+            // the target: refuse, target survives.
+            let link = root.with_file_name(format!("standard-{}-link", host_arch()));
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(vertical.wipe_root_contents(&link).is_err());
+            assert!(outside.join("kept").exists());
+            // Eviction apply revalidates: a planned root whose
+            // marker vanished (files remain) is a failure, not a
+            // delete.
+            let mut report = EvictionReport {
+                evicted: vec![EvictedItem {
+                    kind: serde_json::from_value(serde_json::json!("root")).unwrap(),
+                    path: root.display().to_string(),
+                    bytes: 1,
+                    reason: "lru".to_string(),
+                }],
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty());
+            assert_eq!(report.failures.len(), 1);
+            assert!(root.join("kept").exists());
+        }
+
+        #[test]
+        fn cache_safety_allocation_skips_preplanted_symlinks() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            let name = derived.file_name().unwrap().to_str().unwrap().to_string();
+            let parent = derived.parent().unwrap().to_path_buf();
+            fs::create_dir_all(&parent).unwrap();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("kept"), b"kept").unwrap();
+            fs::write(
+                outside.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            let start = INVOCATION_ROOT_COUNTER.load(Ordering::SeqCst);
+            for n in start..start + 32 {
+                let planted = parent.join(format!("{name}-{}-{n}", std::process::id()));
+                if fs::symlink_metadata(&planted).is_err() {
+                    std::os::unix::fs::symlink(&outside, &planted).unwrap();
+                }
+            }
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let image = ImageInfo { digest: None };
+            let (root, _lock) = vertical
+                .allocate_invocation_root(&derived, "foo", &req, &image)
+                .unwrap();
+            assert!(outside.join("kept").exists());
+            assert!(
+                fs::symlink_metadata(&root)
+                    .unwrap()
+                    .file_type()
+                    .is_dir(),
+                "allocated root is a real directory, not a planted symlink"
+            );
+        }
+
+        #[test]
+        fn cache_safety_collectors_do_not_follow_symlinks() {
+            let dir = TempDir::new();
+            let future = now_unix() + GRACE_PERIOD_SECS + 60;
+            // collect_rpms_under: a symlink cycle and a link out.
+            let packages = dir.path().join("packages");
+            fs::create_dir_all(packages.join("RPMS")).unwrap();
+            fs::write(packages.join("RPMS").join("foo-1-1.x86_64.rpm"), b"x").unwrap();
+            std::os::unix::fs::symlink(&packages, packages.join("loop")).unwrap();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("evil-1-1.x86_64.rpm"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, packages.join("out")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("evil-1-1.x86_64.rpm"),
+                packages.join("link.rpm"),
+            )
+            .unwrap();
+            let mut rpms = Vec::new();
+            collect_rpms_under(&packages, &mut rpms);
+            assert_eq!(rpms.len(), 1, "rpms: {rpms:?}");
+            // collect_pkg_files: symlinked dir and file are skipped.
+            let pkg = dir.path().join("pkg");
+            let arch_dir = pkg.join("testproject").join("standard").join(host_arch());
+            fs::create_dir_all(&arch_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, arch_dir.join("linked-dir")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("evil-1-1.x86_64.rpm"),
+                arch_dir.join("evil-1-1.x86_64.rpm"),
+            )
+            .unwrap();
+            let mut files = Vec::new();
+            let mut skipped = 0;
+            collect_pkg_files(&pkg, &[], &[], future, &mut files, &mut skipped);
+            assert!(files.is_empty(), "pkg files: {files:?}");
+            // collect_sccache_stores: a symlinked store is skipped.
+            let store_outside = dir.path().join("store-outside");
+            fs::create_dir_all(&store_outside).unwrap();
+            fs::write(store_outside.join("sccache.tar"), b"x").unwrap();
+            let sccache = dir.path().join("sccache");
+            fs::create_dir_all(sccache.join("testproject").join("foo")).unwrap();
+            std::os::unix::fs::symlink(
+                &store_outside,
+                sccache
+                    .join("testproject")
+                    .join("foo")
+                    .join(format!("standard-{}", host_arch())),
+            )
+            .unwrap();
+            let mut stores = Vec::new();
+            let mut skipped = 0;
+            collect_sccache_stores(
+                &sccache.join("testproject"),
+                &mut stores,
+                future,
+                &mut skipped,
+            );
+            assert!(stores.is_empty(), "stores: {stores:?}");
+            // collect_root_entries + root_markers: a symlinked
+            // project dir spelling a valid root is not traversed.
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let real_package = dir.path().join("real-package");
+            let real_root = real_package
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&real_root).unwrap();
+            let mut marker = valid_marker();
+            marker.last_build_unix = 1;
+            fs::write(
+                real_root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            let roots_base = dir.path().join("cache").join("build-roots");
+            fs::create_dir_all(&roots_base).unwrap();
+            std::os::unix::fs::symlink(&real_package, roots_base.join("testproject")).unwrap();
+            let mut skipped = 0;
+            let entries = collect_root_entries(&roots_base, &roots_base, future, &mut skipped);
+            assert!(entries.is_empty(), "root entries via symlink");
+            assert!(vertical.root_markers().is_empty());
+            assert!(vertical.locked_root_keys().is_empty());
+        }
+
+        #[test]
+        fn cache_safety_corrupt_record_forces_clean() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let root = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(BUILD_RECORD), b"{not json").unwrap();
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.dry_run = true;
+            let record = vertical.build(&req).unwrap();
+            assert!(record.clean_forced, "corrupt record must force clean");
+        }
+
+        #[test]
+        fn cache_safety_unknown_evicted_kind_never_deletes() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let victim = dir.path().join("victim");
+            fs::write(&victim, b"kept").unwrap();
+            let mut report: EvictionReport = serde_json::from_value(serde_json::json!({
+                "ran": true, "cap_bytes": 0, "low_water_bytes": 0,
+                "bytes_before": 0, "bytes_after": 0, "freed_bytes": 0,
+                "evicted": [{"kind": "bogus", "path": victim.display().to_string(),
+                             "bytes": 1, "reason": "lru"}],
+                "failures": [], "protected_bytes": 0, "shortfall_bytes": 0
+            }))
+            .unwrap();
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty());
+            assert_eq!(report.failures.len(), 1);
+            assert!(
+                report.failures[0].contains("unknown"),
+                "failure: {}",
+                report.failures[0]
+            );
+            assert!(victim.exists());
+        }
+
+        #[test]
+        fn cache_safety_custom_root_marker_must_be_regular_and_parseable() {
+            let dir = TempDir::new();
+            let root = dir.path().join("custom-root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("some-file"), b"user data").unwrap();
+            // Empty, garbage, directory and symlink markers all
+            // refuse; only a regular parseable marker passes.
+            fs::write(root.join(ROOT_MARKER), "").unwrap();
+            assert!(check_clean_custom_root(&root).is_err());
+            fs::write(root.join(ROOT_MARKER), "not json").unwrap();
+            assert!(check_clean_custom_root(&root).is_err());
+            fs::remove_file(root.join(ROOT_MARKER)).unwrap();
+            fs::create_dir_all(root.join(ROOT_MARKER)).unwrap();
+            assert!(check_clean_custom_root(&root).is_err());
+            fs::remove_dir(root.join(ROOT_MARKER)).unwrap();
+            let elsewhere = dir.path().join("elsewhere-marker");
+            fs::write(
+                &elsewhere,
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(ROOT_MARKER)).unwrap();
+            assert!(check_clean_custom_root(&root).is_err());
+            fs::remove_file(root.join(ROOT_MARKER)).unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            check_clean_custom_root(&root).unwrap();
+        }
+
         #[test]
         fn spec_cleaner_binary_failure_maps_to_spec_cleaner_failed() {
             let dir = TempDir::new();
