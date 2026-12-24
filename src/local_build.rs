@@ -1600,6 +1600,117 @@ fn planned_identity_matches(
     }
 }
 
+/// Canonicalize `path`, falling back to the nearest existing
+/// ancestor when the path itself does not exist yet: the ancestor
+/// canonicalizes, the remainder re-appends. A build-roots base
+/// under a fresh cache may not exist, and a bare `absolute()`
+/// would keep a `/tmp` symlink unresolved on macOS, breaking the
+/// containment comparison.
+fn canonicalize_or_absolute(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let base = canonicalize_or_absolute(parent);
+            match path.file_name() {
+                Some(name) => base.join(name),
+                None => base,
+            }
+        }
+        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Whether the derived path `planned` under the lexical area base
+/// resolves to itself: the canonical components below the base
+/// are the planned spelling's. The area base itself may be a
+/// symlink to another disk (relative identity still holds); any
+/// component below it swapped for a link to a sibling or an
+/// outside tree resolves elsewhere and fails. `canonical` is the
+/// path judged — the canonicalized path, or the
+/// canonicalize-or-absolute form for a path not created yet, so a
+/// planted intermediate link is caught from its existing
+/// ancestors before anything is created through it.
+fn derived_identity_matches(lexical_base: &Path, planned: &Path, canonical: &Path) -> bool {
+    planned_identity_matches(
+        lexical_base,
+        &canonicalize_or_absolute(lexical_base),
+        planned,
+        canonical,
+    )
+}
+
+/// The one derived-path identity gate for entering an existing
+/// derived directory (build-wipe, build-shell, build-log, the
+/// package listing): the path must resolve to the directory its
+/// spelling names, and an existing leaf must not be a link —
+/// wherever it points. A missing path whose
+/// ancestors resolve to itself passes, so the caller's own
+/// absence handling keeps its message; a missing path under a
+/// planted intermediate link refuses here. A non-directory leaf
+/// or ancestor is not an identity failure: the caller's create
+/// or listing reports it as before.
+fn check_derived_identity(
+    lexical_base: &Path,
+    planned: &Path,
+    what: &str,
+    kind: ErrorKind,
+) -> Result<(), GeectlError> {
+    let leaf_is_link = matches!(
+        fs::symlink_metadata(planned),
+        Ok(meta) if meta.file_type().is_symlink()
+    );
+    if leaf_is_link
+        || !derived_identity_matches(lexical_base, planned, &canonicalize_or_absolute(planned))
+    {
+        return Err(GeectlError::new(
+            kind,
+            format!(
+                "{what} {} resolves to a different directory than the one named; refusing to use it through a planted link",
+                planned.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Create a derived cache directory at its planned identity, the
+/// shared gate every derived creation goes through (canonical
+/// root, sccache store, pkg dirs, pkg lock parent, mount-links):
+/// identity is judged on the existing ancestors before creating
+/// anything — a planted intermediate link creates nothing in the
+/// sibling or outside tree it points at — and re-judged on the
+/// created directory, whose leaf must not be a link. The
+/// area base itself may be a symlink (see
+/// `derived_identity_matches`). A dangling intermediate link
+/// fails closed at the create. A hostile writer swapping a
+/// component in the final instant before the create is the same
+/// documented residual the wipe carries; the post-create
+/// re-judge refuses before anything is written through it.
+/// Returns the canonical directory created.
+fn create_derived_dir(
+    lexical_base: &Path,
+    planned: &Path,
+    what: &str,
+    kind: ErrorKind,
+) -> Result<PathBuf, GeectlError> {
+    check_derived_identity(lexical_base, planned, what, kind)?;
+    fs::create_dir_all(planned).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot create {what} {}: {e}", planned.display()),
+        )
+    })?;
+    check_derived_identity(lexical_base, planned, what, kind)?;
+    fs::canonicalize(planned).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot resolve {what} {}: {e}", planned.display()),
+        )
+    })
+}
+
 /// The request-level checks a build needs before anything runs:
 /// the project and repository names, the cache-dir components, the
 /// host architecture, and a non-zero timeout. Pure input checks —
@@ -2257,13 +2368,26 @@ impl<'a> LocalBuild<'a> {
         // The root is created before eviction so the current build's
         // root is never its own eviction candidate. The lock is taken
         // before any wipe: a `--clean` build must never wipe a root
-        // another build holds.
-        fs::create_dir_all(&root).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot create build root {}: {e}", root.display()),
-            )
-        })?;
+        // another build holds. A derived root is created at its
+        // planned identity: a planted intermediate or leaf link
+        // would otherwise lock, mark and build in a sibling root or
+        // an outside tree. A custom `--root` is user-named and
+        // keeps its symlink semantics, judged by its target.
+        if req.root.is_some() {
+            fs::create_dir_all(&root).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot create build root {}: {e}", root.display()),
+                )
+            })?;
+        } else {
+            create_derived_dir(
+                &self.cache_dir.join("build-roots"),
+                &root,
+                "build root",
+                ErrorKind::NotAGeectlBuildRoot,
+            )?;
+        }
         // The lock is held for the whole build. A second invocation
         // for the same derived root mints a per-invocation root next
         // to it and builds there, so parallel builds never share one
@@ -2509,12 +2633,22 @@ impl<'a> LocalBuild<'a> {
         // no empty store behind.
         let sccache_dir = self.sccache_dir_for_req(req, &package, &root);
         if sccache {
-            fs::create_dir_all(&sccache_dir).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot create sccache store {}: {e}", sccache_dir.display()),
-                )
-            })?;
+            // The store is derived in both shapes — under the
+            // sccache area, or as the `sccache` leaf inside a
+            // custom root — so it is created at its planned
+            // identity: a planted link would write the tar into a
+            // sibling store or an outside tree.
+            let sccache_base = if req.root.is_some() {
+                root.clone()
+            } else {
+                self.cache_dir.join("sccache")
+            };
+            create_derived_dir(
+                &sccache_base,
+                &sccache_dir,
+                "sccache store",
+                ErrorKind::CacheCorrupt,
+            )?;
         }
         // The store the engine reads: under the engine root for a
         // custom root, under the cache dir for the derived root —
@@ -3165,26 +3299,8 @@ impl<'a> LocalBuild<'a> {
         });
     }
 
-    /// Canonicalize `path`, falling back to the nearest existing
-    /// ancestor when the path itself does not exist yet: the
-    /// ancestor canonicalizes, the remainder re-appends. A
-    /// build-roots base under a fresh cache may not exist, and a
-    /// bare `absolute()` would keep a `/tmp` symlink unresolved on
-    /// macOS, breaking the containment comparison.
     fn canonicalize_or_absolute(path: &Path) -> PathBuf {
-        if let Ok(canonical) = fs::canonicalize(path) {
-            return canonical;
-        }
-        match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                let base = Self::canonicalize_or_absolute(parent);
-                match path.file_name() {
-                    Some(name) => base.join(name),
-                    None => base,
-                }
-            }
-            _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
-        }
+        canonicalize_or_absolute(path)
     }
 
     /// Read and parse the root marker. Missing marker: `None`.
@@ -3738,12 +3854,30 @@ impl<'a> LocalBuild<'a> {
                 // recreate the root and open again, instead of failing
                 // a build that should start in a fresh root.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir_all(root).map_err(|e| {
-                        GeectlError::new(
-                            ErrorKind::InternalError,
-                            format!("cannot create build root {}: {e}", root.display()),
-                        )
-                    })?;
+                    // A derived root spelling is recreated at its
+                    // planned identity, like its first creation; a
+                    // custom or canonical root keeps the plain
+                    // create its caller already judged.
+                    let roots_base = self.cache_dir.join("build-roots");
+                    if root
+                        .strip_prefix(&roots_base)
+                        .map(|rest| rest.components().count())
+                        == Ok(3)
+                    {
+                        create_derived_dir(
+                            &roots_base,
+                            root,
+                            "build root",
+                            ErrorKind::NotAGeectlBuildRoot,
+                        )?;
+                    } else {
+                        fs::create_dir_all(root).map_err(|e| {
+                            GeectlError::new(
+                                ErrorKind::InternalError,
+                                format!("cannot create build root {}: {e}", root.display()),
+                            )
+                        })?;
+                    }
                     open_lock().map_err(|e| {
                         GeectlError::new(
                             ErrorKind::InternalError,
@@ -3889,62 +4023,15 @@ impl<'a> LocalBuild<'a> {
         // minting beside a derived root whose parent resolves
         // elsewhere would plant roots outside the cache, or under
         // the wrong package (where eviction would refuse them
-        // forever). Identity is judged before creating anything:
-        // the parent's canonical components below the base must
-        // be the derived project/package pair. The
-        // canonicalize-or-absolute form resolves the existing
-        // ancestors of a not-yet-created parent, so a planted
-        // intermediate link is caught without creating through
-        // it; a symlinked build-roots area keeps relative
-        // identity and passes.
-        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
-        let parent_identity_ok = |canonical: &Path| {
-            canonical
-                .strip_prefix(&base)
-                .map(|rest| rest.components().count())
-                .unwrap_or(0)
-                == 2
-                && planned_identity_matches(
-                    &self.cache_dir.join("build-roots"),
-                    &base,
-                    parent,
-                    canonical,
-                )
-        };
-        if !parent_identity_ok(&Self::canonicalize_or_absolute(parent)) {
-            return Err(GeectlError::new(
-                ErrorKind::NotAGeectlBuildRoot,
-                format!(
-                    "refusing to allocate a per-invocation root under {}: not the derived package directory under {}",
-                    parent.display(),
-                    base.display()
-                ),
-            ));
-        }
-        fs::create_dir_all(parent).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot create build root {}: {e}", parent.display()),
-            )
-        })?;
-        // Re-judge on the created directory: the pre-create check
-        // resolved ancestors, this one resolves the parent itself.
-        let parent_canonical = fs::canonicalize(parent).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot resolve build root {}: {e}", parent.display()),
-            )
-        })?;
-        if !parent_identity_ok(&parent_canonical) {
-            return Err(GeectlError::new(
-                ErrorKind::NotAGeectlBuildRoot,
-                format!(
-                    "refusing to allocate a per-invocation root under {}: not the derived package directory under {}",
-                    parent.display(),
-                    base.display()
-                ),
-            ));
-        }
+        // forever). The shared derived-dir gate judges identity
+        // before creating anything and re-judges the created
+        // parent; a symlinked build-roots area passes.
+        create_derived_dir(
+            &self.cache_dir.join("build-roots"),
+            parent,
+            "build root",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         let expected = ExpectedMarker {
             project: &req.project,
             package,
@@ -4402,17 +4489,20 @@ impl<'a> LocalBuild<'a> {
                 .emit(&format!("local-build: {e}; dropping the preinstall image"));
             return Ok(None);
         }
-        let dir = self
-            .cache_dir
-            .join("pkg")
-            .join(project)
-            .join(repo)
-            .join(arch);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            self.debug.emit(&format!(
-                "local-build: cannot create package cache {}; dropping the preinstall image ({e})",
-                dir.display()
-            ));
+        // The encoded pkg dir, like every dep download: the raw
+        // components would put a colon project's image in a tree
+        // the pkg lock and eviction never guard. Created at its
+        // planned identity; a planted link drops the image like
+        // any other creation failure.
+        let dir = self.pkg_dir(project, repo, arch);
+        if let Err(e) = create_derived_dir(
+            &self.cache_dir.join("pkg"),
+            &dir,
+            "package cache",
+            ErrorKind::CacheCorrupt,
+        ) {
+            self.debug
+                .emit(&format!("local-build: {e}; dropping the preinstall image"));
             return Ok(None);
         }
         // The download path takes the project-repo-arch lock
@@ -5174,12 +5264,15 @@ impl<'a> LocalBuild<'a> {
         let repo = Self::dep_repo(dep, req);
         let arch = Self::dep_arch(dep, req);
         let dir = self.pkg_dir(project, repo, arch);
-        fs::create_dir_all(&dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot create package cache {}: {e}", dir.display()),
-            )
-        })?;
+        // Created at its planned identity: a planted intermediate
+        // link would download into a sibling group, bypassing
+        // that group's lock and protections.
+        create_derived_dir(
+            &self.cache_dir.join("pkg"),
+            &dir,
+            "package cache",
+            ErrorKind::CacheCorrupt,
+        )?;
         // The download path takes the project-repo-arch lock
         // shared: eviction takes it exclusive while deleting that
         // dir's pkg files, so a delete can never race a download's
@@ -9536,6 +9629,14 @@ impl<'a> LocalBuild<'a> {
     fn acquire_eviction_lock(&self) -> Option<BuildLock> {
         let path = self.cache_dir.join(EVICTION_LOCK);
         let _ = fs::create_dir_all(&self.cache_dir);
+        // A planted lock leaf is never flocked: its target could
+        // be a root or pkg lock, and holding it exclusive would
+        // block that lock's owner. Skip eviction instead.
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return None;
+        }
         // No truncate: the file carries no content, and truncating
         // on open would be a write to a file another build may hold.
         let file = File::options()
@@ -9588,12 +9689,30 @@ impl<'a> LocalBuild<'a> {
     fn open_pkg_lock(&self, project: &str, repo: &str, arch: &str) -> Result<File, GeectlError> {
         let path = self.pkg_lock_path(project, repo, arch);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot create package cache {}: {e}", parent.display()),
-                )
-            })?;
+            // The lock's parent is derived: created at its planned
+            // identity, so the lock taken is this group's, never a
+            // sibling's reached through a planted link.
+            create_derived_dir(
+                &self.cache_dir.join("pkg"),
+                parent,
+                "package cache",
+                ErrorKind::CacheCorrupt,
+            )?;
+        }
+        // The lock leaf itself must be a regular file, like the
+        // root lock: a planted link would flock its target —
+        // another group's lock, or a root lock — coupling groups
+        // that must exclude independently.
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "package cache lock {} is not a regular file; refusing to lock",
+                    path.display()
+                ),
+            ));
         }
         File::options()
             .read(true)
@@ -10340,9 +10459,9 @@ impl<'a> LocalBuild<'a> {
                         PkgLockProbe::Held => {
                             held_pkg_groups.insert(group);
                             report.failures.push(format!(
-                            "cannot delete {}: its project-repo-arch lock is held by a download",
-                            item.path
-                        ));
+                                "cannot delete {}: its project-repo-arch lock is held by a download",
+                                item.path
+                            ));
                             continue;
                         }
                         PkgLockProbe::Failed(reason) => {
@@ -10359,9 +10478,9 @@ impl<'a> LocalBuild<'a> {
                                 .map(|reason| format!(": {reason}"))
                                 .unwrap_or_default();
                             report.failures.push(format!(
-                            "cannot delete {}: its project-repo-arch lock could not be probed{detail}",
-                            item.path
-                        ));
+                                "cannot delete {}: its project-repo-arch lock could not be probed{detail}",
+                                item.path
+                            ));
                             continue;
                         }
                     }
@@ -10730,6 +10849,15 @@ impl<'a> LocalBuild<'a> {
             ));
         }
         let root = self.root_path(project, package, repo, arch, flavor);
+        // The derived root must resolve to itself: a planted
+        // intermediate or leaf link would enter (and copy) a
+        // sibling root under this root's coordinates.
+        check_derived_identity(
+            &self.cache_dir.join("build-roots"),
+            &root,
+            "build root",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         let marker_path = root.join(ROOT_MARKER);
         if !marker_path.exists() {
             return Err(GeectlError::new(
@@ -10745,12 +10873,18 @@ impl<'a> LocalBuild<'a> {
         // that far has no shell to open.
         let (rpmlist_path, buildconfig_path) = self.shell_root_inputs(&root)?;
         let _lock = self.acquire_root_lock(&root, package)?;
-        // The marker and the shell's inputs were checked before the
-        // lock; re-check after it, mirroring `build_wipe`: an
-        // eviction may have deleted the root in between (the lock
-        // open recreates an empty directory), and a shell in a
-        // markerless empty root would fail confusingly after
-        // populating it.
+        // The identity, marker and the shell's inputs were checked
+        // before the lock; re-check after it, mirroring
+        // `build_wipe`: an eviction may have deleted the root in
+        // between (the lock open recreates an empty directory),
+        // and a shell in a markerless empty root would fail
+        // confusingly after populating it.
+        check_derived_identity(
+            &self.cache_dir.join("build-roots"),
+            &root,
+            "build root",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         if !marker_path.exists() {
             return Err(GeectlError::new(
                 ErrorKind::NotAGeectlBuildRoot,
@@ -11082,23 +11216,12 @@ impl<'a> LocalBuild<'a> {
         // Identity before listing (see above): a missing
         // directory lists as empty below; an existing one that
         // resolves elsewhere refuses.
-        if let Ok(canonical) = fs::canonicalize(&dir) {
-            let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
-            if !planned_identity_matches(
-                &self.cache_dir.join("build-roots"),
-                &base,
-                &dir,
-                &canonical,
-            ) {
-                return Err(GeectlError::new(
-                    ErrorKind::NotAGeectlBuildRoot,
-                    format!(
-                        "build roots directory {} resolves to a different package directory; refusing to list it",
-                        dir.display()
-                    ),
-                ));
-            }
-        }
+        check_derived_identity(
+            &self.cache_dir.join("build-roots"),
+            &dir,
+            "build roots directory",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -11232,6 +11355,19 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
+        // A source-derived root must resolve to itself: an
+        // intermediate link to a depth-3 sibling whose marker
+        // carries the requested coordinates would wipe that
+        // different root. A named root is user-named and keeps
+        // its judged-by-target semantics.
+        if expected.is_some() {
+            check_derived_identity(
+                &self.cache_dir.join("build-roots"),
+                root,
+                "build root",
+                ErrorKind::NotAGeectlBuildRoot,
+            )?;
+        }
         if !Self::check_marker(&canonical, expected)? {
             if dry_run {
                 return Ok(absent());
@@ -11326,6 +11462,14 @@ impl<'a> LocalBuild<'a> {
         validate_cache_components(project, repo, arch, flavor)?;
         validate_path_component("package", package)?;
         let root = self.root_path(project, package, repo, arch, flavor);
+        // The derived root must resolve to itself: a planted link
+        // would read a sibling root's log under these coordinates.
+        check_derived_identity(
+            &self.cache_dir.join("build-roots"),
+            &root,
+            "build root",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         Self::build_log_in_root(&root, tail, uncapped)
     }
 
@@ -11437,6 +11581,15 @@ impl<'a> LocalBuild<'a> {
             .join("build-roots")
             .join(crate::path_encoding::encode_path_segment(project))
             .join(crate::path_encoding::encode_path_segment(&package));
+        // Identity before listing, like `roots_for_package`: a
+        // planted link must not list a sibling package's roots
+        // under this name.
+        check_derived_identity(
+            &self.cache_dir.join("build-roots"),
+            &package_dir,
+            "build roots directory",
+            ErrorKind::NotAGeectlBuildRoot,
+        )?;
         let entries = match fs::read_dir(&package_dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -13244,15 +13397,16 @@ fn mount_source_symlink(cache_dir: &Path, source_dir: &Path) -> Result<PathBuf, 
         ));
     }
     if let Some(parent) = link.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "cannot create the mount-link directory {}: {e}",
-                    parent.display()
-                ),
-            )
-        })?;
+        // The mount-links dir is derived: created at its planned
+        // identity, so a planted link there cannot redirect the
+        // link creation (or the replace-removal below) into
+        // another tree.
+        create_derived_dir(
+            cache_dir,
+            parent,
+            "mount-link directory",
+            ErrorKind::CacheCorrupt,
+        )?;
     }
     if let Ok(metadata) = fs::symlink_metadata(&link) {
         let points_at_canonical = metadata.file_type().is_symlink()
@@ -36119,6 +36273,361 @@ exit 0
             std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
                 .unwrap();
             assert!(vertical.roots_for_package("testproject", "foo").is_err());
+        }
+
+        #[test]
+        fn cache_safety_derived_creation_refuses_planted_links() {
+            // Derived cache paths are created only at their planned
+            // identity: a planted intermediate or leaf link (the
+            // cache is bind-mounted into build containers, so a
+            // build can plant one) must not redirect the canonical
+            // root, the sccache store or the pkg downloads into a
+            // sibling tree. Area-base links and a user-named custom
+            // root link still pass.
+            let root_name = format!("standard-{}", host_arch());
+            // Canonical root: build-roots/testproject links to a
+            // sibling project whose root carries this build's
+            // marker coordinates.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let roots = dir.path().join("cache").join("build-roots");
+                let sibling = roots.join("otherproject").join("foo").join(&root_name);
+                fs::create_dir_all(&sibling).unwrap();
+                let marker_text = serde_json::to_string(&valid_marker()).unwrap();
+                fs::write(sibling.join(ROOT_MARKER), &marker_text).unwrap();
+                fs::write(sibling.join("kept"), b"kept").unwrap();
+                std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
+                    .unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let err = vertical.build(&req).unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+                assert!(sibling.join("kept").exists());
+                assert!(
+                    !sibling.join(ROOT_LOCK).exists(),
+                    "lock landed in the sibling root"
+                );
+                assert_eq!(
+                    fs::read_to_string(sibling.join(ROOT_MARKER)).unwrap(),
+                    marker_text,
+                    "sibling marker refreshed"
+                );
+            }
+            // Sccache store: sccache/testproject links to a sibling.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let stores = dir.path().join("cache").join("sccache");
+                let sibling = stores.join("otherproject").join("foo").join(&root_name);
+                fs::create_dir_all(&sibling).unwrap();
+                std::os::unix::fs::symlink(stores.join("otherproject"), stores.join("testproject"))
+                    .unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let err = vertical.build(&req).unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+            }
+            // Pkg downloads: pkg/testproject links to a sibling
+            // group; nothing may land there, bypassing its lock.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let pkg = dir.path().join("cache").join("pkg");
+                fs::create_dir_all(pkg.join("otherproject")).unwrap();
+                std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
+                    .unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let err = vertical.build(&req).unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(
+                    fs::read_dir(pkg.join("otherproject")).unwrap().count(),
+                    0,
+                    "downloads or lock landed in the sibling pkg group"
+                );
+            }
+            // Custom root: the sccache leaf inside it is derived,
+            // so a planted leaf link refuses even though the root
+            // itself is user-named.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let custom = dir.path().join("custom");
+                fs::create_dir_all(&custom).unwrap();
+                let outside = dir.path().join("outside");
+                fs::create_dir_all(&outside).unwrap();
+                std::os::unix::fs::symlink(&outside, custom.join("sccache")).unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                req.root = Some(custom);
+                let err = vertical.build(&req).unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+                assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+            }
+            // Area-base links pass: every area may live on another
+            // disk behind its base link, identity is relative.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let cache = dir.path().join("cache");
+                fs::create_dir_all(&cache).unwrap();
+                for area in ["build-roots", "sccache", "pkg"] {
+                    let elsewhere = dir.path().join(format!("{area}-elsewhere"));
+                    fs::create_dir_all(&elsewhere).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, cache.join(area)).unwrap();
+                }
+                let source = write_source(dir.path(), "foo.spec");
+                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let record = vertical.build(&req).unwrap();
+                assert_eq!(record.verdict, "green");
+            }
+            // A user-named custom root link keeps its semantics:
+            // judged by its target, the build runs there.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let target = dir.path().join("custom-target");
+                fs::create_dir_all(&target).unwrap();
+                let link = dir.path().join("custom-link");
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                req.root = Some(link);
+                let record = vertical.build(&req).unwrap();
+                assert_eq!(record.verdict, "green");
+            }
+        }
+
+        #[test]
+        fn cache_safety_derived_entry_refuses_planted_links() {
+            // Entering, wiping, reading or locking a derived path
+            // through a planted link is refused the same way:
+            // build-wipe, build-shell, build-log, the pkg and
+            // eviction locks, the preinstall pkg dir and the
+            // mount-links dir.
+            let root_name = format!("standard-{}", host_arch());
+            // build-wipe: the sibling root's marker carries the
+            // requested coordinates, reached through the link.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let roots = dir.path().join("cache").join("build-roots");
+                let sibling = roots.join("otherproject").join("foo").join(&root_name);
+                fs::create_dir_all(&sibling).unwrap();
+                fs::write(
+                    sibling.join(ROOT_MARKER),
+                    serde_json::to_string(&valid_marker()).unwrap(),
+                )
+                .unwrap();
+                fs::write(sibling.join("kept"), b"kept").unwrap();
+                std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
+                    .unwrap();
+                let err = vertical
+                    .build_wipe("testproject", "foo", "standard", host_arch(), &None)
+                    .unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+                assert!(sibling.join("kept").exists(), "sibling root wiped");
+                assert!(!sibling.join(ROOT_LOCK).exists());
+            }
+            // build-shell and build-log on the same shape.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let roots = dir.path().join("cache").join("build-roots");
+                let sibling = roots.join("otherproject").join("foo").join(&root_name);
+                fs::create_dir_all(sibling.join(".mount")).unwrap();
+                fs::write(
+                    sibling.join(ROOT_MARKER),
+                    serde_json::to_string(&valid_marker()).unwrap(),
+                )
+                .unwrap();
+                fs::write(sibling.join(RPMLIST), b"x").unwrap();
+                fs::write(sibling.join(BUILDCONFIG), b"x").unwrap();
+                fs::write(sibling.join(".mount").join(".buildenv"), b"x").unwrap();
+                fs::write(sibling.join(BUILD_LOG), b"sibling log\n").unwrap();
+                std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
+                    .unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let err = vertical
+                    .build_shell(
+                        "testproject",
+                        "foo",
+                        "standard",
+                        host_arch(),
+                        &None,
+                        &source.join("foo.spec"),
+                        &["true".to_string()],
+                        60,
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+                assert!(
+                    !sibling.join(ROOT_LOCK).exists(),
+                    "shell lock landed in the sibling root"
+                );
+                let err = vertical
+                    .build_log(
+                        "testproject",
+                        "foo",
+                        "standard",
+                        host_arch(),
+                        &None,
+                        None,
+                        false,
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("different"), "got: {err}");
+            }
+            // Pkg lock: intermediate link to a sibling group, and a
+            // planted lock leaf.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let pkg = dir.path().join("cache").join("pkg");
+                fs::create_dir_all(pkg.join("otherproject")).unwrap();
+                std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
+                    .unwrap();
+                assert!(
+                    vertical
+                        .open_pkg_lock("testproject", "standard", host_arch())
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read_dir(pkg.join("otherproject")).unwrap().count(),
+                    0,
+                    "pkg lock landed in the sibling group"
+                );
+                // Leaf: the lock path itself is a planted link.
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = self::vertical(&client, dir.path(), podman);
+                let repo_dir = dir
+                    .path()
+                    .join("cache")
+                    .join("pkg")
+                    .join("testproject")
+                    .join("standard");
+                fs::create_dir_all(&repo_dir).unwrap();
+                let outside = dir.path().join("outside-lock");
+                fs::write(&outside, b"kept").unwrap();
+                std::os::unix::fs::symlink(
+                    &outside,
+                    repo_dir.join(format!("{}.lock", host_arch())),
+                )
+                .unwrap();
+                assert!(
+                    vertical
+                        .open_pkg_lock("testproject", "standard", host_arch())
+                        .is_err()
+                );
+                assert_eq!(fs::read(&outside).unwrap(), b"kept");
+            }
+            // Eviction lock leaf: a planted link is never flocked.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let cache = dir.path().join("cache");
+                fs::create_dir_all(&cache).unwrap();
+                let outside = dir.path().join("outside-lock");
+                fs::write(&outside, b"kept").unwrap();
+                std::os::unix::fs::symlink(&outside, cache.join(EVICTION_LOCK)).unwrap();
+                assert!(vertical.acquire_eviction_lock().is_none());
+            }
+            // Preinstall pkg dir: the image drops, nothing lands
+            // in the sibling group.
+            {
+                let dir = TempDir::new();
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
+                let pkg = dir.path().join("cache").join("pkg");
+                fs::create_dir_all(pkg.join("otherproject")).unwrap();
+                std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
+                    .unwrap();
+                let source = write_source(dir.path(), "foo.spec");
+                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                req.preinstall_image = true;
+                let info = crate::obs::BuildInfo {
+                    error: None,
+                    bdeps: vec![],
+                    urls: HashMap::new(),
+                    preinstall_image: Some(crate::obs::PreinstallImage {
+                        project: Some("testproject".to_string()),
+                        repository: Some("standard".to_string()),
+                        package: Some("_preinstallimage".to_string()),
+                        filename: Some("_preinstallimage.abc123".to_string()),
+                        hdrmd5: Some("abc123".to_string()),
+                        binaries: vec!["glibc".to_string()],
+                    }),
+                    skipped_paths: 0,
+                };
+                let mut stats = CacheStats::default();
+                let used = vertical
+                    .prepare_preinstall_image(
+                        &req,
+                        &info,
+                        &dir.path().join("root"),
+                        "foo",
+                        &mut stats,
+                    )
+                    .unwrap();
+                assert!(used.is_none());
+                assert_eq!(
+                    fs::read_dir(pkg.join("otherproject")).unwrap().count(),
+                    0,
+                    "preinstall image landed in the sibling pkg group"
+                );
+            }
+            // Mount-links: the derived link dir itself is planted.
+            {
+                let dir = TempDir::new();
+                let cache = dir.path().join("cache");
+                fs::create_dir_all(&cache).unwrap();
+                let outside = dir.path().join("outside");
+                fs::create_dir_all(&outside).unwrap();
+                std::os::unix::fs::symlink(&outside, cache.join("mount-links")).unwrap();
+                let source = dir.path().join("src,with,commas");
+                fs::create_dir_all(&source).unwrap();
+                assert!(mount_source(&cache, &source).is_err());
+                assert_eq!(
+                    fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "mount link created through the planted dir"
+                );
+            }
         }
 
         #[test]
