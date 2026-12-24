@@ -3200,12 +3200,35 @@ pub fn is_mechanical_bullet(text: &str) -> bool {
         || lower.starts_with("change license:")
 }
 
-/// A line carrying an unfilled generation slot, in one of the shapes
-/// `generate` emits: a `reason: TODO` sub-bullet, or a `TODO: ...`
-/// header. A bare word `TODO` quoted from upstream text is not a
-/// slot — the shapes are what the generator writes.
-fn is_unfilled_slot(line: &str) -> bool {
-    line.contains("reason: TODO") || line.contains("TODO:")
+/// Whether a line's content is a TODO marker, in one of the
+/// shapes `generate` emits or a bare marker: `TODO`, `TODO: ...`,
+/// `reason: TODO`, or the upstream-highlights header
+/// (`Upstream highlights (TODO: ...):`). Ordinary prose mentioning
+/// TODO (`Document the TODO: marker syntax`, `Explain the
+/// reason: TODO slot shape`) is not a marker — a substring test
+/// flagged prose `generate` preserves as detail. This is the one
+/// predicate both sides judge by: `generate` imports it, so the
+/// shapes it writes and the shapes validation flags cannot drift.
+pub fn is_todo_marker(content: &str) -> bool {
+    let content = content.trim();
+    content == "TODO"
+        || content.starts_with("TODO:")
+        || content == "reason: TODO"
+        || content.starts_with("Upstream highlights (TODO:")
+}
+
+/// Whether a rendered entry line carries an unfilled generation
+/// slot: the bullet marker is stripped, then the same
+/// marker-shaped predicate judges the content. A continuation
+/// line (`    reason: TODO`) carries no bullet marker and judges
+/// as its trimmed content.
+pub fn is_todo_marker_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let content = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    is_todo_marker(content)
 }
 
 /// changes-file-format (file-global): the file ends with a newline, and
@@ -3280,7 +3303,7 @@ fn check_bare_update(
     let has_todo_slot = entry
         .body_nonblank()
         .iter()
-        .any(|(_, line)| is_unfilled_slot(line));
+        .any(|(_, line)| is_todo_marker_line(line));
     if has_todo_slot {
         report.findings.push(Finding {
             rule: Rule::EntryNeedsDetail,
@@ -3450,7 +3473,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
     let lines = entry.body_nonblank();
     // A leftover generation slot already fires its own entry-needs-detail finding
     // in `check_bare_update`: one finding per entry, not two.
-    if lines.iter().any(|(_, line)| is_unfilled_slot(line)) {
+    if lines.iter().any(|(_, line)| is_todo_marker_line(line)) {
         return;
     }
     // A degenerate empty bullet carries no text: it neither counts
@@ -9802,25 +9825,65 @@ mod tests {
                 .any(|f| f.rule == Rule::EntryNeedsDetail
                     && f.message.contains("unfilled generation slots"))
         );
-        // A bullet quoting upstream TODO text is not a slot: the
-        // slot shapes are `reason: TODO` and `TODO: ...`.
-        let local = snapshot(&[
-            ("foo.spec", SPEC),
-            (
-                "foo.changes",
-                &changes_file(
-                    "- Update to 2.0\n- Fix the TODO parser",
-                    "- Initial package",
-                ),
-            ),
-        ]);
-        let report = validate(&local, None, &options);
-        assert!(
-            !report
-                .findings
-                .iter()
-                .any(|f| f.rule == Rule::EntryNeedsDetail)
-        );
+        // Prose mentioning TODO is not a slot, in the same shapes
+        // `generate` preserves as detail: only a marker-shaped
+        // line (bare `TODO`, `TODO: ...`, `reason: TODO`, or the
+        // upstream-highlights header) is an unfilled slot. A
+        // substring test flagged every one of these.
+        for body in [
+            "- Update to 2.0\n- Fix the TODO parser",
+            "- Update to 2.0\n  * Document the TODO: marker syntax",
+            "- Update to 2.0\n  * Explain the reason: TODO slot shape",
+            "- Update to 2.0\n  * Remove stale TODO comments from the spec",
+            "- Update to 2.0\n  * TODO comments are now documented",
+            "- Update to 2.0\n  * See https://example.com/TODO:release-notes for the details",
+            "- Update to 2.0\n  * Document the Upstream highlights (TODO: distill) header shape",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &options);
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn entry_needs_detail_flags_every_todo_slot_shape_generate_emits() {
+        // Each marker shape on its own is a leftover slot: the
+        // bare marker, the `TODO: ...` bullet, the `reason: TODO`
+        // continuation, and the upstream-highlights header left
+        // above already-filled bullets.
+        for body in [
+            "- TODO",
+            "- Fix the crash on startup\n  * TODO",
+            "- Fix the crash on startup\n  * TODO: summarize the upstream changes",
+            "- Add fix-crash.patch\n    reason: TODO",
+            "- Fix the crash on startup\n  * Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
+            "- Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail
+                        && f.message.contains("unfilled generation slots")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
     }
 
     #[test]
@@ -10167,15 +10230,16 @@ mod tests {
 
     #[test]
     fn entry_needs_detail_todo_slot_suppresses_the_url_only_finding() {
-        // A URL-only line that itself carries a generation-slot
-        // marker is both shapes at once: the TODO finding fires and
-        // the URL-only one is suppressed — one entry-needs-detail finding per entry.
+        // A URL line beside a generation slot is both shapes at
+        // once: the TODO finding fires and the URL-only one is
+        // suppressed — one entry-needs-detail finding per entry.
+        // (A `TODO:` inside the URL itself is prose, not a slot.)
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
                 "foo.changes",
                 &changes_file(
-                    "- https://example.com/TODO:release-notes",
+                    "- https://example.com/release-notes\n  * TODO: summarize the upstream changes",
                     "- Initial package",
                 ),
             ),

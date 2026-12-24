@@ -62,7 +62,8 @@ pub mod validate {
     #[doc(hidden)]
     pub(crate) use opensuse_source_validator::changelog::validate::{
         PreparedValidation, archive_stem, entry_sequence_finding_refuses, is_archive_file,
-        is_mechanical_bullet, is_missing_procfs, mentions_signal_handling, validate_prepared,
+        is_mechanical_bullet, is_missing_procfs, is_todo_marker, is_todo_marker_line,
+        mentions_signal_handling, validate_prepared,
     };
 }
 pub mod generate;
