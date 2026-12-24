@@ -1586,7 +1586,6 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
-            if needs_current {}
             let (snapshot, current) = if needs_current {
                 client.read_project_meta(&project)?
             } else {
@@ -1703,7 +1702,6 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
-            if needs_current {}
             let (snapshot, current) = if needs_current {
                 client.read_package_meta(&project, &package)?
             } else {
