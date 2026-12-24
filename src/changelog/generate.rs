@@ -28,7 +28,8 @@ use crate::changelog::changes::{
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
-    PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling,
+    PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, is_todo_marker,
+    is_todo_marker_line, mentions_signal_handling,
 };
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError};
@@ -308,28 +309,6 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
             true
         }
     }
-}
-
-/// Whether a line's content is a TODO marker, in one of the
-/// shapes `generate` emits or a bare marker: `TODO`, `TODO: ...`,
-/// or `reason: TODO`. Ordinary prose mentioning TODO (`Remove
-/// stale TODO comments`, `Document the TODO: marker syntax`) is
-/// not a marker — a substring test discarded it as no detail.
-fn is_todo_marker(content: &str) -> bool {
-    content == "TODO" || content.starts_with("TODO:") || content == "reason: TODO"
-}
-
-/// Whether a rendered entry line is a TODO marker: the bullet
-/// marker is stripped, then the same marker-shaped predicate
-/// judges the content.
-fn is_todo_marker_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    let content = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .unwrap_or(trimmed)
-        .trim();
-    is_todo_marker(content)
 }
 
 /// The detail and slot counts of the `-m` messages, judged per
@@ -2220,8 +2199,9 @@ mod tests {
     #[test]
     fn literal_todo_in_prose_is_detail_not_a_marker() {
         // Ordinary message text mentioning TODO is the human detail:
-        // only a marker-shaped line (bare `TODO`, `TODO: ...`, or
-        // `reason: TODO`) is an unfilled slot. A substring test
+        // only a marker-shaped line (bare `TODO`, `TODO: ...`,
+        // `reason: TODO`, or the upstream-highlights header) is an
+        // unfilled slot. A substring test
         // discarded `-m "Remove stale TODO comments ..."` outright.
         let target = snapshot(&[("foo.spec", SPEC_V1)]);
         let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
@@ -2257,6 +2237,19 @@ mod tests {
                 generated.entry
             );
         }
+        // The upstream-highlights header is a slot shape too, by
+        // the same shared predicate the validator judges with: as
+        // a message it is not detail and leaves a slot.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &["Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):".to_string()],
+        )
+        .expect("generation runs");
+        assert!(generated.needs_detail, "entry: {}", generated.entry);
+        assert!(generated.slots >= 1, "entry: {}", generated.entry);
         // A marker beside prose mentioning TODO is exactly one slot.
         let generated = generate(
             &local,
