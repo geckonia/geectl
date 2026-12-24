@@ -4846,10 +4846,11 @@ mod tests {
         // guard decides on "not shipped" and the delete passes.
         let http = FakeHttp::new()
             .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
-            .with_post_error_text(
+            .with_post_error_text_status(
                 &maintained_instances_url("foo"),
                 ErrorKind::NotFound,
                 &maintained_not_found_context("foo", NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+                404,
             );
         refuse_pool_repo_delete_if_shipped(
             &obs_client(&http),
@@ -4867,13 +4868,14 @@ mod tests {
         // proceed while the package may still be shipped.
         let http = FakeHttp::new()
             .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
-            .with_post_error_text(
+            .with_post_error_text_status(
                 &maintained_instances_url("foo"),
                 ErrorKind::NotFound,
                 &maintained_not_found_context(
                     "foo",
                     "Package not found: openSUSE:Leap:15.6:Update/foo",
                 ),
+                404,
             );
         let err = refuse_pool_repo_delete_if_shipped(
             &obs_client(&http),
@@ -5669,10 +5671,11 @@ mod tests {
                 &devel_package_search_url("devel:tools", "gitea"),
                 &search_hits(&[]),
             )
-            .with_post_error_text(
+            .with_post_error_text_status(
                 &maintained_instances_url("gitea"),
                 ErrorKind::NotFound,
                 &maintained_not_found_context("gitea", NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+                404,
             );
         scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
     }
@@ -5689,13 +5692,14 @@ mod tests {
                 &devel_package_search_url("devel:tools", "gitea"),
                 &search_hits(&[]),
             )
-            .with_post_error_text(
+            .with_post_error_text_status(
                 &maintained_instances_url("gitea"),
                 ErrorKind::NotFound,
                 &maintained_not_found_context(
                     "gitea",
                     "Package not found: openSUSE:Leap:15.6:Update/gitea",
                 ),
+                404,
             );
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);

@@ -14,6 +14,31 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+/// A canned transport error: a `NotFound` carries status 404, as
+/// the real transport always attaches the status to a 404/410 —
+/// a kind-only `NotFound` is unphysical, and absence guards match
+/// the typed status, so a bare kind would read as "not absent"
+/// everywhere. A 410 stays explicit through the
+/// `with_*_error_status` fixtures.
+fn canned_error(kind: ErrorKind, message: String) -> GeectlError {
+    let err = GeectlError::new(kind, message);
+    if kind == ErrorKind::NotFound {
+        err.with_status(404)
+    } else {
+        err
+    }
+}
+
+/// A message-bearing canned error: no explicit status keeps the
+/// canned default, an explicit status (a 410) overrides it.
+fn canned_error_text(kind: ErrorKind, message: String, status: Option<u16>) -> GeectlError {
+    let err = canned_error(kind, message);
+    match status {
+        Some(status) => err.with_status(status),
+        None => err,
+    }
+}
+
 /// A scratch directory under the system temp dir, removed on
 /// drop. The counter keeps parallel tests in one process apart.
 pub(crate) struct TestTempDir(pub(crate) std::path::PathBuf, std::sync::atomic::AtomicBool);
@@ -151,6 +176,10 @@ type CappedBytesCall = (String, Vec<(String, String)>, usize, bool);
 /// One canned GET answer carrying a Retry-After signal on error.
 type SignalResult = Result<String, (ErrorKind, RetryAfterSignal)>;
 
+/// One canned POST error: kind, message, and the HTTP status
+/// riding on it when the fixture models the transport's shape.
+type ErrorText = (ErrorKind, String, Option<u16>);
+
 /// A fake HTTP client with canned responses, for fixtures. GET,
 /// POST, PATCH, and DELETE are keyed separately by URL; a URL with
 /// no canned response is a transport error. Calls are recorded so
@@ -163,7 +192,7 @@ pub(crate) struct FakeHttp {
     get_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     get_error_statuses: Mutex<HashMap<String, (ErrorKind, u16)>>,
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
-    get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
+    get_error_texts: Mutex<HashMap<String, ErrorText>>,
     get_result_sequences: Mutex<HashMap<String, VecDeque<Result<String, ErrorKind>>>>,
     get_signal_result_sequences: Mutex<HashMap<String, VecDeque<SignalResult>>>,
     /// The canned event-stream body for `get_event_stream`.
@@ -188,7 +217,7 @@ pub(crate) struct FakeHttp {
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
     post_error_may_have_applied: Mutex<HashSet<String>>,
-    post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
+    post_error_texts: Mutex<HashMap<String, ErrorText>>,
     post_error_retry_afters: Mutex<HashMap<String, (ErrorKind, RetryAfterSignal)>>,
     post_error_retry_after_sequences:
         Mutex<HashMap<String, VecDeque<(ErrorKind, RetryAfterSignal)>>>,
@@ -411,12 +440,31 @@ impl FakeHttp {
 
     /// Answer GETs of `url` with this error and message: lets a
     /// test model an error the verdict reads by substring (a
-    /// "service in progress" failure).
+    /// "service in progress" failure). The status contract is
+    /// the canned one: a `NotFound` carries 404, as the
+    /// kind-only fixture does; `with_get_error_text_status`
+    /// overrides it.
     pub(crate) fn with_get_error_text(self, url: &str, kind: ErrorKind, message: &str) -> Self {
         self.get_error_texts
             .lock()
             .unwrap()
-            .insert(url.to_string(), (kind, message.to_string()));
+            .insert(url.to_string(), (kind, message.to_string(), None));
+        self
+    }
+
+    /// Answer GETs of `url` with this error, message, and HTTP
+    /// status: the GET twin of `with_post_error_text_status`.
+    pub(crate) fn with_get_error_text_status(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        message: &str,
+        status: u16,
+    ) -> Self {
+        self.get_error_texts
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, message.to_string(), Some(status)));
         self
     }
 
@@ -719,12 +767,31 @@ impl FakeHttp {
     /// Answer POSTs of `url` with this error and message: lets a
     /// test model an error the verdict reads by substring (a 404
     /// carrying the server's diagnosis). The POST twin of
-    /// `with_get_error_text`.
+    /// `with_get_error_text`, with the same canned status
+    /// contract; `with_post_error_text_status` overrides it.
     pub(crate) fn with_post_error_text(self, url: &str, kind: ErrorKind, message: &str) -> Self {
         self.post_error_texts
             .lock()
             .unwrap()
-            .insert(url.to_string(), (kind, message.to_string()));
+            .insert(url.to_string(), (kind, message.to_string(), None));
+        self
+    }
+
+    /// Answer POSTs of `url` with this error, message, and HTTP
+    /// status: lets a test model the transport's shape, where the
+    /// status rides on the error as a typed datum beside the
+    /// server's diagnosis in the message.
+    pub(crate) fn with_post_error_text_status(
+        self,
+        url: &str,
+        kind: ErrorKind,
+        message: &str,
+        status: u16,
+    ) -> Self {
+        self.post_error_texts
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, message.to_string(), Some(status)));
         self
     }
 
@@ -1020,10 +1087,7 @@ impl FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned PATCH error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned PATCH error for {url}")));
         }
         self.patches
             .lock()
@@ -1089,11 +1153,10 @@ impl FakeHttp {
         {
             return Some(match result {
                 Ok(body) => Ok(body),
-                Err((kind, signal)) => Err(GeectlError::new(
-                    kind,
-                    format!("canned GET error for {url}"),
-                )
-                .with_retry_after_signal(signal)),
+                Err((kind, signal)) => {
+                    Err(canned_error(kind, format!("canned GET error for {url}"))
+                        .with_retry_after_signal(signal))
+                }
             });
         }
         if let Some(result) = self
@@ -1105,10 +1168,7 @@ impl FakeHttp {
         {
             return Some(match result {
                 Ok(body) => Ok(body),
-                Err(kind) => Err(GeectlError::new(
-                    kind,
-                    format!("canned GET error for {url}"),
-                )),
+                Err(kind) => Err(canned_error(kind, format!("canned GET error for {url}"))),
             });
         }
         if let Some(kind) = self
@@ -1118,13 +1178,15 @@ impl FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Some(Err(GeectlError::new(
+            return Some(Err(canned_error(
                 kind,
                 format!("canned GET error for {url}"),
             )));
         }
-        if let Some((kind, message)) = self.get_error_texts.lock().unwrap().get(url).cloned() {
-            return Some(Err(GeectlError::new(kind, message)));
+        if let Some((kind, message, status)) =
+            self.get_error_texts.lock().unwrap().get(url).cloned()
+        {
+            return Some(Err(canned_error_text(kind, message, status)));
         }
         // Status and Retry-After combine: a fixture registering
         // both models a throttled status answer, so neither map
@@ -1141,7 +1203,7 @@ impl FakeHttp {
                 .map(|(kind, _)| kind)
                 .or(get_status.map(|(kind, _)| kind))
                 .unwrap();
-            let mut err = GeectlError::new(kind, format!("canned GET error for {url}"));
+            let mut err = canned_error(kind, format!("canned GET error for {url}"));
             if let Some((_, status)) = get_status {
                 err = err.with_status(status);
             }
@@ -1151,7 +1213,7 @@ impl FakeHttp {
             return Some(Err(err));
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
-            return Some(Err(GeectlError::new(
+            return Some(Err(canned_error(
                 kind,
                 format!("canned GET error for {url}"),
             )));
@@ -1205,10 +1267,7 @@ impl FakeHttp {
                     .create_new(true)
                     .open(path);
             }
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
         }
         if let Some(kind) = self.get_to_file_errors.lock().unwrap().get(url).cloned() {
             // A server 409 reports `AlreadyExists` without creating
@@ -1250,10 +1309,7 @@ impl FakeHttp {
                     )
                 })?;
             }
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
         }
         if max_bytes.is_some() && self.get_to_file_cap_errors.lock().unwrap().contains(url) {
             return Err(GeectlError::new(
@@ -1426,10 +1482,7 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
         }
         // A canned sequence or error for the URL answers here
         // too: one canned response per URL, whichever GET shape
@@ -1480,16 +1533,10 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned GET error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned GET error for {url}")));
         }
         // The canned byte read answers from the same map as
         // `get_bytes`: one canned body per URL, so a test that cans
@@ -1594,7 +1641,7 @@ impl HttpClient for FakeHttp {
                         )
                     })?;
                 }
-                return Err(GeectlError::new(
+                return Err(canned_error(
                     kind,
                     format!("canned mirror error for {current}"),
                 ));
@@ -1667,8 +1714,10 @@ impl HttpClient for FakeHttp {
         if let Some(hook) = hook {
             hook();
         }
-        if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(kind, message));
+        if let Some((kind, message, status)) =
+            self.post_error_texts.lock().unwrap().get(url).cloned()
+        {
+            return Err(canned_error_text(kind, message, status));
         }
         // Status and Retry-After combine, as on the GET side.
         let post_signal = self
@@ -1695,7 +1744,7 @@ impl HttpClient for FakeHttp {
                 .map(|(kind, _)| kind)
                 .or(post_status.map(|(kind, _)| kind))
                 .unwrap();
-            let mut err = GeectlError::new(kind, format!("canned POST error for {url}"));
+            let mut err = canned_error(kind, format!("canned POST error for {url}"));
             if let Some((_, status)) = post_status {
                 err = err.with_status(status);
             }
@@ -1719,10 +1768,7 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned POST error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned POST error for {url}")));
         }
         if let Some(body) = self
             .post_sequences
@@ -1810,10 +1856,7 @@ impl HttpClient for FakeHttp {
             .unwrap()
             .push(("DELETE".to_string(), url.to_string()));
         if let Some(kind) = self.delete_errors.lock().unwrap().get(url).cloned() {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned DELETE error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned DELETE error for {url}")));
         }
         self.deletes
             .lock()
@@ -1874,10 +1917,8 @@ impl HttpClient for FakeHttp {
             .get(url)
             .copied()
         {
-            return Err(
-                GeectlError::new(kind, format!("canned PUT error for {url}"))
-                    .with_retry_after_signal(signal),
-            );
+            return Err(canned_error(kind, format!("canned PUT error for {url}"))
+                .with_retry_after_signal(signal));
         }
         if let Some(kind) = self
             .put_errors
@@ -1886,10 +1927,7 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned PUT error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned PUT error for {url}")));
         }
         self.puts.lock().unwrap().get(url).cloned().ok_or_else(|| {
             GeectlError::new(
@@ -1941,10 +1979,8 @@ impl HttpClient for FakeHttp {
             .get(url)
             .copied()
         {
-            return Err(
-                GeectlError::new(kind, format!("canned PUT error for {url}"))
-                    .with_retry_after_signal(signal),
-            );
+            return Err(canned_error(kind, format!("canned PUT error for {url}"))
+                .with_retry_after_signal(signal));
         }
         if let Some(kind) = self
             .put_errors
@@ -1953,10 +1989,7 @@ impl HttpClient for FakeHttp {
             .get_mut(url)
             .and_then(|queue| queue.pop_front())
         {
-            return Err(GeectlError::new(
-                kind,
-                format!("canned PUT error for {url}"),
-            ));
+            return Err(canned_error(kind, format!("canned PUT error for {url}")));
         }
         self.put_bytes
             .lock()
@@ -2393,6 +2426,86 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_bearing_get_error_follows_the_canned_status_contract() {
+        // Adding a message to a simulated NotFound must not drop
+        // the 404 the kind-only fixture carries: absence guards
+        // match the typed status, so the message-bearing shape
+        // would otherwise read as "not absent".
+        let http = FakeHttp::new().with_get_error_text(
+            "https://api.opensuse.org/source/devel:tools/foo/_meta",
+            ErrorKind::NotFound,
+            "package not found: foo",
+        );
+        let err = http
+            .get("https://api.opensuse.org/source/devel:tools/foo/_meta")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(404));
+        assert!(err.context.contains("package not found: foo"), "{err:?}");
+
+        // An explicit status overrides the canned default.
+        let http = FakeHttp::new().with_get_error_text_status(
+            "https://api.opensuse.org/source/devel:tools/foo/_meta",
+            ErrorKind::NotFound,
+            "gone",
+            410,
+        );
+        let err = http
+            .get("https://api.opensuse.org/source/devel:tools/foo/_meta")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+
+        // A non-NotFound message error gains no invented status.
+        let http = FakeHttp::new().with_get_error_text(
+            "https://api.opensuse.org/source/devel:tools/foo/_meta",
+            ErrorKind::ServerError,
+            "service in progress",
+        );
+        let err = http
+            .get("https://api.opensuse.org/source/devel:tools/foo/_meta")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.status(), None);
+    }
+
+    #[test]
+    fn message_bearing_post_error_follows_the_canned_status_contract() {
+        // The POST twin: no explicit status means the canned
+        // default applies (404 for NotFound), and an explicit
+        // override such as 410 is preserved, never rewritten to
+        // the default.
+        let url = "https://api.opensuse.org/request?cmd=create";
+        let http = FakeHttp::new().with_post_error_text(
+            url,
+            ErrorKind::NotFound,
+            "no maintained instances found",
+        );
+        let err = http.post(url, "", &Credentials::None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(404));
+        assert!(
+            err.context.contains("no maintained instances found"),
+            "{err:?}"
+        );
+
+        let http =
+            FakeHttp::new().with_post_error_text_status(url, ErrorKind::NotFound, "gone", 410);
+        let err = http.post(url, "", &Credentials::None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(410));
+
+        let http = FakeHttp::new().with_post_error_text(
+            url,
+            ErrorKind::InvalidInput,
+            "The request contains no actions.",
+        );
+        let err = http.post(url, "", &Credentials::None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.status(), None);
+    }
 
     #[test]
     fn mirror_file_over_the_cap_is_refused() {

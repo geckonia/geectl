@@ -2645,7 +2645,10 @@ pub fn parse_request_collection(body: &str) -> Option<Vec<Request>> {
 /// returns only the first `limit` requests, so the parse accepts
 /// exactly `min(matches, limit)` requests instead of requiring
 /// `parsed == matches`. Without a limit the strict form applies.
-pub fn parse_request_collection_limited(body: &str, limit: Option<usize>) -> Option<Vec<Request>> {
+pub(crate) fn parse_request_collection_limited(
+    body: &str,
+    limit: Option<usize>,
+) -> Option<Vec<Request>> {
     parse_request_collection_checked(body, limit, true)
 }
 
@@ -2656,7 +2659,7 @@ pub fn parse_request_collection_limited(body: &str, limit: Option<usize>) -> Opt
 /// instead of exactly that many. More rows than the window asks
 /// for still fails: the server answered a different window than
 /// the one asked for.
-pub fn parse_request_collection_page(body: &str, limit: usize) -> Option<Vec<Request>> {
+pub(crate) fn parse_request_collection_page(body: &str, limit: usize) -> Option<Vec<Request>> {
     parse_request_collection_checked(body, Some(limit), false)
 }
 

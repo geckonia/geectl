@@ -9,6 +9,7 @@ use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::HttpClient;
+use crate::url::lowercase_scheme;
 
 /// The OBS client: the devel-project lookup, the devel version, the
 /// open-submit-request check, submit-request filing, branch setup,
@@ -182,8 +183,13 @@ impl<'a> ObsClient<'a> {
     /// instance canonicalizes without constructing a client or
     /// resolving credentials.
     pub fn normalize_base(base: &str) -> Result<String, GeectlError> {
-        validate_base(base)?;
-        Ok(base.trim_end_matches('/').to_string())
+        // Schemes are case-insensitive, as the alias lookup
+        // already reads them: store the lowercased scheme, so
+        // `HTTPS://api.opensuse.org` is the production base, not
+        // a refusal or a distinct spelling.
+        let base = lowercase_scheme(base.trim_end_matches('/'));
+        validate_base(&base)?;
+        Ok(base)
     }
 
     /// A client for a custom OBS API base with OBS credentials.
@@ -294,6 +300,25 @@ mod tests {
             "https://api.opensuse.org"
         );
         assert!(ObsClient::normalize_base("https://api.opensuse.org/evil").is_err());
+    }
+
+    #[test]
+    fn normalize_base_lowercases_the_scheme() {
+        // URL schemes are case-insensitive, and the alias lookup
+        // already reads them that way: a base written HTTPS://
+        // names the same instance and normalizes to the
+        // lowercase spelling a client stores, instead of being
+        // refused. The loopback http form normalizes the same.
+        assert_eq!(
+            ObsClient::normalize_base("HTTPS://api.opensuse.org/").unwrap(),
+            "https://api.opensuse.org"
+        );
+        assert_eq!(
+            ObsClient::normalize_base("Http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(ObsClient::normalize_base("HTTPS://api.opensuse.org/evil").is_err());
+        assert!(ObsClient::normalize_base("HTTP://example.org").is_err());
     }
 
     #[test]

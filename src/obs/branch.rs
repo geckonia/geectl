@@ -357,9 +357,10 @@ impl<'a> ObsClient<'a> {
     /// here, where a public read would have answered NotFound and
     /// let the branch freeze a snapshot. None when neither the meta
     /// nor the `_scmsync.obsinfo` carries one, and None when an
-    /// authenticated read answers NotFound — a genuinely missing
+    /// authenticated read answers 404 — a genuinely missing
     /// source is not refused here; the branch POST produces the
-    /// authoritative error. Any other meta-read error propagates.
+    /// authoritative error. A 410 is gone for good, not missing,
+    /// and propagates like any other meta-read error.
     /// A project-level scmsync with no per-package `<scmsync>` marker
     /// is deliberately not detected: only the resolved source's own
     /// meta or its `_scmsync.obsinfo` decides.
@@ -369,9 +370,12 @@ impl<'a> ObsClient<'a> {
         package: &str,
         no_devel_project: bool,
     ) -> Result<Option<(String, String, String)>, GeectlError> {
+        // Only a 404 is an absent source: a 410 is gone for
+        // good, and reading it as absent would let the branch
+        // proceed past the scmsync guard on a dead source.
         let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.status() == Some(404) => return Ok(None),
             Err(err) => return Err(err),
         };
         let (source_project, source_package) = match (&meta.devel, no_devel_project) {
@@ -387,7 +391,7 @@ impl<'a> ObsClient<'a> {
                 Ok(devel_meta) => {
                     self.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err) if err.status() == Some(404) => return Ok(None),
                 Err(err) => return Err(err),
             }
         };
@@ -600,7 +604,7 @@ impl<'a> ObsClient<'a> {
         // scmsync URL, and the route: fork the git repository
         // (gitea repo-fork) and create the branch package from the
         // fork (remote create-package --scmsync <fork-url>#<branch>).
-        // A source whose authenticated meta read answers NotFound
+        // A source whose authenticated meta read answers 404
         // proceeds to the branch below: the POST produces the
         // authoritative error, as before. The check runs only live —
         // the dry-run guard above already returned.
@@ -637,7 +641,7 @@ impl<'a> ObsClient<'a> {
             let source_url = build_url(&self.base, &["source", project, package], &[]);
             match self.http.get_with(&source_url, &self.credentials) {
                 Ok(_) => query.push(("newinstance", "1")),
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     query.push(("missingok", "1"));
                 }
                 Err(err) => return Err(err),
@@ -1112,8 +1116,10 @@ impl<'a> ObsClient<'a> {
         // public route cannot see a private target package, and a
         // package the public route cannot see must not read as
         // missing — `create_package` would then overwrite its meta.
-        // Only NotFound means "no target package yet"; any other
-        // read error propagates.
+        // Only a 404 means "no target package yet": a 410 is
+        // gone for good, and creating the package over it would
+        // overwrite the gone target's meta. Any other read error
+        // propagates too.
         let target_url = build_url(
             &target.base,
             &["source", target_project, target_package],
@@ -1122,7 +1128,7 @@ impl<'a> ObsClient<'a> {
         let (target_files, target_exists) =
             match target.http.get_with(&target_url, &target.credentials) {
                 Ok(body) => (parse_directory(&body)?.entries, true),
-                Err(err) if err.kind() == ErrorKind::NotFound => (Vec::new(), false),
+                Err(err) if err.status() == Some(404) => (Vec::new(), false),
                 Err(err) => return Err(err),
             };
         if !target_exists {
@@ -1663,9 +1669,12 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package, "_meta"],
             &[],
         );
+        // Only a 404 means no target package yet: a 410 is gone
+        // for good, and PUTting a meta built from the source over
+        // it would overwrite the gone target.
         let target_meta = match self.http.get_with(&target_url, &self.credentials) {
             Ok(meta) => Some(meta),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) if err.status() == Some(404) => None,
             Err(err) => return Err(err),
         };
         // The target meta is built from the source meta when the
@@ -1733,7 +1742,7 @@ impl<'a> ObsClient<'a> {
                         ),
                     ));
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) if err.status() == Some(404) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -2232,7 +2241,7 @@ impl<'a> ObsClient<'a> {
                 );
                 let link_body = match self.http.get_with(&link_url, &self.credentials) {
                     Ok(body) => body,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) if err.status() == Some(404) => continue,
                     Err(err) => return Err(err),
                 };
                 match refuse_devel_project_target(
@@ -2314,7 +2323,7 @@ impl<'a> ObsClient<'a> {
                 );
                 let link_body = match self.http.get_with(&link_url, &self.credentials) {
                     Ok(body) => body,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) if err.status() == Some(404) => continue,
                     Err(err) => return Err(err),
                 };
                 let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
@@ -2698,7 +2707,11 @@ impl<'a> ObsClient<'a> {
         );
         match self.http.get_with(&target_meta_url, &self.credentials) {
             Ok(_) => Err(copy_err),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            // 404 or 410 both prove the target is gone — the one
+            // reading where gone is the condition itself, not an
+            // absence to create over. A kind-only error proves
+            // neither and keeps the copy error.
+            Err(err) if matches!(err.status(), Some(404 | 410)) => {
                 // The link target is gone: the expanded sources are
                 // already lost with it, so drop the link. The API's
                 // file delete reports only status-ok, not a revision,
@@ -2918,9 +2931,10 @@ mod tests {
             <data name=\"project\">test:factory</data>\
             <data name=\"package\">test-pkgA</data></status>";
         let http = FakeHttp::new()
-            .with_get_error(
+            .with_get_error_status(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 ErrorKind::NotFound,
+                404,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/test:factory/test-pkgA",
@@ -3674,9 +3688,10 @@ mod tests {
             <data name=\"project\">test:factory</data>\
             <data name=\"package\">test-pkgA</data></status>";
         let http = FakeHttp::new()
-            .with_get_error(
+            .with_get_error_status(
                 "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 ErrorKind::NotFound,
+                404,
             )
             .with_post(
                 "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch",
@@ -3695,6 +3710,30 @@ mod tests {
         assert!(result.is_some());
         assert_eq!(http.get_calls().len(), 1);
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn branch_package_gone_source_meta_is_an_error_not_a_branch() {
+        // A 410 source meta is gone for good, not a missing
+        // source the branch POST adjudicates: the scmsync guard
+        // must not read it as "not scmsync-managed" and proceed.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -4452,9 +4491,10 @@ mod tests {
     }
 
     fn cross_instance_target_missing(http: FakeHttp) -> FakeHttp {
-        http.with_get_error(
+        http.with_get_error_status(
             "https://api.example.org/source/test:target/test-pkgA",
             ErrorKind::NotFound,
+            404,
         )
         .with_put(
             "https://api.example.org/source/test:target/test-pkgA/_meta",
@@ -4568,6 +4608,37 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn copy_package_to_instance_gone_target_is_an_error_not_a_create() {
+        // A 410 target listing is gone for good, not "no target
+        // package yet": creating the package over it would
+        // overwrite the gone target's meta.
+        let http = cross_instance_source_http()
+            .with_get_error_status(
+                "https://api.example.org/source/test:target/test-pkgA",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -5822,6 +5893,88 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal happens before anything is written: no PUT at
         // all, not even the meta.
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn link_package_gone_target_meta_is_an_error_not_a_create() {
+        // A 410 target meta is gone for good, not "no target
+        // package yet": building a meta from the source and PUTting
+        // it would overwrite the gone target, like the cross-instance
+        // copy target the typed-status fix already covers.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn link_package_gone_existing_link_is_an_error_without_force() {
+        // The target exists but its _link read answers 410: gone is
+        // not "no link", so the link must not be written over it
+        // without force.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let target_meta = "<package name=\"test-pkgA\" project=\"test:target\"><title>Target</title><description>Old</description></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_meta",
+                target_meta,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:target/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
         assert!(http.put_calls().is_empty());
     }
 
@@ -7504,6 +7657,31 @@ mod tests {
         );
         // pkgB has no link and is skipped; pkgA and pkgC are set.
         assert_eq!(http.put_calls().len(), 2);
+    }
+
+    #[test]
+    fn set_link_rev_project_gone_link_is_an_error_not_a_skip() {
+        // A 410 _link is gone for good, not a link-less package to
+        // skip silently in the bulk set.
+        let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/test:factory", project)
+            .with_get_error_status(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link",
+                ErrorKind::NotFound,
+                410,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .set_link_rev_project(
+                "test:factory",
+                &LinkRevision::Latest,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]

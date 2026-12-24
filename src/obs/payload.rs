@@ -183,7 +183,7 @@ pub struct ForwardLine {
 impl ForwardLine {
     /// The OBS forwarding line for accepted request `id` filed by
     /// `creator`.
-    pub fn for_request(id: u64, creator: &str) -> Self {
+    pub(crate) fn for_request(id: u64, creator: &str) -> Self {
         ForwardLine {
             text: format!("Forwarded request #{id} from {creator}"),
         }
@@ -191,7 +191,12 @@ impl ForwardLine {
 
     /// The Gitea forwarding line for pull request `owner`/`repo`
     /// `number` merged by `creator`.
-    pub fn for_gitea_pull_request(owner: &str, repo: &str, number: u64, creator: &str) -> Self {
+    pub(crate) fn for_gitea_pull_request(
+        owner: &str,
+        repo: &str,
+        number: u64,
+        creator: &str,
+    ) -> Self {
         ForwardLine {
             text: format!("Forwarded Gitea pull request {owner}/{repo}#{number} from {creator}"),
         }
@@ -3598,7 +3603,8 @@ pub trait MaintainershipReader {
     ) -> Result<Maintainership, MaintainershipReadError>;
 
     /// The workflow config body for a repo at a ref: `Ok(None)`
-    /// when the repo carries no `workflow.config`.
+    /// only when the read 404s — the repo carries no
+    /// `workflow.config`. A 410 stays an error, never absent.
     fn workflow_config(
         &self,
         owner: &str,
@@ -5642,7 +5648,7 @@ impl<'a> SrFiling<'a> {
                 &payload.source_package,
                 "_scmsync.obsinfo",
             ) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         format!(
@@ -5729,7 +5735,7 @@ impl<'a> SrFiling<'a> {
             .obs
             .package_meta(check.meta_project, check.meta_package)
         {
-            Err(err) if err.kind() == ErrorKind::NotFound => missing_package(),
+            Err(err) if err.status() == Some(404) => missing_package(),
             Err(err) => Err(err),
             Ok(meta) => match meta.devel {
                 Some((recorded_project, recorded_package))
@@ -5850,7 +5856,7 @@ impl<'a> SrFiling<'a> {
                 // first submission proceeds.
                 match self.obs.project_meta(&payload.target_project) {
                     Ok(_) => Ok(TargetDevelCheck::NoTargetPackage),
-                    Err(probe) if probe.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                    Err(probe) if probe.status() == Some(404) => Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         format!(
                             "refusing to submit {source} to {}: target project {} does not exist",
@@ -5957,7 +5963,7 @@ impl<'a> SrFiling<'a> {
         }
         let scmsync = match self.obs.project_meta(&payload.target_project) {
             Ok(meta) => meta.scmsync,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.status() == Some(404) => return Ok(()),
             Err(err) => {
                 self.debug.emit(&format!(
                     "decision: proceeding without the scmsync guard for {}: the target meta read failed: {err}",
@@ -6108,7 +6114,7 @@ impl<'a> SrFiling<'a> {
             }
             match self.obs.package_meta(FACTORY_PROJECT, name) {
                 Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     // No same-named source package: the dep may
                     // still be a binary built from another source
                     // package, so resolve it against Factory's
@@ -6234,7 +6240,7 @@ impl<'a> SrFiling<'a> {
         let source_listing =
             match self.spec_listing(&payload.source_project, &payload.source_package) {
                 Ok(listing) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     self.debug.emit(&format!(
                         "decision: no package {source}; skipping the source-vs-base validator check"
                     ));
@@ -6317,7 +6323,7 @@ impl<'a> SrFiling<'a> {
                     expanded,
                 )?)
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) if err.status() == Some(404) => None,
             Err(err) => return Err(err),
         };
         // The URL validator downloads through a constructed
@@ -6510,10 +6516,10 @@ impl<'a> SrFiling<'a> {
                     None => Ok(Some(info)),
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 let listing = match self.spec_listing(project, package) {
                     Ok(listing) => listing,
-                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(err) if err.status() == Some(404) => return Ok(None),
                     Err(err) => return Err(err),
                 };
                 // A linked package shows only the link delta in the
@@ -6572,7 +6578,7 @@ impl<'a> SrFiling<'a> {
                         None => merged = Some(info),
                     }
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     last_not_found = Some(err);
                 }
                 Err(err) => return Err(err),
@@ -6600,7 +6606,7 @@ impl<'a> SrFiling<'a> {
     ) -> Result<Option<(DirectoryListing, bool)>, GeectlError> {
         let listing = match self.spec_listing(project, package) {
             Ok(listing) => listing,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 self.debug.emit(&format!(
                     "decision: cannot list the specs of {project}/{package} ({err}); checking the already-read spec alone"
                 ));
@@ -6644,7 +6650,7 @@ impl<'a> SrFiling<'a> {
                     pin_own_name_macros(&mut other);
                     info.merge(other);
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     self.debug.emit(&format!(
                         "decision: listed spec {project}/{package}/{spec} is gone; skipping it"
                     ));
@@ -6761,7 +6767,7 @@ impl<'a> SrFiling<'a> {
         }
         match self.spec_listing_expanded(project, package) {
             Ok(expanded) => Ok((expanded, true)),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 self.debug.emit(&format!(
                     "decision: link in {project}/{package} does not resolve; validating the link delta"
                 ));
@@ -8418,8 +8424,10 @@ impl<'a> SrFiling<'a> {
     /// source: its devel record lives in the Factory git file, not
     /// a change_devel request. Runs before the dry-run branch, so
     /// a plan never prints "would file" for a refused filing;
-    /// without credentials the git-backed status may be
-    /// unknowable, and a dry-run then fails closed.
+    /// when the git-backed status is unknowable — no
+    /// credentials, or a source absent or hidden from the
+    /// caller — a dry-run fails closed instead of planning a
+    /// filing the live run may refuse.
     fn check_change_devel_git_backed(
         &self,
         payload: &ChangeDevelPayload,
@@ -8443,9 +8451,9 @@ impl<'a> SrFiling<'a> {
                 }
                 None if self.dry_run.enabled() => {
                     return Err(GeectlError::new(
-                        ErrorKind::MissingCredentials,
+                        ErrorKind::InvalidInput,
                         format!(
-                            "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined without credentials, so this dry-run cannot prove the live run would file it",
+                            "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined (the source is absent or hidden from this caller), so this dry-run cannot prove the live run would file it",
                             payload.source_project,
                             payload.source_package,
                             payload.target_project,
@@ -11087,6 +11095,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn gone_factory_meta_is_an_error_not_a_first_submission() {
+        // A 410 Factory meta is gone for good, not "no Factory
+        // package yet": reading it as a first submission would
+        // file without verifying the recorded devel.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            ErrorKind::NotFound,
+            410,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing
+            .check_factory_record(&payload())
+            .err()
+            .expect("gone meta must error");
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
+    fn gone_source_listing_is_an_error_not_a_validator_skip() {
+        // A 410 source listing is gone for good, not "no source
+        // package": skipping the validators would file unchecked.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+            410,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let err = filing.check_source_validators(&payload()).unwrap_err();
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]
@@ -24939,24 +24983,18 @@ mod tests {
     }
 
     #[test]
-    fn file_change_devel_dry_run_files_when_the_source_meta_404s() {
-        // An authenticated meta 404 definitively means the source
-        // is not git-backed — a hidden source no longer exists to
-        // make the status unknowable — so the dry-run proceeds to
-        // the open change-devel check and plans the filing.
-        let search_url = action_match_url(
-            "change_devel",
-            &[
-                "target/@project='openSUSE:Factory'",
-                "target/@package='hwdata'",
-            ],
+    fn file_change_devel_dry_run_refuses_when_the_source_meta_404s() {
+        // An authenticated meta 404 means the source is absent
+        // or hidden from this caller, so its git-backed status
+        // is unknown — never a proven not-git-backed. The
+        // dry-run fails closed instead of planning a filing the
+        // live run may refuse; the open change-devel check never
+        // runs.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
+            ErrorKind::NotFound,
+            404,
         );
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
-                ErrorKind::NotFound,
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -24968,13 +25006,15 @@ mod tests {
             "Record devel:openSUSE:Factory as the devel project of openSUSE:Factory/hwdata",
         )
         .expect("test change devel payload");
-        assert_eq!(filing.file_change_devel(&payload).unwrap(), None);
-        assert_eq!(http.get_calls().len(), 2);
-        assert!(http.post_calls().is_empty());
-        assert_eq!(
-            dry.plan()[0],
-            "[dry-run] would: file change devel request for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata"
+        let err = filing.file_change_devel(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("cannot be determined"),
+            "error: {err}"
         );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
     }
 
     #[test]

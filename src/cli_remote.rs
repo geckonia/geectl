@@ -3088,7 +3088,10 @@ fn git_maintainers_for_package(
             }),
             Err(err) => Err(err),
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(GitMaintainers {
+        // Only a 404 reads as no file: a 410 is gone for good,
+        // and reading it as an empty git side would drop the
+        // maintainers silently.
+        Err(err) if err.status() == Some(404) => Ok(GitMaintainers {
             repo: Some(repo),
             status: "no-file",
             names: Vec::new(),
@@ -16252,6 +16255,20 @@ mod tests {
         assert_eq!(git.repo.as_deref(), Some("pool/systemd"));
         assert_eq!(git.status, "no-file");
         assert!(git.names.is_empty());
+        // A 410 is gone for good, not "no file": it stays an
+        // error instead of reading as an empty git side.
+        let http = FakeHttp::new().with_get_error_status(url, ErrorKind::NotFound, 410);
+        let err = git_maintainers_for_package(
+            &http,
+            &debug,
+            Some("test"),
+            &instances,
+            "systemd",
+            scmsync.clone(),
+        )
+        .err()
+        .expect("a 410 maintainership read is an error");
+        assert_eq!(err.status(), Some(410));
         // A file without an entry for the package.
         let http = FakeHttp::new().with_get(
             url,

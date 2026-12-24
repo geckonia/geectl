@@ -221,7 +221,7 @@ pub fn resolve_changelog_target_server(
     // 1. Link origin (leaf step 2/3): a maintenance origin wins.
     let origin = match client.link_target(own, package) {
         Ok(origin) => origin,
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) if err.status() == Some(404) => None,
         Err(err) => return Err(err),
     };
     if let Some(target) = maintenance_origin(&origin)? {
@@ -305,7 +305,7 @@ fn obs_target(
 ) -> Result<Option<(String, String)>, GeectlError> {
     let origin = match client.link_target(own, package) {
         Ok(origin) => origin,
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) if err.status() == Some(404) => None,
         Err(err) => return Err(err),
     };
     // Maintenance work: the branched update project is the target.
@@ -320,7 +320,7 @@ fn obs_target(
             }
             None => Ok(Some(origin_or_own(origin, own, package)?)),
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if err.status() == Some(404) => {
             // Not in Factory by this spelling: Factory may hold the
             // package under another spelling, and resolving to the
             // origin would compare against the wrong baseline.
@@ -388,7 +388,7 @@ fn spelling_variant(client: &ObsClient<'_>, package: &str) -> Result<Option<Stri
         // closed: the meta read just before it already answered,
         // so a list failure here is a failure between two reads of
         // the same instance — never read as a new package.
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.status() == Some(404) => return Ok(None),
         Err(err) => return Err(err),
     };
     let wanted = spelling_key(package);
@@ -1374,6 +1374,21 @@ mod tests {
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
+    }
+
+    #[test]
+    fn gone_link_read_is_an_error_not_a_new_package() {
+        // A 410 link read is gone for good, not "no package yet":
+        // reading it as new would compare the .changes against
+        // the wrong baseline.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/home:bob/foo",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap_err();
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]

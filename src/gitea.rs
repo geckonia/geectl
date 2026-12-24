@@ -66,6 +66,7 @@ use crate::plan::{force_suffix, truncate_plan_text};
 use crate::url::UrlBuilder;
 use crate::url::build_url;
 use crate::url::is_bare_authority;
+use crate::url::lowercase_scheme;
 use crate::url::normalize_authority;
 use crate::url::normalize_repo_url;
 use crate::url::percent_decode;
@@ -1858,7 +1859,11 @@ impl MaintainershipReader for GiteaClient<'_> {
     }
 
     /// The `workflow.config` body for a repo at a ref: `Ok(None)`
-    /// when the repo carries no `workflow.config`.
+    /// only when the read 404s — the repo carries no
+    /// `workflow.config`. A 410 is gone for good, not absent:
+    /// reading it as `None` would drop the workflow reviewers
+    /// from the forward check silently, so it stays an error,
+    /// like the maintainership read beside it.
     fn workflow_config(
         &self,
         owner: &str,
@@ -1867,7 +1872,7 @@ impl MaintainershipReader for GiteaClient<'_> {
     ) -> Result<Option<String>, GeectlError> {
         match self.raw_file(owner, repo, "workflow.config", git_ref) {
             Ok(body) => Ok(Some(body)),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) if err.status() == Some(404) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -2107,7 +2112,10 @@ impl<'a> GiteaClient<'a> {
         };
         Ok(Self {
             http,
-            base: base.trim_end_matches('/').to_string(),
+            // The stored base carries the normalized lowercase
+            // scheme `validate_gitea_base` accepted, so URL builds
+            // and production-base comparisons see one spelling.
+            base: lowercase_scheme(base.trim_end_matches('/')),
             credentials,
             debug: Debug::disabled(),
         })
@@ -7298,11 +7306,13 @@ impl<'a> GiteaClient<'a> {
         dry_run: &DryRun,
         budget: std::time::Duration,
     ) -> Result<bool, GeectlError> {
-        // One authenticated existence read decides: a 404
-        // means the project is really missing for this caller.
+        // One authenticated existence read decides: only a 404
+        // means the project is really missing for this caller —
+        // a 410 is gone for good, and creating over it would PUT
+        // a fresh bare meta over the gone target.
         match obs.project_meta(target) {
             Ok(_) => Ok(false),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 obs.create_project(target, title, description, dry_run)?;
                 if dry_run.live()
                     && let Err(wait_err) = self.wait_for_branch_target_project(obs, target, budget)
@@ -7358,8 +7368,8 @@ impl<'a> GiteaClient<'a> {
     /// visible, bounded by `budget`: the server's API answers a
     /// creation before its backend registers the project, so a
     /// caller that forks into the project at once can fail on a
-    /// parent that is about to exist. Only a not-found retries —
-    /// a 410 maps to the same kind — and the retry sleeps 500 ms
+    /// parent that is about to exist. Only a 404 retries —
+    /// a 410 is gone for good — and the retry sleeps 500 ms
     /// between attempts (floored by any named `Retry-After` wait;
     /// an unusable or past-cap header refuses the retry), so a
     /// project that never registers still
@@ -7387,7 +7397,7 @@ impl<'a> GiteaClient<'a> {
         loop {
             match obs.project_meta(target) {
                 Ok(_) => return Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     // The shared cadence admission: an
                     // unusable `Retry-After` or a past-cap
                     // wait returns the error instead of
@@ -7769,7 +7779,9 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
     // authority would be string-concatenated into every Gitea URL
     // (see `build_url`), so a base such as
     // `https://src.opensuse.org/evil` would rewrite them all.
-    let base = base.trim_end_matches('/');
+    // Schemes are case-insensitive: `HTTPS://host` names the same
+    // instance as `https://host`, like the OBS/scmsync/web bases.
+    let base = lowercase_scheme(base.trim_end_matches('/'));
     if let Some(authority) = base.strip_prefix("https://") {
         if !is_bare_authority(authority) {
             return Err(GeectlError::new(
@@ -7778,7 +7790,7 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
             ));
         }
         // Reuse the production builder's validation (https + host).
-        UrlBuilder::new(base).map(|_| ())
+        UrlBuilder::new(&base).map(|_| ())
     } else if let Some(authority) = base.strip_prefix("http://") {
         if !is_bare_authority(authority) {
             return Err(GeectlError::new(
@@ -7786,7 +7798,7 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
                 "Gitea base URL must be a bare http:// URL (scheme + host, no path, query, fragment, or userinfo)",
             ));
         }
-        if is_loopback_url(base) {
+        if is_loopback_url(&base) {
             Ok(())
         } else {
             Err(GeectlError::new(
@@ -8839,10 +8851,21 @@ mod tests {
         assert!(validate_gitea_base("http://example.com").is_err());
         assert!(validate_gitea_base("src.opensuse.org").is_err());
         assert!(validate_gitea_base("https://").is_err());
+        // Schemes are case-insensitive, like the OBS/scmsync/web
+        // bases: an uppercase scheme names the same instance.
+        assert!(validate_gitea_base("HTTPS://src.opensuse.org").is_ok());
+        assert!(validate_gitea_base("HTTP://127.0.0.1:3001").is_ok());
+        assert!(validate_gitea_base("HTTP://example.com").is_err());
+        assert!(validate_gitea_base("HTTPS://src.opensuse.org/evil").is_err());
         // A trailing slash is stripped, not a path.
         let http = FakeHttp::new();
         let client = GiteaClient::with_base(&http, "http://127.0.0.1:3001/", bearer()).unwrap();
         assert_eq!(client.base, "http://127.0.0.1:3001");
+        // The stored base carries the normalized lowercase scheme,
+        // so production-base comparisons and URL builds see the
+        // canonical spelling.
+        let client = GiteaClient::with_base(&http, "HTTPS://src.opensuse.org/", bearer()).unwrap();
+        assert_eq!(client.base, "https://src.opensuse.org");
     }
 
     #[test]
@@ -15842,6 +15865,26 @@ mod tests {
     }
 
     #[test]
+    fn workflow_config_missing_file_is_none_but_gone_is_an_error() {
+        // Only a 404 reads as "no workflow.config": a 410 is gone
+        // for good, and reading it as absent would drop the
+        // workflow reviewers from the forward check silently.
+        let url = "https://src.opensuse.org/api/v1/repos/pool/systemd/raw/workflow.config";
+        let http = FakeHttp::new().with_get_error(url, ErrorKind::NotFound);
+        assert_eq!(
+            client(&http)
+                .workflow_config("pool", "systemd", None)
+                .unwrap(),
+            None
+        );
+        let http = FakeHttp::new().with_get_error_status(url, ErrorKind::NotFound, 410);
+        let err = client(&http)
+            .workflow_config("pool", "systemd", None)
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
     fn raw_file_reads_the_file_verbatim() {
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/pool/systemd/raw/.obs",
@@ -21377,6 +21420,37 @@ mod tests {
                 "created test project home:fbui:test:descent3".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn branch_target_project_gone_meta_is_an_error_not_a_create() {
+        // A 410 target project meta is gone for good, not "no
+        // project yet": creating over it would PUT a fresh bare
+        // meta over the gone target.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+                "<status code=\"ok\" />",
+            );
+        let err = client(&gitea_http)
+            .ensure_branch_target_project(
+                &obs_client(&obs_http),
+                "home:fbui:test:descent3",
+                "title",
+                "description",
+                "test project",
+                &DryRun::new(false),
+                std::time::Duration::ZERO,
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(obs_http.put_calls().is_empty());
     }
 
     #[test]
