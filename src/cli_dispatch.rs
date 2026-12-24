@@ -20,12 +20,13 @@ use crate::auth::{
     AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,
     load_dotenv, obs_alias_vars, obs_basic_fallback_warning, same_api_url,
 };
-use crate::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
+use crate::cli::{Cli, Command, ConfigCommand, Format};
 use crate::config;
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::obs::OBS_API_BASE;
 use crate::oscrc;
+use crate::output::CommandOutput;
 use clap::Parser;
 use serde_json::json;
 use std::ffi::OsString;
@@ -39,7 +40,7 @@ fn run(
     format: Format,
     format_source: &'static str,
     flags: crate::cli::ParsedFlags,
-) -> Result<(String, u8), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let crate::cli::ParsedFlags {
         reviewer_group,
         expect_cve,
@@ -53,38 +54,31 @@ fn run(
                 "version": env!("CARGO_PKG_VERSION"),
             });
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
-            CommandOutput::from((payload, text))
+            CommandOutput::new(payload, text)
         }
-        Some(Command::Request { command }) => crate::cli_request::run_with_reviewer_groups(
-            *command,
-            debug,
-            cli.live,
-            instance,
-            reviewer_group,
-        )?,
+        Some(Command::Request { command }) => {
+            crate::cli_request::run_request(*command, debug, cli.live, instance, reviewer_group)?
+        }
         Some(Command::Build { command }) => {
-            crate::cli_build::run_build(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_build::run_build(command, debug, cli.live, instance)?
         }
         Some(Command::Check { command }) => {
-            crate::cli_check::run_check(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_check::run_check(command, debug, cli.live, instance)?
         }
         Some(Command::LocalBuild { command }) => {
-            crate::cli_local_build::run_local_build(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_local_build::run_local_build(command, debug, cli.live, instance)?
         }
         Some(Command::Config { command }) => match command {
             ConfigCommand::Show { resolve_identity } => {
                 let payload =
                     config_show_payload(format, format_source, instance, debug, resolve_identity)?;
                 let text = render_config_show_text(&payload);
-                CommandOutput::from((payload, text))
+                CommandOutput::new(payload, text)
             }
             ConfigCommand::Init => {
                 let payload = config_init_payload()?;
                 let text = render_config_init_text(&payload);
-                CommandOutput::from((payload, text))
+                CommandOutput::new(payload, text)
             }
             ConfigCommand::ImportOscrc {
                 oscrc,
@@ -101,47 +95,39 @@ fn run(
                     None,
                 )?;
                 let text = render_config_import_oscrc_text(&payload);
-                CommandOutput::from((payload, text))
+                CommandOutput::new(payload, text)
             }
         },
         Some(Command::Remote { command }) => {
-            crate::cli_remote::run_remote(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_remote::run_remote(command, debug, cli.live, instance)?
         }
         Some(Command::Branch { command }) => {
-            crate::cli_branch::run_branch(*command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_branch::run_branch(*command, debug, cli.live, instance)?
         }
         Some(Command::Maintenance { command }) => {
-            crate::cli_maintenance::run(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_maintenance::run_maintenance(command, debug, cli.live, instance)?
         }
         Some(Command::Ptf { command }) => {
-            crate::cli_ptf::run_ptf(command, debug, cli.live, instance).map(CommandOutput::from)?
+            crate::cli_ptf::run_ptf(command, debug, cli.live, instance)?
         }
         Some(Command::Service { command }) => {
-            crate::cli_service::run_service(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_service::run_service(command, debug, cli.live, instance)?
         }
         Some(Command::Gitea { command }) => {
-            crate::cli_gitea::run_gitea(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_gitea::run_gitea(command, debug, cli.live, instance)?
         }
         Some(Command::PullRequest { command }) => {
-            crate::cli_pull_request::run_pull_request_output(command, debug, cli.live, instance)?
+            crate::cli_pull_request::run_pull_request(command, debug, cli.live, instance)?
         }
         Some(Command::Person { command }) => {
-            crate::cli_person::run_person(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_person::run_person(command, debug, cli.live, instance)?
         }
         Some(Command::Meta { command }) => {
-            crate::cli_meta::run_meta(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_meta::run_meta(command, debug, cli.live, instance)?
         }
-        Some(Command::Changelog { command }) => crate::cli_changelog::run_changelog_with_expected(
-            command, expect_cve, expect_bug, debug, cli.live, instance,
-        )
-        .map(CommandOutput::from)?,
+        Some(Command::Changelog { command }) => crate::cli_changelog::run_changelog(
+            command, debug, cli.live, instance, expect_cve, expect_bug,
+        )?,
         Some(Command::Checkout {
             project,
             package,
@@ -153,15 +139,12 @@ fn run(
             debug,
             cli.live,
             instance,
-        )
-        .map(CommandOutput::from)?,
+        )?,
         Some(Command::CheckoutPr { reference }) => {
-            crate::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)?
         }
         Some(Command::Adopt { dir, recursive }) => {
-            crate::cli_working_copy::adopt(dir.as_deref(), recursive, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_working_copy::adopt(dir.as_deref(), recursive, debug, cli.live, instance)?
         }
         Some(Command::Update {
             rev,
@@ -174,24 +157,13 @@ fn run(
             debug,
             cli.live,
             instance,
-        )
-        .map(CommandOutput::from)?,
-        Some(Command::Push) => {
-            crate::cli_working_copy::push(debug, cli.live, instance).map(CommandOutput::from)?
-        }
-        Some(Command::Status) => crate::cli_working_copy::status(debug).map(CommandOutput::from)?,
-        Some(Command::Diff) => {
-            crate::cli_working_copy::diff(debug, instance).map(CommandOutput::from)?
-        }
-        Some(Command::Add { files }) => {
-            crate::cli_working_copy::add(&files, debug, cli.live).map(CommandOutput::from)?
-        }
-        Some(Command::Rm { files }) => {
-            crate::cli_working_copy::rm(&files, debug, cli.live).map(CommandOutput::from)?
-        }
-        Some(Command::Addremove) => {
-            crate::cli_working_copy::addremove(debug, cli.live).map(CommandOutput::from)?
-        }
+        )?,
+        Some(Command::Push) => crate::cli_working_copy::push(debug, cli.live, instance)?,
+        Some(Command::Status) => crate::cli_working_copy::status(debug)?,
+        Some(Command::Diff) => crate::cli_working_copy::diff(debug, instance)?,
+        Some(Command::Add { files }) => crate::cli_working_copy::add(&files, debug, cli.live)?,
+        Some(Command::Rm { files }) => crate::cli_working_copy::rm(&files, debug, cli.live)?,
+        Some(Command::Addremove) => crate::cli_working_copy::addremove(debug, cli.live)?,
 
         Some(Command::ImportSrcpkg {
             srpm,
@@ -216,8 +188,7 @@ fn run(
             debug,
             cli.live,
             instance,
-        )
-        .map(CommandOutput::from)?,
+        )?,
         Some(Command::Commit {
             message,
             noservice,
@@ -237,26 +208,27 @@ fn run(
             cli.live,
             instance,
             crate::obs::DevelGuardBypass::from_flag(force),
-        )
-        .map(CommandOutput::from)?,
-        Some(Command::Pull) => {
-            crate::cli_working_copy::pull(debug, cli.live, instance).map(CommandOutput::from)?
-        }
-        Some(Command::Resolve) => {
-            crate::cli_working_copy::resolve(debug, cli.live).map(CommandOutput::from)?
-        }
+        )?,
+        Some(Command::Pull) => crate::cli_working_copy::pull(debug, cli.live, instance)?,
+        Some(Command::Resolve) => crate::cli_working_copy::resolve(debug, cli.live)?,
         Some(Command::Prjconf { command }) => {
-            crate::cli_prjconf::run_prjconf(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
+            crate::cli_prjconf::run_prjconf(command, debug, cli.live, instance)?
         }
     };
-    Ok((
+    Ok(output)
+}
+
+/// Render a command output in the selected format, with its
+/// outcome exit code: the one rendering every entry path
+/// (geectl, osc shim steps) shares.
+fn render_output(output: CommandOutput, format: Format) -> (String, u8) {
+    (
         match format {
             Format::Json => output.payload.to_string(),
             Format::Text => output.text,
         },
         output.exit_code,
-    ))
+    )
 }
 
 /// Resolve the output format: the `--format` flag wins, then the
@@ -1349,13 +1321,16 @@ pub(crate) fn real_main() -> ExitCode {
         }
     };
     let code = match run(cli, &debug, format, format_source, flags) {
-        Ok((payload, exit_code)) => match write_payload(&payload) {
-            Ok(()) => ExitCode::from(exit_code),
-            Err(err) => {
-                write_error(&err, format);
-                ExitCode::from(err.exit_code() as u8)
+        Ok(output) => {
+            let (payload, exit_code) = render_output(output, format);
+            match write_payload(&payload) {
+                Ok(()) => ExitCode::from(exit_code),
+                Err(err) => {
+                    write_error(&err, format);
+                    ExitCode::from(err.exit_code() as u8)
+                }
             }
-        },
+        }
         Err(err) => {
             write_error(&err, format);
             ExitCode::from(err.exit_code() as u8)
@@ -1581,13 +1556,16 @@ fn run_osc_step(debug: &Debug, argv: &[OsString]) -> ExitCode {
         "osc-shim",
         crate::cli::ParsedFlags::default(),
     ) {
-        Ok((payload, exit_code)) => match write_payload(&payload) {
-            Ok(()) => ExitCode::from(exit_code),
-            Err(err) => {
-                write_error(&err, Format::Text);
-                ExitCode::from(err.exit_code() as u8)
+        Ok(output) => {
+            let (payload, exit_code) = render_output(output, Format::Text);
+            match write_payload(&payload) {
+                Ok(()) => ExitCode::from(exit_code),
+                Err(err) => {
+                    write_error(&err, Format::Text);
+                    ExitCode::from(err.exit_code() as u8)
+                }
             }
-        },
+        }
         Err(err) => {
             write_error(&err, Format::Text);
             ExitCode::from(err.exit_code() as u8)
@@ -1620,7 +1598,7 @@ fn run_branch_checkout(
         "osc-shim",
         crate::cli::ParsedFlags::default(),
     ) {
-        Ok((text, _)) => text,
+        Ok(output) => output.text,
         Err(err) => {
             write_error(&err, Format::Text);
             return ExitCode::from(err.exit_code() as u8);
@@ -1688,7 +1666,7 @@ mod tests {
     #[test]
     fn version_payload_is_json_with_name_and_version() {
         let cli = Cli::parse_from(["geectl", "version"]);
-        let (payload, _) = run(
+        let CommandOutput { payload, .. } = run(
             cli,
             &Debug::disabled(),
             Format::Json,
@@ -1696,9 +1674,8 @@ mod tests {
             crate::cli::ParsedFlags::default(),
         )
         .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["name"], "geectl");
-        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(payload["name"], "geectl");
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

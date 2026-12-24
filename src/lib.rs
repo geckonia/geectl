@@ -165,6 +165,7 @@ pub mod obs_name;
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod osc_shim;
 pub mod oscrc;
+pub(crate) mod output;
 pub mod path_encoding;
 pub mod periodic;
 pub mod person;

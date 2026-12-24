@@ -45,9 +45,10 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::parse_gitea_repo;
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
 use crate::obs::{DevelGuardBypass, DryRun};
+use crate::output::CommandOutput;
 use crate::plan::{dry_run_skip_result_line, mutation_result, plan_bypass_suffix};
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::PathBuf;
 
 /// The `meta` subcommands. One operation for both backends: the
@@ -128,7 +129,7 @@ pub fn run_meta(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     match command {
         MetaCommand::Set(args) => {
             // The target flag is routing: it decides which
@@ -301,7 +302,7 @@ fn meta_set_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     // The bypass applies only to the OBS package arm: the project
     // and Gitea arms carry no devel mapping, so they ignore it.
     let suffix = match &set.target {
@@ -622,7 +623,7 @@ mod tests {
             Some("New description"),
             Some("https://user:MARKER@example.com/foo"),
         );
-        let (payload, text) = meta_set_result(
+        let CommandOutput { payload, text, .. } = meta_set_result(
             &set,
             &["description: New description".to_string()],
             DevelGuardBypass::from_flag(false),
@@ -652,7 +653,7 @@ mod tests {
             Some("New description"),
             Some("https://user:MARKER@example.com/foo"),
         );
-        let (payload, text) = meta_set_result(
+        let CommandOutput { payload, text, .. } = meta_set_result(
             &set,
             &fields,
             DevelGuardBypass::from_flag(false),
@@ -675,7 +676,8 @@ mod tests {
             None,
         );
         let fields = vec!["description: New description".to_string()];
-        let (payload, text) = meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, None);
+        let CommandOutput { payload, text, .. } =
+            meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, None);
         assert_eq!(payload["backend"], "obs");
         assert_eq!(payload["project"], "home:scarabeus_iv");
         assert_eq!(payload["description"], "New description");
@@ -685,8 +687,11 @@ mod tests {
         assert!(text.contains(
             "dry-run: would set meta of project home:scarabeus_iv (description: New description)"
         ));
-        let (payload, live_text) =
-            meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
+        let CommandOutput {
+            payload,
+            text: live_text,
+            ..
+        } = meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["dry_run"], false);
         assert!(
             live_text
@@ -707,7 +712,8 @@ mod tests {
         let plan = Some(vec![
             "[dry-run] would skip: project meta of home:scarabeus_iv already matches".to_string(),
         ]);
-        let (_, text) = meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, plan);
+        let CommandOutput { text, .. } =
+            meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, plan);
         assert!(
             text.contains("dry-run: would skip: project meta of home:scarabeus_iv already matches"),
             "text: {text}"
@@ -729,7 +735,7 @@ mod tests {
             "description: New description".to_string(),
             "url: https://example.com/systemd".to_string(),
         ];
-        let (payload, text) = meta_set_result(
+        let CommandOutput { payload, text, .. } = meta_set_result(
             &set,
             &fields,
             DevelGuardBypass::Enforce,
@@ -764,7 +770,7 @@ mod tests {
             Some("https://example.com/foo"),
         );
         let fields = vec!["url: https://example.com/foo".to_string()];
-        let (payload, text) = meta_set_result(
+        let CommandOutput { payload, text, .. } = meta_set_result(
             &package,
             &fields,
             DevelGuardBypass::from_flag(true),
@@ -775,7 +781,11 @@ mod tests {
         assert!(text.contains(
             "set meta of package home:scarabeus_iv/foo (url: https://example.com/foo) (bypass-devel-guard)"
         ));
-        let (payload, dry_text) = meta_set_result(
+        let CommandOutput {
+            payload,
+            text: dry_text,
+            ..
+        } = meta_set_result(
             &package,
             &fields,
             DevelGuardBypass::from_flag(true),
@@ -791,7 +801,9 @@ mod tests {
             "[dry-run] would skip: package meta of home:scarabeus_iv/foo already matches"
                 .to_string(),
         ]);
-        let (_, skip_text) = meta_set_result(
+        let CommandOutput {
+            text: skip_text, ..
+        } = meta_set_result(
             &package,
             &fields,
             DevelGuardBypass::from_flag(true),
@@ -808,7 +820,7 @@ mod tests {
             None,
         );
         let project_fields = vec!["description: New description".to_string()];
-        let (payload, text) = meta_set_result(
+        let CommandOutput { payload, text, .. } = meta_set_result(
             &project,
             &project_fields,
             DevelGuardBypass::from_flag(true),
@@ -830,7 +842,7 @@ mod tests {
             Some("https://example.com/foo"),
         );
         let fields = vec!["url: https://example.com/foo".to_string()];
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["project"], "home:scarabeus_iv");
         assert_eq!(payload["package"], "foo");

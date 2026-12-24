@@ -41,6 +41,7 @@ use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::GeectlError;
 use crate::http::{Timeout, UreqClient};
 use crate::obs::{DryRun, ServiceDef, ServiceState, ServiceTrigger};
+use crate::output::CommandOutput;
 use crate::table::{render_table, with_header};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -101,7 +102,7 @@ pub fn run_service(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -115,7 +116,7 @@ pub fn run_service(
                     services.iter().map(service_json).collect::<Vec<_>>()
                 }),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
@@ -130,7 +131,7 @@ pub fn run_service(
                 "package": package,
                 "state": state.as_ref().map(service_state_json),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
@@ -175,7 +176,7 @@ pub fn run_service(
                     Value::Array(dry_run.plan().into_iter().map(Value::String).collect()),
                 );
             }
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),

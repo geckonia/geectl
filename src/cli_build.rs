@@ -5,7 +5,7 @@
 //! noun. Required coordinates are positionals, in the order project,
 //! package, repository, arch; optional query fields are flags
 //! mirroring the library parameters. Every command returns
-//! the `(payload, text)` pair the #52 design requires: the JSON
+//! the `CommandOutput` the #52 design requires: the JSON
 //! payload and a human rendering of the same data.
 //!
 //! `check-sonames` is the exception: it reads local RPM files,
@@ -65,6 +65,7 @@ use crate::obs::{
     results_across_instances, summarize_build_log,
 };
 use crate::obs_name::valid_obs_name;
+use crate::output::CommandOutput;
 use crate::plan::mutation_result;
 use crate::rpm;
 use crate::table::{render_table_array, with_header};
@@ -688,7 +689,7 @@ fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
 
 /// Run one `build` subcommand: build the OBS client from the
 /// effective config and credentials, call the library operation, and
-/// return the `(payload, text)` pair. Every build command except
+/// return the `CommandOutput`. Every build command except
 /// `check-sonames` requires OBS credentials and fails loudly without
 /// them (the library's `require_build_credentials`); a dry-run
 /// control preview fails closed without them, like a live run.
@@ -707,7 +708,7 @@ pub fn run_build(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     // `check-sonames` is a local read: it never loads the endpoint
     // or any credentials, and auto-detect falls back to the default
@@ -950,7 +951,7 @@ pub fn run_build(
             revision,
         } => {
             let display = client.build_display(&project, &package, &revision)?;
-            Ok((
+            Ok(CommandOutput::new(
                 display_payload(&display),
                 with_header(&header, render_display_text(&display)),
             ))
@@ -963,7 +964,7 @@ pub fn run_build(
         } => {
             let query = query.into_query(oldstate);
             let results = client.results(&project, &query)?;
-            Ok((
+            Ok(CommandOutput::new(
                 results_payload(&results),
                 with_header(&header, render_results_text(&results)?),
             ))
@@ -982,7 +983,7 @@ pub fn run_build(
                 None,
                 &[],
             )?;
-            Ok((
+            Ok(CommandOutput::new(
                 results_payload(&results),
                 with_header(&header, render_results_text(&results)?),
             ))
@@ -1000,7 +1001,7 @@ pub fn run_build(
             scope.require_all = require_all;
             let outcome =
                 client.build_verdict(&project, &package, &scope, deadline_secs, event_bus)?;
-            Ok((
+            Ok(CommandOutput::new(
                 verdict_payload(&project, &package, &outcome),
                 with_header(&header, render_verdict_text(&outcome)),
             ))
@@ -1030,7 +1031,7 @@ pub fn run_build(
             // instead of the log itself: the verdict is data in the
             // payload, and the exit code stays 0 whenever the
             // summary was produced — gate on `summary.verdict`.
-            let (payload, text) = if summarize {
+            let output = if summarize {
                 let summary = summarize_build_log(
                     log.as_ref().map(|log| log.text.as_str()),
                     log.as_ref().is_some_and(|log| log.truncated),
@@ -1047,7 +1048,7 @@ pub fn run_build(
                     "truncated": log.as_ref().map(|log| log.truncated),
                     "summary": summary,
                 });
-                (payload, text)
+                CommandOutput::new(payload, text)
             } else {
                 // No coordinate header on the log itself: the text *is*
                 // the log content, verbatim (design rule 4) — prepending
@@ -1069,9 +1070,9 @@ pub fn run_build(
                     "log": log.as_ref().map(|log| log.text.clone()),
                     "truncated": log.as_ref().map(|log| log.truncated),
                 });
-                (payload, text)
+                CommandOutput::new(payload, text)
             };
-            Ok((payload, text))
+            Ok(output)
         }
         BuildCommand::BuildStatus {
             project,
@@ -1091,7 +1092,7 @@ pub fn run_build(
                 "arch": arch,
                 "code": code,
             });
-            Ok((payload, with_header(&header, text)))
+            Ok(CommandOutput::new(payload, with_header(&header, text)))
         }
         BuildCommand::JobStatus {
             project,
@@ -1100,7 +1101,7 @@ pub fn run_build(
             arch,
         } => {
             let job = client.job_status(&project, &package, &repository, &arch)?;
-            Ok((
+            Ok(CommandOutput::new(
                 job_status_payload(&project, &package, &repository, &arch, &job),
                 with_header(&header, render_job_status_text(&job)),
             ))
@@ -1218,7 +1219,7 @@ pub fn run_build(
         } => {
             let fetch = alternative_project.as_deref().unwrap_or(&project);
             let info = client.buildinfo(fetch, &package, &repository, &arch)?;
-            Ok((
+            Ok(CommandOutput::new(
                 buildinfo_payload(
                     &project,
                     &package,
@@ -1255,7 +1256,7 @@ pub fn run_build(
             limit,
         } => {
             let entries = client.build_history(&project, &package, &repository, &arch, limit)?;
-            Ok((
+            Ok(CommandOutput::new(
                 history_payload(&project, &package, &repository, &arch, &entries),
                 with_header(&header, render_build_history_text(&entries)?),
             ))
@@ -1276,7 +1277,7 @@ pub fn run_build(
                 limit,
                 code.as_deref(),
             )?;
-            Ok((
+            Ok(CommandOutput::new(
                 job_history_payload(&project, &repository, &arch, &entries),
                 with_header(&header, render_job_history_text(&entries)?),
             ))
@@ -1288,7 +1289,7 @@ pub fn run_build(
             package,
         } => {
             let files = client.list_binaries(&project, package.as_deref(), &repository, &arch)?;
-            Ok((
+            Ok(CommandOutput::new(
                 binaries_payload(&project, &repository, &arch, &files),
                 with_header(&header, render_binaries_text(&files)?),
             ))
@@ -1413,7 +1414,7 @@ pub fn run_build(
                         .collect::<Vec<_>>(),
                 });
                 let text = download_all_text(&downloaded, &skipped);
-                Ok((payload, with_header(&header, text)))
+                Ok(CommandOutput::new(payload, with_header(&header, text)))
             } else {
                 let filename = match filename {
                     Some(filename) => filename,
@@ -1442,7 +1443,7 @@ pub fn run_build(
                     "size_bytes": size,
                 });
                 let text = download_text(&filename, size, &output);
-                Ok((payload, with_header(&header, text)))
+                Ok(CommandOutput::new(payload, with_header(&header, text)))
             }
         }
         BuildCommand::Fileinfo {
@@ -1454,7 +1455,7 @@ pub fn run_build(
             ext,
         } => {
             let info = client.fileinfo(&project, &package, &repository, &arch, &filename, ext)?;
-            Ok((
+            Ok(CommandOutput::new(
                 fileinfo_payload(&project, &package, &repository, &arch, &info),
                 with_header(&header, render_fileinfo_text(&info)),
             ))
@@ -1466,7 +1467,7 @@ pub fn run_build(
             package,
         } => {
             let packages = client.dependson(&project, &repository, &arch, package.as_deref())?;
-            Ok((
+            Ok(CommandOutput::new(
                 deps_payload(&project, &repository, &arch, &packages),
                 with_header(&header, render_deps_text(&packages, false)),
             ))
@@ -1478,7 +1479,7 @@ pub fn run_build(
             package,
         } => {
             let packages = client.whatdependson(&project, &repository, &arch, &package)?;
-            Ok((
+            Ok(CommandOutput::new(
                 deps_payload(&project, &repository, &arch, &packages),
                 with_header(&header, render_deps_text(&packages, true)),
             ))
@@ -1492,7 +1493,7 @@ pub fn run_build(
             let packages = client.whatdependson_substring(&project, &repository, &arch, &needle)?;
             let mut payload = deps_payload(&project, &repository, &arch, &packages);
             payload["needle"] = json!(needle);
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(&header, render_whatdependson_substring_text(&packages)),
             ))
@@ -1519,11 +1520,11 @@ pub fn run_build(
                 "workers": workers,
             });
             let text = render_workers_text(&workers)?;
-            Ok((payload, with_header(&header, text)))
+            Ok(CommandOutput::new(payload, with_header(&header, text)))
         }
         BuildCommand::ListRepositories { project } => {
             let repositories = client.list_repositories(&project)?;
-            Ok((
+            Ok(CommandOutput::new(
                 repositories_payload(&project, &repositories),
                 with_header(&header, render_repositories_text(&repositories)),
             ))
@@ -1539,7 +1540,7 @@ fn check_sonames(
     build_root: Option<PathBuf>,
     against: Vec<PathBuf>,
     header: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let (candidate_paths, source) = resolve_soname_inputs(&rpms, build_root.as_deref())?;
     let against_paths = resolve_soname_against(&against);
     if !against.is_empty() && against_paths.is_empty() {
@@ -1614,7 +1615,7 @@ fn check_sonames(
     }
     let payload = check_sonames_payload(&audit, &source, against_display.as_deref());
     let text = check_sonames_text(&audit, &source);
-    Ok((payload, with_header(header, text)))
+    Ok(CommandOutput::new(payload, with_header(header, text)))
 }
 
 /// Resolve the candidate RPM set for `check-sonames`: explicit
@@ -2092,7 +2093,7 @@ fn build_control_result(
     arch: &str,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header =
         format!("project: {project} package: {package} repository: {repository} arch: {arch}");
     let result_line = match action {
@@ -2143,7 +2144,7 @@ fn wipe_binaries_result(
     options: &WipeBinariesOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let mut header_parts = vec![format!("project: {project}")];
     if let Some(package) = &options.package {
         header_parts.push(format!("package: {package}"));
@@ -2808,7 +2809,7 @@ fn results_all_instances(
     query: &ResultsQuery,
     header: &str,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let outcomes = read_results_across_instances(
         http,
         debug,
@@ -2819,7 +2820,7 @@ fn results_all_instances(
         query,
         instance,
     )?;
-    Ok((
+    Ok(CommandOutput::new(
         merged_results_payload(project, &outcomes),
         with_header(header, render_merged_results_text(&outcomes)?),
     ))
@@ -3055,14 +3056,14 @@ fn buildconfig_result(
     repository: &str,
     alternative_project: Option<&str>,
     config: String,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "repository": repository,
         "alternative_project": alternative_project,
         "buildconfig": config,
     });
-    (payload, config)
+    CommandOutput::new(payload, config)
 }
 
 /// Buildinfo as JSON: the blocking error plus the dependency names
@@ -3609,12 +3610,15 @@ mod tests {
                 "dry-run: would abort the build of P/k (standard/x86_64)",
             ),
         ] {
-            let (payload, text) =
+            let CommandOutput { payload, text, .. } =
                 build_control_result(action, "P", "k", "standard", "x86_64", false, None);
             assert_eq!(payload["dry_run"], false);
             assert_eq!(text, format!("{header}\ndry_run: false\n{live}"));
-            let (dry_payload, text) =
-                build_control_result(action, "P", "k", "standard", "x86_64", true, None);
+            let CommandOutput {
+                payload: dry_payload,
+                text,
+                ..
+            } = build_control_result(action, "P", "k", "standard", "x86_64", true, None);
             assert_eq!(dry_payload["dry_run"], true);
             assert_eq!(text, format!("{header}\ndry_run: true\n{planned}"));
         }
@@ -3678,7 +3682,7 @@ mod tests {
             codes: vec![WipeCode::Failed, WipeCode::Broken],
             ..WipeBinariesOptions::default()
         };
-        let (payload, text) = wipe_binaries_result("P", &options, false, None);
+        let CommandOutput { payload, text, .. } = wipe_binaries_result("P", &options, false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "k");
         assert_eq!(payload["arch"], "x86_64");
@@ -3691,7 +3695,7 @@ mod tests {
             text,
             "project: P package: k repository: standard arch: x86_64\ndry_run: false\nwiped binaries in package k in project P (arch x86_64, repository standard, codes failed, broken)"
         );
-        let (payload, text) = wipe_binaries_result(
+        let CommandOutput { payload, text, .. } = wipe_binaries_result(
             "P",
             &WipeBinariesOptions {
                 all: true,
@@ -4423,7 +4427,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (payload, text) = run_build(
+        let CommandOutput { payload, text, .. } = run_build(
             BuildCommand::CheckSonames {
                 rpms: vec![clean],
                 build_root: None,
@@ -4857,7 +4861,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (payload, _) = run_build(
+        let CommandOutput { payload, .. } = run_build(
             BuildCommand::CheckSonames {
                 rpms: vec![],
                 build_root: Some(root),
@@ -6764,7 +6768,8 @@ mod tests {
 
     #[test]
     fn buildconfig_result_is_verbatim() {
-        let (payload, text) = buildconfig_result("p", "r", None, "Macro: foo\n".to_string());
+        let CommandOutput { payload, text, .. } =
+            buildconfig_result("p", "r", None, "Macro: foo\n".to_string());
         assert_eq!(payload["project"], "p");
         assert_eq!(payload["repository"], "r");
         assert_eq!(payload["alternative_project"], serde_json::Value::Null);
@@ -6772,7 +6777,7 @@ mod tests {
         assert_eq!(text, "Macro: foo\n");
         // With an alternative project the payload names it; the text
         // stays the config verbatim (design rule 4).
-        let (payload, text) = buildconfig_result(
+        let CommandOutput { payload, text, .. } = buildconfig_result(
             "p",
             "r",
             Some("openSUSE:Factory"),

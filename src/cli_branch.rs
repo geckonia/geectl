@@ -1,7 +1,7 @@
 //! `branch` — the branch/copy/link command group: branching,
 //! copying, and linking packages, thin over `ObsClient`.
 //!
-//! Every leaf returns `(payload, text)` — the JSON payload and a human
+//! Every leaf returns a `CommandOutput` — the JSON payload and a human
 //! rendering of the same data — per the #51/#52 design: text stays
 //! opt-in via `--format text`, stdout carries only the result payload,
 //! and nothing here touches raw XML (typed values only).
@@ -40,6 +40,7 @@ use crate::obs::{
     BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DevelGuardBypass, LinkOptions,
     LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
 };
+use crate::output::CommandOutput;
 use crate::plan::dry_run_for;
 use crate::table::render_table_array;
 use clap::{Args, Subcommand};
@@ -453,7 +454,7 @@ pub struct DetachBranchArgs {
     force: bool,
 }
 
-/// Run a `branch` subcommand: returns `(payload, text)` — the JSON
+/// Run a `branch` subcommand: returns the `CommandOutput` — the JSON
 /// payload and its human rendering. The caller selects by `--format`;
 /// both arms carry the same data.
 pub fn run_branch(
@@ -461,7 +462,7 @@ pub fn run_branch(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     match command {
         BranchCommand::Create(args) => branch(args, debug, live, instance),
         BranchCommand::BranchPackage(args) => branch_package(args, debug, live, instance),
@@ -610,7 +611,7 @@ fn finish(
     mut lines: Vec<String>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     payload["dry_run"] = json!(dry_run);
     let at = if lines.is_empty() { 0 } else { 1 };
     lines.insert(at, format!("dry_run: {dry_run}"));
@@ -618,7 +619,7 @@ fn finish(
         payload["plan"] = json!(plan);
         lines.extend(plan);
     }
-    (payload, lines.join("\n"))
+    CommandOutput::new(payload, lines.join("\n"))
 }
 
 fn branch(
@@ -626,7 +627,7 @@ fn branch(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = ForkOptions {
         new_repo_name: args.new_repo_name.clone(),
         organization: args.organization.clone(),
@@ -758,7 +759,7 @@ fn branch_package(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = BranchOptions {
         target_project: args.target_project.clone(),
         target_package: args.target_package.clone(),
@@ -877,7 +878,7 @@ fn copy_package(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = CopyOptions {
         revision: args.revision.clone(),
         keep_link: args.keep_link,
@@ -983,7 +984,7 @@ fn copy_project(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = CopyProjectOptions {
         with_binaries: args.with_binaries,
         with_history: args.with_history,
@@ -1027,7 +1028,7 @@ fn set_devel_project(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -1066,7 +1067,7 @@ fn link_package(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = LinkOptions {
         force: args.force,
         revision: args.revision.clone(),
@@ -1115,7 +1116,7 @@ fn repair_link(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -1149,7 +1150,7 @@ fn set_link_rev(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -1192,7 +1193,7 @@ fn set_link_rev_project(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -1236,7 +1237,7 @@ fn set_link_rev_project(
                 render_table_array(["PACKAGE", "REVISION"], &rows)?
             )
         };
-        Ok((payload, text))
+        Ok(CommandOutput::new(payload, text))
     } else {
         let plan = dry_run.plan();
         let payload = json!({
@@ -1249,7 +1250,7 @@ fn set_link_rev_project(
         // `no links set` line.
         let header_line = header("set-link-rev-project", args.project.clone(), None);
         let text = format!("{header_line}\ndry_run: true\n{}", plan.join("\n"));
-        Ok((payload, text))
+        Ok(CommandOutput::new(payload, text))
     }
 }
 
@@ -1258,7 +1259,7 @@ fn link_to_branch(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -1292,7 +1293,7 @@ fn detach_branch(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -2206,7 +2207,7 @@ mod tests {
     #[test]
     fn finish_puts_dry_run_after_the_header_and_appends_the_plan() {
         let payload = json!({"project": "p"});
-        let (payload, text) = finish(
+        let CommandOutput { payload, text, .. } = finish(
             payload,
             vec!["branch-package test:factory/foo".to_string()],
             true,
@@ -2218,7 +2219,7 @@ mod tests {
             text,
             "branch-package test:factory/foo\ndry_run: true\n[dry-run] would: do it"
         );
-        let (payload, text) = finish(
+        let CommandOutput { payload, text, .. } = finish(
             json!({"project": "p"}),
             vec!["branch-package test:factory/foo".to_string()],
             false,

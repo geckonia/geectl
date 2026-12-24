@@ -37,9 +37,10 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{CveId, ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
+use crate::output::CommandOutput;
 use crate::text::has_suffix_ci;
 use clap::Subcommand;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -213,14 +214,14 @@ pub enum ChangelogCommand {
 
 /// Run a `changelog` subcommand, requiring the new entries to mention
 /// the expected CVE ids / bug references on `validate`.
-pub fn run_changelog_with_expected(
+pub fn run_changelog(
     command: ChangelogCommand,
-    expect_cve: Vec<String>,
-    expect_bug: Vec<String>,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+    expect_cve: Vec<String>,
+    expect_bug: Vec<String>,
+) -> Result<CommandOutput, GeectlError> {
     // `changelog` performs no OBS mutation. `--write` is the
     // explicit local-write flag for `generate`; `--live` counts as
     // `--write` there, so the global confirmation works too.
@@ -997,7 +998,7 @@ fn run_validate(
     expect_bug: Vec<String>,
     debug: &Debug,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // The gate resolves OBS when the flags name an OBS target,
     // before the submission check and the local load: auth
     // precedes validation, in both modes. A git-ref or directory
@@ -1139,7 +1140,7 @@ fn run_validate(
             text.push_str(&format!("\nskipped {}: {}", skip.rule.id(), skip.reason));
         }
         text.push_str("\nOK: clean");
-        return Ok((payload, text));
+        return Ok(CommandOutput::new(payload, text));
     }
     let mut lines: Vec<String> = report
         .findings
@@ -1545,7 +1546,7 @@ fn run_identity(
     dir: &Path,
     debug: &Debug,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     identity_output(
         &crate::config::load_config()?,
         &crate::auth::snapshot_env(&[VC_REALNAME_VAR, VC_MAILADDR_VAR])?,
@@ -1562,13 +1563,13 @@ fn identity_output(
     env: &HashMap<String, String>,
     dir: &Path,
     obs_lookup: impl FnOnce() -> Result<Option<Identity>, GeectlError>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let author = resolve_changelog_identity(config, env, dir, obs_lookup)?;
     let payload = json!({
         "dir": dir.display().to_string(),
         "author": author,
     });
-    Ok((payload, author))
+    Ok(CommandOutput::new(payload, author))
 }
 
 /// Resolve the `.changes` target for `dir` and shape the output:
@@ -1584,7 +1585,7 @@ fn run_resolve_target(
     target_dir: Option<PathBuf>,
     debug: &Debug,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // An explicitly named target needs no OBS at all, and neither
     // does a plain git checkout's upstream ref: the local
     // resolution routes to the OBS read — the gate decides the
@@ -1616,7 +1617,7 @@ fn run_resolve_target(
 /// Shape the resolved target for output: the JSON carries the target
 /// in `validate`'s own keys, so the caller passes them straight back
 /// as arguments; the text is the coordinate-header form.
-fn resolve_target_output(dir: &Path, target: &Target) -> (Value, String) {
+fn resolve_target_output(dir: &Path, target: &Target) -> CommandOutput {
     let payload = json!({
         "dir": dir.display().to_string(),
         "target_project": match target {
@@ -1636,7 +1637,7 @@ fn resolve_target_output(dir: &Path, target: &Target) -> (Value, String) {
             _ => None,
         },
     });
-    (payload, target_text_line(target))
+    CommandOutput::new(payload, target_text_line(target))
 }
 
 /// The resolved target as a text line (`target: <project>/<package>`,
@@ -1667,7 +1668,7 @@ fn run_generate(
     write: bool,
     obs: Option<&ObsClient>,
     debug: &Debug,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let author = match author {
         Some(author) => parse_author(&author)?,
         None => {
@@ -1749,7 +1750,7 @@ fn run_generate(
         "news_error": news_error,
     });
     if !write {
-        return Ok((payload, generation.entry));
+        return Ok(CommandOutput::new(payload, generation.entry));
     }
     // An incomplete draft is never written: a needs-detail flag, or
     // any unfilled TODO slot. The draft goes to stdout only, with
@@ -1783,7 +1784,7 @@ fn run_generate(
         eprintln!("{warning}");
     }
     payload["written"] = json!(changes_path.display().to_string());
-    Ok((payload, generation.entry))
+    Ok(CommandOutput::new(payload, generation.entry))
 }
 
 #[cfg(test)]
@@ -1891,7 +1892,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("foo-fix.patch"), "--- a/foo.c\n").unwrap();
-        let (payload, text) = run_changelog_with_expected(
+        let CommandOutput { payload, text, .. } = run_changelog(
             ChangelogCommand::Validate {
                 dir: dir.path().to_path_buf(),
                 target_project: None,
@@ -1902,11 +1903,11 @@ mod tests {
                 git_ref: None,
                 submission: false,
             },
-            Vec::new(),
-            Vec::new(),
             &Debug::disabled(),
             false,
             None,
+            Vec::new(),
+            Vec::new(),
         )
         .expect("validate with no expected ids validates a clean package");
         assert_eq!(payload["verdict"], "pass");
@@ -2585,7 +2586,7 @@ mod tests {
     #[test]
     fn identity_prints_the_config_author() {
         let dir = tempfile::tempdir().unwrap();
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             identity_output(&identity_config(), &env_identity(), dir.path(), || {
                 Ok(Some(obs_identity()))
             })
@@ -2598,7 +2599,7 @@ mod tests {
     #[test]
     fn identity_env_wins_when_config_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             identity_output(&Config::default(), &env_identity(), dir.path(), || {
                 Ok(Some(obs_identity()))
             })
@@ -2610,10 +2611,11 @@ mod tests {
     #[test]
     fn identity_obs_used_when_config_and_env_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, text) = identity_output(&Config::default(), &HashMap::new(), dir.path(), || {
-            Ok(Some(obs_identity()))
-        })
-        .unwrap();
+        let CommandOutput { text, .. } =
+            identity_output(&Config::default(), &HashMap::new(), dir.path(), || {
+                Ok(Some(obs_identity()))
+            })
+            .unwrap();
         assert_eq!(text, "Obs Author <obs@example.com>");
     }
 
@@ -4375,7 +4377,11 @@ mod tests {
             "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{committed}"
         );
         std::fs::write(pkg.join("foo.changes"), &mentioned).unwrap();
-        let (_payload, text) = run_validate(
+        let CommandOutput {
+            payload: _payload,
+            text,
+            ..
+        } = run_validate(
             &pkg,
             None,
             None,
@@ -4438,7 +4444,11 @@ mod tests {
             "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{base}"
         );
         std::fs::write(local.path().join("foo.changes"), &mentioned).unwrap();
-        let (_payload, text) = run_validate(
+        let CommandOutput {
+            payload: _payload,
+            text,
+            ..
+        } = run_validate(
             local.path(),
             None,
             None,

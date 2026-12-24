@@ -59,6 +59,7 @@ use crate::http::{Timeout, UreqClient};
 use crate::local_build::{UrlDownloader, local_build_for_check};
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
+use crate::output::CommandOutput;
 use crate::rpm::{
     InstallConflict, RpmFile, count_shared_paths, find_install_conflicts, read_rpm, render_conflict,
 };
@@ -137,7 +138,7 @@ pub fn run_check(
     debug: &Debug,
     _live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, default_url, instances) = obs_endpoint(instance)?;
     match command {
@@ -281,7 +282,7 @@ fn install_conflicts(
     other_package: &str,
     repository: &str,
     arch: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     reject_same_package(package, other_package)?;
     let header = check_header(project, package, other_package, repository, arch);
     let temp = crate::env::scratch_dir().map_err(|e| {
@@ -295,7 +296,7 @@ fn install_conflicts(
     let shared = count_shared_paths(&a.entries, &b.entries);
     let conflicts = find_install_conflicts(&a.entries, &b.entries);
     if conflicts.is_empty() {
-        Ok((
+        Ok(CommandOutput::new(
             clean_payload(
                 &InstallConflictCoords {
                     project,
@@ -416,7 +417,7 @@ fn source_files(
     client: &ObsClient,
     project: &str,
     package: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let header = format!("project: {project} package: {package}");
     // Links expanded: a linked package is checked against the files
     // the build sees, not the lone `_link` the plain listing carries.
@@ -511,7 +512,7 @@ fn source_files(
         }
     }
     if missing.is_empty() && unreferenced.is_empty() {
-        Ok((
+        Ok(CommandOutput::new(
             source_files_clean_payload(project, package, &spec_names, files.len(), entries.len()),
             source_files_clean_text(&header, files.len(), entries.len()),
         ))
@@ -614,7 +615,7 @@ fn finish_url_sources(
     coords: Value,
     specs: &[String],
     reports: Vec<UrlSourceReport>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let failed = reports
         .iter()
         .any(|r| r.status == UrlSourceStatus::Differs || r.status == UrlSourceStatus::Unreachable);
@@ -628,7 +629,10 @@ fn finish_url_sources(
     payload["specs"] = json!(specs);
     payload["sources"] = json!(reports.iter().map(url_source_json).collect::<Vec<_>>());
     payload["verdict"] = json!("pass");
-    Ok((payload, url_sources_text(header, &reports)))
+    Ok(CommandOutput::new(
+        payload,
+        url_sources_text(header, &reports),
+    ))
 }
 
 /// Check a remote package's URL `Source:`s: the expanded listing
@@ -638,7 +642,7 @@ fn source_urls_remote(
     downloader: &dyn UrlDownloader,
     project: &str,
     package: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let header = format!("project: {project} package: {package}");
     let (listing, expanded_rev) = client.directory_listing_expanded(project, package)?;
     let pin = expanded_rev_pin(expanded_rev.0.as_deref());
@@ -703,7 +707,7 @@ fn source_urls_remote(
 fn source_urls_dir(
     downloader: &dyn UrlDownloader,
     dir: &Path,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let header = format!("directory: {}", dir.display());
     let read = fs::read_dir(dir).map_err(|e| {
         GeectlError::new(
@@ -1329,7 +1333,7 @@ mod tests {
                 &b_rpm,
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             install_conflicts(&client, "testproject", "foo", "bar", "standard", "x86_64").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["conflicts"], json!([]));
@@ -1710,7 +1714,7 @@ mod tests {
         let listing = ListingCommitted::new(&committed, &names);
         let reports = check_url_sources(&downloader, &entries, &listing).unwrap();
         assert_eq!(reports.len(), 6);
-        let (payload, text) = finish_url_sources(
+        let CommandOutput { payload, text, .. } = finish_url_sources(
             "project: home:alice package: foo",
             "home:alice/foo",
             json!({"project": "home:alice", "package": "foo"}),
@@ -1785,8 +1789,11 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["project"], "home:alice");
         assert_eq!(payload["package"], "foo");
@@ -1848,8 +1855,11 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(
             payload["sources"][0]["url"],
@@ -1910,7 +1920,8 @@ mod tests {
                 size: 23,
             },
         ]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"].as_array().unwrap().len(), 2);
         assert_eq!(payload["sources"][0]["status"], "match");
@@ -1947,8 +1958,11 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -1984,7 +1998,8 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(
@@ -2012,7 +2027,8 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(payload["sources"][0]["file"], "foo-2.0.tar.gz");
@@ -2034,7 +2050,8 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(payload["sources"][0]["file"], "renamed-1.0.tar.gz");
         // The download URL is the pre-rename URL; the rename names
@@ -2061,7 +2078,8 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(
             downloader.seen.borrow().as_slice(),
@@ -2134,8 +2152,11 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
         assert_eq!(payload["sources"][0]["reason"], "service-generated");
@@ -2160,8 +2181,11 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
         assert_eq!(payload["sources"][0]["reason"], "no committed file");
@@ -2182,7 +2206,8 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
         assert_eq!(payload["sources"][0]["reason"], "unresolved macro");
@@ -2208,7 +2233,8 @@ mod tests {
             md5: LISTING_MD5.to_string(),
             size: 23,
         }]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(
@@ -2235,7 +2261,8 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
         assert_eq!(payload["sources"][0]["reason"], "no committed file");
@@ -2255,7 +2282,8 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::TooLarge]);
-        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
         assert_eq!(payload["sources"][0]["reason"], "exceeds size cap");
@@ -2274,8 +2302,11 @@ mod tests {
             );
         let client = source_files_client(&http);
         let downloader = FakeDownloader::with(vec![]);
-        let (payload, rendered) =
-            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"], json!([]));
         assert!(downloader.seen.borrow().is_empty());
@@ -2291,7 +2322,11 @@ mod tests {
             md5: format!("{:x}", md5::compute(b"tarball-bytes")),
             size: 13,
         }]);
-        let (payload, rendered) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(
             payload["directory"],
@@ -2321,7 +2356,7 @@ mod tests {
                 size: 11,
             },
         ]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"].as_array().unwrap().len(), 2);
         assert_eq!(payload["sources"][0]["status"], "match");
@@ -2348,7 +2383,7 @@ mod tests {
             md5: format!("{:x}", md5::compute(b"tarball-bytes")),
             size: 13,
         }]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
     }
@@ -2381,7 +2416,7 @@ mod tests {
                 size: 11,
             },
         ]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["specs"], json!(["apple.spec", "zebra.spec"]));
     }
@@ -2398,7 +2433,7 @@ mod tests {
             md5: format!("{:x}", md5::compute(b"tarball-bytes")),
             size: 13,
         }]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(payload["sources"][1]["status"], "match");
@@ -2420,7 +2455,7 @@ mod tests {
             md5: format!("{:x}", md5::compute(b"tarball-bytes")),
             size: 13,
         }]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
         assert_eq!(
@@ -2446,7 +2481,7 @@ mod tests {
             md5: format!("{:x}", md5::compute(b"tarball-bytes")),
             size: 13,
         }]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
     }
@@ -2463,7 +2498,7 @@ mod tests {
             md5: format!("{:x}", md5::compute(&big)),
             size: big.len() as u64,
         }]);
-        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        let CommandOutput { payload, .. } = source_urls_dir(&downloader, temp.path()).unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "match");
     }
@@ -2500,7 +2535,11 @@ mod tests {
                 CLEAN_SPEC,
             );
         let client = source_files_client(&http);
-        let (payload, rendered) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput {
+            payload,
+            text: rendered,
+            ..
+        } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["specs"], json!(["foo.spec"]));
         assert_eq!(payload["files"], 5);
@@ -2655,7 +2694,7 @@ mod tests {
                 spec,
             );
         let client = source_files_client(&http);
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["files"], 12);
     }
@@ -2684,7 +2723,7 @@ mod tests {
                 spec,
             );
         let client = source_files_client(&http);
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["files"], 5);
         assert_eq!(payload["entries"], 1);
@@ -2712,7 +2751,7 @@ mod tests {
                 spec,
             );
         let client = source_files_client(&http);
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["files"], 5);
         assert_eq!(payload["entries"], 2);
@@ -2734,7 +2773,7 @@ mod tests {
                 spec,
             );
         let client = source_files_client(&http);
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["files"], 4);
         assert_eq!(payload["entries"], 1);
@@ -2794,7 +2833,7 @@ mod tests {
                 "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         // The listing reads as text, the spec through the byte route.
         assert_eq!(
@@ -2854,7 +2893,7 @@ mod tests {
                 "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n",
             );
         let client = source_files_client(&http);
-        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        let CommandOutput { payload, .. } = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         // The listing reads as text, the spec through the byte route.
         assert_eq!(

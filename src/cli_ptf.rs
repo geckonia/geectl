@@ -2,9 +2,10 @@
 
 use crate::debug::{Debug, flatten_one_line};
 use crate::error::{ErrorKind, GeectlError};
+use crate::output::CommandOutput;
 use crate::{cli_arms, config, plan, ptf, working_copy};
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
@@ -85,7 +86,7 @@ pub fn run_ptf(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let (dir, bug, base_build, repository, arch, release_project, release_package, seq) =
         match command {
             PtfCommand::Create(args) => return run_create(*args, debug, live, instance),
@@ -176,7 +177,7 @@ fn run_create(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let file_config = config::load_config_at(&config::config_path()?)?;
     let effective = config::effective_config(&file_config)?;
     let mode = plan::dry_run_for(live, debug);

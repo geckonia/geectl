@@ -30,6 +30,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{Timeout, UreqClient};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec};
+use crate::output::CommandOutput;
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
 use crate::table::with_header;
@@ -38,7 +39,7 @@ use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
     StatusCode, UpdateReport, WorkingCopy,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 /// The resolved endpoints: the OBS base URL, the config file's
@@ -490,7 +491,7 @@ pub fn adopt(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -541,7 +542,7 @@ fn adopt_result(
     report: Option<&working_copy::AdoptReport>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("dir: {}", dir.display());
     match report {
         Some(report) => {
@@ -587,7 +588,7 @@ fn adopt_recursive_result(
     dir: &Path,
     report: &working_copy::AdoptRecursiveReport,
     dry_run: bool,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("dir: {}", dir.display());
     let mut entries = Vec::new();
     let mut detail = Vec::new();
@@ -646,7 +647,7 @@ fn adopt_recursive_result(
     );
     let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
     lines.extend(detail);
-    (payload, lines.join("\n"))
+    CommandOutput::new(payload, lines.join("\n"))
 }
 /// Check out package `package` in project `project` into
 /// `<project>/<package>/` under the current directory; without a
@@ -658,7 +659,7 @@ pub fn checkout(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     // The clients resolve before any validation runs: auth
@@ -778,7 +779,7 @@ pub fn checkout_request(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     // The clients resolve before any validation runs: auth
@@ -857,7 +858,7 @@ fn checkout_result(
     wc: Option<&WorkingCopy>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {project} package: {package}");
     match wc {
         Some(wc) => {
@@ -901,7 +902,7 @@ fn checkout_project_result(
     report: &CheckoutProjectReport,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {project}");
     let mut packages = Vec::new();
     let mut detail = Vec::new();
@@ -993,7 +994,7 @@ pub fn checkout_pr(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -1034,7 +1035,7 @@ pub(crate) fn checkout_pr_with(
     reference: &PullRequestRef,
     dir: &Path,
     auth: Option<&working_copy::GiteaAuth<'_>>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let (owner, repo) = match reference {
         PullRequestRef::Gitea { owner, repo, .. } => (owner.as_str(), repo.as_str()),
         PullRequestRef::Obs(id) => return Err(obs_reference_error(*id)),
@@ -1065,7 +1066,7 @@ fn checkout_pr_dry_run(
     gitea_base: &str,
     dir: &Path,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let (owner, repo) = match reference {
         PullRequestRef::Gitea { owner, repo, .. } => (owner.as_str(), repo.as_str()),
         PullRequestRef::Obs(id) => return Err(obs_reference_error(*id)),
@@ -1102,7 +1103,7 @@ fn checkout_pr_result(
     wc: Option<&WorkingCopy>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("pull request: {reference}");
     match wc {
         Some(wc) => {
@@ -1168,7 +1169,7 @@ pub fn update(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // A continue or abort is local git only: no OBS client, no
     // Gitea token — the rebase state and the stash are already in
     // the checkout.
@@ -1260,7 +1261,7 @@ pub fn update(
 
 /// Continue a stopped rebase: stage the resolved files and finish
 /// the rebase, reported as an update.
-fn update_continue(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+fn update_continue(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     use working_copy::ResolutionPlan;
 
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -1296,7 +1297,7 @@ fn update_continue(debug: &Debug, live: bool) -> Result<(Value, String), GeectlE
 
 /// Abandon a stopped rebase: drop the rebase state and restore
 /// the pre-rebase tree.
-fn update_abort(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+fn update_abort(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     use working_copy::AbortOutcome;
 
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -1338,7 +1339,7 @@ fn update_result(
     report: Option<&UpdateReport>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     match report {
         Some(report) => {
@@ -1418,7 +1419,7 @@ fn update_result(
 }
 
 /// Show the working copy's state against the base.
-pub fn status(debug: &Debug) -> Result<(Value, String), GeectlError> {
+pub fn status(debug: &Debug) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let wc = open_working_copy(false, None)?;
     let entries = working_copy::status(&wc)?;
@@ -1427,7 +1428,7 @@ pub fn status(debug: &Debug) -> Result<(Value, String), GeectlError> {
 
 /// The `status` result: the entries, one `{letter} {path}` line
 /// each.
-fn status_result(wc: &WorkingCopy, entries: &[working_copy::StatusEntry]) -> (Value, String) {
+fn status_result(wc: &WorkingCopy, entries: &[working_copy::StatusEntry]) -> CommandOutput {
     let payload = json!({
         "project": wc.project,
         "package": wc.package,
@@ -1445,7 +1446,7 @@ fn status_result(wc: &WorkingCopy, entries: &[working_copy::StatusEntry]) -> (Va
             .collect::<Vec<_>>()
             .join("\n")
     };
-    (
+    CommandOutput::new(
         payload,
         with_header(
             &format!("project: {} package: {}", wc.project, wc.package),
@@ -1458,7 +1459,7 @@ fn status_result(wc: &WorkingCopy, entries: &[working_copy::StatusEntry]) -> (Va
 /// A content command: the text IS the diff. A failed link-target
 /// read degrades: the plain halves print and the failure is a
 /// stderr note, not an error.
-pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<(Value, String), GeectlError> {
+pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let wc = open_working_copy(false, None)?;
     // The link read runs only on a linked checkout: an unlinked
@@ -1482,7 +1483,7 @@ pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<(Value, String), Ge
 
 /// The `diff` result: the diff verbatim, or `no changes` when the
 /// diff is empty.
-fn diff_result(wc: &WorkingCopy, diff: &str) -> (Value, String) {
+fn diff_result(wc: &WorkingCopy, diff: &str) -> CommandOutput {
     let payload = json!({
         "project": wc.project,
         "package": wc.package,
@@ -1493,11 +1494,11 @@ fn diff_result(wc: &WorkingCopy, diff: &str) -> (Value, String) {
     } else {
         diff.to_string()
     };
-    (payload, text)
+    CommandOutput::new(payload, text)
 }
 
 /// Stage `files` for commit.
-pub fn add(files: &[String], debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+pub fn add(files: &[String], debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let wc = open_working_copy(live, None)?;
@@ -1511,7 +1512,7 @@ fn add_result(
     files: &[String],
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     let payload = json!({
         "project": wc.project,
@@ -1537,7 +1538,7 @@ fn add_result(
 }
 
 /// Remove `files` from the working copy.
-pub fn rm(files: &[String], debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+pub fn rm(files: &[String], debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let wc = open_working_copy(live, None)?;
@@ -1551,7 +1552,7 @@ fn rm_result(
     files: &[String],
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     let payload = json!({
         "project": wc.project,
@@ -1577,7 +1578,7 @@ fn rm_result(
 }
 
 /// Stage new files and worktree deletions.
-pub fn addremove(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+pub fn addremove(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let wc = open_working_copy(live, None)?;
@@ -1586,7 +1587,7 @@ pub fn addremove(debug: &Debug, live: bool) -> Result<(Value, String), GeectlErr
 }
 
 /// The `addremove` result.
-fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) -> (Value, String) {
+fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     let payload = json!({
         "project": wc.project,
@@ -1766,7 +1767,7 @@ pub fn import_srcpkg(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     if options.message.is_some() && !options.commit {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2071,7 +2072,7 @@ pub fn commit(
     live: bool,
     instance: Option<&str>,
     bypass: DevelGuardBypass,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -2135,7 +2136,7 @@ fn commit_result(
     report: Option<&CommitReport>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     match report {
         Some(report) => {
@@ -2206,7 +2207,7 @@ pub fn pull(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -2241,7 +2242,7 @@ fn pull_result(
     report: Option<&PullReport>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     match report {
         Some(report) => {
@@ -2291,7 +2292,7 @@ fn pull_result(
 }
 
 /// Stage the resolved files and continue a stopped rebase.
-pub fn resolve(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+pub fn resolve(debug: &Debug, live: bool) -> Result<CommandOutput, GeectlError> {
     let _ = debug;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let mut wc = open_working_copy(live, None)?;
@@ -2323,7 +2324,7 @@ fn resolve_result(
     adopted: bool,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     match resolved {
         Some(resolved) => {
@@ -2381,7 +2382,7 @@ pub fn push(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -2432,7 +2433,7 @@ fn push_result(
     pushed: Option<&PushReport>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {} package: {}", wc.project, wc.package);
     match pushed {
         Some(report) => {
@@ -2849,7 +2850,8 @@ mod tests {
         let dir = PathBuf::from("/tmp");
         let wc = wc();
         let target = dir.join("home%3Aalice").join("foo");
-        let (_, text) = checkout_result("home:alice", "foo", &target, Some(&wc), false, None);
+        let CommandOutput { text, .. } =
+            checkout_result("home:alice", "foo", &target, Some(&wc), false, None);
         assert!(text.contains("project: home:alice package: foo"));
         assert!(text.contains("dry_run: false"));
         assert!(text.contains(&format!(
@@ -2865,7 +2867,7 @@ mod tests {
         // (`:` becomes `%3A`); the separators are the platform's.
         let target = dir.join("home%3Aalice").join("foo");
         let target_text = target.display().to_string();
-        let (payload, text) = checkout_result(
+        let CommandOutput { payload, text, .. } = checkout_result(
             "home:alice",
             "foo",
             &target,
@@ -2896,7 +2898,7 @@ mod tests {
                 code: StatusCode::Modified,
             }],
         };
-        let (payload, text) = adopt_result(&dir, Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = adopt_result(&dir, Some(&report), false, None);
         assert_eq!(payload["project"], json!("home:alice"));
         assert_eq!(payload["package"], json!("foo"));
         assert_eq!(payload["added"], json!(["new.txt"]));
@@ -2915,7 +2917,7 @@ mod tests {
     fn adopt_result_dry_run_carries_the_dir_and_the_plan() {
         let dir = PathBuf::from("/tmp").join("foo");
         let dir_text = dir.display().to_string();
-        let (payload, text) = adopt_result(
+        let CommandOutput { payload, text, .. } = adopt_result(
             &dir,
             None,
             true,
@@ -2966,7 +2968,7 @@ mod tests {
             refused: 1,
             converted: 1,
         };
-        let (payload, text) = adopt_recursive_result(&dir, &report, false);
+        let CommandOutput { payload, text, .. } = adopt_recursive_result(&dir, &report, false);
         assert_eq!(payload["clean"], json!(1));
         assert_eq!(payload["changed"], json!(1));
         assert_eq!(payload["refused"], json!(1));
@@ -3025,7 +3027,7 @@ mod tests {
     #[test]
     fn checkout_project_result_live_lists_packages_and_skips() {
         let project_dir = PathBuf::from("/tmp").join("home%3Aalice");
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             checkout_project_result("home:alice", &project_dir, &project_report(), false, None);
         assert!(text.contains("project: home:alice"));
         assert!(text.contains("dry_run: false"));
@@ -3058,7 +3060,7 @@ mod tests {
             }],
             skipped: Vec::new(),
         };
-        let (payload, text) = checkout_project_result(
+        let CommandOutput { payload, text, .. } = checkout_project_result(
             "home:alice",
             &project_dir,
             &report,
@@ -3097,7 +3099,7 @@ mod tests {
             resolved: Vec::new(),
             stash_remaining: false,
         };
-        let (_, text) = update_result(&wc(), Some(&report), false, None);
+        let CommandOutput { text, .. } = update_result(&wc(), Some(&report), false, None);
         assert!(text.contains("updated home:alice/foo to base 2"));
         let conflicted = UpdateReport {
             updated: false,
@@ -3113,7 +3115,7 @@ mod tests {
             resolved: Vec::new(),
             stash_remaining: false,
         };
-        let (_, text) = update_result(&wc(), Some(&conflicted), false, None);
+        let CommandOutput { text, .. } = update_result(&wc(), Some(&conflicted), false, None);
         assert!(text.contains("update stopped with conflicts in: foo.spec"));
         let current = UpdateReport {
             updated: false,
@@ -3129,7 +3131,7 @@ mod tests {
             resolved: Vec::new(),
             stash_remaining: false,
         };
-        let (_, text) = update_result(&wc(), Some(&current), false, None);
+        let CommandOutput { text, .. } = update_result(&wc(), Some(&current), false, None);
         assert!(text.contains("home:alice/foo is already at base 1"));
     }
 
@@ -3149,22 +3151,22 @@ mod tests {
                 code: StatusCode::Missing,
             },
         ];
-        let (payload, text) = status_result(&wc(), &entries);
+        let CommandOutput { payload, text, .. } = status_result(&wc(), &entries);
         assert_eq!(payload["entries"][0]["status"], json!("modified"));
         assert_eq!(payload["entries"][1]["status"], json!("added"));
         assert_eq!(payload["entries"][2]["status"], json!("missing"));
         assert!(
             text.contains("project: home:alice package: foo\nM foo.spec\nA new.txt\n! gone.txt")
         );
-        let (_, text) = status_result(&wc(), &[]);
+        let CommandOutput { text, .. } = status_result(&wc(), &[]);
         assert!(text.contains("no changes"));
     }
 
     #[test]
     fn diff_result_keeps_the_diff_verbatim() {
-        let (_, text) = diff_result(&wc(), "--- a/foo.spec\n+++ b/foo.spec\n");
+        let CommandOutput { text, .. } = diff_result(&wc(), "--- a/foo.spec\n+++ b/foo.spec\n");
         assert_eq!(text, "--- a/foo.spec\n+++ b/foo.spec\n");
-        let (payload, text) = diff_result(&wc(), "");
+        let CommandOutput { payload, text, .. } = diff_result(&wc(), "");
         assert_eq!(payload["diff"], json!(""));
         assert_eq!(text, "no changes");
     }
@@ -3183,7 +3185,7 @@ mod tests {
             worktree_state_error: None,
             meta_sync: MetaSync::Synced,
         };
-        let (payload, text) = commit_result(&wc(), Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&report), false, None);
         assert_eq!(
             payload["landed"],
             json!({"kind": "obs", "rev": "2", "srcmd5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
@@ -3200,7 +3202,7 @@ mod tests {
             worktree_state_error: None,
             meta_sync: MetaSync::Skipped("disabled with --no-meta-sync".to_string()),
         };
-        let (payload, text) = commit_result(&wc(), Some(&pushed), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&pushed), false, None);
         assert_eq!(
             payload["landed"],
             json!({"kind": "git", "head": "abcdef1234567890abcdef1234567890abcdef12"})
@@ -3224,7 +3226,7 @@ mod tests {
             worktree_state_error: None,
             meta_sync: MetaSync::Synced,
         };
-        let (payload, text) = commit_result(&wc(), Some(&synced), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&synced), false, None);
         assert_eq!(payload["meta_sync"], json!({"outcome": "synced"}));
         assert!(text.contains("package meta synced from spec"));
         let skipped = CommitReport {
@@ -3239,7 +3241,7 @@ mod tests {
             worktree_state_error: None,
             meta_sync: MetaSync::Skipped("no spec file in home:alice/foo; name one".to_string()),
         };
-        let (payload, text) = commit_result(&wc(), Some(&skipped), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&skipped), false, None);
         assert_eq!(
             payload["meta_sync"],
             json!({"outcome": "skipped", "reason": "no spec file in home:alice/foo; name one"})
@@ -3259,7 +3261,7 @@ mod tests {
             worktree_state_error: None,
             meta_sync: MetaSync::Failed("no canned GET response".to_string()),
         };
-        let (payload, text) = commit_result(&wc(), Some(&failed), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&failed), false, None);
         assert_eq!(
             payload["meta_sync"],
             json!({"outcome": "failed", "reason": "no canned GET response"})
@@ -3284,7 +3286,7 @@ mod tests {
             conflicts: Vec::new(),
             stash_remaining: false,
         };
-        let (_, text) = pull_result(&wc(), Some(&report), false, None);
+        let CommandOutput { text, .. } = pull_result(&wc(), Some(&report), false, None);
         assert!(text.contains("pulled home:alice/foo to baserev bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
     }
 
@@ -3299,7 +3301,7 @@ mod tests {
             upstream_branch: "main".to_string(),
             synced: true,
         };
-        let (payload, text) = push_result(&wc, Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = push_result(&wc, Some(&report), false, None);
         assert_eq!(payload["pushed"], json!(true));
         assert_eq!(payload["head"], json!("abc123"));
         assert_eq!(payload["branch"], json!("feat"));
@@ -3320,7 +3322,7 @@ mod tests {
             upstream_branch: "main".to_string(),
             synced: false,
         };
-        let (_, text) = push_result(&wc, Some(&report), false, None);
+        let CommandOutput { text, .. } = push_result(&wc, Some(&report), false, None);
         assert!(text.contains("already up to date on origin/main"));
     }
 
@@ -3328,7 +3330,7 @@ mod tests {
     fn push_result_dry_run_carries_the_plan() {
         let wc = wc();
         let plan = vec!["would push home:alice/foo".to_string()];
-        let (payload, text) = push_result(&wc, None, true, Some(plan));
+        let CommandOutput { payload, text, .. } = push_result(&wc, None, true, Some(plan));
         assert_eq!(payload["project"], json!("home:alice"));
         assert_eq!(payload["package"], json!("foo"));
         assert!(text.contains("dry-run: would push home:alice/foo"));
@@ -3336,9 +3338,10 @@ mod tests {
 
     #[test]
     fn resolve_result_names_an_adopted_parked_target() {
-        let (_, text) = resolve_result(&wc(), Some(&[]), true, false, None);
+        let CommandOutput { text, .. } = resolve_result(&wc(), Some(&[]), true, false, None);
         assert!(text.contains("adopted the parked update target in home:alice/foo"));
-        let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), true, false, None);
+        let CommandOutput { text, .. } =
+            resolve_result(&wc(), Some(&["foo.spec".to_string()]), true, false, None);
         assert!(
             text.contains(
                 "resolved foo.spec in home:alice/foo and adopted the parked update target"
@@ -3348,9 +3351,10 @@ mod tests {
 
     #[test]
     fn resolve_result_names_the_resolved_files() {
-        let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), false, false, None);
+        let CommandOutput { text, .. } =
+            resolve_result(&wc(), Some(&["foo.spec".to_string()]), false, false, None);
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
-        let (_, text) = resolve_result(&wc(), Some(&[]), false, false, None);
+        let CommandOutput { text, .. } = resolve_result(&wc(), Some(&[]), false, false, None);
         assert!(text.contains("nothing to resolve in home:alice/foo"));
     }
 
@@ -3579,7 +3583,7 @@ mod tests {
             resolved: Vec::new(),
             stash_remaining: true,
         };
-        let (payload, text) = update_result(&wc(), Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = update_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["stash_remaining"], json!(true));
         assert!(text.contains("stashed changes remain in the stash"));
         assert!(text.contains("run update --continue to restore them"));
@@ -3599,7 +3603,7 @@ mod tests {
             resolved: vec!["foo.spec".to_string()],
             stash_remaining: false,
         };
-        let (payload, text) = update_result(&wc(), Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = update_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["resolved"], json!(["foo.spec"]));
         assert_eq!(payload["stash_remaining"], json!(false));
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
@@ -3624,7 +3628,7 @@ mod tests {
             resolved: vec!["foo.spec".to_string()],
             stash_remaining: false,
         };
-        let (payload, text) = update_result(&wc(), Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = update_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["resolved"], json!(["foo.spec"]));
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
         assert!(!text.contains("updated home:alice/foo"));
@@ -3644,7 +3648,7 @@ mod tests {
             index_flags: vec!["baz.txt (skip-worktree)".to_string()],
             worktree_state_error: None,
         };
-        let (payload, text) = commit_result(&wc(), Some(&report), false, None);
+        let CommandOutput { payload, text, .. } = commit_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["unstaged"], json!(["bar.txt"]));
         assert_eq!(payload["index_flags"], json!(["baz.txt (skip-worktree)"]));
         assert_eq!(payload["worktree_state_error"], json!(null));
@@ -3667,7 +3671,8 @@ mod tests {
                     .to_string(),
             ),
         };
-        let (payload, text) = commit_result(&wc(), Some(&failed_read), false, None);
+        let CommandOutput { payload, text, .. } =
+            commit_result(&wc(), Some(&failed_read), false, None);
         assert_eq!(
             payload["worktree_state_error"],
             json!(
@@ -3746,7 +3751,7 @@ mod tests {
         let dir = PathBuf::from("/tmp");
         let wc = wc_pr();
         let target = dir.join("alice").join("foo");
-        let (payload, text) = checkout_pr_result(
+        let CommandOutput { payload, text, .. } = checkout_pr_result(
             &pr_reference(),
             "alice",
             "foo",
@@ -3779,7 +3784,7 @@ mod tests {
         let dir = PathBuf::from("/tmp");
         let target = dir.join("alice").join("foo");
         let target_text = target.display().to_string();
-        let (payload, text) = checkout_pr_result(
+        let CommandOutput { payload, text, .. } = checkout_pr_result(
             &pr_reference(),
             "alice",
             "foo",
@@ -3811,7 +3816,7 @@ mod tests {
         // target as the platform spells it.
         let target_text = dir.join("alice").join("foo").display().to_string();
         let dry_run = DryRun::new(true);
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             checkout_pr_dry_run(&pr_reference(), "https://src.opensuse.org", &dir, &dry_run)
                 .unwrap();
         assert_eq!(payload["reference"], json!("gitea:alice/foo#7"));

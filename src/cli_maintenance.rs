@@ -7,7 +7,7 @@
 //!
 //! The group is the CLI surface for `src/obs/maintenance.rs` and,
 //! for submission, the unified surface in `src/pull_request.rs`.
-//! Every leaf returns `(payload, text)` — the JSON payload and a human
+//! Every leaf returns a `CommandOutput` — the JSON payload and a human
 //! rendering of the same data — per the #51/#52 design: text stays
 //! opt-in via `--format text`, stdout carries only the result payload,
 //! and nothing here touches raw XML (typed values only).
@@ -38,6 +38,7 @@ use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
     MaintenanceIncidentPayload, MaintenanceIncidentResult,
 };
+use crate::output::CommandOutput;
 use crate::plan::dry_run_for;
 use crate::pull_request::{
     MaintenanceTarget, PullRequestBackend, PullRequestClient, SubmitFlags, SubmitKind, Submitted,
@@ -277,16 +278,16 @@ pub struct PatchinfoUpdateArgs {
     package: String,
 }
 
-/// Run a `maintenance` subcommand: returns `(payload, text)` — the JSON
+/// Run a `maintenance` subcommand: returns the `CommandOutput` — the JSON
 /// payload and its human rendering. The caller selects by `--format`;
 /// both arms carry the same data. `live` is the global `--live` flag:
 /// without it every mutation is a dry run.
-pub fn run(
+pub fn run_maintenance(
     command: MaintenanceCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     match command {
         MaintenanceCommand::MaintainedInstances(args) => {
             maintained_instances(args, debug, instance)
@@ -325,7 +326,7 @@ fn maintained_instances(
     args: InstancesArgs,
     debug: &Debug,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     // The options validate after the gate: a bad attribute
@@ -341,7 +342,7 @@ fn maintained_instances(
         "instances": instances.iter().map(instance_json).collect::<Vec<_>>(),
     });
     let text = render_instances_text(&args.package, &instances)?;
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// One maintained instance as JSON. A missing devel project/package
@@ -488,7 +489,7 @@ fn maintenance_branch(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let backend = branch_backend(&args)?;
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -507,7 +508,7 @@ fn maintenance_branch_obs(
     instance: Option<&str>,
     http: &dyn HttpClient,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let client = crate::cli_arms::obs_client_from(http, debug, instance)?;
     // The flag refusals run after the gate: a bad flag fails as
     // InvalidInput (or UnsupportedFlagForBackend) once credentials
@@ -535,12 +536,15 @@ fn maintenance_branch_obs(
                 "dry_run": true,
                 "plan": plan,
             });
-            Ok((payload, render_dry_run_text(&args.package, &plan)))
+            Ok(CommandOutput::new(
+                payload,
+                render_dry_run_text(&args.package, &plan),
+            ))
         }
         Some(result) => {
             let payload = branch_result_json(&args.package, &result);
             let text = render_branch_result_text(&args.package, &result);
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
     }
 }
@@ -552,7 +556,7 @@ fn create_incident(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -573,12 +577,15 @@ fn create_incident(
                 "dry_run": true,
                 "plan": plan,
             });
-            Ok((payload, render_create_incident_dry_run_text(project, &plan)))
+            Ok(CommandOutput::new(
+                payload,
+                render_create_incident_dry_run_text(project, &plan),
+            ))
         }
         Some(result) => {
             let payload = create_incident_result_json(&result);
             let text = render_create_incident_result_text(&result);
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
     }
 }
@@ -590,7 +597,7 @@ fn patchinfo_create(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -604,7 +611,7 @@ fn patchinfo_create(
                 "dry_run": true,
                 "plan": plan,
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 render_patchinfo_dry_run_text(&args.project, None, &plan),
             ))
@@ -615,7 +622,7 @@ fn patchinfo_create(
                 "package": package,
                 "dry_run": false,
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 render_patchinfo_result_text(&args.project, &package),
             ))
@@ -630,7 +637,7 @@ fn patchinfo_update(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
@@ -645,7 +652,7 @@ fn patchinfo_update(
                 "dry_run": true,
                 "plan": plan,
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 render_patchinfo_dry_run_text(&args.project, Some(&args.package), &plan),
             ))
@@ -656,7 +663,7 @@ fn patchinfo_update(
                 "package": package,
                 "dry_run": false,
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 render_patchinfo_result_text(&args.project, &package),
             ))
@@ -731,7 +738,7 @@ fn maintenance_branch_version(
     debug: &Debug,
     instance: Option<&str>,
     http: &dyn HttpClient,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let client = crate::cli_arms::obs_client_from(http, debug, instance)?;
     // The options validate after the gate: a bad attribute or
     // target fails as InvalidInput once credentials resolve.
@@ -756,7 +763,7 @@ fn maintenance_branch_version(
             .collect::<Vec<_>>(),
     });
     let text = render_versions_text(&args.package, &instances, &versions);
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// One maintained instance with its version as JSON: the
@@ -806,7 +813,7 @@ fn maintenance_branch_gitea(
     instance: Option<&str>,
     http: &dyn HttpClient,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let options = GiteaMaintenanceBranchOptions {
         target_project: args.target_project.clone(),
         scmsync_base: args.scmsync_base.clone(),
@@ -832,12 +839,15 @@ fn maintenance_branch_gitea(
                 "dry_run": true,
                 "plan": plan,
             });
-            Ok((payload, render_dry_run_text(&args.package, &plan)))
+            Ok(CommandOutput::new(
+                payload,
+                render_dry_run_text(&args.package, &plan),
+            ))
         }
         Some(result) => {
             let payload = gitea_branch_result_json(&args.package, &result);
             let text = render_gitea_branch_result_text(&args.package, &result);
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
     }
 }
@@ -1019,7 +1029,7 @@ fn submit(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let backend = submit_backend(&args)?;
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -1041,7 +1051,7 @@ fn submit(
     };
     let payload = submit_payload(&submitted, &dry_run)?;
     let text = submit_text(&target, &submitted, &dry_run);
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// The filed JSON for `maintenance submit`: the filed (or

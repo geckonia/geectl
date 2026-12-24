@@ -1,8 +1,8 @@
 //! `request` command group: read and act on OBS submit requests, and
 //! file new ones. Thin over the library (`ObsClient` request
-//! operations, `SrFiling`); every leaf returns the (payload, text)
-//! pair plus the exit code the outcome asks for
-//! (`CommandOutput`), so JSON and `--format text` agree on every
+//! operations, `SrFiling`); every leaf returns a `CommandOutput`
+//! (payload, text, and the exit code the outcome asks for), so
+//! JSON and `--format text` agree on every
 //! id, name and state. No XML in any user-facing surface — typed
 //! values only.
 //!
@@ -65,7 +65,6 @@
 //! to echo the full payload.
 
 use crate::auth::{OBS_USERNAME_VAR, obs_alias_vars, snapshot_env};
-use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
 use crate::cli_pull_request::parse_search_target;
 use crate::debug::{
@@ -89,6 +88,7 @@ use crate::obs::{
     SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
+use crate::output::CommandOutput;
 use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
@@ -938,7 +938,7 @@ pub struct ReleaseArgs {
 /// rendering of the same data, and the exit code the outcome
 /// asks for (0 except `forward-check`, whose outcome codes are
 /// `forward_check_exit_code`).
-pub fn run_with_reviewer_groups(
+pub fn run_request(
     command: RequestCommand,
     debug: &Debug,
     live: bool,
@@ -949,7 +949,7 @@ pub fn run_with_reviewer_groups(
     // leaf exits 0. The forward-check arm assigns it from inside
     // its client closure (see `forward_check_exit_code`).
     let mut exit_code = 0u8;
-    let (payload, text) = match command {
+    let output = match command {
         RequestCommand::Show { id } => with_client(debug, instance, |client| {
             let request = client.show_request(&id)?;
             let staleness = client.request_staleness(&request);
@@ -960,7 +960,7 @@ pub fn run_with_reviewer_groups(
                 render_request_text(&request),
                 render_staleness_text(&staleness)
             );
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }),
         RequestCommand::Log { id } => with_client(debug, instance, |client| {
             let history = client.request_log(&id)?;
@@ -968,7 +968,10 @@ pub fn run_with_reviewer_groups(
                 "id": request_id_json(&id),
                 "history": history.iter().map(history_json).collect::<Vec<_>>(),
             });
-            Ok((payload, render_history_text(&id, &history)))
+            Ok(CommandOutput::new(
+                payload,
+                render_history_text(&id, &history),
+            ))
         }),
         RequestCommand::Search {
             request_ids,
@@ -1046,7 +1049,10 @@ pub fn run_with_reviewer_groups(
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
                     "count": requests.len(),
                 });
-                Ok((payload, render_search_text(&coordinates, &requests)?))
+                Ok(CommandOutput::new(
+                    payload,
+                    render_search_text(&coordinates, &requests)?,
+                ))
             })
         }
         RequestCommand::List {
@@ -1100,7 +1106,10 @@ pub fn run_with_reviewer_groups(
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
                     "count": requests.len(),
                 });
-                Ok((payload, render_list_text(&coordinates, &requests)?))
+                Ok(CommandOutput::new(
+                    payload,
+                    render_list_text(&coordinates, &requests)?,
+                ))
             })?;
             // Deprecated: `request search` is the same search with
             // the wider default (new/review/declined). The warning
@@ -1222,7 +1231,7 @@ pub fn run_with_reviewer_groups(
                 let text = render_forward_check_text(&run);
                 let payload = forward_check_payload(&run);
                 exit_code = forward_check_exit_code(&run.results, complete);
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::OpenSubmissions { project, package } => {
@@ -1248,7 +1257,7 @@ pub fn run_with_reviewer_groups(
                     .with_debug(debug.clone())
                     .with_gitea_client_error(gitea_error);
                 let submissions = client.open_submissions(&project, &package)?;
-                Ok((
+                Ok(CommandOutput::new(
                     open_submissions_payload(&project, &package, &submissions),
                     open_submissions_text(&project, &package, &submissions),
                 ))
@@ -1264,7 +1273,7 @@ pub fn run_with_reviewer_groups(
             // line naming the request (design rule 5) instead of
             // empty stdout.
             let payload = json!({ "id": request_id_json(&id), "diff": diff, "xml": xml });
-            Ok((payload, render_diff_text(&id, &diff)))
+            Ok(CommandOutput::new(payload, render_diff_text(&id, &diff)))
         }),
         RequestCommand::ListComments { id } => with_client(debug, instance, |client| {
             let comments = client.list_comments(&id)?;
@@ -1272,7 +1281,10 @@ pub fn run_with_reviewer_groups(
                 "id": request_id_json(&id),
                 "comments": comments.iter().map(comment_json).collect::<Vec<_>>(),
             });
-            Ok((payload, render_comments_text(&id, &comments)))
+            Ok(CommandOutput::new(
+                payload,
+                render_comments_text(&id, &comments),
+            ))
         }),
         RequestCommand::Accept {
             id,
@@ -1363,7 +1375,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::AddReview {
@@ -1408,7 +1420,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::ChangeReviewState {
@@ -1473,7 +1485,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::AddComment { id, body, parent } => {
@@ -1491,7 +1503,7 @@ pub fn run_with_reviewer_groups(
                 } else {
                     format!("commented on request {id}: {body}")
                 };
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::File { file } => file_request(debug, live, instance, &file, None),
@@ -1542,7 +1554,7 @@ pub fn run_with_reviewer_groups(
                     })
                 });
                 let text = file_set_bugowner_text(id.as_deref(), &target, &grantees);
-                Ok((filed, text))
+                Ok(CommandOutput::new(filed, text))
             })
         }
         RequestCommand::FileMultiAction {
@@ -1589,7 +1601,7 @@ pub fn run_with_reviewer_groups(
                 } else {
                     format!("superseded request {old_id} with {new_id}")
                 };
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::Prioritize {
@@ -1626,7 +1638,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::Wipe {
@@ -1652,7 +1664,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::SetIncident {
@@ -1678,7 +1690,7 @@ pub fn run_with_reviewer_groups(
                 if !comment.is_empty() {
                     text.push_str(&format!(" — {comment}"));
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::Clone { id, comment } => {
@@ -1700,7 +1712,7 @@ pub fn run_with_reviewer_groups(
                         format!("dry-run: would clone request {id} into a branch project")
                     }
                 };
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::Checkout { id } => {
@@ -1777,7 +1789,7 @@ pub fn run_with_reviewer_groups(
                         None => text.push_str(&format!("\n{}: accepted", outcome.id)),
                     }
                 }
-                Ok((payload, text))
+                Ok(CommandOutput::new(payload, text))
             })
         }
         RequestCommand::FileChangeDevel {
@@ -1818,7 +1830,7 @@ pub fn run_with_reviewer_groups(
                     &target_project,
                     &target_package,
                 );
-                Ok((filed, text))
+                Ok(CommandOutput::new(filed, text))
             })
         }
         RequestCommand::FileAddRole {
@@ -1875,7 +1887,7 @@ pub fn run_with_reviewer_groups(
                     })
                 });
                 let text = file_add_role_text(id.as_deref(), &target, &grantees);
-                Ok((filed, text))
+                Ok(CommandOutput::new(filed, text))
             })
         }
         RequestCommand::FileDelete {
@@ -1934,15 +1946,11 @@ pub fn run_with_reviewer_groups(
                     })
                 });
                 let text = file_delete_text(id.as_deref(), &target_text, accept_in_hours);
-                Ok((filed, text))
+                Ok(CommandOutput::new(filed, text))
             })
         }
     }?;
-    Ok(CommandOutput {
-        payload,
-        text,
-        exit_code,
-    })
+    Ok(output.with_exit_code(exit_code))
 }
 
 /// The filing text for `file-change-devel`: the filed (or
@@ -2122,7 +2130,7 @@ fn file_request(
     instance: Option<&str>,
     file: &FileArgs,
     supersede: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(
         debug,
@@ -2385,7 +2393,7 @@ fn file_request(
             {
                 plan.push(Value::String(format!("[dry-run] {line}")));
             }
-            Ok((filed, text))
+            Ok(CommandOutput::new(filed, text))
         },
     )
 }
@@ -2809,7 +2817,7 @@ fn file_multi_action(
     allow_missing_factory_dep: &[String],
     force: bool,
     entries: usize,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
         // Auth precedes validation: the actions parse after the
@@ -2862,7 +2870,7 @@ fn create_request_output(
     outcome: &CreateRequestOutcome,
     accept_in_hours: Option<u64>,
     live: bool,
-) -> (Value, String) {
+) -> CommandOutput {
     let remediations: Vec<String> = outcome
         .no_recorded_devel
         .iter()
@@ -2892,7 +2900,7 @@ fn create_request_output(
             plan.push(Value::String(format!("[dry-run] {line}")));
         }
     }
-    (filed, text)
+    CommandOutput::new(filed, text)
 }
 
 /// The filed JSON for `file-multi-action`: the filed (or
@@ -3494,7 +3502,7 @@ fn file_maintenance_incident(
     instance: Option<&str>,
     incident: &MaintenanceIncidentArgs,
     supersede: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let source_packages: Vec<&str> = incident.source_package.iter().map(String::as_str).collect();
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
@@ -3542,7 +3550,7 @@ fn file_maintenance_incident(
             incident,
             payload.source_revs(),
         );
-        Ok((filed, text))
+        Ok(CommandOutput::new(filed, text))
     })
 }
 
@@ -3628,7 +3636,7 @@ fn file_maintenance_release(
     live: bool,
     instance: Option<&str>,
     release: &MaintenanceReleaseArgs,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
     let target_packages: Vec<&str> = release.target_package.iter().map(String::as_str).collect();
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -3652,7 +3660,7 @@ fn file_maintenance_release(
             file_maintenance_release_json(id, &payload)
         });
         let text = file_maintenance_release_text(id.as_deref(), &payload);
-        Ok((filed, text))
+        Ok(CommandOutput::new(filed, text))
     })
 }
 
@@ -3701,7 +3709,7 @@ fn file_release(
     live: bool,
     instance: Option<&str>,
     release: &ReleaseArgs,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
@@ -3720,7 +3728,7 @@ fn file_release(
         let id = filing.file_release(&payload)?;
         let filed = filed_payload(&id, &dry_run, |id| file_release_json(id, &payload));
         let text = file_release_text(id.as_deref(), &payload);
-        Ok((filed, text))
+        Ok(CommandOutput::new(filed, text))
     })
 }
 
@@ -3785,7 +3793,7 @@ fn act(
     live: bool,
     instance: Option<&str>,
     verb: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
         client.change_state(id, state, comment, force, &dry_run)?;
@@ -3804,7 +3812,7 @@ fn act(
         if !comment.is_empty() {
             text.push_str(&format!(" — {comment}"));
         }
-        Ok((payload, text))
+        Ok(CommandOutput::new(payload, text))
     })
 }
 
@@ -3830,8 +3838,12 @@ fn accept(
     allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    let (mut payload, mut text) = act(
+) -> Result<CommandOutput, GeectlError> {
+    let CommandOutput {
+        mut payload,
+        mut text,
+        ..
+    } = act(
         debug,
         id,
         RequestState::Accepted,
@@ -3844,7 +3856,11 @@ fn accept(
     // The accept landed (or, in dry-run, is planned): clean up the
     // branch home packages it merged, through the shared helper.
     // A cleanup that cannot run is reported, never an error here.
-    let (cleanup_payload, cleanup_text) = accept_cleanup(debug, id, live, instance);
+    let CommandOutput {
+        payload: cleanup_payload,
+        text: cleanup_text,
+        ..
+    } = accept_cleanup(debug, id, live, instance);
     if let Value::Object(map) = &mut payload {
         map.insert("cleanup".to_string(), cleanup_payload);
     }
@@ -3852,7 +3868,7 @@ fn accept(
         text.push_str(&format!("; {cleanup_text}"));
     }
     if no_forward {
-        return Ok((payload, text));
+        return Ok(CommandOutput::new(payload, text));
     }
     if !live {
         let forward_note = match forward_message {
@@ -3867,10 +3883,14 @@ fn accept(
             )));
         }
         text.push_str(&format!("; would forward after accept{forward_note}"));
-        return Ok((payload, text));
+        return Ok(CommandOutput::new(payload, text));
     }
     // Live: the accept landed; forward the now-accepted request.
-    let (forward_payload, forward_text) = forward(
+    let CommandOutput {
+        payload: forward_payload,
+        text: forward_text,
+        ..
+    } = forward(
         debug,
         id,
         forward_message,
@@ -3886,7 +3906,7 @@ fn accept(
         map.insert("forward".to_string(), forward_payload);
     }
     text.push_str(&format!("; {forward_text}"));
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// Run the accept-time branch cleanup for request `id` and render
@@ -3899,16 +3919,16 @@ pub(crate) fn accept_cleanup(
     id: &str,
     live: bool,
     instance: Option<&str>,
-) -> (Value, String) {
+) -> CommandOutput {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match with_client(debug, instance, |client| {
         client.cleanup_accepted_request(id, &dry_run)
     }) {
-        Ok(cleanup) => (
+        Ok(cleanup) => CommandOutput::new(
             accept_cleanup_json(&cleanup, &dry_run, &dry_run.plan()),
             accept_cleanup_text(&cleanup, &dry_run),
         ),
-        Err(err) => (
+        Err(err) => CommandOutput::new(
             json!({
                 "id": request_id_json(id),
                 "dry_run": dry_run.enabled(),
@@ -4062,7 +4082,7 @@ pub(crate) fn forward(
     allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, instance, |client| {
         // The source-vs-base validator registry: the built-ins run
@@ -4076,7 +4096,7 @@ pub(crate) fn forward(
             &validators,
             &dry_run,
         )?;
-        Ok((
+        Ok(CommandOutput::new(
             forward_json(&result, &dry_run),
             forward_text(&result, &dry_run),
         ))
@@ -9831,7 +9851,7 @@ mod tests {
         let _env = crate::obs::test_support::pin_effective_env_unset();
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
-        let err = run_with_reviewer_groups(cli.command, &Debug::disabled(), true, None, Vec::new())
+        let err = run_request(cli.command, &Debug::disabled(), true, None, Vec::new())
             .expect_err("a zero limit must fail at the gate without credentials");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }

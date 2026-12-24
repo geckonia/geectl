@@ -51,6 +51,7 @@ use crate::membership::{
     Membership, MembershipClient, MembershipKind, MembershipsByPerson, MembershipsList,
 };
 use crate::obs::ProjectMatch;
+use crate::output::CommandOutput;
 use crate::person::{PersonBackend, PersonClient, PersonSearch, PersonSearchResult};
 use crate::table::{render_table, with_header};
 use clap::{Args, Subcommand};
@@ -115,7 +116,7 @@ pub fn run_person(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // A read, always live: `--live` is ignored.
     let _ = live;
     match command {
@@ -271,7 +272,7 @@ fn search_with(
     client: &PersonClient,
     query: &PersonSearch,
     skipped: &[PersonBackend],
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let result = client.search(query)?;
     let mut results: Vec<Value> = result.projects.iter().map(project_match_json).collect();
     results.extend(result.users.iter().map(gitea_user_json));
@@ -287,7 +288,10 @@ fn search_with(
             }))
             .collect::<Vec<_>>(),
     });
-    Ok((payload, render_search_text(query, &result, skipped)?))
+    Ok(CommandOutput::new(
+        payload,
+        render_search_text(query, &result, skipped)?,
+    ))
 }
 
 /// List a login's memberships through the uniform client: the
@@ -304,7 +308,7 @@ fn memberships_with(
     query: &MembershipsByPerson,
     skipped: &[PersonBackend],
     searched: &[MembershipKind],
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let list = client.list(query)?;
     // A skipped arm is reported only when the query could have
     // run it: a `--kind project` list never runs the Gitea arm,
@@ -335,7 +339,7 @@ fn memberships_with(
     for item in &list.skipped_items {
         eprintln!("skipped: {}: {}", item.reference, item.error);
     }
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         render_memberships_text(query, &list, searched, &skipped)?,
     ))
@@ -1210,7 +1214,7 @@ mod tests {
             kind: Some(MembershipKind::Project),
             backend: None,
         };
-        let (payload, text) = memberships_with(
+        let CommandOutput { payload, text, .. } = memberships_with(
             &client,
             &query,
             &[PersonBackend::Gitea],
@@ -1229,7 +1233,7 @@ mod tests {
         // names no skip.
         query.kind = None;
         query.backend = Some(PersonBackend::Obs);
-        let (payload, text) = memberships_with(
+        let CommandOutput { payload, text, .. } = memberships_with(
             &client,
             &query,
             &[PersonBackend::Gitea],
@@ -1244,7 +1248,7 @@ mod tests {
         );
         // An unscoped list reports the skip it actually incurred.
         query.backend = None;
-        let (payload, text) = memberships_with(
+        let CommandOutput { payload, text, .. } = memberships_with(
             &client,
             &query,
             &[PersonBackend::Gitea],
