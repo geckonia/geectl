@@ -309,6 +309,7 @@ pub use self::request::AcceptInfo;
 pub use self::request::ActionStaleness;
 pub use self::request::ApproveNewOutcome;
 pub use self::request::CleanupStep;
+pub use self::request::DiffCommentAnchor;
 pub use self::request::ForwardActionResult;
 pub use self::request::ForwardResult;
 pub use self::request::Request;

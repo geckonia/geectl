@@ -2732,6 +2732,144 @@ pub struct DiffAnchor {
     pub line: u64,
 }
 
+/// Where a new diff comment is anchored, for
+/// [`ObsClient::add_diff_comment`]: the file in the request diff
+/// (named, or by its index in the diff) and the line in it, plus
+/// the optional selectors that pick which request action the
+/// comment lands on — the action's target project/package, or its
+/// id. With no selector the server picks the request's only
+/// action, and refuses an ambiguous multi-action request. The
+/// optional revisions pin the diff the comment was made against;
+/// omitted, the server takes them from the action. Built through
+/// [`DiffCommentAnchor::new`], so an unusable anchor fails before
+/// any request is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffCommentAnchor {
+    /// Target project of the action the comment lands on, when
+    /// named. Comes with `target_package`.
+    pub target_project: Option<String>,
+    /// Target package of the action the comment lands on, when
+    /// named. Comes with `target_project`.
+    pub target_package: Option<String>,
+    /// Id of the action the comment lands on, when named directly.
+    pub action_id: Option<u64>,
+    /// Name of the file in the request diff, resolved server-side
+    /// to its diff index. Exactly one of this and
+    /// `diff_file_index` is set.
+    pub filename: Option<String>,
+    /// Index of the file in the request diff. Exactly one of this
+    /// and `filename` is set.
+    pub diff_file_index: Option<u64>,
+    /// Line in the diff file the comment is on.
+    pub diff_line_number: u64,
+    /// Source revision the comment is made against, when pinned.
+    pub source_rev: Option<String>,
+    /// Target revision the comment is made against, when pinned.
+    pub target_rev: Option<String>,
+}
+
+impl DiffCommentAnchor {
+    /// Build an anchor from the file (named or by diff index —
+    /// exactly one) and the line in it. A filename that is empty
+    /// or carries control characters names no file in any diff,
+    /// so it is refused rather than sent.
+    pub fn new(
+        filename: Option<&str>,
+        diff_file_index: Option<u64>,
+        diff_line_number: u64,
+    ) -> Result<Self, GeectlError> {
+        let filename = match (filename, diff_file_index) {
+            (Some(name), None) => {
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid diff filename: {name:?}"),
+                    ));
+                }
+                Some(name.to_string())
+            }
+            (None, Some(_)) => None,
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "a diff comment names its file by filename or by diff file index, exactly one",
+                ));
+            }
+        };
+        Ok(Self {
+            target_project: None,
+            target_package: None,
+            action_id: None,
+            filename,
+            diff_file_index,
+            diff_line_number,
+            source_rev: None,
+            target_rev: None,
+        })
+    }
+
+    /// Select the action by its target project and package. Both
+    /// names must be valid OBS names: the pair is the selector, so
+    /// half a target selects nothing.
+    pub fn with_target(
+        mut self,
+        target_project: &str,
+        target_package: &str,
+    ) -> Result<Self, GeectlError> {
+        if !valid_obs_name(target_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {target_project:?}"),
+            ));
+        }
+        if !valid_obs_name(target_package) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {target_package:?}"),
+            ));
+        }
+        self.target_project = Some(target_project.to_string());
+        self.target_package = Some(target_package.to_string());
+        Ok(self)
+    }
+
+    /// Select the action by its id, as rendered in the request
+    /// XML. Zero names no action.
+    pub fn with_action_id(mut self, action_id: u64) -> Result<Self, GeectlError> {
+        if action_id == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a request action id is a positive number",
+            ));
+        }
+        self.action_id = Some(action_id);
+        Ok(self)
+    }
+
+    /// Pin the revisions the comment is made against, as insurance
+    /// it lands on the diff that was read. Either may be pinned
+    /// alone; an empty revision pins nothing and is refused.
+    pub fn with_revisions(
+        mut self,
+        source_rev: Option<&str>,
+        target_rev: Option<&str>,
+    ) -> Result<Self, GeectlError> {
+        for (label, rev) in [("source_rev", source_rev), ("target_rev", target_rev)] {
+            if let Some(rev) = rev
+                && (rev.is_empty() || rev.chars().any(char::is_control))
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid {label}: {rev:?}"),
+                ));
+            }
+        }
+        self.source_rev = source_rev.map(str::to_string);
+        self.target_rev = target_rev.map(str::to_string);
+        Ok(self)
+    }
+}
+
 /// Split the diff anchor out of a comment body the server rendered
 /// for a comment on a diff: `Inline comment for target: '<target>',
 /// file: '<file>', and line: <line>:\n\n<body>`. The anchor is the
@@ -6735,13 +6873,9 @@ impl<'a> ObsClient<'a> {
 
     /// Comment on submit request `id` (`POST
     /// /comments/request/:id`), with `parent_id` naming the comment
-    /// being replied to, when this is a reply. A new comment cannot
-    /// be anchored to a diff position: the API create takes only
-    /// the body and `parent_id`, so the diff position
-    /// (`diff_file_index`, `diff_line_number`, `source_rev`,
-    /// `target_rev`) has nowhere to go — anchoring a new comment
-    /// needs the server to accept it. Replying to a diff comment
-    /// is the only anchoring the API offers: the reply's
+    /// being replied to, when this is a reply. Anchoring a new
+    /// comment to a diff position is [`ObsClient::add_diff_comment`];
+    /// replying to a diff comment also anchors, since the reply's
     /// `parent_id` resolves to the diff comment's action. An agent
     /// comments to discuss a request — asking a question, leaving a
     /// note for the reviewer — without changing its state. The
@@ -6793,6 +6927,169 @@ impl<'a> ObsClient<'a> {
             Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS comment response for submit request {id}"),
+            ))
+        }
+    }
+
+    /// Comment on a diff position of submit request `id` (`POST
+    /// /comments/request/:id` with the diff parameters): the
+    /// anchor names the file and line, and selects the request
+    /// action by target or id when the request has more than one.
+    /// The diff parameters are the API addition in
+    /// openSUSE/open-build-service#20687; a server without it
+    /// ignores them and posts a plain unanchored comment, so the
+    /// create is verified by re-reading the comment list: success
+    /// means a comment with this body is anchored at the named
+    /// line (and file, when the file was named). When no anchored
+    /// comment appears, the unanchored copy the old server posted
+    /// is deleted again and the call fails loudly — a diff
+    /// comment that silently lands unanchored is worse than none.
+    /// The comment text travels as the request body, as plain
+    /// text; an empty comment is refused. Requires credentials;
+    /// without them the call fails loudly before any request.
+    /// Takes the caller's [`DryRun`]: in dry-run the comment is
+    /// recorded in the plan and nothing is posted.
+    pub fn add_diff_comment(
+        &self,
+        id: &str,
+        body: &str,
+        anchor: &DiffCommentAnchor,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        let id = validate_request_id(id)?;
+        validate_comment_body(body)?;
+        let file_label = match (&anchor.filename, anchor.diff_file_index) {
+            (Some(name), _) => name.clone(),
+            (None, Some(index)) => format!("diff file {index}"),
+            (None, None) => unreachable!("the anchor constructor sets exactly one"),
+        };
+        if !dry_run.allow(&format!(
+            "diff comment on submit request {id} at {file_label}:{} (comment {})",
+            anchor.diff_line_number,
+            truncate_plan_text(body)
+        )) {
+            return Ok(());
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "cannot comment on a submit request without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let action_id = anchor.action_id.map(|value| value.to_string());
+        let diff_file_index = anchor.diff_file_index.map(|value| value.to_string());
+        let diff_line_number = anchor.diff_line_number.to_string();
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        if let Some(value) = &anchor.target_project {
+            query.push(("target_project", value));
+        }
+        if let Some(value) = &anchor.target_package {
+            query.push(("target_package", value));
+        }
+        if let Some(value) = &action_id {
+            query.push(("action_id", value));
+        }
+        if let Some(value) = &diff_file_index {
+            query.push(("diff_file_index", value));
+        }
+        if let Some(value) = &anchor.filename {
+            query.push(("filename", value));
+        }
+        query.push(("diff_line_number", &diff_line_number));
+        if let Some(value) = &anchor.source_rev {
+            query.push(("source_rev", value));
+        }
+        if let Some(value) = &anchor.target_rev {
+            query.push(("target_rev", value));
+        }
+        let url = build_url(
+            &self.base,
+            &["comments", "request", &id.to_string()],
+            &query,
+        );
+        let response = self.http.post_text(&url, body, &self.credentials)?;
+        if !parse_status_ok(&response) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS comment response for submit request {id}"),
+            ));
+        }
+        // Verify the anchor stuck: a server without the diff
+        // parameters ignores them and posts unanchored, which the
+        // re-read exposes. The newest matching comment decides —
+        // an older identical comment must not vouch for this one.
+        let comments = self.list_comments(&id.to_string())?;
+        let newest = comments
+            .iter()
+            .filter(|comment| comment.body == body)
+            .max_by_key(|comment| comment.id);
+        let anchored = newest.is_some_and(|comment| {
+            comment.diff.as_ref().is_some_and(|diff| {
+                diff.line == anchor.diff_line_number
+                    && anchor
+                        .filename
+                        .as_ref()
+                        .is_none_or(|name| &diff.file == name)
+            })
+        });
+        if anchored {
+            return Ok(());
+        }
+        // Roll the unanchored copy back so the failure leaves no
+        // stray comment behind; name it when even that fails.
+        let stray = newest.filter(|comment| comment.diff.is_none());
+        let rollback = match stray {
+            Some(comment) => match self.delete_comment(comment.id, &DryRun::new(false)) {
+                Ok(()) => "the unanchored copy was deleted again".to_string(),
+                Err(_) => format!(
+                    "the unanchored copy is comment {} and could not be deleted",
+                    comment.id
+                ),
+            },
+            None => "no copy of the comment is in the list".to_string(),
+        };
+        Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the server did not anchor the diff comment on submit request {id} at {file_label}:{} — it likely lacks the diff comment create parameters (openSUSE/open-build-service#20687); {rollback}",
+                anchor.diff_line_number
+            ),
+        ))
+    }
+
+    /// Delete comment `comment_id` (`DELETE /comment/:id`): the
+    /// server blanks a comment with replies and removes one
+    /// without. Requires credentials; without them the call fails
+    /// loudly before any request. Takes the caller's [`DryRun`]:
+    /// in dry-run the deletion is recorded in the plan and nothing
+    /// is sent. Success is the `<status code="ok"/>` body: any
+    /// other body is a server error, never success.
+    pub fn delete_comment(&self, comment_id: u64, dry_run: &DryRun) -> Result<(), GeectlError> {
+        if comment_id == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a comment id is a positive number",
+            ));
+        }
+        if !dry_run.allow(&format!("delete comment {comment_id}")) {
+            return Ok(());
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("cannot delete a comment without OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["comment", &comment_id.to_string()], &[]);
+        let response = self.http.delete(&url, &self.credentials)?;
+        if parse_status_ok(&response) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS comment delete response for comment {comment_id}"),
             ))
         }
     }
@@ -16158,6 +16455,146 @@ description</description>
             .add_comment("42", "looks good to me", None, &dry)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn diff_comment_anchor_names_its_file_exactly_once() {
+        assert!(DiffCommentAnchor::new(Some("vim.spec"), None, 3).is_ok());
+        assert!(DiffCommentAnchor::new(None, Some(0), 3).is_ok());
+        for (filename, index) in [(None, None), (Some("vim.spec"), Some(0))] {
+            let err = DiffCommentAnchor::new(filename, index, 3).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        let err = DiffCommentAnchor::new(Some(""), None, 3).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = DiffCommentAnchor::new(Some("vim.spec"), None, 3)
+            .unwrap()
+            .with_target("openSUSE:Factory", "")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = DiffCommentAnchor::new(Some("vim.spec"), None, 3)
+            .unwrap()
+            .with_action_id(0)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn add_diff_comment_posts_the_diff_parameters_and_verifies_the_anchor() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?target_project=openSUSE%3AFactory&target_package=vim&filename=vim.spec&diff_line_number=3&source_rev=abc&target_rev=def",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/comments/request/42",
+                "<comments request=\"42\"><comment who=\"user1\" when=\"2010-12-29T10:00:00\" id=\"7\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 3:\n\nthis line is wrong</comment></comments>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let anchor = DiffCommentAnchor::new(Some("vim.spec"), None, 3)
+            .unwrap()
+            .with_target("openSUSE:Factory", "vim")
+            .unwrap()
+            .with_revisions(Some("abc"), Some("def"))
+            .unwrap();
+        obs.add_diff_comment("42", "this line is wrong", &anchor, &DryRun::new(false))
+            .expect("diff comment posts anchored");
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "this line is wrong");
+        assert!(calls[0].2, "the comment is credentialed");
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn add_diff_comment_by_index_and_action_id_names_both() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?action_id=9&diff_file_index=0&diff_line_number=1",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/comments/request/42",
+                "<comments request=\"42\"><comment who=\"user1\" when=\"2010-12-29T10:00:00\" id=\"7\">Inline comment for target: 'openSUSE:Factory/vim', file: 'vim.spec', and line: 1:\n\nnoted</comment></comments>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let anchor = DiffCommentAnchor::new(None, Some(0), 1)
+            .unwrap()
+            .with_action_id(9)
+            .unwrap();
+        obs.add_diff_comment("42", "noted", &anchor, &DryRun::new(false))
+            .expect("diff comment posts anchored");
+        assert_eq!(
+            http.post_calls()[0].0,
+            "https://api.opensuse.org/comments/request/42?action_id=9&diff_file_index=0&diff_line_number=1"
+        );
+    }
+
+    #[test]
+    fn add_diff_comment_on_a_server_without_the_parameters_fails_and_rolls_back() {
+        // The old server ignores the diff parameters and posts a
+        // plain comment: the re-read shows it unanchored, the call
+        // fails, and the stray copy is deleted again.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/42?filename=vim.spec&diff_line_number=3",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/comments/request/42",
+                "<comments request=\"42\"><comment who=\"user1\" when=\"2010-12-29T10:00:00\" id=\"7\">this line is wrong</comment></comments>",
+            )
+            .with_delete(
+                "https://api.opensuse.org/comment/7",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let anchor = DiffCommentAnchor::new(Some("vim.spec"), None, 3).unwrap();
+        let err = obs
+            .add_diff_comment("42", "this line is wrong", &anchor, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("did not anchor"), "{err}");
+        assert!(err.to_string().contains("deleted again"), "{err}");
+        assert_eq!(
+            http.delete_calls(),
+            vec![("https://api.opensuse.org/comment/7".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn add_diff_comment_dry_run_records_the_plan_and_posts_nothing() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let anchor = DiffCommentAnchor::new(Some("vim.spec"), None, 3).unwrap();
+        obs.add_diff_comment("42", "this line is wrong", &anchor, &dry)
+            .expect("dry-run diff comment records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: diff comment on submit request 42 at vim.spec:3 (comment this line is wrong)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_comment_deletes_by_id() {
+        let http = FakeHttp::new().with_delete(
+            "https://api.opensuse.org/comment/7",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        obs.delete_comment(7, &DryRun::new(false))
+            .expect("comment deletes");
+        assert_eq!(
+            http.delete_calls(),
+            vec![("https://api.opensuse.org/comment/7".to_string(), true)]
+        );
+        let err = obs.delete_comment(0, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

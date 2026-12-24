@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-request-add-comment 1  "geectl-request-add-comment 0.5.0" 
 .SH NAME
-geectl\-request\-add\-comment \- Comment on a submit request, optionally as a reply to another comment
+geectl\-request\-add\-comment \- Comment on a submit request, optionally as a reply to another comment, or anchored to a diff position with `\-\-diff\-file`/`\-\-diff\-file\-index` and `\-\-diff\-line`
 .SH SYNOPSIS
-\fBgeectl request add\-comment\fR [\fB\-\-parent\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIID\fR> 
+\fBgeectl request add\-comment\fR [\fB\-\-parent\fR] [\fB\-\-diff\-file\fR] [\fB\-\-diff\-file\-index\fR] [\fB\-\-diff\-line\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-action\-id\fR] [\fB\-\-source\-rev\fR] [\fB\-\-target\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-comment\fR> <\fIID\fR> 
 .SH DESCRIPTION
-Comment on a submit request, optionally as a reply to another comment
+Comment on a submit request, optionally as a reply to another comment, or anchored to a diff position with `\-\-diff\-file`/`\-\-diff\-file\-index` and `\-\-diff\-line`
 .SH OPTIONS
 .TP
 \fB\-\-comment\fR \fI<COMMENT>\fR
@@ -14,6 +14,30 @@ The comment text. Values starting with `\-` are taken literally: the body may op
 .TP
 \fB\-\-parent\fR \fI<PARENT>\fR
 The comment being replied to, when this is a reply
+.TP
+\fB\-\-diff\-file\fR \fI<DIFF_FILE>\fR
+Anchor the comment to this file in the request diff. Needs `\-\-diff\-line`
+.TP
+\fB\-\-diff\-file\-index\fR \fI<DIFF_FILE_INDEX>\fR
+Anchor the comment to the file at this index in the request diff. Needs `\-\-diff\-line`
+.TP
+\fB\-\-diff\-line\fR \fI<DIFF_LINE>\fR
+The line in the diff file the comment is on
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+Target project of the request action the diff comment lands on. Needs `\-\-target\-package`; selects the action on a multi\-action request
+.TP
+\fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
+Target package of the request action the diff comment lands on. Needs `\-\-target\-project`
+.TP
+\fB\-\-action\-id\fR \fI<ACTION_ID>\fR
+Id of the request action the diff comment lands on, as rendered in the request XML
+.TP
+\fB\-\-source\-rev\fR \fI<SOURCE_REV>\fR
+Source revision the diff comment is made against, pinning the diff that was read
+.TP
+\fB\-\-target\-rev\fR \fI<TARGET_REV>\fR
+Target revision the diff comment is made against, pinning the diff that was read
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

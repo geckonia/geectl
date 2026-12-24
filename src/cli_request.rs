@@ -80,13 +80,13 @@ use crate::obs::request::validate_request_id;
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep,
     CreateRequestAction, CreateRequestOutcome, CreateRequestPayload, CveId, DeletePayload,
-    DeleteTarget, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident, FiledRequest,
-    ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
-    MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
-    ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
-    RequestPriority, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
-    RequestState, RequestStateInfo, ReviewState, ReviewTarget, RevisionSpec, SetBugownerPayload,
-    SourceLinkStatus, SrFiling, SrPayload,
+    DeleteTarget, DiffCommentAnchor, DryRun, FACTORY_PROJECT, FiledMaintenanceIncident,
+    FiledRequest, ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult,
+    FreshnessOutcome, MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload,
+    NoRecordedDevel, ObsClient, ReleasePayload, Request, RequestAction, RequestComment,
+    RequestHistory, RequestPriority, RequestReview, RequestSearch, RequestStaleness,
+    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget,
+    RevisionSpec, SetBugownerPayload, SourceLinkStatus, SrFiling, SrPayload,
 };
 use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
@@ -414,7 +414,7 @@ pub enum RequestCommand {
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         comment: String,
     },
-    /// Comment on a submit request, optionally as a reply to another comment.
+    /// Comment on a submit request, optionally as a reply to another comment, or anchored to a diff position with `--diff-file`/`--diff-file-index` and `--diff-line`.
     AddComment {
         /// The request id.
         id: String,
@@ -427,8 +427,32 @@ pub enum RequestCommand {
         )]
         body: String,
         /// The comment being replied to, when this is a reply.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["diff_file", "diff_file_index", "diff_line"])]
         parent: Option<String>,
+        /// Anchor the comment to this file in the request diff. Needs `--diff-line`.
+        #[arg(long, conflicts_with = "diff_file_index")]
+        diff_file: Option<String>,
+        /// Anchor the comment to the file at this index in the request diff. Needs `--diff-line`.
+        #[arg(long)]
+        diff_file_index: Option<u64>,
+        /// The line in the diff file the comment is on.
+        #[arg(long)]
+        diff_line: Option<u64>,
+        /// Target project of the request action the diff comment lands on. Needs `--target-package`; selects the action on a multi-action request.
+        #[arg(long, requires = "target_package")]
+        target_project: Option<String>,
+        /// Target package of the request action the diff comment lands on. Needs `--target-project`.
+        #[arg(long, requires = "target_project")]
+        target_package: Option<String>,
+        /// Id of the request action the diff comment lands on, as rendered in the request XML.
+        #[arg(long)]
+        action_id: Option<u64>,
+        /// Source revision the diff comment is made against, pinning the diff that was read.
+        #[arg(long)]
+        source_rev: Option<String>,
+        /// Target revision the diff comment is made against, pinning the diff that was read.
+        #[arg(long)]
+        target_rev: Option<String>,
     },
     /// File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user. Repeat `--also-submit-json` to file several submit actions as ONE multi-action request under the one `--description`, so lockstep packages land in one staging project instead of splitting across separate requests; every pair runs the same checks a single submit runs, and an omitted target resolves like the primary pair's.
     File {
@@ -1485,20 +1509,95 @@ pub fn run_with_reviewer_groups(
                 Ok((payload, text))
             })
         }
-        RequestCommand::AddComment { id, body, parent } => {
+        RequestCommand::AddComment {
+            id,
+            body,
+            parent,
+            diff_file,
+            diff_file_index,
+            diff_line,
+            target_project,
+            target_package,
+            action_id,
+            source_rev,
+            target_rev,
+        } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The diff flags are one anchor: a line with its file,
+            // and the selectors only mean anything on an anchored
+            // comment. Refuse a partial anchor before any client
+            // work, so a mistyped flag never posts unanchored.
+            let anchor = match (diff_line, &diff_file, diff_file_index) {
+                (Some(line), file, index) => {
+                    let mut anchor = DiffCommentAnchor::new(file.as_deref(), index, line)?;
+                    if let (Some(project), Some(package)) = (&target_project, &target_package) {
+                        anchor = anchor.with_target(project, package)?;
+                    }
+                    if let Some(action_id) = action_id {
+                        anchor = anchor.with_action_id(action_id)?;
+                    }
+                    Some(anchor.with_revisions(source_rev.as_deref(), target_rev.as_deref())?)
+                }
+                (None, None, None) => {
+                    if target_project.is_some()
+                        || action_id.is_some()
+                        || source_rev.is_some()
+                        || target_rev.is_some()
+                    {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "the diff comment selectors need --diff-line with --diff-file or --diff-file-index",
+                        ));
+                    }
+                    None
+                }
+                _ => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "a diff comment needs --diff-line with --diff-file or --diff-file-index",
+                    ));
+                }
+            };
             with_client(debug, instance, |client| {
-                client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
+                let diff = match &anchor {
+                    Some(anchor) => {
+                        client.add_diff_comment(&id, &body, anchor, &dry_run)?;
+                        Some(json!({
+                            "file": anchor.filename,
+                            "file_index": anchor.diff_file_index,
+                            "line": anchor.diff_line_number,
+                            "target_project": anchor.target_project,
+                            "target_package": anchor.target_package,
+                            "action_id": anchor.action_id,
+                            "source_rev": anchor.source_rev,
+                            "target_rev": anchor.target_rev,
+                        }))
+                    }
+                    None => {
+                        client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
+                        None
+                    }
+                };
                 let mut payload = json!({
                     "id": request_id_json(&id),
                     "body": body,
+                    "diff": diff,
                     "dry_run": dry_run.enabled(),
                 });
                 add_plan(&mut payload, &dry_run);
-                let text = if dry_run.enabled() {
-                    format!("dry-run: would comment on request {id}: {body}")
-                } else {
-                    format!("commented on request {id}: {body}")
+                let text = match (&anchor, dry_run.enabled()) {
+                    (Some(anchor), true) => format!(
+                        "dry-run: would diff-comment on request {id} at line {}: {body}",
+                        anchor.diff_line_number
+                    ),
+                    (Some(anchor), false) => format!(
+                        "diff-commented on request {id} at line {}: {body}",
+                        anchor.diff_line_number
+                    ),
+                    (None, true) => {
+                        format!("dry-run: would comment on request {id}: {body}")
+                    }
+                    (None, false) => format!("commented on request {id}: {body}"),
                 };
                 Ok((payload, text))
             })
@@ -6732,6 +6831,49 @@ mod tests {
             cli.command,
             RequestCommand::AddComment { body, .. } if body == "noted"
         ));
+    }
+
+    #[test]
+    fn clap_add_comment_parses_the_diff_anchor_flags() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "add-comment",
+            "42",
+            "--comment",
+            "this line is wrong",
+            "--diff-file",
+            "vim.spec",
+            "--diff-line",
+            "3",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "vim",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            RequestCommand::AddComment {
+                diff_file: Some(ref file),
+                diff_line: Some(3),
+                ..
+            } if file == "vim.spec"
+        ));
+        // A reply and a diff anchor are different comment shapes.
+        assert!(
+            TestCli::try_parse_from([
+                "geectl",
+                "add-comment",
+                "42",
+                "--comment",
+                "noted",
+                "--parent",
+                "1",
+                "--diff-line",
+                "3",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
