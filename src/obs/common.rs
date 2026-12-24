@@ -20,7 +20,7 @@ use crate::xml::xml_attr_blank;
 use crate::xml::xml_attr_names;
 use crate::xml::xml_content_blank;
 use crate::xml::xml_descendant_spans;
-use crate::xml::xml_element_end;
+use crate::xml::xml_element_span;
 use crate::xml::xml_unescape;
 
 /// The OBS API base (production).
@@ -734,7 +734,7 @@ pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
             rest = after_tag;
             continue;
         }
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag_has_duplicate_attr(&format!("<request{tag}>")) {
             return None;
@@ -783,9 +783,10 @@ pub(crate) fn parse_request_ids(body: &str) -> Option<Vec<String>> {
             rest = after_tag;
             continue;
         }
-        // The tag ends at the first `>`: an unterminated request tag
+        // The tag ends at the first `>` outside a quoted value: an
+        // unterminated request tag
         // is a malformed collection, not a skippable element.
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         if tag_has_duplicate_attr(&format!("<request{}>", &after_tag[..end])) {
             return None;
         }
@@ -892,9 +893,10 @@ pub(crate) fn parse_request_ids_with_creators(
             rest = after_tag;
             continue;
         }
-        // The tag ends at the first `>`: an unterminated request tag
+        // The tag ends at the first `>` outside a quoted value: an
+        // unterminated request tag
         // is a malformed collection, not a skippable element.
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag_has_duplicate_attr(&format!("<request{tag}>")) {
             return None;
@@ -991,7 +993,7 @@ pub(crate) fn matching_action_target_package(
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             // An action tag with no closing `>` is truncated.
             return None;
         };
@@ -1063,9 +1065,10 @@ pub(crate) fn parse_request_ids_with_targets(
             rest = after_tag;
             continue;
         }
-        // The tag ends at the first `>`: an unterminated request tag
+        // The tag ends at the first `>` outside a quoted value: an
+        // unterminated request tag
         // is a malformed collection, not a skippable element.
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag_has_duplicate_attr(&format!("<request{tag}>")) {
             return None;
@@ -1120,7 +1123,7 @@ pub(crate) fn request_block_matches_action(
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             // An action tag with no closing `>` is truncated.
             return None;
         };
@@ -1241,15 +1244,18 @@ pub(crate) fn tag_attr_names(element: &str) -> Vec<String> {
 /// matched exactly, quoted: `<data name="target_project">` does not
 /// match a search for `project`.
 pub(crate) fn status_data(body: &str, name: &str) -> Option<String> {
-    let open = format!("<data name=\"{name}\">");
-    let pos = body.find(&open)?;
-    let after = &body[pos + open.len()..];
-    let end = after.find("</data>")?;
-    let value = &after[..end];
+    // Read through the shared element walk: a `<data>` hidden in
+    // a comment is not found, and a close tag inside a comment
+    // does not truncate the value. The name attribute matches
+    // exactly, so `target_project` never matches `project`.
+    let found = elements(body, "data").ok()?;
+    let (_, value) = found
+        .into_iter()
+        .find(|(open, _)| tag_attr(open, "name").as_deref() == Some(name))?;
     if value.is_empty() {
         return None;
     }
-    Some(value.to_string())
+    Some(value)
 }
 
 /// True when `body` is a `<status code="invoked"/>` document: the
@@ -1348,9 +1354,14 @@ pub(crate) fn malformed_xml_document(body: &str, root: &str, kind: &str) -> Geec
     } else {
         preview
     };
+    let kind = if kind.is_empty() {
+        String::new()
+    } else {
+        format!("{kind} ")
+    };
     GeectlError::new(
         ErrorKind::ServerError,
-        format!("unexpected OBS {kind} response: not a <{root}> document; received: {received}"),
+        format!("unexpected OBS {kind}response: not a <{root}> document; received: {received}"),
     )
 }
 
@@ -1429,17 +1440,21 @@ pub(crate) fn open_xml_document<'a>(
     if open_tag.trim_end().ends_with('/') {
         return Err(malformed());
     }
-    let close_tag = format!("</{root}>");
-    let Some(close) = after_tag.find(close_tag.as_str()) else {
+    // The close is the root's own: the shared element walk counts
+    // nesting of the root's name and reads through comments and
+    // CDATA, so a nested element of the same name, or a close tag
+    // inside a comment, does not end the document early.
+    let Some((close_start, elem_end)) = xml_element_span(body, 0, root) else {
         return Err(malformed());
     };
     // Nothing but whitespace may follow the closing tag.
-    if !after_tag[close + close_tag.len()..].trim().is_empty() {
+    if !body[elem_end..].trim().is_empty() {
         return Err(malformed());
     }
+    let inner_start = open_prefix.len() + end + 1;
     Ok(OpenXmlDocument {
         open_tag,
-        inner: Some(&after_tag[..close]),
+        inner: Some(&body[inner_start..close_start]),
     })
 }
 
@@ -1503,30 +1518,21 @@ pub(crate) fn filter_history(
 /// None when there is none. The text is XML-unescaped. A
 /// self-closing `<tag/>` carries no text and reads as None. A whitespace-only value reads as absent, like a blank attribute: one blank rule per field kind, on the unescaped value — NBSP is character data here, not whitespace.
 pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let mut rest = block;
-    while let Some(pos) = rest.find(&open) {
-        let after_tag = &rest[pos + open.len()..];
-        let first = after_tag.chars().next()?;
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let end = find_tag_end(after_tag)?;
-        let open_text = &after_tag[..end];
-        if open_text.trim_end().ends_with('/') {
-            return None;
-        }
-        let inner = &after_tag[end + 1..];
-        let close = format!("</{tag}>");
-        let close_pos = inner.find(&close)?;
-        let text = xml_unescape(&inner[..close_pos]);
-        if xml_content_blank(&text) {
-            return None;
-        }
-        return Some(text);
+    // The first element through the shared walk: hidden in a
+    // comment it is not found, a close tag inside a comment or
+    // CDATA does not truncate it, and a nested element of the
+    // same name reads whole. An unterminated element carries
+    // no text to read.
+    let spans = xml_descendant_spans(block, tag).ok()?;
+    let &(_, tag_end, close_start, _, self_closing) = spans.first()?;
+    if self_closing {
+        return None;
     }
-    None
+    let text = xml_unescape(&block[tag_end..close_start]);
+    if xml_content_blank(&text) {
+        return None;
+    }
+    Some(text)
 }
 
 /// The text of the single `<tag>...</tag>` element in `block`, or
@@ -1575,7 +1581,7 @@ pub(crate) fn elements(block: &str, tag: &str) -> Result<Vec<(String, String)>, 
     };
     let spans = xml_descendant_spans(block, tag).map_err(|_| malformed())?;
     let mut out = Vec::new();
-    for &(start, tag_end, elem_end, self_closing) in &spans {
+    for &(start, tag_end, close_start, _elem_end, self_closing) in &spans {
         // The opening-tag text starts past `<tag`, as before: the
         // callers read attributes out of it.
         let open = &block[start + 1 + tag.len()..tag_end - 1];
@@ -1583,12 +1589,8 @@ pub(crate) fn elements(block: &str, tag: &str) -> Result<Vec<(String, String)>, 
             out.push((open.to_string(), String::new()));
             continue;
         }
-        // The inner text runs to the element's own close tag: the
-        // last `<` in the span, since nothing follows the close.
-        let close_start = block[start..elem_end]
-            .rfind('<')
-            .map(|rel| start + rel)
-            .unwrap_or(elem_end);
+        // The inner text runs to the element's own close tag,
+        // as the shared walk located it.
         out.push((open.to_string(), block[tag_end..close_start].to_string()));
     }
     Ok(out)
@@ -1636,52 +1638,19 @@ pub(crate) fn meta_envelope<'a>(
     body: &'a str,
     root: &str,
 ) -> Result<(String, &'a str), GeectlError> {
-    let malformed = || {
+    // The shared envelope: prolog skipped, opening tag ends at the
+    // first `>` outside a quoted attribute value, a self-closing
+    // root carries no inner text and nothing may follow it, and
+    // the close is the root's own (nested elements of the same
+    // name read whole).
+    let doc = open_xml_document(body, root, "meta").map_err(|_| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!("unexpected OBS meta response: not a <{root}> document"),
         )
-    };
-    let body = body.trim();
-    let open = format!("<{root}");
-    let Some(after_open) = body.strip_prefix(&open) else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<packages>` is not a package
-    // element. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = after_open[..end].to_string();
-    if open_tag.trim_end().ends_with('/') {
-        return Ok((open_tag, ""));
-    }
-    let inner_start = open.len() + end + 1;
-    // The close is the root's own: nested elements of the same name
-    // read whole, so the search counts nesting instead of stopping
-    // at the first close tag — a nested element of the root's name
-    // is an unmodeled child the gate skips, not the end of the
-    // document.
-    let Some(elem_end) = xml_element_end(body, 0, root) else {
-        return Err(malformed());
-    };
-    // Nothing but whitespace may follow the closing tag.
-    if !body[elem_end..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let close_start = body[inner_start..elem_end]
-        .rfind('<')
-        .map(|rel| inner_start + rel)
-        .unwrap_or(elem_end);
-    Ok((open_tag, &body[inner_start..close_start]))
+    })?;
+    Ok((doc.open_tag.to_string(), doc.inner.unwrap_or_default()))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2130,6 +2099,14 @@ mod tests {
             parse_request_ids("<collection matches=\"1\"><request id=\"abc\" /></collection>"),
             None
         );
+        // A `>` inside a quoted attribute value does not end the
+        // request tag early and drop the id after it.
+        assert_eq!(
+            parse_request_ids(
+                "<collection matches=\"1\"><request creator=\"a>b\" id=\"1398492\" /></collection>"
+            ),
+            Some(vec!["1398492".to_string()])
+        );
         // The id is read from inside the request tag: the attribute
         // order does not matter, and either quote style works.
         assert_eq!(
@@ -2264,6 +2241,28 @@ mod tests {
         assert_eq!(
             element_text("<title>\u{a0}</title>", "title").as_deref(),
             Some("\u{a0}")
+        );
+    }
+
+    #[test]
+    fn element_text_and_status_data_read_past_commented_closes() {
+        // A close tag inside a comment does not truncate the
+        // value, and an element hidden in a comment is not found.
+        assert_eq!(
+            element_text("<error><!-- </error> -->boom</error>", "error").as_deref(),
+            Some("<!-- </error> -->boom")
+        );
+        assert_eq!(
+            element_text("<!-- <error>hidden</error> -->", "error"),
+            None
+        );
+        assert_eq!(
+            status_data(
+                "<status><data name=\"target_project\"><!-- </data> -->home:foo</data></status>",
+                "target_project"
+            )
+            .as_deref(),
+            Some("<!-- </data> -->home:foo")
         );
     }
 
@@ -3030,6 +3029,17 @@ mod tests {
         assert_eq!(inner, "<!-- </project> --><title>t</title>");
         // An unclosed root is still malformed, not a shorter inner.
         assert!(meta_envelope("<project name=\"p\"><title>t</title>", "project").is_err());
+        // A `>` inside a quoted attribute value does not end the
+        // opening tag, and nothing may follow a self-closing root.
+        let (tag, inner) = meta_envelope(
+            "<project name=\"a>b\"><title>t</title></project>",
+            "project",
+        )
+        .unwrap();
+        assert_eq!(tag, " name=\"a>b\"");
+        assert_eq!(inner, "<title>t</title>");
+        assert!(meta_envelope("<project/>junk", "project").is_err());
+        assert!(meta_envelope("<project / >", "project").is_err());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::obs_name::{
     valid_obs_name,
 };
 use crate::url::build_url;
+use crate::xml::find_tag_end;
 use crate::xml::xml_unescape;
 
 /// Refuse a write into a maintained product: the target project
@@ -360,7 +361,7 @@ pub(crate) fn parse_maintained_instances(body: &str) -> Option<Vec<MaintainedIns
             rest = after_tag;
             continue;
         }
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag_has_duplicate_attr(&format!("<package{tag}>")) {
             return None;
@@ -480,7 +481,7 @@ pub(crate) fn parse_maintenance_branch_result(body: &str) -> Option<MaintenanceB
             rest = after_tag;
             continue;
         }
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag.trim_end().ends_with('/') {
             // Self-closing: no value to read; skip the element.
@@ -548,7 +549,7 @@ pub(crate) fn parse_create_maintenance_incident_result(
             rest = after_tag;
             continue;
         }
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag.trim_end().ends_with('/') {
             // Self-closing: no value to read; skip the element.

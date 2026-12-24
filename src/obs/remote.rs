@@ -100,6 +100,7 @@ use crate::xml::scan_tag;
 use crate::xml::strip_xml_misc_around_root;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
+use crate::xml::xml_descendant_spans;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
@@ -428,8 +429,9 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
             "unexpected OBS token list response".to_string(),
         )
     };
+    let doc = open_xml_document(body, "directory", "token list").map_err(|_| unexpected())?;
     let mut tokens = Vec::new();
-    for element in xml_elements(body, "entry")? {
+    for element in xml_elements(doc.inner.unwrap_or_default(), "entry")? {
         let (tag, _) = xml_split_element(element, "entry");
         let attr = |name: &str| xml_attr(tag, name);
         let id = attr("id")
@@ -935,7 +937,9 @@ fn staged_revision_ok(body: &str) -> bool {
 /// unterminated-tag rule, and the duplicate rule live once.
 struct ServiceinfoTag<'a> {
     element: &'a str,
-    after_open: &'a str,
+    /// The inner XML of a paired element, as the shared walk
+    /// bounds it; None for a self-closing element.
+    inner: Option<&'a str>,
 }
 
 /// Refuse a second `<tag>` element in `rest`, the body after the
@@ -969,32 +973,35 @@ fn find_serviceinfo<'a>(
     body: &'a str,
     malformed: &impl Fn() -> GeectlError,
 ) -> Result<Option<ServiceinfoTag<'a>>, GeectlError> {
-    let mut rest = body;
-    while let Some(pos) = rest.find("<serviceinfo") {
-        let after_tag = &rest[pos + "<serviceinfo".len()..];
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        // The open tag ends at the first `>` outside a quoted
-        // attribute value: an unterminated serviceinfo is a malformed
-        // body, not a skippable element.
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let after_open = &after_tag[end + 1..];
-        refuse_second_element(after_open, "serviceinfo", malformed)?;
-        return Ok(Some(ServiceinfoTag {
-            element: &after_tag[..end],
-            after_open,
-        }));
+    // Through the shared walk: a serviceinfo hidden in a
+    // comment or CDATA is not the listing's service state, and
+    // a hidden second one does not refuse a real one. A second
+    // real one — beside the first or nested inside it — is
+    // malformed, as is an unterminated one.
+    let spans = xml_descendant_spans(body, "serviceinfo").map_err(|_| malformed())?;
+    let Some(&(start, tag_end, close_start, _, self_closing)) = spans.first() else {
+        return Ok(None);
+    };
+    if spans.len() > 1 {
+        return Err(malformed());
     }
-    Ok(None)
+    let inner = if self_closing {
+        None
+    } else {
+        Some(&body[tag_end..close_start])
+    };
+    if let Some(inner) = inner
+        && !xml_descendant_spans(inner, "serviceinfo")
+            .map_err(|_| malformed())?
+            .is_empty()
+    {
+        return Err(malformed());
+    }
+    Ok(Some(ServiceinfoTag {
+        element: &body[start + 1 + "serviceinfo".len()..tag_end - 1],
+        inner,
+    }))
 }
-
 /// Read the `code` of a `<serviceinfo>` open tag as a `ServiceCode`.
 /// An absent or unknown code is malformed, not a state to guess at:
 /// the commit path must not refresh the base mid-run on a code it
@@ -1304,51 +1311,24 @@ pub(crate) fn parse_directory_named(
                 Some(_) => return Err(malformed()),
                 None => None,
             };
-            let error = if element.trim_end().ends_with('/') {
-                None
-            } else {
-                let after_open = tag.after_open;
-                let Some(close_pos) = after_open.find("</serviceinfo>") else {
-                    return Err(malformed());
-                };
-                let inner_si = &after_open[..close_pos];
-                let error = element_text(inner_si, "error");
-                // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped.
-                if error.is_none() {
-                    let mut rest = inner_si;
-                    let mut seen_error = false;
-                    while let Some(pos) = rest.find("<error") {
-                        let after = &rest[pos + "<error".len()..];
-                        let Some(first) = after.chars().next() else {
-                            return Err(malformed());
-                        };
-                        if !(first.is_whitespace() || first == '/' || first == '>') {
-                            rest = after;
-                            continue;
-                        }
-                        if seen_error {
+            let error = match tag.inner {
+                None => None,
+                Some(inner_si) => {
+                    let error = element_text(inner_si, "error");
+                    // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped. The walk bounds each error element, so one hidden in a comment is not an error element at all.
+                    if error.is_none() {
+                        let found = elements(inner_si, "error").map_err(|_| malformed())?;
+                        if found.len() > 1
+                            || found.iter().any(|(tag, inner)| {
+                                !tag.trim_end().ends_with('/')
+                                    && !xml_content_blank(&xml_unescape(inner))
+                            })
+                        {
                             return Err(malformed());
                         }
-                        seen_error = true;
-                        let Some(gt) = find_tag_end(after) else {
-                            return Err(malformed());
-                        };
-                        if after[..gt].trim_end().ends_with('/') {
-                            rest = &after[gt..];
-                            continue;
-                        }
-                        // A paired tag: only a blank inner reads as failure without text; a text-carrying one behind a None first read must not be silently dropped.
-                        let Some(close) = after[gt + 1..].find("</error>") else {
-                            return Err(malformed());
-                        };
-                        let inner = &after[gt + 1..gt + 1 + close];
-                        if !xml_content_blank(&xml_unescape(inner)) {
-                            return Err(malformed());
-                        }
-                        rest = &after[gt + 1 + close + "</error>".len()..];
                     }
+                    error
                 }
-                error
             };
             Some(ServiceState {
                 code,
@@ -1680,24 +1660,14 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
         // Self-closing `<revisionlist/>`: no revisions.
         return Ok(Vec::new());
     };
+    // Each revision through the shared walk: one hidden in a
+    // comment is not an entry, and a close tag inside a comment
+    // does not truncate the block (dropping the fields after
+    // it). An unterminated revision is malformed.
+    let spans = xml_descendant_spans(inner, "revision").map_err(|_| malformed())?;
     let mut entries = Vec::new();
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<revision") {
-        let after_tag = &rest[pos + "<revision".len()..];
-        // The tag name must end here: `<revisions>` is not a
-        // revision element. The next character is whitespace, `/`,
-        // or `>`.
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let element = &after_tag[..end];
+    for &(start, tag_end, close_start, _, self_closing) in &spans {
+        let element = &inner[start + 1 + "revision".len()..tag_end - 1];
         let rev = match tag_attr(element, "rev") {
             Some(value) => value.parse::<u64>().map_err(|_| malformed())?,
             None => return Err(malformed()),
@@ -1706,11 +1676,11 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
             Some(value) => value.parse::<u64>().map_err(|_| malformed())?,
             None => return Err(malformed()),
         };
-        let inner = &after_tag[end + 1..];
-        let Some(close) = inner.find("</revision>") else {
-            return Err(malformed());
+        let block = if self_closing {
+            ""
+        } else {
+            &inner[tag_end..close_start]
         };
-        let block = &inner[..close];
         // A blank `<time>` is malformed, not absent: the field is typed (a unix timestamp), so a present-but-blank value is a broken server response.
         let time = match single_element_text(block, "time", "revision", "OBS history response")? {
             Some(value) => Some(value.trim().parse::<u64>().map_err(|_| malformed())?),
@@ -1743,7 +1713,6 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
                 "OBS history response",
             )?,
         });
-        rest = &inner[close + "</revision>".len()..];
     }
     Ok(entries)
 }
@@ -13266,6 +13235,10 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.list_tokens().unwrap(), Vec::new());
+        // A body that is not a <directory> document is an error,
+        // never an empty token list.
+        assert!(parse_token_list("").is_err());
+        assert!(parse_token_list("<status code=\"error\"/>").is_err());
     }
 
     #[test]
@@ -17677,6 +17650,45 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_reads_serviceinfo_error_past_a_commented_close() {
+        // A close tag inside a comment does not end the
+        // serviceinfo: the error after it is still read.
+        let listing = parse_directory(
+            "<directory><serviceinfo code=\"failed\"><!-- </serviceinfo> --><error>boom</error></serviceinfo></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.serviceinfo.unwrap().error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn directory_listing_ignores_a_hidden_serviceinfo() {
+        // A commented-out serviceinfo is not the service state,
+        // and a hidden second one does not refuse a real one.
+        let listing = parse_directory(
+            "<directory><!-- <serviceinfo code=\"failed\"><error>boom</error></serviceinfo> --></directory>",
+        )
+        .unwrap();
+        assert!(listing.serviceinfo.is_none());
+        let listing = parse_directory(
+            "<directory><!-- <serviceinfo code=\"failed\"/> --><serviceinfo code=\"running\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.serviceinfo.unwrap().code,
+            crate::obs::ServiceCode::Running
+        );
+        // A second real one, nested or beside, is malformed.
+        assert!(parse_directory(
+            "<directory><serviceinfo code=\"running\"><serviceinfo code=\"failed\"/></serviceinfo></directory>"
+        )
+        .is_err());
+        assert!(parse_directory(
+            "<directory><serviceinfo code=\"running\"/><serviceinfo code=\"failed\"/></directory>"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn directory_listing_rejects_an_unclosed_serviceinfo_error() {
         assert!(
             parse_directory(
@@ -20021,6 +20033,22 @@ mod tests {
             parse_history("<revisionlist><revision rev=\"1\" vrev=\"1\"></revisionlist>").is_err()
         );
         assert!(parse_history("<revisionlist/>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_history_reads_fields_past_a_commented_close() {
+        // A close tag inside a comment does not truncate the
+        // revision block: the fields after it are still read,
+        // and a commented-out revision is not an entry.
+        let entries = parse_history(
+            "<revisionlist><!-- <revision rev=\"9\" vrev=\"9\"/> --><revision rev=\"1\" vrev=\"1\"><!-- </revision> --><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5></revision></revisionlist>",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].srcmd5.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
     }
 
     #[test]
