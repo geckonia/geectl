@@ -20,7 +20,7 @@ or performance characteristic of the executable.
 
 | Pair | Design parameter | Implementation |
 | --- | --- | --- |
-| FR1 / DP1 | Native grammar and compatibility translation | [Cli, Command](../src/cli.rs), [osc shim](../src/osc_shim.rs), [real_main_osc](../src/main.rs) |
+| FR1 / DP1 | Native grammar and compatibility translation | [Cli, Command](../src/cli.rs), [osc shim](../src/osc_shim.rs), [real_main_osc](../src/cli_dispatch.rs) |
 | FR2 / DP2 | Endpoint precedence and instance-specific identity selection | [effective_config](../src/config.rs), [credential selection](../src/auth.rs), [obs_client](../src/cli_working_copy.rs) |
 | FR3 / DP3 | Source selection, revision compatibility and handle interpretation | [package_scmsync_with_obsinfo](../src/obs/remote.rs), [checkout](../src/working_copy.rs), [request handles](../src/pull_request_handle.rs) |
 | FR4 / DP4 | Reads and decoding for an already addressed object, including discovery data | [list_files and scmsync_from_obsinfo](../src/obs/remote.rs), [build results](../src/obs/build.rs), [Gitea reads](../src/gitea.rs) |
@@ -28,7 +28,7 @@ or performance characteristic of the executable.
 | FR6 / DP6 | Candidate preparation, validation rules and build checks | [validate](../crates/opensuse-source-validator/src/changelog/validate.rs), [forward_check](../src/obs/forward_check.rs), [build](../src/local_build.rs), [run_pre_push_gate](../src/working_copy.rs) |
 | FR7 / DP7 | Plan versus execute decision and target guards | [DryRun::allow](../src/obs/types.rs), [target refusals](../src/obs/maintenance.rs) |
 | FR8 / DP8 | Backend write protocol and state transition | [commit_obs and commit_git](../src/working_copy.rs), [change_state](../src/obs/request.rs), [pull requests](../src/pull_request.rs), [maintenance](../src/obs/maintenance.rs) |
-| FR9 / DP9 | Result presentation, error identity, stream and exit mapping | [main](../src/main.rs), [error store](../src/error.rs), [diagnostics](../src/debug.rs) |
+| FR9 / DP9 | Result presentation, error identity, stream and exit mapping | [cli_dispatch](../src/cli_dispatch.rs), [output](../src/output.rs), [error store](../src/error.rs), [diagnostics](../src/debug.rs) |
 | FR10 / DP10 | Eligible retries, confirmation by read-back and spacing of attempts | [post_changestate_with_retry](../src/obs/request.rs), [transport retry policy](../src/http.rs) |
 | FR11 / DP11 | Retry admission budget, request timeouts and resource limits | [change_state](../src/obs/request.rs), [HTTP limits](../src/http.rs), [cache eviction](local-build-design.md) |
 

@@ -2,14 +2,14 @@
 
 State: the debug channel exists; text rendering exists for every command.
 
-`src/main.rs` is a thin CLI over the library. Global `--format` flag (JSON default, text alternative) plus the debug flags (`--debug`, `--debug-body`). Errors go to stderr in the selected format (JSON payload by default, `error:`/`remediation:` lines in text mode). The debug channel is the `log` crate facade with a bespoke backend in `src/debug.rs`, fed by the global flags and `GEECTL_DEBUG=1`. One command tree covers both backends (git and OBS).
+`src/main.rs` is a thin binary entry over the library dispatch (`src/cli_dispatch.rs`, internal to the crate): parsing, command dispatch, and rendering live there, not in the binary. Global `--format` flag (JSON default, text alternative) plus the debug flags (`--debug`, `--debug-body`). Errors go to stderr in the selected format (JSON payload by default, `error:`/`remediation:` lines in text mode). The debug channel is the `log` crate facade with a bespoke backend in `src/debug.rs`, fed by the global flags and `GEECTL_DEBUG=1`. One command tree covers both backends (git and OBS).
 
 ## The decision, up front
 
 Stdout carries the result payload and nothing else. Everything a human reads while debugging or running a command by hand goes to stderr, or to the text rendering of that payload.
 
 **Debug: one channel.** A global `--debug` flag plus a `GEECTL_DEBUG=1` environment variable, both feeding a single channel in the library — the `log` facade with a bespoke backend — writing human-readable lines to stderr. One level. The channel carries what a run did — HTTP attempts, retries and budgets, library decision points. Bodies print only behind `--debug-body`.
-**Text: one obligation per command.** Every CLI command returns `(payload, text)` — the JSON payload and a human rendering of the same data — and the type enforces it. Text stays opt-in via `--format text`. A persistent opt-in comes from config / env instead (decision 2).
+**Text: one obligation per command.** Every CLI command returns a `CommandOutput` (`src/output.rs`) — the JSON payload, a human rendering of the same data, and the outcome exit code — and the type enforces it. Text stays opt-in via `--format text`. A persistent opt-in comes from config / env instead (decision 2).
 
 ## 1. The debug channel
 
@@ -83,14 +83,14 @@ Debug output is identical in both modes.
 
 ### The obligation, enforced by the type
 
-Every CLI command returns `(payload, text)` — the JSON payload and a
-human rendering of the same data — as `run()` does for
-`version` and `config`. **The pair is the enforcement:** the type system enforces the renderer: every command handler returns `(payload, text)`.
+Every CLI command returns a `CommandOutput` — the JSON payload, a
+human rendering of the same data, and the outcome exit code — as
+dispatch does for `version` and `config`. **The type is the enforcement:** the type system enforces the renderer: every command handler returns a `CommandOutput`, so a payload and its rendering cannot be separated or re-paired, and a non-clean outcome carries its code with it.
 
 Consequences:
 
 **Text renderers ship with their command.**
-**The renderer lives in the binary (`src/main.rs`).** The library returns typed data; rendering is a presentation concern of the CLI. The library stays format-agnostic.
+**The renderer lives in the CLI layer (`src/cli_dispatch.rs` and the `cli_*` handlers, internal to the crate).** The library operations return typed data; rendering is a presentation concern of the CLI layer, and dispatch renders the selected format on the single exit path. The typed library surface stays format-agnostic.
 **Tests for both.** A JSON test (existing pattern) plus a text test (render the fixture payload, assert the lines). A third test asserts the two agree on identifying fields: every id, name, and revision the renderer carries appears in the text rendering; fields listed as documented omissions are exempt. (See Test story.)
 
 ### Shape rules (the renderer contract)
@@ -180,8 +180,8 @@ The library operations behind it (`show_request`,
 `build` reads, … — the command surface exposes a thin subset). The text renderers ride
 on that work:
 
-**One subcommand per operation (or per operation group), thin over the library.** Every leaf command returns `(payload, text)`.
-**The (payload, text) pair is the command handler's return type.**
+**One subcommand per operation (or per operation group), thin over the library.** Every leaf command returns a `CommandOutput`.
+**`CommandOutput` (payload, text, outcome exit code) is the command handler's return type.**
 **Text reads the library only.** A renderer needing a field outside the library's return is a library gap, filed as such.
 
 ## Errors (shared)
@@ -205,7 +205,7 @@ Error rendering (decision 3): text mode renders `error:` + `remediation:` lines;
 
 **Debug lines pasted with secrets.** The sink takes pre-formed lines, and the redaction test asserts every debug line is credential-free. A URL carrying a credential as a query parameter is a bug: the transport guard forbids credentials over cleartext, and credentials travel in headers. A debug line printing such a URL surfaces the bug.
 **Debug noise drowning the signal.** One level prints everything; a chatty command (a search fanning out per-file GETs, the `revision_patch` / `project_diff` fan-outs) produces many lines. One line per event, and the channel is off by default.
-**Text renderers drifting from JSON.** The identifying-fields agreement test and the pair return type pin the two together — the renderer sits in the same function as the payload. Free-text fields omitted from text by design (rule 1) are documented per renderer.
+**Text renderers drifting from JSON.** The identifying-fields agreement test and the `CommandOutput` return type pin the two together — the renderer sits in the same function as the payload. Free-text fields omitted from text by design (rule 1) are documented per renderer.
 **Scope creep into a logging framework.** The channel is one level on stderr, through the `log` facade to the minimal bespoke backend.
 
 ## Decisions

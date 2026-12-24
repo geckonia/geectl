@@ -466,14 +466,27 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
     // (`%if 0`) lines still count here, unlike the Release scan:
     // a dead Patch tag reserves its number and a dead section or
     // `%autosetup` refuses, so placement never trusts a branch
-    // the scanner cannot prove rpm takes.
+    // the scanner cannot prove rpm takes. Directive case is
+    // normalized by the scanner for every compare below; the
+    // `%prep` / `%autosetup` the patch relies on must still be
+    // the exact token, with no macro suffix to expand into
+    // arguments that skip the patch.
     for scanned in super::PreambleScanner::new(spec.as_bytes()) {
         let line = std::str::from_utf8(scanned.line).unwrap_or_default();
         let trimmed = line.trim_ascii();
+        // Until an exact `%autosetup` proves the patch applies,
+        // a comment ending in a backslash may swallow the next
+        // boundary or tag: refuse rather than guess which
+        // reading rpm takes.
+        if scanned.comment_continuation && !autosetup {
+            return Err(invalid(
+                "a comment ending in a backslash makes patch placement ambiguous",
+            ));
+        }
         if scanned.skipped || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let directive = scanned.directive;
+        let directive = scanned.directive.as_slice();
         let conditional_depth = scanned.conditional_depth;
         if matches!(directive, b"%include" | b"%patchlist") {
             return Err(invalid(
@@ -490,7 +503,12 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
             insertion = Some(scanned.start);
         }
         if directive == b"%prep" {
-            if prep || autosetup || conditional_depth != 0 {
+            if scanned.truncated
+                || !scanned.raw_directive.eq_ignore_ascii_case(b"%prep")
+                || prep
+                || autosetup
+                || conditional_depth != 0
+            {
                 return Err(invalid(
                     "conditional or multiple %prep sections make patch placement ambiguous",
                 ));
@@ -505,6 +523,8 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
             in_preamble = directive == b"%package";
         } else if prep {
             if directive != b"%autosetup"
+                || scanned.truncated
+                || !scanned.raw_directive.eq_ignore_ascii_case(b"%autosetup")
                 || autosetup
                 || conditional_depth != 0
                 || line
@@ -648,6 +668,71 @@ mod tests {
         let dead = SPEC.replace(
             "%description\n",
             "%if 0\nPatch99: dead.patch\n%endif\n%description\n",
+        );
+        let updated = patch_spec(&dead, "fix.patch", "1").unwrap();
+        assert!(updated.contains("Patch100: fix.patch\n"), "{updated}");
+    }
+
+    #[test]
+    fn patch_placement_refuses_macro_suffixed_prep_and_autosetup() {
+        // The scanner truncates a directive at a second `%` so a
+        // section boundary still reads as the section, but prep
+        // and autosetup are relied on to apply the patch: a macro
+        // suffix can expand to arguments that skip it, so only
+        // the exact token counts.
+        for ambiguous in [
+            SPEC.replace("%autosetup -p1", "%autosetup%{?foo:-N} -p1"),
+            SPEC.replace("%prep\n", "%prep%{?foo}\n"),
+        ] {
+            assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
+        }
+    }
+
+    #[test]
+    fn patch_placement_refuses_comment_continuation_before_autosetup() {
+        // A comment ending in a backslash may swallow the next
+        // physical line; placement refuses rather than guess
+        // whether the section boundary after it is real.
+        for ambiguous in [
+            SPEC.replace("%description\n", "# comment \\\n%description\n"),
+            SPEC.replace("%prep\n", "# comment \\\n%prep\n"),
+        ] {
+            assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
+        }
+    }
+
+    #[test]
+    fn patch_placement_normalizes_directive_case() {
+        // One classification rules every consumer: directive
+        // case is normalized in the shared scanner, so the
+        // refusal, section, and prep/autosetup compares all
+        // read the same directive.
+        for ambiguous in [
+            SPEC.replace("%description\n", "%Include other.inc\n%description\n"),
+            SPEC.replace("%description\n", "%PatchList\n%description\n"),
+        ] {
+            assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
+        }
+        // A subpackage Patch tag reserves its number whatever
+        // case %package carries: no duplicate Patch5.
+        let subpackage = SPEC.replace(
+            "%description\n",
+            "%PACKAGE foo\nPatch5: sub.patch\n%description\n",
+        );
+        let updated = patch_spec(&subpackage, "fix.patch", "1").unwrap();
+        assert!(updated.contains("Patch6: fix.patch\n"), "{updated}");
+        // %PREP / %AutoSetup are the prep section and its
+        // autosetup, not an ambiguous shape.
+        let upper = SPEC
+            .replace("%prep\n", "%PREP\n")
+            .replace("%autosetup -p1", "%AutoSetup -p1");
+        let updated = patch_spec(&upper, "fix.patch", "1").unwrap();
+        assert!(updated.contains("Patch5: fix.patch\n"), "{updated}");
+        // Conditional directives normalize too: a dead Patch
+        // tag inside %IF 0 still reserves its number.
+        let dead = SPEC.replace(
+            "%description\n",
+            "%IF 0\nPatch99: dead.patch\n%ENDIF\n%description\n",
         );
         let updated = patch_spec(&dead, "fix.patch", "1").unwrap();
         assert!(updated.contains("Patch100: fix.patch\n"), "{updated}");
