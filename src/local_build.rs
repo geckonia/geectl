@@ -578,10 +578,12 @@ pub struct BuildRecord {
     pub root_reused: bool,
     /// True when `--clean` was forced by the rerun-after-failure
     /// rule rather than passed: the previous build record in this
-    /// root read `failed`, so this run wiped the root before
-    /// building. False when `--clean` was passed explicitly, when
-    /// the previous build was green, and when there was no previous
-    /// record. On a dry run it names the wipe the plan would do.
+    /// root read `failed` — or was corrupt (present but
+    /// unreadable or unparsable, so its verdict is unknown) — so
+    /// this run wiped the root before building. False when
+    /// `--clean` was passed explicitly, when the previous build
+    /// was green, and when there was no previous record. On a dry
+    /// run it names the wipe the plan would do.
     #[serde(default)]
     pub clean_forced: bool,
     /// True when the build ran in a privileged container
@@ -1122,9 +1124,6 @@ pub struct RootMarker {
     pub invocation: bool,
 }
 
-/// The coordinates a source-derived wipe expects the root's marker
-/// to carry. A named-root wipe has none: any marker that parses
-/// proves the root.
 /// The identity check a cache-root wipe applies on top of
 /// containment and the marker (see `verified_cache_root`).
 enum CacheRootWipe<'a> {
@@ -1139,6 +1138,9 @@ enum CacheRootWipe<'a> {
     Eviction,
 }
 
+/// The coordinates a source-derived wipe expects the root's marker
+/// to carry. A named-root wipe has none: any marker that parses
+/// proves the root.
 struct ExpectedMarker<'a> {
     project: &'a str,
     package: &'a str,
@@ -1475,12 +1477,19 @@ pub fn default_cache_dir() -> Result<PathBuf, GeectlError> {
 /// skips it too, so the gate and the wipe agree on what "empty"
 /// means. A read failure counts as nonempty (fail closed).
 fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
-    // A root that does not exist yet is created by the build: the
-    // wipe has nothing to destroy. Any other stat failure is
-    // unverified and refuses.
+    verified_custom_root(root).map(|_| ())
+}
+
+/// The custom-root gate's verification, returning the one
+/// canonical path it judged: the wipe deletes exactly that path,
+/// never a second resolution of the spelling — retargeting a
+/// custom-root symlink between check and wipe must not wipe an
+/// unchecked target. `None` when the root does not exist yet
+/// (the build creates it; the wipe has nothing to destroy).
+fn verified_custom_root(root: &Path) -> Result<Option<PathBuf>, GeectlError> {
     match fs::symlink_metadata(root) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(GeectlError::new(
                 ErrorKind::NotAGeectlBuildRoot,
@@ -1506,7 +1515,7 @@ fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
         )
     })?;
     if !canonical.is_dir() {
-        return Ok(());
+        return Ok(Some(canonical));
     }
     if canonical.file_name().is_none() {
         return Err(GeectlError::new(
@@ -1534,7 +1543,61 @@ fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
             ),
         ));
     }
-    Ok(())
+    Ok(Some(canonical))
+}
+
+/// The host root's `.mount` identity: `Ok(None)` when it does not
+/// exist yet, `Ok(Some(canonical))` when it is the real directory
+/// at `<canonical root>/.mount`, `Err(())` for anything else — a
+/// symlink (wherever it points, inside the root or out), a file,
+/// or an unverifiable path. Containment anchored at
+/// `canonicalize(.mount)` alone proves nothing when `.mount`
+/// itself is a planted link to a victim tree, so sync, collect
+/// and preserve all judge `.mount` against the root first. The
+/// preserved and privileged shapes both keep `.mount` a real
+/// directory, so nothing legitimate is refused.
+fn verified_mount(root: &Path) -> Result<Option<PathBuf>, ()> {
+    let mount = root.join(".mount");
+    match fs::symlink_metadata(&mount) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(()),
+    }
+    let root_canonical = fs::canonicalize(root).map_err(|_| ())?;
+    let mount_canonical = fs::canonicalize(&mount).map_err(|_| ())?;
+    if mount_canonical != root_canonical.join(".mount") {
+        return Err(());
+    }
+    Ok(Some(mount_canonical))
+}
+
+/// Whether a planned cache path's relative components are the
+/// canonical path's: the planned spelling may sit under the
+/// lexical area base (`cache/pkg/...`, the area itself possibly a
+/// symlink to another disk) or under the canonical base (a
+/// canonical spelling); either way the components below the base
+/// must be identical. An intermediate component swapped for a
+/// symlink to a sibling keeps the canonical depth but changes
+/// the components — that is a different item, never the planned
+/// one, and deleting it would bypass the sibling's lock and
+/// protections.
+fn planned_identity_matches(
+    lexical_base: &Path,
+    canonical_base: &Path,
+    planned: &Path,
+    canonical: &Path,
+) -> bool {
+    let Some(canonical_rel) = canonical.strip_prefix(canonical_base).ok() else {
+        return false;
+    };
+    let planned_rel = planned
+        .strip_prefix(lexical_base)
+        .ok()
+        .or_else(|| planned.strip_prefix(canonical_base).ok());
+    match planned_rel {
+        Some(rel) => rel.components().eq(canonical_rel.components()),
+        None => false,
+    }
 }
 
 /// The request-level checks a build needs before anything runs:
@@ -3319,28 +3382,19 @@ impl<'a> LocalBuild<'a> {
         Ok(plan)
     }
 
-    /// Remove everything inside the root (for `--clean`), keeping
-    /// the root directory itself. The marker is rewritten by the
-    /// caller. The lock file is NOT removed: the caller holds its
-    /// flock for the whole build, and deleting the file would leave
-    /// the lock on an unlinked inode — a second build could then
-    /// create a fresh lock file and run in the same root.
-    ///
-    /// Deletion never follows symlinks: each entry's type is
-    /// checked with `symlink_metadata` at removal time, and a
-    /// symlink is unlinked, never traversed — an entry swapped for
-    /// a symlink after the listing is unlinked, not followed. The
-    /// lock only excludes cooperating geectl builds and wipes; a
-    /// hostile local writer with access to the root could still
-    /// swap entries, but the swap can only delete entries inside
-    /// the root, never traverse out of it.
     /// Make a directory tree owner-writable, so `remove_dir_all`
     /// can remove it: the engine's chroot carries read-only system
     /// dirs (mode 0555), and removing an entry needs write
     /// permission on its parent dir. Symlinks are never followed:
     /// a link is unlinked, never traversed, and its target is
-    /// untouched. Best-effort: a failure leaves the tree as it
-    /// was, and the removal reports its own error.
+    /// untouched. The real-directory check repeats after the
+    /// listing and before the chmod, so an entry swapped for a
+    /// link mid-walk is not chmodded through; a swap in the final
+    /// instant before `set_permissions` by a hostile writer with
+    /// write access to the tree remains possible — the locks
+    /// exclude cooperating builds, not that writer. Best-effort:
+    /// a failure leaves the tree as it was, and the removal
+    /// reports its own error.
     #[cfg(unix)]
     fn make_tree_writable(path: &Path) {
         Self::make_tree_writable_bounded(path, 0);
@@ -3362,6 +3416,12 @@ impl<'a> LocalBuild<'a> {
         if depth >= 128 {
             return;
         }
+        // Re-verify before listing: the check above and the
+        // `read_dir` are separate resolutions of the spelling.
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return,
+        }
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -3369,7 +3429,9 @@ impl<'a> LocalBuild<'a> {
                 }
             }
         }
-        if let Ok(metadata) = fs::symlink_metadata(path) {
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && metadata.file_type().is_dir()
+        {
             let mut perms = metadata.permissions();
             let mode = perms.mode();
             if mode & 0o200 == 0 {
@@ -3379,6 +3441,22 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// Remove everything inside the root (for `--clean`), keeping
+    /// the root directory itself. The marker is rewritten by the
+    /// caller. The lock file is NOT removed: the caller holds its
+    /// flock for the whole build, and deleting the file would leave
+    /// the lock on an unlinked inode — a second build could then
+    /// create a fresh lock file and run in the same root.
+    /// Deletion never follows symlinks: each entry's type is
+    /// checked with `symlink_metadata` at removal time, and a
+    /// symlink is unlinked, never traversed — an entry swapped for
+    /// a symlink after the listing is unlinked, not followed. The
+    /// lock only excludes cooperating geectl builds and wipes; a
+    /// hostile local writer with access to the root could still
+    /// swap entries in the final instant before a removal, but
+    /// the verified canonical root and the per-entry checks keep
+    /// that residual to entries inside the root.
+    ///
     /// Wipe a cache build root's contents: the shared deletion
     /// entry every cache path (clean, allocation, eviction,
     /// build-wipe) goes through. The root must be a real directory
@@ -3415,11 +3493,14 @@ impl<'a> LocalBuild<'a> {
     /// (`check_clean_custom_root`, re-checked here under the
     /// caller's lock).
     fn wipe_custom_root_contents(&self, root: &Path) -> Result<(), GeectlError> {
-        check_clean_custom_root(root)?;
-        let canonical = fs::canonicalize(root).map_err(|e| {
+        // One verification, one canonical path: the wipe deletes
+        // exactly what the gate judged, never a re-resolution of
+        // the spelling (a retargeted symlink between the two
+        // would wipe an unchecked target under the wrong lock).
+        let canonical = verified_custom_root(root)?.ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::NotAGeectlBuildRoot,
-                format!("cannot verify custom build root {}: {e}", root.display()),
+                format!("cannot verify custom build root {}", root.display()),
             )
         })?;
         if !canonical.is_dir() || canonical.file_name().is_none() {
@@ -3436,10 +3517,13 @@ impl<'a> LocalBuild<'a> {
 
     /// Verify a cache root for deletion and return its canonical
     /// path: real directory leaf, canonical containment at root
-    /// depth under `build-roots`, and a regular parseable marker
-    /// (or empty besides the lock file), with the mode's identity
-    /// check on top. Anything unverified refuses — deletion never
-    /// proceeds on a path spelling alone.
+    /// depth under `build-roots`, planned identity (the canonical
+    /// components below the base are the planned spelling's — an
+    /// intermediate symlink to a sibling root is a different
+    /// root, however valid its marker), and a regular parseable
+    /// marker (or empty besides the lock file), with the mode's
+    /// identity check on top. Anything unverified refuses —
+    /// deletion never proceeds on a path spelling alone.
     fn verified_cache_root(
         &self,
         root: &Path,
@@ -3468,6 +3552,11 @@ impl<'a> LocalBuild<'a> {
                 "not a single build root under {}",
                 base.display()
             )));
+        }
+        if !planned_identity_matches(&self.cache_dir.join("build-roots"), &base, root, &canonical) {
+            return Err(refuse(
+                "it resolves to a different root than the one named".to_string(),
+            ));
         }
         let nonempty = fs::read_dir(&canonical)
             .map(|mut entries| {
@@ -3510,7 +3599,28 @@ impl<'a> LocalBuild<'a> {
 
     /// The raw contents deletion, reached only through the guarded
     /// entries above: `root` is a verified canonical directory.
+    /// The root is re-checked as a real directory before listing,
+    /// so a root swapped for a symlink after verification refuses
+    /// instead of listing through the link; each entry is likewise
+    /// type-checked at removal, and a leaf swapped for a link is
+    /// unlinked, never traversed (`remove_dir_all` on a link
+    /// removes only the link). A hostile writer swapping an
+    /// intermediate component in the final instant before a
+    /// removal is the documented residual — the root lock
+    /// excludes cooperating builds, not that writer.
     fn wipe_dir_contents(root: &Path) -> Result<(), GeectlError> {
+        match fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::NotAGeectlBuildRoot,
+                    format!(
+                        "build root {} is no longer a real directory; refusing to wipe",
+                        root.display()
+                    ),
+                ));
+            }
+        }
         let entries = fs::read_dir(root).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -3735,7 +3845,12 @@ impl<'a> LocalBuild<'a> {
     /// directory is wiped only through the guarded cache entry
     /// (containment plus a marker carrying this build's
     /// coordinates, or empty besides the lock) — an unverified
-    /// stale directory is skipped for the next name, not wiped.
+    /// stale directory is skipped for the next name, not wiped — as is
+    /// a stale directory whose lock path is a planted symlink.
+    /// The parent itself must resolve to the derived package
+    /// directory (relative identity, judged before anything is
+    /// created): a parent component linking to a sibling project
+    /// or package refuses, never mints under the wrong package.
     /// The marker is written before the root
     /// is returned: a build dying right after allocation still
     /// leaves a root the cleanup paths see. The engine version is
@@ -3772,30 +3887,59 @@ impl<'a> LocalBuild<'a> {
             })?;
         // The parent is the package directory under build-roots:
         // minting beside a derived root whose parent resolves
-        // elsewhere would plant roots outside the cache.
+        // elsewhere would plant roots outside the cache, or under
+        // the wrong package (where eviction would refuse them
+        // forever). Identity is judged before creating anything:
+        // the parent's canonical components below the base must
+        // be the derived project/package pair. The
+        // canonicalize-or-absolute form resolves the existing
+        // ancestors of a not-yet-created parent, so a planted
+        // intermediate link is caught without creating through
+        // it; a symlinked build-roots area keeps relative
+        // identity and passes.
+        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        let parent_identity_ok = |canonical: &Path| {
+            canonical
+                .strip_prefix(&base)
+                .map(|rest| rest.components().count())
+                .unwrap_or(0)
+                == 2
+                && planned_identity_matches(
+                    &self.cache_dir.join("build-roots"),
+                    &base,
+                    parent,
+                    canonical,
+                )
+        };
+        if !parent_identity_ok(&Self::canonicalize_or_absolute(parent)) {
+            return Err(GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!(
+                    "refusing to allocate a per-invocation root under {}: not the derived package directory under {}",
+                    parent.display(),
+                    base.display()
+                ),
+            ));
+        }
         fs::create_dir_all(parent).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("cannot create build root {}: {e}", parent.display()),
             )
         })?;
-        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        // Re-judge on the created directory: the pre-create check
+        // resolved ancestors, this one resolves the parent itself.
         let parent_canonical = fs::canonicalize(parent).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("cannot resolve build root {}: {e}", parent.display()),
             )
         })?;
-        if parent_canonical
-            .strip_prefix(&base)
-            .map(|rest| rest.components().count())
-            .unwrap_or(0)
-            != 2
-        {
+        if !parent_identity_ok(&parent_canonical) {
             return Err(GeectlError::new(
                 ErrorKind::NotAGeectlBuildRoot,
                 format!(
-                    "refusing to allocate a per-invocation root under {}: not a package directory under {}",
+                    "refusing to allocate a per-invocation root under {}: not the derived package directory under {}",
                     parent.display(),
                     base.display()
                 ),
@@ -3872,6 +4016,14 @@ impl<'a> LocalBuild<'a> {
                     return Ok((root, lock));
                 }
                 Err(e) if e.kind() == ErrorKind::BuildInProgress => {
+                    last_err = Some(e);
+                }
+                // A planted lock shape at the minted name (the
+                // lock path is a symlink or another non-regular
+                // file) skips the name like a planted leaf: the
+                // next name is free of it, and aborting would let
+                // one planted directory block every allocation.
+                Err(e) if e.kind() == ErrorKind::InvalidInput => {
                     last_err = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -6692,6 +6844,19 @@ impl BuildContainer {
         if privileged && std::env::consts::OS == "macos" {
             return Err(privileged_on_macos_error());
         }
+        // The privileged engine builds in the host root's
+        // `.mount`: a symlinked `.mount` would build in the link
+        // target instead. Refuse before any container starts; a
+        // `--clean` wipe unlinks the link first and passes.
+        if privileged && verified_mount(root).is_err() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    ".mount is not the build root's own directory at {}; refusing a privileged build through it — rebuild with --clean",
+                    root.display()
+                ),
+            ));
+        }
         // The mounts carry the cache dir (the root, the pkg cache,
         // the sccache store) and the workdir (the source dir for a
         // build, the root itself for a shell), all at their host
@@ -7173,6 +7338,19 @@ impl BuildContainer {
             return Ok(0);
         }
         let out_dir = host_root.join(".mount").join(".build.packages");
+        // `.mount` itself must be the root's real directory
+        // first: containment anchored at a symlinked `.mount`
+        // would judge the link target's tree, and the sync would
+        // write RPMs into it.
+        if verified_mount(host_root).is_err() {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    ".mount is not the build root's own directory ({}); refusing to sync RPMs through it",
+                    host_root.join(".mount").display()
+                ),
+            ));
+        }
         // Never write the synced RPMs through a `.build.packages`
         // link escaping the host root's `.mount`: the engine's own
         // link points at its topdir inside `.mount`, anything else
@@ -7182,9 +7360,8 @@ impl BuildContainer {
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false)
         {
-            let mount = host_root.join(".mount");
-            let contained = match (fs::canonicalize(&out_dir), fs::canonicalize(&mount)) {
-                (Ok(target), Ok(mount_canonical)) => {
+            let contained = match (fs::canonicalize(&out_dir), verified_mount(host_root)) {
+                (Ok(target), Ok(Some(mount_canonical))) => {
                     target != mount_canonical && target.starts_with(&mount_canonical)
                 }
                 _ => false,
@@ -7208,6 +7385,24 @@ impl BuildContainer {
                 ),
             )
         })?;
+        // Re-judge after creating: the directory the copies land
+        // in must still be inside the root's own `.mount`.
+        let contained = match (fs::canonicalize(&out_dir), verified_mount(host_root)) {
+            (Ok(target), Ok(Some(mount_canonical))) => {
+                target == mount_canonical.join(".build.packages")
+                    || (target != mount_canonical && target.starts_with(&mount_canonical))
+            }
+            _ => false,
+        };
+        if !contained {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    ".build.packages is not inside the build root's .mount directory ({}); refusing to sync RPMs through it",
+                    out_dir.display()
+                ),
+            ));
+        }
         let mut synced = 0;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
@@ -7334,7 +7529,41 @@ impl BuildContainer {
         let staged_mount = staging.join(".mount");
         let host_mount = host_root.join(".mount");
         let host_packages = host_mount.join(".build.packages");
+        // The staged tree must be a real directory before anything
+        // moves into it: a staged `.mount` link (a tar stream
+        // carrying one) would receive the packages move outside
+        // the root, and the swap would install the link.
+        match fs::symlink_metadata(&staged_mount) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => {
+                #[cfg(unix)]
+                LocalBuild::make_tree_writable(&staging);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "the staged preserved root {} is not a real directory; refusing the swap",
+                        staged_mount.display()
+                    ),
+                ));
+            }
+        }
         if synced_rpms > 0 && host_packages.exists() {
+            // `.mount` itself must be the root's real directory:
+            // resolving packages inside a symlinked `.mount`
+            // would rename a directory out of the link target.
+            if verified_mount(host_root).is_err() {
+                #[cfg(unix)]
+                LocalBuild::make_tree_writable(&staging);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        ".mount is not the build root's own directory ({}); refusing the swap",
+                        host_mount.display()
+                    ),
+                ));
+            }
             let packages_source = if host_packages.is_symlink() {
                 let target = fs::read_link(&host_packages).map_err(|e| {
                     #[cfg(unix)]
@@ -7371,9 +7600,12 @@ impl BuildContainer {
                 // Compare canonical paths: on macOS the temp dir
                 // sits under /var, a symlink to /private/var, so
                 // the unresolved host path never prefixes the
-                // resolved target.
-                let host_mount_canonical =
-                    fs::canonicalize(&host_mount).unwrap_or_else(|_| host_mount.clone());
+                // resolved target. The mount identity was verified
+                // above, so the canonical mount is the root's own.
+                let host_mount_canonical = match verified_mount(host_root) {
+                    Ok(Some(canonical)) => canonical,
+                    _ => host_mount.clone(),
+                };
                 if resolved == host_mount_canonical || !resolved.starts_with(&host_mount_canonical)
                 {
                     #[cfg(unix)]
@@ -7427,6 +7659,45 @@ impl BuildContainer {
     ) -> Result<(), GeectlError> {
         let host_mount = host_root.join(".mount");
         let backup = host_root.join(".mount.bak");
+        // A staged tree that is not a real directory is never
+        // installed: renaming a link into place would make
+        // `.mount` itself the link.
+        match fs::symlink_metadata(staged_mount) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "the staged preserved root {} is not a real directory; refusing the swap",
+                        staged_mount.display()
+                    ),
+                ));
+            }
+        }
+        // A backup that is not a real directory (a planted link
+        // or file) is dropped, never restored as `.mount`:
+        // `remove_dir_all` on a link removes only the link, and a
+        // plain file needs `remove_file`.
+        match fs::symlink_metadata(&backup) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(meta) => {
+                let dropped = if meta.file_type().is_symlink() {
+                    fs::remove_dir_all(&backup)
+                } else {
+                    fs::remove_file(&backup)
+                };
+                if let Err(e) = dropped {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot clear stale preserved-root backup {}: {e}",
+                            backup.display()
+                        ),
+                    ));
+                }
+            }
+            Err(_) => {}
+        }
         if backup.exists() {
             if host_mount.exists() {
                 // A stale backup is a crashed earlier swap: the live
@@ -8623,6 +8894,13 @@ fn collect_rpms(root: &Path) -> Vec<PathBuf> {
     let mut rpms: Vec<PathBuf> = Vec::new();
     let mount = root.join(".mount");
     let packages = mount.join(".build.packages");
+    // `.mount` itself must be the root's real directory: a
+    // symlinked `.mount` collects nothing, however contained its
+    // target's `.build.packages` looks.
+    let mount_canonical = match verified_mount(root) {
+        Ok(Some(canonical)) => canonical,
+        _ => return rpms,
+    };
     // The engine links `.build.packages` to its topdir inside
     // `.mount`: that one top link is followed, but only when its
     // canonical target stays inside `.mount` — a link escaping
@@ -8632,9 +8910,7 @@ fn collect_rpms(root: &Path) -> Vec<PathBuf> {
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false)
     {
-        let (Ok(target), Ok(mount_canonical)) =
-            (fs::canonicalize(&packages), fs::canonicalize(&mount))
-        else {
+        let Ok(target) = fs::canonicalize(&packages) else {
             return rpms;
         };
         if target == mount_canonical || !target.starts_with(&mount_canonical) {
@@ -9881,7 +10157,10 @@ impl<'a> LocalBuild<'a> {
     /// failure to delete one entry is recorded and the rest still
     /// go. `bytes_after` is re-read after the deletes so it states
     /// the cache as it stands, not as the plan assumed. The plan is
-    /// stale by the time it applies, so every root's lock is held
+    /// stale by the time it applies, so every item's planned
+    /// identity is revalidated (an intermediate symlink to a
+    /// sibling is a failure, never a delete of the sibling),
+    /// every root's lock is held
     /// across its delete (a root locked between plan and apply is
     /// never deleted under a running build), every sccache store's
     /// root lock is held across its delete the same way, and every
@@ -9948,6 +10227,17 @@ impl<'a> LocalBuild<'a> {
                 }
                 EvictedKind::Root => {
                     let path = Path::new(&item.path);
+                    // Identity first, before any lock: a planned
+                    // spelling whose intermediate component links
+                    // to a sibling root must not even lock (let
+                    // alone delete) the sibling. The delete
+                    // re-verifies under the lock.
+                    if let Err(e) = self.verified_cache_root(path, CacheRootWipe::Eviction) {
+                        report
+                            .failures
+                            .push(format!("cannot delete {}: {e}", item.path));
+                        continue;
+                    }
                     // Hold the root's flock across the delete: the
                     // plan-time probe is stale by now, and a build that
                     // locks between probe and delete would have its root
@@ -10110,7 +10400,18 @@ impl<'a> LocalBuild<'a> {
     /// Revalidate a planned cache path at delete time: a real
     /// directory (or regular file) leaf, never a symlink, whose
     /// canonical path sits at exactly `depth` under the cache
-    /// area. Returns the canonical path to delete.
+    /// area and whose canonical components below the area are
+    /// the planned spelling's (planned identity: an intermediate
+    /// symlink to a sibling at the same depth is a different
+    /// item, and deleting it would bypass the sibling's lock and
+    /// protections). The area base itself may be a symlink to
+    /// another disk — identity is relative, so it holds through
+    /// the link. Returns the canonical path to delete. The
+    /// delete re-resolves that canonical spelling: a leaf swapped
+    /// for a link in the final instant is unlinked, never
+    /// traversed; an intermediate swap by a hostile writer with
+    /// cache write access is the documented residual (the locks
+    /// exclude cooperating builds, not that writer).
     fn verified_cache_path(
         &self,
         area: &str,
@@ -10130,6 +10431,9 @@ impl<'a> LocalBuild<'a> {
             .unwrap_or(0)
             != depth
         {
+            return None;
+        }
+        if !planned_identity_matches(&self.cache_dir.join(area), &base, path, &canonical) {
             return None;
         }
         Some(canonical)
@@ -10309,6 +10613,17 @@ impl<'a> LocalBuild<'a> {
                     ),
                 ));
             }
+        }
+        // `.mount` must be the root's own directory: a symlinked
+        // `.mount` would copy (and enter) the link target's tree.
+        if verified_mount(root).is_err() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    ".mount is not the build root's own directory at {}; rebuild the package",
+                    root.display()
+                ),
+            ));
         }
         if !root.join(".mount").join(".buildenv").exists() {
             return Err(GeectlError::new(
@@ -10750,7 +11065,10 @@ impl<'a> LocalBuild<'a> {
     /// directory lists as empty; any other listing failure is an
     /// error, never an empty list: reporting no roots on an I/O
     /// error would let the caller clear the record with zero
-    /// wipes.
+    /// wipes. The package directory must resolve to itself
+    /// (relative identity): an intermediate link to a sibling
+    /// project or package is an error, never a listing of the
+    /// sibling's roots under this name.
     pub fn roots_for_package(
         &self,
         project: &str,
@@ -10761,6 +11079,26 @@ impl<'a> LocalBuild<'a> {
             .join("build-roots")
             .join(crate::path_encoding::encode_path_segment(project))
             .join(crate::path_encoding::encode_path_segment(package));
+        // Identity before listing (see above): a missing
+        // directory lists as empty below; an existing one that
+        // resolves elsewhere refuses.
+        if let Ok(canonical) = fs::canonicalize(&dir) {
+            let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+            if !planned_identity_matches(
+                &self.cache_dir.join("build-roots"),
+                &base,
+                &dir,
+                &canonical,
+            ) {
+                return Err(GeectlError::new(
+                    ErrorKind::NotAGeectlBuildRoot,
+                    format!(
+                        "build roots directory {} resolves to a different package directory; refusing to list it",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -14049,26 +14387,40 @@ fn place_output_impl(
 /// The size of a directory tree in bytes, best-effort: unreadable
 /// entries count as 0 rather than failing the whole usage read.
 fn dir_size(dir: &Path) -> u64 {
-    // A symlinked starting point is not traversed: its target's
-    // bytes are not the cache's. Inside, symlinks count their own
+    // One area-base rule across pkg/, sccache/ and build-roots/:
+    // the starting point may be a symlink to the area on another
+    // disk, and it is followed once (canonicalized) so usage
+    // counts the area it names. Inside, symlinks count their own
     // length, never their target's, and are never followed — a
-    // link cycle cannot loop the walk (the stack is iterative and
-    // only real directories are pushed).
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
+    // link cycle cannot loop the walk (the stack is iterative,
+    // only real directories are pushed, each is re-checked as a
+    // real directory before listing, and depth is bounded).
+    let start = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => dir.to_path_buf(),
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(dir) {
+            Ok(canonical) if canonical.is_dir() => canonical,
+            _ => return meta.len(),
+        },
         Ok(meta) => return meta.len(),
         Err(_) => return 0,
-    }
+    };
     let mut total = 0u64;
-    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(start, 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 256 {
+            continue;
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => continue,
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(path),
+                Ok(ft) if ft.is_dir() => stack.push((path, depth + 1)),
                 Ok(_) => {
                     if let Ok(meta) = fs::symlink_metadata(&path) {
                         total += meta.len();
@@ -14119,11 +14471,17 @@ fn collect_sccache_stores_bounded(
             continue;
         }
         let path = entry.path();
-        // A store is a project dir (packages inside), a package
-        // dir (root names inside), or a root-name dir (the
-        // sccache.tar inside): walk one level deeper when the dir
-        // carries no tar, never past store depth. The tar must be
-        // a regular file: a symlinked tar vouches for nothing.
+        // A store sits at exactly depth 3
+        // (`<project>/<package>/<root-name>/`): a tar at project
+        // or package depth neither collects nor shadows the real
+        // stores below it, and nothing below store depth is
+        // walked. The tar must be a regular file: a symlinked
+        // tar vouches for nothing.
+        let entry_depth = depth + 1;
+        if entry_depth < 3 {
+            collect_sccache_stores_bounded(&path, out, now, skipped, entry_depth);
+            continue;
+        }
         let tar = path.join("sccache.tar");
         let has_tar = fs::symlink_metadata(&tar)
             .map(|meta| meta.file_type().is_file())
@@ -14141,8 +14499,6 @@ fn collect_sccache_stores_bounded(
             } else {
                 *skipped += size;
             }
-        } else if depth < 3 {
-            collect_sccache_stores_bounded(&path, out, now, skipped, depth + 1);
         }
     }
 }
@@ -14187,10 +14543,12 @@ fn root_lock_held(root: &Path) -> bool {
 }
 
 /// Hold a build root's flock (non-blocking) across a delete.
-/// `Ok(Some)` holds the lock; `Ok(None)` means there is no lock
-/// file to hold (the root was never locked — nothing to guard);
-/// `Err(())` means another build holds it, so the caller must not
-/// delete. The eviction apply arm uses this instead of a probe: a
+/// `Ok(Some)` holds the lock — the lock file is created when
+/// missing, so a build starting after the probe cannot enter
+/// the root unguarded; `Ok(None)` means the root itself is gone
+/// (no build in it, nothing to guard); `Err(())` means another
+/// build holds it, or the lock could not be verified, so the
+/// caller must not delete. The eviction apply arm uses this instead of a probe: a
 /// probe taken before the delete is stale by the time the delete
 /// runs, and a build starting in between would lose its root (or
 /// its sccache store) under it. Holding the lock across the delete
@@ -14259,9 +14617,12 @@ fn collect_pkg_files(
 
 /// `depth` is `dir`'s depth under `pkg/`: package files sit at
 /// depth 4 (`<project>/<repo>/<arch>/<file>`), the only shape the
-/// apply arm can lock and delete. Symlinked directories and files
-/// are never followed or collected, and the walk never goes
-/// deeper than the layout, so a link cycle cannot loop it.
+/// apply arm can lock and delete. The area base itself (depth 0)
+/// may be a symlink to another disk and is read through — entry
+/// paths keep the lexical spelling, so planned identity holds —
+/// but symlinked directories and files below it are never
+/// followed or collected, and the walk never goes deeper than
+/// the layout, so a link cycle cannot loop it.
 #[allow(clippy::too_many_arguments)]
 fn collect_pkg_files_bounded(
     dir: &Path,
@@ -14274,6 +14635,9 @@ fn collect_pkg_files_bounded(
 ) {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
+        // The area base may be a symlink (see above); below it,
+        // only real directories are walked.
+        Ok(_) if depth == 0 && dir.is_dir() => {}
         _ => return,
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -14474,10 +14838,11 @@ fn trusted_marker_at(roots_base: &Path, marker_path: &Path) -> Option<RootMarker
 /// marker does not parse, or does not belong to the root it sits in
 /// (see `marker_belongs_to_root`), is not a candidate at all: its
 /// key and times are unknown, so eviction cannot reason about it
-/// (it is still a geectl root for `build-wipe`). A planted marker
-/// is ignored, so the directory is walked like a marker-less one —
-/// a real root nested below is still found. The most-recent
-/// protection is applied by the caller, which sees the whole set.
+/// (it is still a geectl root for `build-wipe`). Roots sit at
+/// exactly depth 3: a planted or missing marker at root depth
+/// is skipped and its contents are never walked, so no nested
+/// directory can pose as a root. The most-recent protection is
+/// applied by the caller, which sees the whole set.
 fn collect_root_entries(
     roots_base: &Path,
     dir: &Path,
@@ -35251,6 +35616,509 @@ exit 0
             let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
             fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(mode, 0o555);
+        }
+
+        #[test]
+        fn cache_safety_mount_symlink_collects_nothing_and_refuses_sync() {
+            // A symlinked `.mount` must not anchor containment:
+            // collect_rpms reads nothing through it, and the sync
+            // refuses to write RPMs into its target.
+            let dir = TempDir::new();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(outside.join(".build.packages")).unwrap();
+            fs::write(
+                outside.join(".build.packages").join("evil-1-1.x86_64.rpm"),
+                b"x",
+            )
+            .unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(".mount")).unwrap();
+            assert!(collect_rpms(&root).is_empty());
+            // Full build: replace a green root's `.mount` with a
+            // link to an outside tree carrying a real
+            // `.build.packages`; the next build's sync refuses.
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let mount = record.root_path.join(".mount");
+            fs::remove_dir_all(&mount).unwrap();
+            let victim = dir.path().join("victim");
+            fs::create_dir_all(victim.join(".build.packages")).unwrap();
+            std::os::unix::fs::symlink(&victim, &mount).unwrap();
+            let err = vertical.build(&req).unwrap_err();
+            assert!(err.to_string().contains(".mount"), "got: {err}");
+            assert_eq!(
+                fs::read_dir(victim.join(".build.packages"))
+                    .unwrap()
+                    .count(),
+                0,
+                "nothing synced through the .mount link"
+            );
+            // The shell refuses the same root: its preserved tree
+            // is the link target's, not the root's own.
+            fs::write(record.root_path.join(RPMLIST), b"x").unwrap();
+            fs::write(record.root_path.join(BUILDCONFIG), b"x").unwrap();
+            fs::write(victim.join(".buildenv"), b"x").unwrap();
+            assert!(vertical.shell_root_inputs(&record.root_path).is_err());
+            // A privileged build refuses before the container
+            // starts: the engine would build in the link target.
+            let mut privileged_req = req.clone();
+            privileged_req.privileged = true;
+            let err = vertical.build(&privileged_req).unwrap_err();
+            assert!(err.to_string().contains(".mount"), "got: {err}");
+        }
+
+        #[test]
+        fn cache_safety_eviction_intermediate_symlink_never_deletes_sibling() {
+            // Plan spelling A whose intermediate component is a
+            // symlink to sibling B: every apply arm must refuse,
+            // never delete B under A's lock/protections.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let cache = dir.path().join("cache");
+            let root_name = format!("standard-{}", host_arch());
+            // Root arm: B is a real root of otherproject; the
+            // planned testproject component links to it.
+            let root_b = cache
+                .join("build-roots")
+                .join("otherproject")
+                .join("foo")
+                .join(&root_name);
+            fs::create_dir_all(&root_b).unwrap();
+            let mut marker = valid_marker();
+            marker.project = "otherproject".to_string();
+            fs::write(
+                root_b.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            fs::write(root_b.join("kept"), b"kept").unwrap();
+            std::os::unix::fs::symlink(
+                cache.join("build-roots").join("otherproject"),
+                cache.join("build-roots").join("testproject"),
+            )
+            .unwrap();
+            // Pkg arm: B's file under otherproject.
+            let pkg_b = cache
+                .join("pkg")
+                .join("otherproject")
+                .join("standard")
+                .join(host_arch())
+                .join("glibc-1-1.rpm");
+            fs::create_dir_all(pkg_b.parent().unwrap()).unwrap();
+            fs::write(&pkg_b, b"kept").unwrap();
+            std::os::unix::fs::symlink(
+                cache.join("pkg").join("otherproject"),
+                cache.join("pkg").join("testproject"),
+            )
+            .unwrap();
+            // Sccache arm: B's store under otherproject.
+            let store_b = cache
+                .join("sccache")
+                .join("otherproject")
+                .join("foo")
+                .join(&root_name);
+            fs::create_dir_all(&store_b).unwrap();
+            fs::write(store_b.join("sccache.tar"), b"kept").unwrap();
+            std::os::unix::fs::symlink(
+                cache.join("sccache").join("otherproject"),
+                cache.join("sccache").join("testproject"),
+            )
+            .unwrap();
+            let items = [
+                (
+                    EvictedKind::Root,
+                    cache
+                        .join("build-roots")
+                        .join("testproject")
+                        .join("foo")
+                        .join(&root_name),
+                ),
+                (
+                    EvictedKind::Pkg,
+                    cache
+                        .join("pkg")
+                        .join("testproject")
+                        .join("standard")
+                        .join(host_arch())
+                        .join("glibc-1-1.rpm"),
+                ),
+                (
+                    EvictedKind::Sccache,
+                    cache
+                        .join("sccache")
+                        .join("testproject")
+                        .join("foo")
+                        .join(&root_name),
+                ),
+            ];
+            for (kind, path) in items {
+                let mut report = EvictionReport {
+                    evicted: vec![EvictedItem {
+                        kind,
+                        path: path.display().to_string(),
+                        bytes: 1,
+                        reason: "lru".to_string(),
+                    }],
+                    ..Default::default()
+                };
+                vertical.apply_eviction_plan(&mut report);
+                assert!(report.evicted.is_empty(), "{kind:?} deleted sibling");
+                assert_eq!(report.failures.len(), 1, "{kind:?}: {:?}", report.failures);
+            }
+            assert!(root_b.join("kept").exists(), "sibling root deleted");
+            assert!(pkg_b.exists(), "sibling pkg file deleted");
+            assert!(
+                store_b.join("sccache.tar").exists(),
+                "sibling store deleted"
+            );
+        }
+
+        #[test]
+        fn cache_safety_allocation_parent_identity_and_lock_symlink_skip() {
+            // A parent component linking to a sibling project or
+            // package refuses before anything is created there; a
+            // planted lock symlink at a minted name skips the name.
+            let source_req = |dir: &TempDir| {
+                let source = write_source(dir.path(), "foo.spec");
+                BuildRequest::new(source, "testproject", "standard", host_arch())
+            };
+            // Project component links to a sibling project.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let derived =
+                    vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+                let roots = dir.path().join("cache").join("build-roots");
+                fs::create_dir_all(roots.join("otherproject")).unwrap();
+                std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
+                    .unwrap();
+                let req = source_req(&dir);
+                let image = ImageInfo { digest: None };
+                assert!(
+                    vertical
+                        .allocate_invocation_root(&derived, "foo", &req, &image)
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read_dir(roots.join("otherproject")).unwrap().count(),
+                    0,
+                    "allocation created directories through the parent link"
+                );
+            }
+            // Package component links to a sibling package.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let derived =
+                    vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+                let project = dir
+                    .path()
+                    .join("cache")
+                    .join("build-roots")
+                    .join("testproject");
+                fs::create_dir_all(project.join("otherpkg")).unwrap();
+                std::os::unix::fs::symlink(project.join("otherpkg"), project.join("foo")).unwrap();
+                let req = source_req(&dir);
+                let image = ImageInfo { digest: None };
+                assert!(
+                    vertical
+                        .allocate_invocation_root(&derived, "foo", &req, &image)
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read_dir(project.join("otherpkg")).unwrap().count(),
+                    0,
+                    "allocation planted a root under the wrong package"
+                );
+            }
+            // Planted directories whose lock path is a symlink are
+            // skipped for the next name, like planted leaf links.
+            {
+                let dir = TempDir::new();
+                let (podman, _, _) = stub_podman(dir.path(), true);
+                let setup = Setup::new();
+                let client = setup.client();
+                let vertical = vertical(&client, dir.path(), podman);
+                let derived =
+                    vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+                let name = derived.file_name().unwrap().to_str().unwrap().to_string();
+                let parent = derived.parent().unwrap().to_path_buf();
+                fs::create_dir_all(&parent).unwrap();
+                let outside = dir.path().join("outside-lock");
+                fs::write(&outside, b"kept").unwrap();
+                let start = INVOCATION_ROOT_COUNTER.load(Ordering::SeqCst);
+                for n in start..start + 32 {
+                    let planted = parent.join(format!("{name}-{}-{n}", std::process::id()));
+                    if fs::create_dir(&planted).is_ok() {
+                        std::os::unix::fs::symlink(&outside, planted.join(ROOT_LOCK)).unwrap();
+                    }
+                }
+                let req = source_req(&dir);
+                let image = ImageInfo { digest: None };
+                let (root, _lock) = vertical
+                    .allocate_invocation_root(&derived, "foo", &req, &image)
+                    .unwrap();
+                assert!(fs::symlink_metadata(&root).unwrap().file_type().is_dir());
+                assert_eq!(fs::read(&outside).unwrap(), b"kept");
+            }
+        }
+
+        #[test]
+        fn cache_safety_sccache_collector_exact_depth() {
+            // Only depth-3 stores collect: a tar at package depth
+            // neither collects nor shadows the real store below
+            // it, and a tar below store depth never collects.
+            let dir = TempDir::new();
+            let future = now_unix() + GRACE_PERIOD_SECS + 60;
+            let project = dir.path().join("sccache").join("testproject");
+            let store = project
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("sccache.tar"), b"x").unwrap();
+            fs::write(project.join("foo").join("sccache.tar"), b"x").unwrap();
+            let deep = project
+                .join("bar")
+                .join(format!("standard-{}", host_arch()))
+                .join("sub");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("sccache.tar"), b"x").unwrap();
+            let mut stores = Vec::new();
+            let mut skipped = 0;
+            collect_sccache_stores(&project, &mut stores, future, &mut skipped);
+            assert_eq!(stores.len(), 1, "stores: {stores:?}");
+            assert_eq!(stores[0].0, store);
+        }
+
+        #[test]
+        fn cache_safety_area_symlinks_count_collect_and_delete() {
+            // One area-base rule: pkg/, sccache/ and build-roots/
+            // may each be a symlink to another disk; usage counts
+            // through it, collectors find the layout under it, and
+            // a planned pkg delete through it removes the target
+            // file (identity is the relative components).
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let cache = dir.path().join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            let future = now_unix() + GRACE_PERIOD_SECS + 60;
+            // pkg area.
+            let pkg_elsewhere = dir.path().join("pkg-elsewhere");
+            let pkg_file = pkg_elsewhere
+                .join("testproject")
+                .join("standard")
+                .join(host_arch())
+                .join("glibc-1-1.rpm");
+            fs::create_dir_all(pkg_file.parent().unwrap()).unwrap();
+            fs::write(&pkg_file, vec![b'x'; 4096]).unwrap();
+            std::os::unix::fs::symlink(&pkg_elsewhere, cache.join("pkg")).unwrap();
+            let mut files = Vec::new();
+            let mut skipped = 0;
+            collect_pkg_files(
+                &cache.join("pkg"),
+                &[],
+                &[],
+                future,
+                &mut files,
+                &mut skipped,
+            );
+            assert_eq!(files.len(), 1, "pkg files through area link: {files:?}");
+            // sccache area.
+            let sccache_elsewhere = dir.path().join("sccache-elsewhere");
+            let store = sccache_elsewhere
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("sccache.tar"), vec![b'x'; 4096]).unwrap();
+            std::os::unix::fs::symlink(&sccache_elsewhere, cache.join("sccache")).unwrap();
+            let mut stores = Vec::new();
+            let mut skipped = 0;
+            for entry in fs::read_dir(cache.join("sccache")).unwrap().flatten() {
+                collect_sccache_stores(&entry.path(), &mut stores, future, &mut skipped);
+            }
+            assert_eq!(stores.len(), 1, "stores through area link: {stores:?}");
+            // build-roots area.
+            let roots_elsewhere = dir.path().join("roots-elsewhere");
+            let root = roots_elsewhere
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&root).unwrap();
+            let mut marker = valid_marker();
+            marker.last_build_unix = 1;
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            fs::write(root.join("blob"), vec![b'x'; 4096]).unwrap();
+            std::os::unix::fs::symlink(&roots_elsewhere, cache.join("build-roots")).unwrap();
+            let mut skipped = 0;
+            let entries = collect_root_entries(
+                &cache.join("build-roots"),
+                &cache.join("build-roots"),
+                future,
+                &mut skipped,
+            );
+            assert_eq!(entries.len(), 1, "roots through area link");
+            // Usage counts every area through its link.
+            let usage = vertical.cache_usage().unwrap();
+            assert!(usage.pkg_bytes >= 4096, "pkg bytes: {}", usage.pkg_bytes);
+            assert!(
+                usage.sccache_bytes >= 4096,
+                "sccache bytes: {}",
+                usage.sccache_bytes
+            );
+            assert!(
+                usage.roots_bytes >= 4096,
+                "roots bytes: {}",
+                usage.roots_bytes
+            );
+            // Allocation under a symlinked build-roots area still
+            // mints (relative identity holds through the link).
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let image = ImageInfo { digest: None };
+            let (allocated, _lock) = vertical
+                .allocate_invocation_root(&derived, "foo", &req, &image)
+                .unwrap();
+            assert!(allocated.join(ROOT_MARKER).is_file());
+            // A planned pkg delete through the area link removes
+            // the target file.
+            let planned = cache
+                .join("pkg")
+                .join("testproject")
+                .join("standard")
+                .join(host_arch())
+                .join("glibc-1-1.rpm");
+            let mut report = EvictionReport {
+                evicted: vec![EvictedItem {
+                    kind: EvictedKind::Pkg,
+                    path: planned.display().to_string(),
+                    bytes: 4096,
+                    reason: "lru".to_string(),
+                }],
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert_eq!(report.evicted.len(), 1, "failures: {:?}", report.failures);
+            assert!(!pkg_file.exists());
+        }
+
+        #[test]
+        fn cache_safety_swap_never_installs_a_symlinked_tree() {
+            // A symlinked backup is dropped, never restored as
+            // `.mount`; a symlinked staged tree is refused, never
+            // installed. Targets survive either way.
+            let dir = TempDir::new();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("kept"), b"kept").unwrap();
+            // Backup link, no live .mount, real staged tree.
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(".mount.bak")).unwrap();
+            let staging = root.join(".mount.staging");
+            let staged_mount = staging.join(".mount");
+            fs::create_dir_all(&staged_mount).unwrap();
+            fs::write(staged_mount.join("fresh"), b"x").unwrap();
+            BuildContainer::swap_preserved_root(&root, &staging, &staged_mount).unwrap();
+            assert!(outside.join("kept").exists());
+            assert!(
+                fs::symlink_metadata(root.join(".mount"))
+                    .unwrap()
+                    .file_type()
+                    .is_dir(),
+                "installed .mount is the staged real directory"
+            );
+            assert!(root.join(".mount").join("fresh").exists());
+            // Staged tree is a link: refuse, live .mount unchanged.
+            let root2 = dir.path().join("root2");
+            fs::create_dir_all(root2.join(".mount")).unwrap();
+            fs::write(root2.join(".mount").join("live"), b"x").unwrap();
+            let staging2 = root2.join(".mount.staging");
+            fs::create_dir_all(&staging2).unwrap();
+            std::os::unix::fs::symlink(&outside, staging2.join(".mount")).unwrap();
+            assert!(
+                BuildContainer::swap_preserved_root(&root2, &staging2, &staging2.join(".mount"))
+                    .is_err()
+            );
+            assert!(outside.join("kept").exists());
+            assert!(root2.join(".mount").join("live").exists());
+        }
+
+        #[test]
+        fn cache_safety_custom_root_wipe_judges_the_linked_target() {
+            // The user-named custom root may be a symlink: the
+            // wipe judges (and wipes) the one canonical target it
+            // verified; a markerless nonempty target refuses.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let target = dir.path().join("target");
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("kept"), b"kept").unwrap();
+            let link = dir.path().join("custom-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(vertical.wipe_custom_root_contents(&link).is_err());
+            assert!(target.join("kept").exists());
+            fs::write(
+                target.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            vertical.wipe_custom_root_contents(&link).unwrap();
+            assert!(!target.join("kept").exists());
+        }
+
+        #[test]
+        fn cache_safety_roots_for_package_refuses_a_linked_package_dir() {
+            // The cleanup listing feeds wipes: a project component
+            // linking to a sibling must not list the sibling's
+            // roots under this package's name, however their
+            // markers read.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let roots = dir.path().join("cache").join("build-roots");
+            let sibling_root = roots
+                .join("otherproject")
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&sibling_root).unwrap();
+            fs::write(
+                sibling_root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
+                .unwrap();
+            assert!(vertical.roots_for_package("testproject", "foo").is_err());
         }
 
         #[test]
