@@ -25,7 +25,7 @@ or performance characteristic of the executable.
 | FR3 / DP3 | Source selection, revision compatibility and handle interpretation | [package_scmsync_with_obsinfo](../src/obs/remote.rs), [checkout](../src/working_copy.rs), [request handles](../src/pull_request_handle.rs) |
 | FR4 / DP4 | Reads and decoding for an already addressed object, including discovery data | [list_files and scmsync_from_obsinfo](../src/obs/remote.rs), [build results](../src/obs/build.rs), [Gitea reads](../src/gitea.rs) |
 | FR5 / DP5 | Git base, index, worktree and pending transition records | [checkout records](../src/checkout_record.rs), [update and resolve](../src/working_copy.rs) |
-| FR6 / DP6 | Candidate preparation, validation rules and build checks | [validate](../src/changelog/validate.rs), [forward_check](../src/obs/forward_check.rs), [build](../src/local_build.rs), [run_pre_push_gate](../src/working_copy.rs) |
+| FR6 / DP6 | Candidate preparation, validation rules and build checks | [validate](../crates/opensuse-source-validator/src/changelog/validate.rs), [forward_check](../src/obs/forward_check.rs), [build](../src/local_build.rs), [run_pre_push_gate](../src/working_copy.rs) |
 | FR7 / DP7 | Plan versus execute decision and target guards | [DryRun::allow](../src/obs/types.rs), [target refusals](../src/obs/maintenance.rs) |
 | FR8 / DP8 | Backend write protocol and state transition | [commit_obs and commit_git](../src/working_copy.rs), [change_state](../src/obs/request.rs), [pull requests](../src/pull_request.rs), [maintenance](../src/obs/maintenance.rs) |
 | FR9 / DP9 | Result presentation, error identity, stream and exit mapping | [main](../src/main.rs), [error store](../src/error.rs), [diagnostics](../src/debug.rs) |
