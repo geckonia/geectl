@@ -48,7 +48,6 @@ use crate::xml::xml_unescape;
 /// git-backed push would land while OBS is unreachable — and
 /// in dry-run a lookup that cannot run records an unverified
 /// marker in the plan and falls back to the name.
-
 pub(crate) fn refuse_maintained_product_target(
     client: &ObsClient,
     project: &str,
