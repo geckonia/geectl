@@ -1,7 +1,8 @@
 # opensuse-source-validator
 
-Typed source-package validation for openSUSE packaging: the spec
-model, the `.changes` validation rules, and the validator registry
+Typed source-package validation for openSUSE packaging: the
+`.changes` validation rules and the validator registry, over the
+spec model in `opensuse-spec-model` (re-exported here)
 (copyright-holder, changelog, source-files, version-downgrade, and
 the fetching source-url check behind injected traits).
 
