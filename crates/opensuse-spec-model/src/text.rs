@@ -11,19 +11,15 @@ pub(crate) fn guess_legacy_encoding(bytes: &[u8]) -> Option<&'static encoding_rs
 }
 
 /// Decode `bytes` with one legacy encoding, reporting whether the decoder substituted U+FFFD.
-pub(crate) fn decode_with(
-    bytes: &[u8],
-    encoding: &'static encoding_rs::Encoding,
-) -> (String, bool) {
+#[doc(hidden)]
+pub fn decode_with(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> (String, bool) {
     let (decoded, _, had_errors) = encoding.decode(bytes);
     (decoded.into_owned(), had_errors)
 }
 
 /// Decode bytes mixing valid UTF-8 with legacy-encoded bytes, reporting U+FFFD substitutions. Valid UTF-8 passes through; a line the guess decodes cleanly transcodes whole (multi-byte characters span bytes slicing would destroy), unless a single-byte guess meets valid multi-byte UTF-8 — then valid spans stay verbatim and each invalid run decodes with the guess.
-pub(crate) fn decode_mixed(
-    bytes: &[u8],
-    guessed: &'static encoding_rs::Encoding,
-) -> (String, bool) {
+#[doc(hidden)]
+pub fn decode_mixed(bytes: &[u8], guessed: &'static encoding_rs::Encoding) -> (String, bool) {
     // Fully valid UTF-8 is never re-decoded: its bytes can decode cleanly as half-width katakana in Shift_JIS.
     if let Ok(text) = std::str::from_utf8(bytes) {
         return (text.to_string(), false);
@@ -61,7 +57,8 @@ pub(crate) fn decode_mixed(
 }
 
 /// Whether the guessed encoding can report a decode error at all (a single-byte encoding maps every byte, so a clean decode vouches for nothing there).
-pub(crate) fn guessed_can_error(encoding: &'static encoding_rs::Encoding) -> bool {
+#[doc(hidden)]
+pub fn guessed_can_error(encoding: &'static encoding_rs::Encoding) -> bool {
     encoding.decode(b"\x82").2
 }
 
@@ -110,7 +107,8 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<&'static encoding_rs::Encodi
 }
 
 /// What the BOM/UTF-16 preamble of a text input says; the policy is shared with `.changes` normalization.
-pub(crate) enum TextPreamble<'a> {
+#[doc(hidden)]
+pub enum TextPreamble<'a> {
     /// A UTF-32 BOM: no UTF-32 decoder here, so the bytes are never misread as UTF-16.
     Utf32(&'a [u8]),
     /// A UTF-16 input (BOM, NUL pattern, or chardetng guess): decode whole, never split on `\n` bytes.
@@ -120,7 +118,8 @@ pub(crate) enum TextPreamble<'a> {
 }
 
 /// Split the BOM/UTF-16 preamble off `bytes`: a UTF-8 BOM is stripped, a UTF-32 BOM is guarded, and UTF-16 is detected whole before any per-line decode.
-pub(crate) fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
+#[doc(hidden)]
+pub fn split_text_preamble(bytes: &[u8]) -> TextPreamble<'_> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if bytes.starts_with(b"\xFF\xFE\x00\x00") || bytes.starts_with(b"\x00\x00\xFE\xFF") {
         return TextPreamble::Utf32(bytes);
@@ -159,23 +158,6 @@ pub enum TextDecodeError {
     /// A UTF-32 BOM: there is no UTF-32 decoder here, so the
     /// bytes are refused instead of being misread as UTF-16.
     UnsupportedUtf32,
-}
-
-impl TextDecodeError {
-    /// The public error kind for this refusal, so a caller
-    /// distinguishes undecodable content from an unsupported
-    /// encoding by kind, never by message text.
-    #[doc(hidden)]
-    pub fn error_kind(self) -> crate::error::ErrorKind {
-        match self {
-            TextDecodeError::InvalidUtf8 { .. } | TextDecodeError::UndecodableLegacy => {
-                crate::error::ErrorKind::UndecodableContent
-            }
-            TextDecodeError::UnsupportedUtf32 => {
-                crate::error::ErrorKind::UnsupportedContentEncoding
-            }
-        }
-    }
 }
 
 impl std::fmt::Display for TextDecodeError {
@@ -309,7 +291,8 @@ fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
 /// uppercases, `bug_refs` lowercases), and the words must too.
 /// The scan only copies or drops ASCII bytes, so the output is
 /// valid UTF-8 whenever the input is.
-pub(crate) fn canonicalize_ref_tokens(text: &str) -> String {
+#[doc(hidden)]
+pub fn canonicalize_ref_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -347,7 +330,8 @@ pub(crate) fn canonicalize_ref_tokens(text: &str) -> String {
 /// a recognized id shape passes through unchanged; an all-zero
 /// number keeps a single `0`, so two all-zero spellings of one id
 /// still compare equal.
-pub(crate) fn canonical_ref_id(id: &str) -> String {
+#[doc(hidden)]
+pub fn canonical_ref_id(id: &str) -> String {
     let lower = id.to_ascii_lowercase();
     let Some((prefix, run)) = ref_digit_run(lower.as_bytes()) else {
         return id.to_string();

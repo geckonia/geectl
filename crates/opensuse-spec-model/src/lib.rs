@@ -16,3 +16,6 @@
 //! - [`text`]: mixed-encoding text decoding shared with the
 //!   model; only the helpers geectl also uses are public API,
 //!   the rest is doc-hidden seam.
+
+pub mod text;
+pub mod version;

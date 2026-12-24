@@ -10,21 +10,17 @@
 //! - [`error`]: the crate error type the seams return.
 //! - [`validators`]: the validator registry and the
 //!   fetching seams it judges through.
-//! - [`text`]: mixed-encoding text decoding shared with the
-//!   checks; only the two helpers geectl also uses are public
-//!   API, the rest is crate-internal.
-//! - [`spec`]: the spec text model (`parse_spec` / `SpecInfo`)
-//!   the checks judge; scanner internals are doc-hidden seam
-//!   items for geectl, not stable API.
-//! - [`version`]: the one RPM version ordering and the typed
-//!   EVR parsed fail-closed over it.
+//! - [`text`], [`spec`] and [`version`]: the spec model in
+//!   `opensuse-spec-model`, re-exported here so existing paths
+//!   compile unchanged; scanner internals are doc-hidden seam
+//!   items for this crate, not stable API.
 
 pub mod changelog;
 pub mod error;
 pub mod spec;
-pub mod text;
+pub use opensuse_spec_model::text;
 pub mod validators;
-pub mod version;
+pub use opensuse_spec_model::version;
 
 #[doc(hidden)]
 pub mod support;

@@ -27,7 +27,8 @@ use sandogasa_rpmvercmp::rpmvercmp;
 /// itself uses. Neither side is normalized here — a `v` prefix is
 /// stripped by the caller when the version came from prose (see
 /// [`normalize_version_token`]), not by the comparison.
-pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
+#[doc(hidden)]
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
     rpmvercmp(a, b)
 }
 
@@ -37,7 +38,8 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
 /// `:` inside a component is a separator spelled in the wrong
 /// place, a macro or other character names no component, and
 /// a leading `.`/`~`/`^` starts no version.
-pub(crate) fn is_evr_part(part: &str) -> bool {
+#[doc(hidden)]
+pub fn is_evr_part(part: &str) -> bool {
     let mut chars = part.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
@@ -171,7 +173,8 @@ pub(crate) fn strip_prose_v(version: &str) -> &str {
 /// one RPM ordering through [`VersionKey`], so a leading `v` is
 /// not a difference (`Version: v2.0` is `2.0`) while a trailing
 /// `.0` is. `None` names no version, so it equals only `None`.
-pub(crate) fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
+#[doc(hidden)]
+pub fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => VersionKey::new(a) == VersionKey::new(b),
         (None, None) => true,
@@ -205,7 +208,8 @@ impl VersionKey {
     /// a version with no digit in it (`"abc"`) has none, so it
     /// cannot be ordered against numeric releases and is skipped
     /// when releases are grouped by version.
-    pub(crate) fn has_numeric_release(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_numeric_release(&self) -> bool {
         self.0.bytes().any(|b| b.is_ascii_digit())
     }
 }
