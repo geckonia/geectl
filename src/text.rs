@@ -3,12 +3,9 @@
 //! keeps the geectl-only package/log decode policies and re-exports
 //! the shared helpers so internal callers are unchanged.
 
-#[cfg(test)]
-pub(crate) use opensuse_source_validator::text::decode_with;
 pub(crate) use opensuse_source_validator::text::{
-    TextDecodeError, TextPreamble, canonical_ref_id, canonicalize_ref_tokens, decode_legacy_text,
-    decode_legacy_text_checked, decode_mixed, guessed_can_error, has_suffix_ci,
-    mentions_standalone_id, split_text_preamble,
+    TextDecodeError, decode_legacy_text, decode_legacy_text_checked, has_suffix_ci,
+    mentions_standalone_id,
 };
 
 /// The geectl error kind for a text-decode refusal: the crate

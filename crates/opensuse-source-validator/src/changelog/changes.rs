@@ -29,7 +29,8 @@ pub const SEPARATOR_LEN: usize = 67;
 /// obscpio resolution must not treat it as one either). It counts
 /// as an archive only in the changelog rename read, where
 /// `is_archive_file` adds it.
-pub(crate) const ARCHIVE_SUFFIXES: [&str; 15] = [
+#[doc(hidden)]
+pub const ARCHIVE_SUFFIXES: [&str; 15] = [
     ".tar.lzma",
     ".tar.bz2",
     ".tar.zst",
@@ -396,7 +397,8 @@ pub(crate) fn same_entry(
 /// A file absent from the old text (`None`) is all added. Each span
 /// is `(separator_line, end_line)`, inclusive, covering the entry's
 /// separator, header, and body.
-pub(crate) fn added_entry_spans(new_text: &str, old_text: Option<&str>) -> Vec<(usize, usize)> {
+#[doc(hidden)]
+pub fn added_entry_spans(new_text: &str, old_text: Option<&str>) -> Vec<(usize, usize)> {
     let staged = parse_borrowed(new_text);
     let base = old_text.map(parse_borrowed).unwrap_or_default();
     added_parsed_spans(&staged, &base)

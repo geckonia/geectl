@@ -672,7 +672,6 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
- "winapi-util",
  "zstd",
 ]
 
@@ -1252,7 +1251,12 @@ version = "0.5.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
+ "libc",
+ "percent-encoding",
  "sandogasa-rpmvercmp",
+ "tempfile",
+ "time",
+ "winapi-util",
 ]
 
 [[package]]
