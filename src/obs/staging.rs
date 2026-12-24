@@ -1,4 +1,5 @@
 use super::ObsClient;
+use super::common::open_xml_document;
 use super::elements;
 use super::meta_envelope;
 use super::tag_attr;
@@ -77,8 +78,9 @@ pub(crate) fn parse_staging_projects(body: &str) -> Option<Vec<StagingProject>> 
     let body = skip_xml_prolog(body).ok()?;
     let body = body.trim();
     if body.starts_with("<staging_projects") {
+        let doc = open_xml_document(body, "staging_projects", "staging").ok()?;
         let mut out = Vec::new();
-        for (tag, inner) in elements(body, "staging_project").ok()? {
+        for (tag, inner) in elements(doc.inner.unwrap_or_default(), "staging_project").ok()? {
             out.push(staging_project_from(&tag, &inner)?);
         }
         Some(out)
@@ -367,6 +369,11 @@ mod tests {
     #[test]
     fn parse_staging_projects_rejects_a_foreign_document() {
         assert!(parse_staging_projects("<collection matches=\"0\"/>").is_none());
+        // The collection envelope is checked whole: trailing junk,
+        // an unclosed root, and a longer root name are not a list.
+        assert!(parse_staging_projects("<staging_projects/>junk").is_none());
+        assert!(parse_staging_projects("<staging_projects>").is_none());
+        assert!(parse_staging_projects("<staging_projectsX/>").is_none());
         assert!(parse_staging_projects("").is_none());
         assert!(
             parse_staging_projects("<staging_projects><staging_project/></staging_projects>")

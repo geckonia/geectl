@@ -7,6 +7,8 @@ use super::Repository;
 use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
+use super::common::malformed_xml_document;
+use super::common::open_xml_document;
 use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
@@ -23,12 +25,11 @@ use crate::url::build_url;
 use crate::url::validate_bare_base;
 use crate::xml::XmlDoc;
 use crate::xml::find_attr_raw;
-use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
-use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_child_elements;
 use crate::xml::xml_content_blank;
+use crate::xml::xml_element_span;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
@@ -209,51 +210,10 @@ fn results_settled(
 /// missing a required attribute — is a server error, never an empty
 /// matrix: a failed lookup must not read as "nothing is building".
 pub(crate) fn parse_build_results(body: &str) -> Result<BuildResults, GeectlError> {
-    let body = body.trim();
-    // A malformed build results response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <resultlist> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS build results response: not a <resultlist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <resultlist> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <resultlist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<resultlist") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<resultlistx>` is not a resultlist.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let doc = open_xml_document(body, "resultlist", "build results")?;
+    let open_tag = doc.open_tag;
     let state = xml_attr(open_tag, "state");
-    if open_tag.trim_end().ends_with('/') {
+    if doc.inner.is_none() {
         // Self-closing `<resultlist .../>`: a project with no
         // repositories, so no cells.
         return Ok(BuildResults {
@@ -261,15 +221,7 @@ pub(crate) fn parse_build_results(body: &str) -> Result<BuildResults, GeectlErro
             results: Vec::new(),
         });
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</resultlist>") else {
-        return Err(malformed());
-    };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</resultlist>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut results = Vec::new();
     for element in xml_elements(inner, "result")? {
         let (tag, content) = xml_split_element(element, "result");
@@ -664,67 +616,10 @@ pub struct JobStatus {
 /// `hostarch`, `uri`, `arch`, `job`, `jobid`, `attempt`) are child
 /// elements.
 pub(crate) fn parse_job_status(body: &str) -> Result<Option<JobStatus>, GeectlError> {
-    let body = body.trim();
-    // A malformed job status response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <jobstatus> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS job status response: not a <jobstatus> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <jobstatus> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <jobstatus>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    // The document must start with the root element: a `<jobstatus>`
-    // found later in the body is not a jobstatus document.
-    let Some(after_tag) = body.strip_prefix("<jobstatus") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_tag.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_tag) else {
-        return Err(malformed());
-    };
-    let tag = &after_tag[..end];
-    // The child elements, if the element is not self-closing.
-    // Nothing but whitespace may follow the root element either way.
-    let inner = if tag.trim_end().ends_with('/') {
-        if !after_tag[end + 1..].trim().is_empty() {
-            return Err(malformed());
-        }
-        ""
-    } else {
-        let after = &after_tag[end + 1..];
-        let Some(close) = after.find("</jobstatus>") else {
-            return Err(malformed());
-        };
-        if !after[close + "</jobstatus>".len()..].trim().is_empty() {
-            return Err(malformed());
-        }
-        &after[..close]
-    };
+    let doc = open_xml_document(body, "jobstatus", "job status")?;
+    let tag = doc.open_tag;
+    let malformed = || malformed_xml_document(body, "jobstatus", "job status");
+    let inner = doc.inner.unwrap_or_default();
     let Some(code) = xml_attr(tag, "code") else {
         // An empty `<jobstatus/>`: no job is running.
         return Ok(None);
@@ -782,64 +677,9 @@ pub(crate) fn parse_job_status(body: &str) -> Result<Option<JobStatus>, GeectlEr
 /// attribute is a server error, never "no status": no status reads
 /// as `code="unknown"` on the call, not as an empty document.
 pub(crate) fn parse_build_status(body: &str) -> Result<String, GeectlError> {
-    let body = body.trim();
-    // A malformed build status response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <status> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS build status response: not a <status> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <status> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <status>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    // The document must start with the root element: a `<status>`
-    // found later in the body is not a status document, and nothing
-    // but whitespace may follow the root element.
-    let Some(after_tag) = body.strip_prefix("<status") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_tag.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_tag) else {
-        return Err(malformed());
-    };
-    let tag = &after_tag[..end];
-    if tag.trim_end().ends_with('/') {
-        if !after_tag[end + 1..].trim().is_empty() {
-            return Err(malformed());
-        }
-    } else {
-        let after = &after_tag[end + 1..];
-        let Some(close) = after.find("</status>") else {
-            return Err(malformed());
-        };
-        if !after[close + "</status>".len()..].trim().is_empty() {
-            return Err(malformed());
-        }
-    }
+    let doc = open_xml_document(body, "status", "build status")?;
+    let tag = doc.open_tag;
+    let malformed = || malformed_xml_document(body, "status", "build status");
     match xml_attr(tag, "code") {
         Some(code) if !code.is_empty() => Ok(code),
         _ => Err(malformed()),
@@ -1092,50 +932,8 @@ fn credential_failure(err: &GeectlError) -> bool {
 /// document that is not a buildinfo — or a `<bdep>` without a name —
 /// is a server error, never an empty buildinfo.
 pub(crate) fn parse_buildinfo(body: &str) -> Result<BuildInfo, GeectlError> {
-    let body = body.trim();
-    // A malformed buildinfo response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <buildinfo> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS buildinfo response: not a <buildinfo> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <buildinfo> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <buildinfo>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<buildinfo") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<buildinfox>` is not a buildinfo.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "buildinfo", "buildinfo")?;
+    if doc.inner.is_none() {
         // Self-closing `<buildinfo .../>`: no error, no dependencies.
         return Ok(BuildInfo {
             error: None,
@@ -1145,15 +943,7 @@ pub(crate) fn parse_buildinfo(body: &str) -> Result<BuildInfo, GeectlError> {
             skipped_paths: 0,
         });
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</buildinfo>") else {
-        return Err(malformed());
-    };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</buildinfo>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     // Terminal control characters are stripped from the error text:
     // the buildinfo is server data, and the error reaches the
     // terminal through the info render and through the failure a
@@ -1281,60 +1071,13 @@ fn xml_flag(tag: &str, name: &str) -> bool {
 /// `<entry>` missing a required attribute or carrying a non-numeric
 /// one — is a server error, never an empty history.
 pub(crate) fn parse_build_history(body: &str) -> Result<Vec<BuildHistoryEntry>, GeectlError> {
-    let body = body.trim();
-    // A malformed build history response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <buildhistory> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS build history response: not a <buildhistory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <buildhistory> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <buildhistory>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<buildhistory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "buildhistory", "build history")?;
+    let malformed = || malformed_xml_document(body, "buildhistory", "build history");
+    if doc.inner.is_none() {
         // Self-closing `<buildhistory/>`: never built.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</buildhistory>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</buildhistory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut entries = Vec::new();
     for element in xml_elements(inner, "entry")? {
         let (tag, _) = xml_split_element(element, "entry");
@@ -1374,60 +1117,13 @@ pub(crate) fn parse_build_history(body: &str) -> Result<Vec<BuildHistoryEntry>, 
 /// `<jobhist>` missing its package or code, or carrying a non-numeric
 /// number — is a server error, never an empty history.
 pub(crate) fn parse_job_history(body: &str) -> Result<Vec<JobHistoryEntry>, GeectlError> {
-    let body = body.trim();
-    // A malformed job history response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <jobhistlist> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS job history response: not a <jobhistlist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <jobhistlist> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <jobhistlist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<jobhistlist") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "jobhistlist", "job history")?;
+    let malformed = || malformed_xml_document(body, "jobhistlist", "job history");
+    if doc.inner.is_none() {
         // Self-closing `<jobhistlist/>`: no jobs ran.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</jobhistlist>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</jobhistlist>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut entries = Vec::new();
     for element in xml_elements(inner, "jobhist")? {
         let (tag, _) = xml_split_element(element, "jobhist");
@@ -1624,60 +1320,12 @@ pub struct ProvidedBy {
 /// without a filename, or with a non-numeric size/mtime — is a server
 /// error, never an empty list.
 pub(crate) fn parse_binary_list(body: &str) -> Result<Vec<BinaryFile>, GeectlError> {
-    let body = body.trim();
-    // A malformed binary list response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <binarylist> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS binary list response: not a <binarylist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <binarylist> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <binarylist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<binarylist") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "binarylist", "binary list")?;
+    if doc.inner.is_none() {
         // Self-closing `<binarylist/>`: no binaries built.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</binarylist>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</binarylist>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut files = Vec::new();
     for element in xml_elements(inner, "binary")? {
         let (tag, _) = xml_split_element(element, "binary");
@@ -1701,64 +1349,12 @@ pub(crate) fn parse_binary_list(body: &str) -> Result<Vec<BinaryFile>, GeectlErr
 /// or a `<binary>` without a name, or with a non-numeric sizek — is a
 /// server error, never an empty list.
 pub(crate) fn parse_binary_version_list(body: &str) -> Result<Vec<BinaryVersion>, GeectlError> {
-    let body = body.trim();
-    // A malformed binary version list response still fails closed,
-    // but the error carries a bounded preview of what was received,
-    // so the failure is diagnosable instead of a bare "not a
-    // <binaryversionlist> document". The preview is the debug
-    // channel's redacting preview: credential values are masked,
-    // binary bodies are never dumped, and the text is capped at
-    // DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS binary version list response: not a <binaryversionlist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <binaryversionlist> element; skip it. The prolog
-    // must terminate (`?>`) — an unterminated prolog is malformed,
-    // not a missing <binaryversionlist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<binaryversionlist") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "binaryversionlist", "binary version list")?;
+    if doc.inner.is_none() {
         // Self-closing `<binaryversionlist/>`: no binaries.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</binaryversionlist>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</binaryversionlist>".len()..]
-        .trim()
-        .is_empty()
-    {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut versions = Vec::new();
     for element in xml_elements(inner, "binary")? {
         let (tag, _) = xml_split_element(element, "binary");
@@ -1848,55 +1444,16 @@ fn parse_ext_dependency(element: &str, name: &str) -> Result<ExtDependency, Geec
 /// file carries, plain paths only; those read into
 /// [`FileInfo::filelist`].
 pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
-    let body = body.trim();
-    // A malformed fileinfo response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <fileinfo> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS fileinfo response: not a <fileinfo> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <fileinfo> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <fileinfo>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<fileinfo") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let doc = open_xml_document(body, "fileinfo", "fileinfo")?;
+    let malformed = || malformed_xml_document(body, "fileinfo", "fileinfo");
+    let open_tag = doc.open_tag;
     let filename = xml_attr(open_tag, "filename").ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
             "unexpected OBS fileinfo response: <fileinfo> without filename",
         )
     })?;
-    if open_tag.trim_end().ends_with('/') {
+    if doc.inner.is_none() {
         // Self-closing `<fileinfo .../>`: a file with no metadata.
         return Ok(FileInfo {
             filename,
@@ -1927,14 +1484,7 @@ pub(crate) fn parse_fileinfo(body: &str) -> Result<FileInfo, GeectlError> {
             filelist: Vec::new(),
         });
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</fileinfo>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</fileinfo>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let number_text = |name: &str| -> Result<Option<u64>, GeectlError> {
         match xml_element_text(inner, name) {
             // A blank typed child is malformed, not absent: a present-but-blank value is a broken server response, like `<time>` in `parse_history`.
@@ -2034,60 +1584,12 @@ pub struct PackageDeps {
 /// `<package>` without a name — is a server error, never an empty
 /// list.
 pub(crate) fn parse_builddepinfo(body: &str) -> Result<Vec<PackageDeps>, GeectlError> {
-    let body = body.trim();
-    // A malformed builddepinfo response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <builddepinfo> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS builddepinfo response: not a <builddepinfo> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <builddepinfo> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <builddepinfo>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<builddepinfo") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "builddepinfo", "builddepinfo")?;
+    if doc.inner.is_none() {
         // Self-closing `<builddepinfo/>`: no packages, no deps.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</builddepinfo>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</builddepinfo>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut packages = Vec::new();
     for element in xml_child_elements(inner, "package")? {
         let (tag, content) = xml_split_element(element, "package");
@@ -2131,60 +1633,12 @@ pub(crate) fn parse_builddepinfo(body: &str) -> Result<Vec<PackageDeps>, GeectlE
 /// CDATA section inside a `<repository>` or `<download>` — is a
 /// server error, never an empty list.
 pub(crate) fn parse_repositories(body: &str) -> Result<Vec<Repository>, GeectlError> {
-    let body = body.trim();
-    // A malformed project meta response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <project> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS project meta response: not a <project> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <project> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <project>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<project") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "project", "project meta")?;
+    if doc.inner.is_none() {
         // Self-closing `<project .../>`: no repositories.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</project>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</project>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     // The same fail-closed rule at the project level as the project
     // meta parser: a modeled tag hidden in skipped content is
     // rejected here, not silently dropped.
@@ -2838,66 +2292,12 @@ fn clear_publish_disabled(doc: &mut XmlDoc, name: &str) -> Result<bool, GeectlEr
 /// directory is a server error, never an empty list: an empty
 /// directory is the "nothing matches" answer.
 pub(crate) fn parse_directory_entry_names(body: &str) -> Result<Vec<String>, GeectlError> {
-    let body = body.trim();
-    // A malformed response still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!("unexpected OBS response: not a <directory> document; received: {received}"),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version=\"1.0\"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = find_tag_end(after_open) else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let doc = open_xml_document(body, "directory", "")?;
+    if doc.inner.is_none() {
         // Self-closing `<directory/>`: no entries.
         return Ok(Vec::new());
     }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
-    };
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
+    let inner = doc.inner.unwrap_or_default();
     let mut names = Vec::new();
     for element in xml_elements(inner, "entry")? {
         let (tag, _) = xml_split_element(element, "entry");
@@ -2972,9 +2372,13 @@ pub(crate) fn xml_split_element<'a>(element: &'a str, name: &str) -> (&'a str, &
     if self_closing {
         return (tag, "");
     }
-    let inner = &element[end..];
-    let close_marker = format!("</{name}>");
-    let inner = inner.strip_suffix(&close_marker).unwrap_or(inner);
+    // The inner span ends at the element's own close tag,
+    // whatever its spelling: a spaced or junk-carrying close
+    // (`</pkgdep >`, `</b junk>`) is the close, not value text.
+    let inner = match xml_element_span(element, 0, name) {
+        Some((close_start, _)) => &element[end..close_start],
+        None => "",
+    };
     (tag, inner)
 }
 
@@ -7610,6 +7014,16 @@ mod tests {
             xml_element_text("<namex>no</namex><name>yes</name>", "name").as_deref(),
             Some("yes")
         );
+        // A spaced or junk-carrying close tag is the close, not
+        // value text.
+        assert_eq!(
+            xml_element_text("<error>boom</error >", "error").as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            xml_split_element("<pkgdep>foo</pkgdep >", "pkgdep").1,
+            "foo"
+        );
     }
 
     const RESULTS_FIXTURE: &str = "<resultlist state=\"f1cfebfd13354bcb8e792cb85f6218d8\">\n  <result project=\"testproject\" repository=\"openSUSE_Leap_42.3\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"openSUSE_Leap_15.0\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP4\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n  <result project=\"testproject\" repository=\"SLE_12_SP3\" arch=\"x86_64\" code=\"published\" state=\"published\">\n    <status package=\"python-MarkupSafe\" code=\"disabled\" />\n  </result>\n</resultlist>";
@@ -7699,6 +7113,10 @@ mod tests {
         assert!(parse_build_results("<collection></collection>").is_err());
         assert!(parse_build_results("<resultlist state=\"abc\">").is_err());
         assert!(parse_build_results("<resultlist>junk</resultlist>junk").is_err());
+        // A slash separated from `>` is not self-closing, and
+        // nothing may follow a self-closing root.
+        assert!(parse_build_results("<resultlist / >").is_err());
+        assert!(parse_build_results("<resultlist/>junk").is_err());
         // An unterminated <result> is malformed, not a shorter matrix.
         assert!(parse_build_results(
             "<resultlist><result project=\"p\" repository=\"r\" arch=\"x86_64\" code=\"succeeded\"></resultlist>"

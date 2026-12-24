@@ -29,6 +29,7 @@ use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
 use crate::xml::xml_child_elements;
 use crate::xml::xml_direct_comments;
+use crate::xml::xml_element_span;
 use crate::xml::xml_unescape;
 
 /// A service definition from the stored `_service` file: one
@@ -96,8 +97,23 @@ fn skip_document_misc(mut text: &str) -> Option<&str> {
             if !first.is_whitespace() {
                 return Some(text);
             }
-            let end = after.find('>')?;
-            text = &after[end + 1..];
+            // The DOCTYPE ends at the first `>` outside a quoted
+            // literal: a `>` inside quotes is literal text.
+            let mut quote: Option<char> = None;
+            let mut end = None;
+            for (at, ch) in after.char_indices() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None if ch == '>' => {
+                        end = Some(at);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            text = &after[end? + 1..];
         } else {
             return Some(text);
         }
@@ -167,8 +183,8 @@ fn html_to_plaintext(html: &str) -> String {
 /// to the terminal. A `<link>` element is skipped, not parsed into
 /// a service:
 /// it names the project the definitions are inherited from. XML
-/// comments, a prolog, and a DOCTYPE (without an internal subset,
-/// and without `>` in a quoted literal) around the root, and comments
+/// comments, a prolog, and a DOCTYPE (without an internal subset)
+/// around the root, and comments
 /// and stray text outside a service, are ignored. A comment that
 /// is a direct child of a service is converted to plain text
 /// and listed on the definition: the stored file's commented-out
@@ -189,14 +205,13 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
         )
     };
     // The prolog, comments, processing instructions, and a
-    // DOCTYPE (without an internal subset, and without `>` in a quoted
-    // literal) around the root are skipped: a stored file may carry a
+    // DOCTYPE (without an internal subset) around the root are skipped: a stored file may carry a
     // header comment, and the parser reads the document, not just
     // the root element.
-    let Some(body) = skip_document_misc(body) else {
+    let Some(root_doc) = skip_document_misc(body) else {
         return Err(malformed());
     };
-    let body = body.strip_prefix('<').ok_or_else(malformed)?;
+    let body = root_doc.strip_prefix('<').ok_or_else(malformed)?;
     // The root element must be `<services>`: the tag name ends at
     // whitespace, `/`, or `>`.
     if !body.starts_with("services") {
@@ -216,7 +231,11 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
         return Err(malformed());
     };
     let open_tag = &after_name[..end];
-    if open_tag.trim_end().ends_with('/') {
+    // A slash separated from `>` is not self-closing at the root.
+    if open_tag.trim_end().ends_with('/') && !open_tag.ends_with('/') {
+        return Err(malformed());
+    }
+    if open_tag.ends_with('/') {
         // Self-closing `<services/>`: the file exists and is empty.
         // Anything after the element must be whitespace, comments,
         // or PIs: a second root is a malformed file, not a second
@@ -229,14 +248,17 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
         }
         return Ok(Vec::new());
     }
-    let after_open = &after_name[end + 1..];
-    let Some(close_pos) = after_open.find("</services>") else {
+    // The root boundary is the shared element walk's, not a
+    // search for the close text: a `</services>` inside a
+    // comment or a CDATA section is content, not the close,
+    // and a nested element does not end the root early.
+    let Some((close_start, elem_end)) = xml_element_span(root_doc, 0, "services") else {
         return Err(malformed());
     };
-    let inner = &after_open[..close_pos];
+    let inner = &root_doc["<services".len() + end + 1..close_start];
     // Anything after the close must be whitespace, comments, or
     // PIs: a second root is a malformed file, not a second list.
-    let Some(trailing) = skip_document_misc(&after_open[close_pos + "</services>".len()..]) else {
+    let Some(trailing) = skip_document_misc(&root_doc[elem_end..]) else {
         return Err(malformed());
     };
     if !trailing.is_empty() {
@@ -271,9 +293,12 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
         let mut params = Vec::new();
         let mut comments = Vec::new();
         if !open_tag.trim_end().ends_with('/') {
-            let Some(inner) = element[end + 1..].strip_suffix("</service>") else {
+            // The inner span ends at the element's own close
+            // tag, whatever its exact spelling.
+            let Some((close_start, _)) = xml_element_span(element, 0, "service") else {
                 return Err(malformed());
             };
+            let inner = &element[end + 1..close_start];
             for param in xml_child_elements(inner, "param").map_err(|_| malformed())? {
                 let Some(param_end) = find_tag_end(param) else {
                     return Err(malformed());
@@ -287,9 +312,10 @@ pub(crate) fn parse_services(body: &str) -> Result<Vec<ServiceDef>, GeectlError>
                 let value = if param_tag.trim_end().ends_with('/') {
                     String::new()
                 } else {
-                    let Some(param_inner) = param[param_end + 1..].strip_suffix("</param>") else {
+                    let Some((close_start, _)) = xml_element_span(param, 0, "param") else {
                         return Err(malformed());
                     };
+                    let param_inner = &param[param_end + 1..close_start];
                     // The value is the text before the first child
                     // element, as in osc's read() (ElementTree
                     // .text): markup inside a parameter is not part
@@ -1958,6 +1984,28 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             parse_services("<services/><services/>").unwrap_err().kind(),
             ErrorKind::ServerError
         );
+        // A slash separated from `>` is not self-closing at the root.
+        assert_eq!(
+            parse_services("<services / >").unwrap_err().kind(),
+            ErrorKind::ServerError
+        );
+        // A `>` inside a quoted DOCTYPE literal does not end it.
+        assert_eq!(
+            parse_services("<!DOCTYPE services \"a>b\"><services/>").unwrap(),
+            Vec::new()
+        );
+        // A close tag inside a comment does not end the root:
+        // the service after the comment is still read.
+        let services =
+            parse_services("<services><!-- </services> --><service name=\"foo\"/></services>")
+                .unwrap();
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "foo");
+        // Same for a close tag inside a CDATA section.
+        let services =
+            parse_services("<services><![CDATA[</services>]]><service name=\"foo\"/></services>")
+                .unwrap();
+        assert_eq!(services.len(), 1);
     }
 
     #[test]

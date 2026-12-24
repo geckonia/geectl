@@ -4123,7 +4123,7 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
         }
         Event::Start(start) if is_valid_name(start.name().as_ref()) && !tag_has_bare_lt(start) => {
             match scan_element_end(&mut walk, start.name().as_ref()) {
-                ScanElementEnd::End(end) => end,
+                ScanElementEnd::End { end, .. } => end,
                 _ => return text,
             }
         }
@@ -4158,7 +4158,12 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
 /// a construct inside it cannot be scanned), or a declaration or
 /// DOCTYPE nested inside it refuses the element outright.
 enum ScanElementEnd {
-    End(usize),
+    /// The element closed: its close tag starts at
+    /// `close_start` and the element ends just past it at `end`.
+    End {
+        close_start: usize,
+        end: usize,
+    },
     Unterminated,
     /// A construct inside the element never terminated, named
     /// with its offset, so the refusal names the construct
@@ -4229,7 +4234,10 @@ fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
                         }
                     }
                     if stack.is_empty() {
-                        return ScanElementEnd::End(end);
+                        return ScanElementEnd::End {
+                            close_start: event_start,
+                            end,
+                        };
                     }
                 }
             }
@@ -4487,7 +4495,7 @@ impl XmlDoc {
                         return Err(malformed("bad element name"));
                     }
                     let elem_end = match scan_element_end(&mut walk, &name) {
-                        ScanElementEnd::End(end) => end,
+                        ScanElementEnd::End { end, .. } => end,
                         ScanElementEnd::Declaration => {
                             return Err(malformed("declaration inside the root element"));
                         }
@@ -4895,33 +4903,93 @@ fn child_open_tag_attr(entry: &str, attr: &str) -> Option<String> {
 /// construct, and reading it as this tag's end would hand the
 /// caller a tag text spanning both.
 pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
-    // Scan `s` as the tail of a tag: a dummy name when `s` starts
-    // with attribute text, the text itself when it starts with a
-    // name, and `s` as-is when it is a whole tag's text starting
-    // at its `<`.
-    let (candidate, prefix) = if s.starts_with('<') {
-        (s.to_string(), 0)
+    // Scan the borrowed input directly: copying the remaining
+    // tail into a candidate tag per call made a collection loop
+    // over small elements quadratic in bytes copied. The three
+    // forms callers pass are judged as the tag they belong to —
+    // a whole tag (`<service ...>`, `</service>`), a name plus
+    // attributes (`service ...`), and attribute text after the
+    // name (` name="x">`) — with the shared quote rule deciding
+    // which `>` ends the tag and a bare `<` before it refusing.
+    let mut tracker = QuoteTracker::new();
+    // A separator that is whitespace but not XML whitespace
+    // (a form feed, a no-break space) makes the tag malformed,
+    // as `scan_tag` judges it — unless the tag is the
+    // empty-element form, whose spaced slash the walk recovers.
+    let mut needs_empty_slash = false;
+    if let Some(rest) = s.strip_prefix('<') {
+        // A whole tag: the name (after a close tag's `/`) must be
+        // valid and end at a separator, exactly as `scan_tag`
+        // judges it; markup, a PI, and an empty or invalid tag
+        // have no tag end to read here.
+        let name_at = usize::from(rest.starts_with('/'));
+        let name_len = name_token_len(&rest[name_at..]);
+        let name = &rest[name_at..name_at + name_len];
+        if !is_valid_name(name)
+            || rest[name_at + name_len..]
+                .chars()
+                .next()
+                .is_some_and(is_name_continuation)
+        {
+            return None;
+        }
+        match rest[name_at + name_len..].chars().next() {
+            Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n') || c == '/' || c == '>' => {}
+            Some(c) if c.is_whitespace() => needs_empty_slash = true,
+            _ => return None,
+        }
     } else if s.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
-        (format!("<x{s}"), 2)
+        needs_empty_slash = s
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\r' | '\n'));
+        // Attribute text after the name: judge it as the tail of
+        // a tag whose name was already read, so the quote rule
+        // sees the same preceding token it would in the whole
+        // tag (a quote after a slash abutting the name opens
+        // nothing).
+        tracker.feed('<');
+        tracker.feed('x');
     } else {
-        (format!("<{s}"), 1)
-    };
-    let mut walk = EventWalk::new(&candidate);
-    match walk.next_event()? {
-        // The same valid-name rule as `scan_tag`: an
-        // invalid-name tag has no tag end to read.
-        Ok((_, end, WalkEvent::Event(Event::Start(open) | Event::Empty(open))))
-            if is_valid_name(open.name().as_ref()) =>
+        // A name plus attributes: the same valid-name rule.
+        let name_len = name_token_len(s);
+        if !is_valid_name(&s[..name_len])
+            || s[name_len..]
+                .chars()
+                .next()
+                .is_some_and(is_name_continuation)
         {
-            Some(end - prefix - 1)
+            return None;
         }
-        Ok((_, end, WalkEvent::Event(Event::End(close))))
-            if is_valid_name(close.name().as_ref()) =>
-        {
-            Some(end - prefix - 1)
+        match s[name_len..].chars().next() {
+            Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n') || c == '/' || c == '>' => {}
+            Some(c) if c.is_whitespace() => needs_empty_slash = true,
+            _ => return None,
         }
-        _ => None,
+        tracker.feed('<');
     }
+    // The last unquoted, non-whitespace character: the
+    // empty-element slash when the boundary needs one.
+    let mut last: Option<char> = None;
+    for (at, c) in s.char_indices() {
+        if !tracker.in_quote() {
+            match c {
+                '>' => {
+                    return (!needs_empty_slash || last == Some('/')).then_some(at);
+                }
+                // The leading `<` of a whole tag is the tag's
+                // own; any later bare `<` means the `>` ahead
+                // belongs to a later construct.
+                '<' if at > 0 => return None,
+                _ => {}
+            }
+            if !c.is_whitespace() {
+                last = Some(c);
+            }
+        }
+        tracker.feed(c);
+    }
+    None
 }
 
 /// Skip a leading XML prolog (`<?xml ...?>`) in `body`, if present.
@@ -4989,18 +5057,23 @@ pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>
     })?;
     Ok(spans
         .iter()
-        .map(|&(start, _, elem_end, _)| &body[start..elem_end])
+        .map(|&(start, _, _, elem_end, _)| &body[start..elem_end])
         .collect())
 }
 
-/// The index just past the element starting at `start` (the `<` of
-/// its opening tag), honouring nesting of the same element name.
-/// None when the element is unterminated, and None when `start` is
-/// not at that element's opening tag — a comment, a CDATA section,
-/// markup, or a bare `<` there is a refusal, not a scan to a later
-/// close tag. The opening tag must not be self-closing: the caller
-/// checks that first.
-pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<usize> {
+/// The element starting at `start` (the `<` of its opening tag)
+/// as `(close_start, end)`: where its own close tag starts and
+/// the index just past it, honouring nesting of the same element
+/// name. The shared walk reads through comments and CDATA, so a
+/// close tag inside a comment or a CDATA section, or a nested
+/// element of the same name, does not end the element early —
+/// the boundary a naive search for the close text gets wrong.
+/// None when the element is unterminated, and None when `start`
+/// is not at that element's opening tag — a comment, a CDATA
+/// section, markup, or a bare `<` there is a refusal, not a scan
+/// to a later close tag. The opening tag must not be
+/// self-closing: the caller checks that first.
+pub(crate) fn xml_element_span(inner: &str, start: usize, name: &str) -> Option<(usize, usize)> {
     let mut walk = EventWalk::from_offset(inner, start);
     let (_, _, event) = match walk.next_event()? {
         Ok(found) => found,
@@ -5009,7 +5082,7 @@ pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<u
     match event {
         WalkEvent::Event(Event::Start(open)) if open.name().as_ref() == name => {
             match scan_element_end(&mut walk, name) {
-                ScanElementEnd::End(end) => Some(end),
+                ScanElementEnd::End { close_start, end } => Some((close_start, end)),
                 _ => None,
             }
         }
@@ -5136,12 +5209,15 @@ pub(crate) enum XmlChild<'a> {
     /// scanned content.
     CloseTag { start: usize },
     /// A child element: its tag name, its byte offset, the offset
-    /// just past its opening tag, the offset just past the whole
-    /// element, and whether the opening tag is self-closing.
+    /// just past its opening tag, where its close tag starts
+    /// (`elem_end` for a self-closing element, which has none),
+    /// the offset just past the whole element, and whether the
+    /// opening tag is self-closing.
     Element {
         start: usize,
         name: &'a str,
         tag_end: usize,
+        close_start: usize,
         elem_end: usize,
         self_closing: bool,
     },
@@ -5271,6 +5347,7 @@ impl<'a> Iterator for XmlChildren<'a> {
                     start,
                     name: &inner[start + 1..start + 1 + name.len()],
                     tag_end: end,
+                    close_start: end,
                     elem_end: end,
                     self_closing: true,
                 }
@@ -5288,10 +5365,14 @@ impl<'a> Iterator for XmlChildren<'a> {
                 }
                 let name = &inner[start + 1..start + 1 + name.len()];
                 match scan_element_end(&mut self.walk, name) {
-                    ScanElementEnd::End(elem_end) => XmlChild::Element {
+                    ScanElementEnd::End {
+                        close_start,
+                        end: elem_end,
+                    } => XmlChild::Element {
                         start,
                         name,
                         tag_end: end,
+                        close_start,
                         elem_end,
                         self_closing: false,
                     },
@@ -5319,8 +5400,10 @@ impl<'a> Iterator for XmlChildren<'a> {
 }
 
 /// The descendant elements named `name` in `inner`, each as its byte
-/// offset, the offset just past its opening tag, the offset just past
-/// the whole element, and whether the opening tag is self-closing.
+/// offset, the offset just past its opening tag, where its close tag
+/// starts (the element end for a self-closing element), the offset
+/// just past the whole element, and whether the opening tag is
+/// self-closing.
 /// A match is never descended into; any other element is, so a match
 /// hidden in a comment or a CDATA section is never found and a match
 /// nested in another element is. Malformed content that is not the
@@ -5332,10 +5415,14 @@ impl<'a> Iterator for XmlChildren<'a> {
 /// `<b>`), and mismatched nesting that closes an ancestor while
 /// the searched element is open is an unterminated searched
 /// element, not a span running past the ancestor's close.
+/// One descendant span: `(start, tag_end, close_start, elem_end,
+/// self_closing)`, as [`xml_descendant_spans`] documents.
+pub(crate) type DescendantSpan = (usize, usize, usize, usize, bool);
+
 pub(crate) fn xml_descendant_spans<'a>(
     inner: &'a str,
     name: &str,
-) -> Result<Vec<(usize, usize, usize, bool)>, XmlScanError<'a>> {
+) -> Result<Vec<DescendantSpan>, XmlScanError<'a>> {
     // One event walk with an explicit stack, not recursion and not
     // a rescan per nesting level: a hostile deeply-nested document
     // must not exhaust the call stack or the clock. The stack
@@ -5430,7 +5517,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                     continue;
                 }
                 if tag_name == name && matched_at.is_none() {
-                    out.push((start, end, end, true));
+                    out.push((start, end, end, end, true));
                 }
             }
             WalkEvent::Event(Event::Start(open)) => {
@@ -5493,7 +5580,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                     }
                     if let Some((match_start, tag_end)) = closed_match {
                         matched_at = None;
-                        out.push((match_start, tag_end, end, false));
+                        out.push((match_start, tag_end, start, end, false));
                     }
                 }
                 // A close tag matching nothing open is ignored, as
@@ -5821,6 +5908,7 @@ pub(crate) fn xml_reject_stray_text(
                 start,
                 name: tag_name,
                 tag_end,
+                close_start,
                 elem_end,
                 self_closing,
             } => {
@@ -5842,9 +5930,8 @@ pub(crate) fn xml_reject_stray_text(
                     // A modeled text child holds plain text only: the
                     // readers decode entities only, so any markup
                     // inside it would read as the literal value.
-                    let tail = &inner[tag_end..elem_end];
-                    let close = tail.rfind('<').unwrap_or(tail.len());
-                    if let Some(rel) = tail[..close].find('<') {
+                    let tail = &inner[tag_end..close_start];
+                    if let Some(rel) = tail.find('<') {
                         let at = tag_end + rel;
                         if tail[rel..].starts_with("<![CDATA[") {
                             return Err(cdata_in_child(tag_name, at));
@@ -5859,9 +5946,8 @@ pub(crate) fn xml_reject_stray_text(
                     // element is rejected; a modeled tag hidden in a
                     // comment or processing instruction is rejected
                     // like anywhere else.
-                    let tail = &inner[tag_end..elem_end];
-                    let close = tail.rfind('<').unwrap_or(tail.len());
-                    for inner_child in XmlChildren::new(&tail[..close]) {
+                    let tail = &inner[tag_end..close_start];
+                    for inner_child in XmlChildren::new(tail) {
                         match inner_child {
                             Ok(XmlChild::Text { start, text }) => {
                                 if !xml_content_blank(text) {
@@ -6623,16 +6709,19 @@ mod tests {
             Err(_) => panic!("deep nesting must parse"),
         };
         assert_eq!(spans.len(), 1);
-        assert!(spans[0].3);
+        assert!(spans[0].4);
     }
 
     #[test]
-    fn xml_element_end_skips_a_nested_tag_whole() {
+    fn xml_element_span_skips_a_nested_tag_whole() {
         // A `<!--` inside a nested tag's quoted attribute value
         // is not a comment opener: the tag is skipped whole and
         // its close still ends the element.
         let inner = "<a><b title=\"<!--\">x</b></a>";
-        assert_eq!(xml_element_end(inner, 0, "a"), Some(inner.len()));
+        assert_eq!(
+            xml_element_span(inner, 0, "a").map(|(_, end)| end),
+            Some(inner.len())
+        );
         let inner = "<a><b title=\"<!--\">x</b></a><package name=\"p\"/>";
         let found = xml_child_elements(inner, "package").unwrap();
         assert_eq!(found.len(), 1);
@@ -6640,7 +6729,7 @@ mod tests {
     }
 
     #[test]
-    fn xml_element_end_bare_lt_in_text_still_parses() {
+    fn xml_element_span_bare_lt_in_text_still_parses() {
         // A bare `<` in element text is not a tag: the element
         // still ends at its own close tag. That holds for `<`
         // followed by a digit, `-`, or `.` too: those can appear
@@ -6652,7 +6741,10 @@ mod tests {
         let inner = "<a>text <</a><package name=\"p\"/>";
         let found = xml_child_elements(inner, "package").unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(xml_element_end("<a>1 <2</a>", 0, "a"), Some(11));
+        assert_eq!(
+            xml_element_span("<a>1 <2</a>", 0, "a").map(|(_, end)| end),
+            Some(11)
+        );
         let inner = "<title>needs <2GB RAM</title><package name=\"p\"/>";
         let found = xml_child_elements(inner, "package").unwrap();
         assert_eq!(found.len(), 1);
@@ -6665,11 +6757,23 @@ mod tests {
         // An unterminated nested tag is bare text too: the `<b`
         // in `<b</a>` has no `>` of its own, so the element still
         // ends at its own close tag.
-        assert_eq!(xml_element_end("<a>text <b</a>", 0, "a"), Some(14));
-        assert_eq!(xml_element_end("<a>a <b c</a>", 0, "a"), Some(13));
+        assert_eq!(
+            xml_element_span("<a>text <b</a>", 0, "a").map(|(_, end)| end),
+            Some(14)
+        );
+        assert_eq!(
+            xml_element_span("<a>a <b c</a>", 0, "a").map(|(_, end)| end),
+            Some(13)
+        );
         // The same-name branch has the same guard.
-        assert_eq!(xml_element_end("<a>a <a b</a>", 0, "a"), Some(13));
-        assert_eq!(xml_element_end("<a>text <a</a>", 0, "a"), Some(14));
+        assert_eq!(
+            xml_element_span("<a>a <a b</a>", 0, "a").map(|(_, end)| end),
+            Some(13)
+        );
+        assert_eq!(
+            xml_element_span("<a>text <a</a>", 0, "a").map(|(_, end)| end),
+            Some(14)
+        );
     }
 
     #[test]
@@ -7261,7 +7365,7 @@ mod tests {
         // A `-->` overlapping the comment opener (`<!-->`,
         // `<!--->`) is not a terminator, it is an unterminated
         // comment: the search starts past the `!--` opener, as in
-        // `xml_child_elements` and `xml_element_end`.
+        // `xml_child_elements` and `xml_element_span`.
         assert!(xml_reject_stray_text("<!-->", "repository", "OBS project meta response").is_err());
         assert!(
             xml_reject_stray_text("<!--->", "repository", "OBS project meta response").is_err()
@@ -9655,13 +9759,21 @@ mod tests {
         // later `>`; markup scans whole.
         for s in ["name=\"a>b\">", "a>", "/>", "< b>", ""] {
             assert_eq!(scan_tag(s, 0), None, "{s:?}");
-            assert_eq!(xml_element_end(s, 0, "b"), None, "{s:?}");
+            assert_eq!(
+                xml_element_span(s, 0, "b").map(|(_, end)| end),
+                None,
+                "{s:?}"
+            );
         }
         assert_eq!(scan_tag("<!FOO bar>", 0), Some((10, false)));
         assert_eq!(scan_tag("<b / >", 0), Some((6, true)));
         assert_eq!(scan_tag("<b//>", 0), Some((5, true)));
         for s in ["<!--c-->", "<![CDATA[z]]>", "<!FOO bar>", "<?pi?>", "</b>"] {
-            assert_eq!(xml_element_end(s, 0, "b"), None, "{s:?}");
+            assert_eq!(
+                xml_element_span(s, 0, "b").map(|(_, end)| end),
+                None,
+                "{s:?}"
+            );
         }
         // `find_tag_end` reads the same tag in all three forms
         // its callers pass: whole tag, name plus attributes, and
@@ -9670,6 +9782,50 @@ mod tests {
         assert_eq!(find_tag_end("service name=\"x\">rest"), Some(16));
         assert_eq!(find_tag_end(" name=\"x\">rest"), Some(9));
         assert_eq!(find_tag_end(" name=\"x\" <b>"), None);
+        // A quoted `>` does not end the tag, in every form; a
+        // close tag reads the same way; an invalid name or a
+        // construct inside the tag refuses.
+        assert_eq!(find_tag_end("<service name=\"a>b\">rest"), Some(19));
+        assert_eq!(find_tag_end("service name=\"a>b\">rest"), Some(18));
+        assert_eq!(find_tag_end(" name=\"a>b\">rest"), Some(11));
+        assert_eq!(find_tag_end("</service>rest"), Some(9));
+        assert_eq!(find_tag_end("</service junk>rest"), Some(14));
+        // A non-XML-whitespace name boundary refuses in a
+        // non-empty tag, as `scan_tag` judges it; the
+        // empty-element form with a spaced slash still reads.
+        assert_eq!(find_tag_end("<b\u{c}>"), None);
+        assert_eq!(find_tag_end("b\u{c}>"), None);
+        assert_eq!(find_tag_end("\u{a0}name=\"x\">"), None);
+        assert_eq!(find_tag_end("<b\u{c}/>"), Some(4));
+        assert_eq!(find_tag_end("<b\u{c} / >"), Some(6));
+        for s in [
+            "<7devel>",
+            "<build?>",
+            "<b=x>",
+            "<!-- c -->",
+            "<?pi?>",
+            "<>",
+            "</>",
+            "7devel>",
+            "",
+            " name=\"unterminated>rest",
+        ] {
+            assert_eq!(find_tag_end(s), None, "{s:?}");
+        }
+        // The scan borrows its input: a tag at the head of a
+        // long tail of small elements ends at its own `>`, and
+        // every element in the tail reads the same way, with no
+        // per-element copy of what remains.
+        let doc = format!("<collection>{}</collection>", "<entry/>".repeat(20_000));
+        let mut rest = doc.as_str();
+        let mut count = 0;
+        while let Some(at) = rest.find("<entry") {
+            let end = find_tag_end(&rest[at..]).unwrap();
+            assert_eq!(&rest[at..at + end + 1], "<entry/>");
+            rest = &rest[at + end + 1..];
+            count += 1;
+        }
+        assert_eq!(count, 20_000);
     }
 
     #[test]
@@ -10299,9 +10455,12 @@ mod tests {
             let err = XmlDoc::parse(xml).unwrap_err();
             assert!(err.context.contains(named), "{xml:?}: {}", err.context);
         }
-        assert_eq!(xml_element_end("<b\u{c}>x</b>", 0, "b"), None);
         assert_eq!(
-            xml_element_end("<title\u{e9}>x</title\u{e9}>", 0, "title"),
+            xml_element_span("<b\u{c}>x</b>", 0, "b").map(|(_, end)| end),
+            None
+        );
+        assert_eq!(
+            xml_element_span("<title\u{e9}>x</title\u{e9}>", 0, "title").map(|(_, end)| end),
             None
         );
     }

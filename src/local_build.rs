@@ -8868,27 +8868,31 @@ fn multibuild_flavors(source_dir: &Path) -> Result<Option<Vec<String>>, GeectlEr
             format!("cannot read _multibuild file {}: {e}", path.display()),
         )
     })?;
+    // Each flavor through the shared element walk: a
+    // commented-out `<package>` is not a flavor, and a close
+    // tag inside a comment does not truncate one.
+    let malformed = || {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("malformed _multibuild file {}", path.display()),
+        )
+    };
+    let elements = crate::xml::xml_elements(&text, "package").map_err(|_| malformed())?;
     let mut flavors: Vec<String> = Vec::new();
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find("<package") {
-        let Some(tag_end) = rest[start..].find('>') else {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("malformed _multibuild file {}", path.display()),
-            ));
+    for element in elements {
+        let Some(tag_end) = crate::xml::find_tag_end(element) else {
+            return Err(malformed());
         };
-        let content_start = start + tag_end + 1;
-        let Some(end) = rest[content_start..].find("</package>") else {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("malformed _multibuild file {}", path.display()),
-            ));
+        if element[..tag_end].trim_end().ends_with('/') {
+            continue;
+        }
+        let Some((close_start, _)) = crate::xml::xml_element_span(element, 0, "package") else {
+            return Err(malformed());
         };
-        let flavor = rest[content_start..content_start + end].trim().to_string();
+        let flavor = element[tag_end + 1..close_start].trim().to_string();
         if !flavor.is_empty() {
             flavors.push(flavor);
         }
-        rest = &rest[content_start + end + "</package>".len()..];
     }
     if flavors.is_empty() {
         return Err(GeectlError::new(
@@ -15366,6 +15370,16 @@ mod tests {
         assert_eq!(
             multibuild_flavors(&source).unwrap(),
             Some(vec!["flavor-a".to_string(), "flavor-b".to_string()])
+        );
+        // A commented-out package is not a flavor.
+        fs::write(
+            source.join("_multibuild"),
+            "<multibuild><!-- <package>old</package> --><package>flavor-a</package></multibuild>",
+        )
+        .unwrap();
+        assert_eq!(
+            multibuild_flavors(&source).unwrap(),
+            Some(vec!["flavor-a".to_string()])
         );
     }
 

@@ -34,6 +34,7 @@ use crate::validators::{
     EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
     has_pending_url_downloads, partition_findings, target_kind_for,
 };
+use crate::xml::find_tag_end;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -3410,7 +3411,7 @@ fn action_types(xml: &str) -> Result<Vec<String>, GeectlError> {
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let Some(action_type) = action_tag_type(&after_tag[..end]) else {
@@ -3443,7 +3444,53 @@ fn check_well_formed(xml: &str, required: &[&str]) -> Result<(), GeectlError> {
         // `start` is the position of this tag; `i` (the scan position)
         // only advances at the end of the iteration, after the tag.
         let start = i + open;
-        let Some(close_rel) = xml[start..].find('>') else {
+        // Declaration / comment / CDATA / doctype: not generated
+        // here, but tolerated so a strict checker does not reject
+        // a harmless prefix. Each ends at its own terminator, so a
+        // `>` inside one does not end it early.
+        let markup_end = if xml[start..].starts_with("<!--") {
+            xml[start + 4..].find("-->").map(|at| start + 4 + at + 3)
+        } else if xml[start..].starts_with("<![CDATA[") {
+            xml[start + 9..].find("]]>").map(|at| start + 9 + at + 3)
+        } else if xml[start..].starts_with("<?") {
+            xml[start + 2..].find("?>").map(|at| start + 2 + at + 2)
+        } else if xml[start..].starts_with("<!") {
+            // DOCTYPE or another declaration: the first `>` outside
+            // a quoted literal and outside an internal subset.
+            let mut depth = 0usize;
+            let mut quote: Option<char> = None;
+            let mut found = None;
+            for (at, ch) in xml[start..].char_indices() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None if ch == '[' => depth += 1,
+                    None if ch == ']' => depth = depth.saturating_sub(1),
+                    None if ch == '>' && depth == 0 => {
+                        found = Some(start + at + 1);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if xml[start..].starts_with("<!") || xml[start..].starts_with("<?") {
+            let Some(end) = markup_end else {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "malformed XML: unterminated tag",
+                ));
+            };
+            i = end;
+            continue;
+        }
+        // The tag ends at the first `>` outside a quoted attribute
+        // value: a `>` inside a value does not end it early.
+        let Some(close_rel) = find_tag_end(&xml[start..]) else {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "malformed XML: unterminated tag",
@@ -3451,13 +3498,6 @@ fn check_well_formed(xml: &str, required: &[&str]) -> Result<(), GeectlError> {
         };
         let close = start + close_rel;
         let raw = &xml[start + 1..close];
-        if raw.starts_with('?') || raw.starts_with('!') {
-            // Declaration / comment / doctype: not generated here, but
-            // tolerated so a strict checker does not reject a harmless
-            // prefix.
-            i = close + 1;
-            continue;
-        }
         if let Some(name) = raw.strip_prefix('/') {
             // Close tag: must match the innermost open tag.
             let name = name.trim();
@@ -3487,6 +3527,15 @@ fn check_well_formed(xml: &str, required: &[&str]) -> Result<(), GeectlError> {
                     ErrorKind::InvalidInput,
                     "malformed XML: empty tag",
                 ));
+            }
+            if stack.is_empty() {
+                if root_seen {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "malformed XML: more than one root element",
+                    ));
+                }
+                root_seen = true;
             }
             let mut path = stack.join("/");
             if !path.is_empty() {
@@ -10346,6 +10395,13 @@ mod tests {
     #[test]
     fn check_well_formed_accepts_generated_xml() {
         assert!(check_well_formed(&payload().to_xml(), SUBMIT_REQUIRED_PATHS).is_ok());
+        // A `>` inside a quoted attribute value or a comment does
+        // not end the tag or the comment early.
+        assert!(check_well_formed(
+            "<!-- a > b --><?pi a > b?><!DOCTYPE request \"a>b\"><request><action type=\"submit>a\"><source project=\"a\" package=\"b\" /><target project=\"c\" package=\"b\" /></action><description>x</description></request>",
+            SUBMIT_REQUIRED_PATHS
+        )
+        .is_ok());
     }
 
     #[test]
@@ -10360,6 +10416,14 @@ mod tests {
             .is_err()
         );
         assert!(check_well_formed("", SUBMIT_REQUIRED_PATHS).is_err());
+        // A self-closing second root is still a second root.
+        assert!(
+            check_well_formed(
+                "<request><action><source project=\"a\" package=\"b\" /><target project=\"c\" package=\"b\" /></action><description>x</description></request><options/>",
+                SUBMIT_REQUIRED_PATHS
+            )
+            .is_err()
+        );
     }
 
     #[test]

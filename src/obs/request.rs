@@ -47,9 +47,10 @@ use crate::validators::{Finding, ValidatorRegistry};
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::find_attr_raw;
+use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
-use crate::xml::xml_element_end;
+use crate::xml::xml_element_span;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
 use std::fmt;
@@ -184,15 +185,15 @@ fn child_elements(xml: &str) -> Option<Vec<Element<'_>>> {
                 start,
                 name,
                 tag_end,
-                elem_end,
+                close_start,
                 self_closing,
+                ..
             }) => {
                 let attrs = &xml[start + 1 + name.len()..tag_end - 1];
                 let (attrs, inner) = if self_closing {
                     (attrs.trim_end().strip_suffix('/').unwrap_or(attrs), "")
                 } else {
-                    let close = xml[tag_end..elem_end].rfind('<')? + tag_end;
-                    (attrs, &xml[tag_end..close])
+                    (attrs, &xml[tag_end..close_start])
                 };
                 elements.push(Element {
                     name,
@@ -1581,6 +1582,10 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
     let (tag_end, self_closing) = scan_tag(xml, 0)?;
     let attrs = &xml[1 + name.len()..tag_end - 1];
     if self_closing {
+        // A slash separated from `>` is not self-closing at the root.
+        if !xml[..tag_end - 1].ends_with('/') {
+            return None;
+        }
         // A self-closing root has no children: it is an empty
         // document of this shape (an empty `<comments />` reads as an
         // empty list; an empty `<request />` fails later, on its
@@ -1598,11 +1603,10 @@ fn parse_root<'a>(xml: &'a str, name: &'a str) -> Option<Element<'a>> {
             inner: "",
         });
     }
-    let elem_end = xml_element_end(xml, 0, name)?;
+    let (close, elem_end) = xml_element_span(xml, 0, name)?;
     if !xml[elem_end..].trim().is_empty() {
         return None;
     }
-    let close = xml[tag_end..elem_end].rfind('<')? + tag_end;
     Some(Element {
         name,
         attrs,
@@ -2693,7 +2697,7 @@ fn parse_request_collection_checked(
             rest = after_tag;
             continue;
         }
-        let end = after_tag.find('>')?;
+        let end = find_tag_end(after_tag)?;
         let tag = &after_tag[..end];
         if tag_has_duplicate_attr(&format!("<request{tag}>")) {
             return None;
@@ -15989,6 +15993,8 @@ description</description>
     #[test]
     fn parse_comments_rejects_a_malformed_document() {
         assert_eq!(parse_comments("not xml at all"), None);
+        // A slash separated from `>` is not self-closing at the root.
+        assert_eq!(parse_comments("<comments / >"), None);
         assert_eq!(
             parse_comments("<comments request=\"42\"><note>hi</note></comments>"),
             None
