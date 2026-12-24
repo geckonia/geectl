@@ -1,17 +1,26 @@
 # Mutation testing, weekly and non-gating.
 #
 # Shared shape: geckonia/shared-ci-actions templates/mutants.yml.
-# Budget: 8 shards at max-parallel 2, at most 12 mutants a shard
+# Budget: 8 shards at max-parallel 2, at most 5 mutants a shard
 # and a 45-minute shard budget inside the 60-minute job timeout:
-# at most 96 mutants a week, holding two of the organisation's
-# 20 hosted runners. The files input names a pool well over that
+# at most 40 mutants a week, holding two of the organisation's
+# 20 hosted runners. The shard size is measured, not the
+# template default: on the 2026-12-24 scheduled run every shard
+# exceeded the budget at 12 mutants, with a 536-736s unmutated
+# baseline and 241-315s a caught mutant (a rebuild plus the
+# 8054-test lib suite), so 12 mutants need 58-75 minutes a
+# shard depending on runner speed.
+# Five mutants fit the slowest observed shard (736 + 5 x 315 =
+# 2311s of the 2700s budget) with margin for a survivor, whose
+# test phase runs the whole suite instead of stopping at the
+# lib binary. The files input names a pool well over that
 # budget; rotate-slice splits it into virtual shards of at most
-# 12 and each run takes the next eight, keyed on the workflow
+# 5 and each run takes the next eight, keyed on the workflow
 # run number, so the pool is covered over successive weeks.
 # Every run of this workflow rotates: a manual dispatch spends
 # outside the weekly figure at the same caps and advances the
 # window, and re-running failed jobs repeats that run's window.
-# The cap still refuses a listed share over 12.
+# The cap still refuses a listed share over 5.
 # geectl runs Thursday 02:37 UTC in the organisation
 # stagger (one repository a night, Sunday free), so scheduled
 # mutants runs never stack across repositories.
@@ -64,13 +73,13 @@ jobs:
           shard: ${{ matrix.shard }}
           shards: "8"
           max-shards: "8"
-          max-mutants: "12"
+          max-mutants: "5"
           budget-minutes: "45"
           rotate-slice: "true"
           rotation: ${{ github.run_number }}
           cache: "false"
           # Scope pool, one file per line, sized well over
-          # the 8 x 12 budget so each run's rotating window
+          # the 8 x 5 budget so each run's rotating window
           # fills it.
           files: |
             src/branch_marker.rs
