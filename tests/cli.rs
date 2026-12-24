@@ -2461,18 +2461,28 @@ fn serve_gitea_comments() -> (
                 .map(|(_, body)| body)
                 .unwrap_or("")
                 .to_string();
-            let _ = tx.send((method, target.clone(), body));
-            let (status, response_body) = if target
-                == "/api/v1/repos/owner/repo/issues/122/comments"
-            {
-                (
-                    "200 OK".to_string(),
-                    r#"{"id": 7, "user": {"login": "scarabeusiv"}, "body": "posted", "created_at": "2026-11-25T20:00:00Z"}"#
+            let _ = tx.send((method, target.clone(), body.clone()));
+            let (status, response_body) =
+                if target == "/api/v1/repos/owner/repo/issues/122/comments" {
+                    // The created comment echoes the posted body,
+                    // like the server answers it.
+                    let posted = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| value["body"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    (
+                        "200 OK".to_string(),
+                        serde_json::json!({
+                            "id": 7,
+                            "user": {"login": "scarabeusiv"},
+                            "body": posted,
+                            "created_at": "2026-11-25T20:00:00Z",
+                        })
                         .to_string(),
-                )
-            } else {
-                ("404 Not Found".to_string(), String::new())
-            };
+                    )
+                } else {
+                    ("404 Not Found".to_string(), String::new())
+                };
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 response_body.len(),
@@ -2517,7 +2527,7 @@ fn serve_gitea_edit() -> (
             let (status, response_body) = if target == "/api/v1/repos/owner/repo/pulls/122" {
                 (
                     "200 OK".to_string(),
-                    r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "New title", "body": "New body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:pool-pr", "ref": "pool-pr", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#
+                    r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "New title", "body": "New body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:pool-pr", "ref": "pool-pr", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/repo"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "owner/repo"}}}"#
                         .to_string(),
                 )
             } else if target == "/api/v1/repos/owner/repo/pulls/122/reviews?page=1&limit=50" {
