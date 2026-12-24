@@ -40,9 +40,10 @@ extend-glob = ["**/validate.rs"]
 extend-words = { teh = "teh" }
 
 # `nd` is the date ordinal suffix in the NEWS heading dressing
-# words (`1st`, `2nd`, `3rd`, `4th`), not a typo. Scoped to that
-# file so the allow-list does not silence a real "nd" typo
-# repo-wide.
+# words (`1st`, `2nd`, `3rd`, `4th`), and `ist` is the IST
+# timezone abbreviation in the same dressing list, not typos.
+# Scoped to that file so the allow-list does not silence a real
+# "nd" or "ist" typo repo-wide.
 [type.changelog-news-ordinal]
 extend-glob = ["**/news.rs"]
-extend-words = { nd = "nd" }
+extend-words = { nd = "nd", ist = "ist" }

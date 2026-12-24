@@ -3183,30 +3183,108 @@ fn bullet_marker_content(text: &str) -> Option<&str> {
 /// A bullet that only names a mechanical file, dependency, or
 /// license operation — it says nothing about what the new version
 /// brings upstream, so it never counts as substantive detail for
-/// entry-needs-detail. Mirrors the lines `generate` emits: patch
-/// add/drop (G2), source add/drop (G4), dependency add/drop (G3),
-/// license change (G5).
+/// entry-needs-detail. Mirrors the exact lines `generate` emits:
+/// patch add/drop (G2), source add/drop (G4), dependency add/drop
+/// (G3), license change (G5) — verb plus filename, label plus
+/// value, nothing after. Spacing a hand edit leaves at any joint
+/// (after the marker, after the verb, around a label's colon)
+/// does not change the shape, and neither does a space inside
+/// the filename itself: flattening a tab in a patch name leaves
+/// `Add my fix.patch`, still the generated line. A multi-word
+/// addition with words after the filename (`Add fix.patch
+/// handling for empty archives`) is a real statement.
 #[doc(hidden)]
 pub fn is_mechanical_bullet(text: &str) -> bool {
     // Mechanical lines nest under the version header now, so
     // every marker reads the same. Judged on whitespace-split
-    // words, so spacing a hand edit leaves after the marker or
-    // the verb (`-  Add fix.patch`, `- Add\tfix.patch`) does not
-    // turn the line substantive — or hide the `reason: TODO`
-    // slot hanging under it.
+    // words, so spacing does not turn the line substantive — or
+    // hide the `reason: TODO` slot hanging under it.
     let rest = bullet_marker_content(text).unwrap_or_else(|| text.trim_start());
     let lower = rest.to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
     match words.as_slice() {
-        // A file add/drop is a single filename token (it carries
-        // an extension); a multi-word addition is a real statement.
-        ["add" | "drop", file] => file.contains('.'),
-        ["add" | "drop", label, ..] => {
-            label.starts_with("requires:") || label.starts_with("buildrequires:")
+        ["add" | "drop", rest @ ..] if !rest.is_empty() => {
+            is_labelled_value(rest, &["requires", "buildrequires"]) || is_filename_words(rest)
         }
-        ["change", label, ..] => label.starts_with("license:"),
+        ["change", rest @ ..] if !rest.is_empty() => is_labelled_value(rest, &["license"]),
         _ => false,
     }
+}
+
+/// The `label: value` tail of a generated dependency or license
+/// line, colon spacing aside: `Requires: libfoo`, `Requires :
+/// libfoo`, and `Requires:libfoo` are the same shape. A value
+/// must follow the label — the bare label names nothing.
+fn is_labelled_value(words: &[&str], labels: &[&str]) -> bool {
+    labels.iter().any(|label| {
+        let Some(first) = words.first() else {
+            return false;
+        };
+        if let Some(value) = first.strip_prefix(label).and_then(|r| r.strip_prefix(':')) {
+            // `label:value` carries its value glued on;
+            // `label:` needs the value in the next word.
+            !value.is_empty() || words.len() > 1
+        } else {
+            // `label : value`: the colon is its own word.
+            *first == *label && words.get(1) == Some(&":") && words.len() > 2
+        }
+    })
+}
+
+/// The filename tail of a generated file add/drop line: one
+/// token carrying an extension (or a known extensionless source
+/// name), or several filename-like tokens ending in an
+/// extension — a filename with a space in it. A version-shaped
+/// tail (`Add support for TLS 1.3`) is prose, not a filename:
+/// the extension must not be all digits.
+fn is_filename_words(words: &[&str]) -> bool {
+    const EXTENSIONLESS: &[&str] = &[
+        "license",
+        "licence",
+        "copying",
+        "readme",
+        "news",
+        "changelog",
+        "authors",
+        "install",
+        "makefile",
+    ];
+    let Some(last) = words.last() else {
+        return false;
+    };
+    let last = last.trim_end_matches(['.', ',', ':', ';']);
+    if words.len() == 1 {
+        return last.contains('.') || last.contains('/') || EXTENSIONLESS.contains(&last);
+    }
+    if EXTENSIONLESS.contains(&last) {
+        return is_filename_token(last)
+            && words[..words.len() - 1]
+                .iter()
+                .all(|word| is_filename_token(word));
+    }
+    let Some((stem, extension)) = last.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.chars().any(|c| c.is_alphabetic())
+        && !extension.is_empty()
+        && extension.len() <= 10
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && !extension.chars().all(|c| c.is_ascii_digit())
+        && is_filename_token(last)
+        && words[..words.len() - 1]
+            .iter()
+            .all(|word| is_filename_token(word))
+}
+
+/// A token that can ride in a filename: no sentence punctuation.
+/// The dot rides along (extensions, version components); a
+/// trailing sentence period is stripped by the caller.
+fn is_filename_token(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '/'))
 }
 
 /// Whether a line's content is a TODO marker, in one of the
@@ -3226,12 +3304,18 @@ pub fn is_todo_marker(content: &str) -> bool {
         || content.starts_with("Upstream highlights (TODO:")
 }
 
-/// The `reason: TODO` slot shape, whitespace runs aside: spacing
-/// a hand edit leaves in it (`reason:  TODO`) is still the slot
-/// `generate` emitted. Whole-content only, so prose carrying the
-/// words (`Explain the reason: TODO slot shape`) is no marker.
+/// The `reason: TODO` slot shape, spacing and case aside:
+/// `reason:  TODO`, `reason:TODO`, `reason : TODO`, and
+/// `Reason: TODO.` are still the slot `generate` emitted.
+/// Whole-content only, so prose carrying the words (`Explain
+/// the reason: TODO slot shape`) is no marker.
 fn is_reason_todo(content: &str) -> bool {
-    content.split_whitespace().collect::<Vec<_>>() == ["reason:", "TODO"]
+    let content = content.trim();
+    let content = content.strip_suffix('.').unwrap_or(content);
+    let Some((label, value)) = content.split_once(':') else {
+        return false;
+    };
+    label.trim().eq_ignore_ascii_case("reason") && value.trim().eq_ignore_ascii_case("todo")
 }
 
 /// Whether a rendered bullet carries an unfilled generation
@@ -3264,6 +3348,13 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
         return true;
     }
     let mut parent_mechanical = false;
+    // The parent bullet joined over its continuations: a parent
+    // wrapped at the verb or inside its filename (`Add` /
+    // `fix.patch`, `Add fix-` / `crash.patch`) is still the
+    // mechanical line `generate` emitted, judged whole like
+    // every other bullet. The physical first line alone would
+    // lose it.
+    let mut parent_text = String::new();
     for (_, line) in entry.body_nonblank() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
@@ -3272,8 +3363,14 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
             // `bullets()` reads as a bullet of its own): it is the
             // parent any following continuation hangs under.
             parent_mechanical = is_mechanical_bullet(trimmed);
-        } else if is_reason_todo(trimmed) && parent_mechanical {
+            parent_text = trimmed.to_string();
+        } else if is_reason_todo(trimmed)
+            && (parent_mechanical || is_mechanical_bullet(&parent_text))
+        {
             return true;
+        } else {
+            parent_text.push(' ');
+            parent_text.push_str(trimmed);
         }
     }
     false
@@ -9893,6 +9990,13 @@ mod tests {
             // A spaced marker on a prose parent does not turn its
             // wrapped `reason: TODO` into a slot either.
             "- Update to 2.0\n  *  Explain the slot shape used by the generator\n    reason: TODO",
+            // A multi-word addition that is a real statement stays
+            // prose even when it names a patch: only the exact
+            // generate shape (verb plus filename, nothing after)
+            // is the mechanical parent.
+            "- Update to 2.0\n  * Add support for the new parser\n    reason: TODO",
+            "- Update to 2.0\n  * Add fix.patch handling for empty archives\n    reason: TODO",
+            "- Update to 2.0\n  * Explain the slot shape used by the generator\n    Reason: TODO is the marker",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -9939,6 +10043,25 @@ mod tests {
             "- Add\tfix-crash.patch\n    reason: TODO",
             "-  Add Requires: libfoo\n    reason: TODO",
             "- Add fix-crash.patch\n    reason:  TODO",
+            // The exact generate shapes with the spacing moved:
+            // a patch filename carrying a space (flattening a
+            // tab in the name leaves one), a parent wrapped at
+            // the verb or inside the filename, the dependency
+            // label's colon spaced or glued to its value, and
+            // the slot's own colon spaced, glued, capitalised,
+            // or sentence-terminated.
+            "- Update to 2.0\n  * Add my fix.patch\n    reason: TODO",
+            "- Drop old fix.diff\n    reason: TODO",
+            "- Update to 2.0\n  * Add\n    fix.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Add fix-\n    crash.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Add Requires : libfoo\n    reason: TODO",
+            "- Update to 2.0\n  * Add Requires:libfoo\n    reason: TODO",
+            "- Update to 2.0\n  * Drop BuildRequires : libfoo\n    reason: TODO",
+            "- Add fix-crash.patch\n    reason:TODO",
+            "- Add fix-crash.patch\n    reason : TODO",
+            "- Add fix-crash.patch\n    Reason: TODO",
+            "- Add fix-crash.patch\n    reason: TODO.",
+            "- Update to 2.0\n  * Add my fix.patch:\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
