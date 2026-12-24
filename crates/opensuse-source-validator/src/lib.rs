@@ -8,6 +8,8 @@
 //!
 //! - [`changelog`]: the `.changes` validation rules.
 //! - [`error`]: the crate error type the seams return.
+//! - [`validators`]: the validator registry and the
+//!   fetching seams it judges through.
 //! - [`text`]: mixed-encoding text decoding shared with the
 //!   checks; only the two helpers geectl also uses are public
 //!   API, the rest is crate-internal.
@@ -21,6 +23,7 @@ pub mod changelog;
 pub mod error;
 pub mod spec;
 pub mod text;
+pub mod validators;
 pub mod version;
 
 #[doc(hidden)]

@@ -397,7 +397,7 @@ pub(crate) struct TreeCommitted {
 }
 
 impl CommittedFiles for TreeCommitted {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+    fn md5(&self, name: &str) -> Result<Option<String>, opensuse_source_validator::error::Error> {
         Ok(self.md5s.get(name).cloned())
     }
 

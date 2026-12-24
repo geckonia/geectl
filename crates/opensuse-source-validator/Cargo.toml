@@ -13,6 +13,9 @@ name = "opensuse_source_validator"
 path = "src/lib.rs"
 
 [dependencies]
+md5 = "0.8"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 percent-encoding = "2.3"
 time = { version = "0.3.55", default-features = false }
 chardetng = "1"
@@ -26,8 +29,6 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "allow", priority = -1 }
 
-[dev-dependencies]
-tempfile = "3"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
