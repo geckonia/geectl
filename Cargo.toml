@@ -65,7 +65,7 @@ log = "0.4"
 md5 = "0.8"
 percent-encoding = "2.3"
 pulldown-cmark = "0.13"
-quick-xml = "0.42"
+quick-xml = "0.43"
 regex = "1"
 rpm = { version = "0.30.2", default-features = false, features = [
     "payload",
