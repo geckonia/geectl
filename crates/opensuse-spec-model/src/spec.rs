@@ -89,7 +89,8 @@ fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// a valid spelling (`Name : foo`), so every tag reader trims
 /// before it through this one helper and the readers cannot
 /// disagree about the same spec.
-pub(crate) fn colon_value(rest: &str) -> Option<&str> {
+#[doc(hidden)]
+pub fn colon_value(rest: &str) -> Option<&str> {
     rest.trim_start().strip_prefix(':').map(str::trim)
 }
 
@@ -487,7 +488,8 @@ pub fn is_spec_section_directive(token: &str) -> bool {
 /// forms, and `%endif`. One set for every reader that must not
 /// mistake a conditional for content — list sections in
 /// `parse_spec` and in the patch scan alike.
-pub(crate) fn is_conditional_directive(token: &str) -> bool {
+#[doc(hidden)]
+pub fn is_conditional_directive(token: &str) -> bool {
     matches!(
         token,
         "%if"
@@ -510,7 +512,8 @@ pub(crate) fn is_conditional_directive(token: &str) -> bool {
 /// in `parse_spec` and in the patch scan alike; a list entry that
 /// is a macro expansion (`%{name}.patch`) is none of these and
 /// still counts.
-pub(crate) fn is_parser_directive(token: &str) -> bool {
+#[doc(hidden)]
+pub fn is_parser_directive(token: &str) -> bool {
     matches!(
         token,
         "%define"
@@ -544,7 +547,8 @@ fn is_endif_line(trimmed: &str) -> bool {
 /// `Patch:` is Patch0), digits, or a macro expansion
 /// (`Patch%{n}:`, `Patch1%{n}:`) whose number cannot be judged
 /// here — the definition still names its file either way.
-pub(crate) enum TagNumber<'a> {
+#[doc(hidden)]
+pub enum TagNumber<'a> {
     Bare,
     Numbered(&'a str),
     Macro,
@@ -552,9 +556,12 @@ pub(crate) enum TagNumber<'a> {
 
 /// One `Source:`/`Patch:` definition line: its number shape and
 /// the value after the tag colon.
-pub(crate) struct NumberedTagDefinition<'a> {
-    pub(crate) number: TagNumber<'a>,
-    pub(crate) value: &'a str,
+#[doc(hidden)]
+pub struct NumberedTagDefinition<'a> {
+    #[doc(hidden)]
+    pub number: TagNumber<'a>,
+    #[doc(hidden)]
+    pub value: &'a str,
 }
 
 /// The file a definition value names: its first token, or
@@ -599,7 +606,8 @@ fn definition_value(value: &str) -> &str {
 /// the same class: word/array contents are token text,
 /// a command list starts a command position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShellKind {
+#[doc(hidden)]
+pub enum ShellKind {
     Word,
     Array,
     Command,
@@ -607,13 +615,15 @@ pub(crate) enum ShellKind {
 
 impl ShellKind {
     /// Contents are token text, never commands.
-    pub(crate) fn is_word(self) -> bool {
+    #[doc(hidden)]
+    pub fn is_word(self) -> bool {
         matches!(self, ShellKind::Word | ShellKind::Array)
     }
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct MacroClosers {
+#[doc(hidden)]
+pub struct MacroClosers {
     frames: Vec<MacroFrame>,
 }
 
@@ -640,7 +650,8 @@ struct MacroFrame {
 }
 
 impl MacroClosers {
-    pub(crate) fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
 
@@ -656,7 +667,8 @@ impl MacroClosers {
     }
 
     /// Open a macro frame for a `%{` or `%(` opener.
-    pub(crate) fn open_macro(&mut self, open: char) {
+    #[doc(hidden)]
+    pub fn open_macro(&mut self, open: char) {
         self.frames.push(MacroFrame {
             closer: if open == '{' { '}' } else { ')' },
             plain_depth: 0,
@@ -764,7 +776,8 @@ impl MacroClosers {
     /// innermost frame, or an ancestor still carrying plain
     /// depth), and the innermost frame pops when its own
     /// closer arrives at plain depth zero.
-    pub(crate) fn plain_or_close(&mut self, c: char) {
+    #[doc(hidden)]
+    pub fn plain_or_close(&mut self, c: char) {
         self.plain(c, false);
     }
 
@@ -1109,7 +1122,8 @@ fn quote_closes_at(quote: char, rest: &[char]) -> Option<usize> {
 /// What one character is to a scan, under the shared
 /// scanner-state model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScanStep {
+#[doc(hidden)]
+pub enum ScanStep {
     /// Quoted, escaped, or comment text: no delimiter,
     /// separator, or operator state.
     Inert,
@@ -1186,7 +1200,8 @@ pub(crate) enum ScanStep {
 /// plain-closer truncation nit on `MacroClosers`
 /// stands.
 #[derive(Debug)]
-pub(crate) struct ScannerState {
+#[doc(hidden)]
+pub struct ScannerState {
     closers: MacroClosers,
     /// Shell-expansion frames outside a macro span, for
     /// word-start adjacency and delimiter class.
@@ -1239,20 +1254,23 @@ pub(crate) struct ScannerState {
     /// Whether the next character starts a word, for the
     /// comment rule. The shell-command scan drives this
     /// from its token state instead.
-    pub(crate) at_word_start: bool,
+    #[doc(hidden)]
+    pub at_word_start: bool,
 }
 
 impl ScannerState {
     /// A script-line scan: shell quote/comment state
     /// outside macro spans, plain delimiters inside.
-    pub(crate) fn span() -> Self {
+    #[doc(hidden)]
+    pub fn span() -> Self {
         Self::new(MacroClosers::default(), false, true)
     }
 
     /// The macro-body scan over a closer stack carried
     /// across lines: shell openers and plain openers open
     /// shell frames/depth inside the body.
-    pub(crate) fn body(mut closers: MacroClosers) -> Self {
+    #[doc(hidden)]
+    pub fn body(mut closers: MacroClosers) -> Self {
         closers.mark_carried();
         Self::new(closers, true, true)
     }
@@ -1260,7 +1278,8 @@ impl ScannerState {
     /// A macro-span-only scan (conditional span, macro
     /// number): quote- and comment-blind like rpm span
     /// parsing, escape and closer state shared.
-    pub(crate) fn macro_only() -> Self {
+    #[doc(hidden)]
+    pub fn macro_only() -> Self {
         Self::new(MacroClosers::default(), false, false)
     }
 
@@ -1288,27 +1307,31 @@ impl ScannerState {
         }
     }
 
-    pub(crate) fn in_macro(&self) -> bool {
+    #[doc(hidden)]
+    pub fn in_macro(&self) -> bool {
         !self.closers.is_empty()
     }
 
     /// Whether the scanner is inside a shell expansion
     /// outside a macro span.
-    pub(crate) fn in_shell_expansion(&self) -> bool {
+    #[doc(hidden)]
+    pub fn in_shell_expansion(&self) -> bool {
         !self.shell_closers.is_empty()
     }
 
     /// Whether the innermost shell expansion is word
     /// text (`${...}`, an extglob group), whose contents
     /// carry no shell state.
-    pub(crate) fn in_word_text_expansion(&self) -> bool {
+    #[doc(hidden)]
+    pub fn in_word_text_expansion(&self) -> bool {
         self.shell_kind() == Some(ShellKind::Word)
     }
 
     /// The innermost shell frame kind, on the shell
     /// stack outside a macro span or carried on the
     /// closer stack inside one.
-    pub(crate) fn shell_kind(&self) -> Option<ShellKind> {
+    #[doc(hidden)]
+    pub fn shell_kind(&self) -> Option<ShellKind> {
         self.shell_closers
             .innermost_shell_kind()
             .or_else(|| self.closers.innermost_shell_kind())
@@ -1316,21 +1339,24 @@ impl ScannerState {
 
     /// Shell-expansion frames currently open outside a
     /// macro span.
-    pub(crate) fn shell_frame_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn shell_frame_count(&self) -> usize {
         self.shell_closers.frame_count()
     }
 
     /// Whether a macro nested in a plain segment is
     /// open: its content is expanded text, judged as
     /// shell/macro text, not segment text.
-    pub(crate) fn in_plain_nested(&self) -> bool {
+    #[doc(hidden)]
+    pub fn in_plain_nested(&self) -> bool {
         self.plain_nested > 0
     }
 
     /// Whether a plain-quote segment is currently open
     /// (a nested macro's expanded quote may have
     /// toggled it off).
-    pub(crate) fn plain_segment_open(&self) -> bool {
+    #[doc(hidden)]
+    pub fn plain_segment_open(&self) -> bool {
         self.quote.plain_segment()
     }
 
@@ -1338,7 +1364,8 @@ impl ScannerState {
     /// plain segment, when one is open: expanded text
     /// ends there, so a heredoc delimiter word inside
     /// it stops before it.
-    pub(crate) fn plain_nested_closer(&self) -> Option<char> {
+    #[doc(hidden)]
+    pub fn plain_nested_closer(&self) -> Option<char> {
         if self.plain_nested > 0 {
             self.closers.innermost_closer()
         } else {
@@ -1346,34 +1373,40 @@ impl ScannerState {
         }
     }
 
-    pub(crate) fn quote_open(&self) -> bool {
+    #[doc(hidden)]
+    pub fn quote_open(&self) -> bool {
         self.quote.is_open() || self.word_quote.is_some()
     }
 
-    pub(crate) fn is_escaped(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_escaped(&self) -> bool {
         self.escaped
     }
 
     /// Whether an exotic construct beyond the judged
     /// bound stood in the scanned text.
-    pub(crate) fn exotic_construct(&self) -> bool {
+    #[doc(hidden)]
+    pub fn exotic_construct(&self) -> bool {
         self.exotic_construct
     }
 
     /// Open a macro frame for an opener the caller has
     /// already consumed (the conditional scan's `%{?`).
-    pub(crate) fn open_macro_frame(&mut self, open: char) {
+    #[doc(hidden)]
+    pub fn open_macro_frame(&mut self, open: char) {
         self.closers.open_macro(open);
     }
 
-    pub(crate) fn into_closers(self) -> MacroClosers {
+    #[doc(hidden)]
+    pub fn into_closers(self) -> MacroClosers {
         self.closers
     }
 
     /// Feed one character, with the rest of the line after
     /// it (for the span-scoped quote decision) and the
     /// next character (for opener recognition).
-    pub(crate) fn step(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
+    #[doc(hidden)]
+    pub fn step(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
         let step = self.step_inner(c, rest, next);
         self.prev_char = Some(c);
         step
@@ -1783,10 +1816,8 @@ impl ScannerState {
 /// no part of the file. A colon inside the macro (`Patch%{?n:1}:`)
 /// is not the tag colon. `None` when the line is not that tag's
 /// definition (`Patchfoo:`, `Patch 1:`).
-pub(crate) fn numbered_tag_definition<'a>(
-    line: &'a str,
-    tag: &str,
-) -> Option<NumberedTagDefinition<'a>> {
+#[doc(hidden)]
+pub fn numbered_tag_definition<'a>(line: &'a str, tag: &str) -> Option<NumberedTagDefinition<'a>> {
     let rest = strip_tag_prefix(line, tag)?;
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     let (digits, after) = rest.split_at(digits_len);
@@ -2105,7 +2136,8 @@ fn url_basename(value: &str) -> &str {
 /// pinned), so the two agree on the same entry/file pair and differ
 /// only in the pinning: the expanded matcher expands `%{name}`/
 /// `%{version}` to the spec's values, this one wildcards them.
-pub(crate) fn source_value_matches(value: &str, file: &str) -> bool {
+#[doc(hidden)]
+pub fn source_value_matches(value: &str, file: &str) -> bool {
     let base = url_basename(value);
     let normalized = expand_known_macros(base, None, None);
     let mut pattern = String::new();
@@ -2233,11 +2265,8 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
 /// download or display. A literal `%%` comes back as `%`. Unknown
 /// macros stay as `%{...}` (braced) or `*` (bare), so a value that
 /// still carries either after expansion cannot be downloaded as-is.
-pub(crate) fn expand_source_value(
-    value: &str,
-    name: Option<&str>,
-    version: Option<&str>,
-) -> String {
+#[doc(hidden)]
+pub fn expand_source_value(value: &str, name: Option<&str>, version: Option<&str>) -> String {
     expand_known_macros(value, name, version).replace(ESCAPED_PERCENT, "%")
 }
 
@@ -2245,7 +2274,8 @@ pub(crate) fn expand_source_value(
 /// cannot resolve after expansion: an escaped `%%{...}` is a literal
 /// `%{...}`, not an unresolved macro, so the check runs on the
 /// expansion before the escaped percent is restored.
-pub(crate) fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
+#[doc(hidden)]
+pub fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
     let expanded = expand_known_macros(value, name, version);
     expanded.contains("%{") || expanded.contains('*')
 }

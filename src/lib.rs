@@ -169,7 +169,8 @@ pub(crate) mod remote_url;
 pub mod rpm;
 pub(crate) mod session_cookie;
 pub(crate) mod signature_auth;
-/// The spec model lives in `opensuse-source-validator`;
+/// The spec model lives in `opensuse-spec-model` (re-exported
+/// by the validator crate);
 /// re-exported so `geectl::spec` paths compile unchanged. The
 /// doc-hidden seam helpers stay crate-internal.
 pub mod spec {
@@ -215,7 +216,8 @@ pub mod validators {
         )
     }
 }
-/// The version ordering lives in `opensuse-source-validator`;
+/// The version ordering lives in `opensuse-spec-model`
+/// (re-exported by the validator crate);
 /// re-exported so `geectl::version` paths compile unchanged. The
 /// doc-hidden seam helpers stay crate-internal.
 pub mod version {
