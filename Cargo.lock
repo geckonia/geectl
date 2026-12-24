@@ -1249,16 +1249,24 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "opensuse-source-validator"
 version = "0.5.0"
 dependencies = [
- "chardetng",
  "encoding_rs",
  "libc",
  "md5",
+ "opensuse-spec-model",
  "percent-encoding",
- "sandogasa-rpmvercmp",
  "serde",
  "tempfile",
  "time",
  "winapi-util",
+]
+
+[[package]]
+name = "opensuse-spec-model"
+version = "0.5.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+ "sandogasa-rpmvercmp",
 ]
 
 [[package]]

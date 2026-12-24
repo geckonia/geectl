@@ -1,5 +1,5 @@
 //! Mixed-encoding text: the decoding core lives in
-//! `opensuse-source-validator` (the validator crate); this module
+//! `opensuse-spec-model` (re-exported by the validator crate); this module
 //! keeps the geectl-only package/log decode policies and re-exports
 //! the shared helpers so internal callers are unchanged.
 
@@ -8,15 +8,15 @@ pub(crate) use opensuse_source_validator::text::{
     mentions_standalone_id,
 };
 
-/// The geectl error kind for a text-decode refusal: the crate
-/// kind mapped back, so callers distinguish undecodable content
-/// from an unsupported encoding by kind, never by message text.
+/// The geectl error kind for a text-decode refusal, so callers
+/// distinguish undecodable content from an unsupported encoding
+/// by kind, never by message text.
 pub(crate) fn decode_error_kind(error: TextDecodeError) -> crate::error::ErrorKind {
-    match error.error_kind() {
-        opensuse_source_validator::error::ErrorKind::UnsupportedContentEncoding => {
-            crate::error::ErrorKind::UnsupportedContentEncoding
+    match error {
+        TextDecodeError::UnsupportedUtf32 => crate::error::ErrorKind::UnsupportedContentEncoding,
+        TextDecodeError::InvalidUtf8 { .. } | TextDecodeError::UndecodableLegacy => {
+            crate::error::ErrorKind::UndecodableContent
         }
-        _ => crate::error::ErrorKind::UndecodableContent,
     }
 }
 
