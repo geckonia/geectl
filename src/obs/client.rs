@@ -27,20 +27,19 @@ use crate::url::lowercase_scheme;
 /// client and no per-operation credential check: holding a
 /// client is the proof.
 ///
-/// Lifetime contract: a client is a snapshot. Its
-/// credentials are the ones resolved at construction, the
-/// HTTP client it borrows froze its proxy and session-cookie
-/// configuration at its own construction, and the `.env`
-/// snapshot behind resolution is cached for the process
-/// (see `crate::auth::load_dotenv`) — while each fresh
-/// resolution re-snapshots the process environment. A
-/// long-lived (daemon) consumer therefore picks up rotated
-/// credentials, a changed proxy, or a changed `.env` file
-/// only by rebuilding: re-resolve, build a new HTTP client,
-/// and construct a new `ObsClient`. Nothing on a live
-/// client re-reads the environment, and no operation
-/// silently falls back to a lower-precedence credential
-/// when the snapshot's credential is refused.
+/// Lifetime contract: a client is a snapshot. Its credentials are the
+/// ones resolved at construction, the HTTP client it borrows froze its
+/// proxy and session-cookie configuration at its own construction, and
+/// the `.env` snapshot behind resolution is cached for the process (see
+/// `crate::auth::load_dotenv`) — while each fresh resolution
+/// re-snapshots the process environment. A long-lived (daemon) consumer
+/// therefore picks up rotated credentials or a changed proxy only by
+/// rebuilding: re-resolve, build a new HTTP client, and construct a new
+/// `ObsClient`. A changed `.env` file needs a restart: re-resolving in
+/// the same process still reads the cached snapshot. Nothing on a live
+/// client re-reads the environment, and no operation silently falls
+/// back to a lower-precedence credential when the snapshot's credential
+/// is refused.
 pub struct ObsClient<'a> {
     pub(crate) http: &'a dyn HttpClient,
     pub(crate) base: String,

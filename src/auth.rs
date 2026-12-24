@@ -44,22 +44,21 @@
 //! channel prints no headers, and error messages name the
 //! variable, never the value.
 //!
-//! Lifetime contract: resolution is a snapshot, clients are
-//! snapshots. Each `Env*Auth` call re-snapshots the process
-//! environment (see `snapshot_env`), so a fresh resolution
-//! sees rotated variables; the opt-in `.env` file is the
-//! exception — loaded once and cached for the process (see
-//! [`load_dotenv`]), so editing it under a running process
-//! changes nothing. A constructed client keeps the
-//! credentials it was built with ([`ObsCredentials`] for
-//! OBS), and the HTTP client froze its proxy and
-//! session-cookie configuration at its own construction. A
-//! long-lived (daemon) consumer picks up rotated
-//! credentials, a changed proxy, or a changed `.env` file
-//! only by rebuilding: re-resolve, build a new HTTP client,
-//! construct a new client. Nothing re-reads the environment
-//! on a live client's behalf, and a refused credential
-//! never falls back to a lower-precedence one.
+//! Lifetime contract: resolution is a snapshot, clients are snapshots.
+//! Each `Env*Auth` call re-snapshots the process environment (see
+//! `snapshot_env`), so a fresh resolution sees rotated variables; the
+//! opt-in `.env` file is the exception — loaded once and cached for the
+//! process (see [`load_dotenv`]), so editing it under a running process
+//! changes nothing. A constructed client keeps the credentials it was
+//! built with ([`ObsCredentials`] for OBS), and the HTTP client froze
+//! its proxy and session-cookie configuration at its own construction.
+//! A long-lived (daemon) consumer picks up rotated credentials or a
+//! changed proxy only by rebuilding: re-resolve, build a new HTTP
+//! client, construct a new client. A changed `.env` file needs a
+//! restart: re-resolving in the same process still reads the cached
+//! snapshot. Nothing re-reads the environment on a live client's
+//! behalf, and a refused credential never falls back to a
+//! lower-precedence one.
 //!
 //! A consumer that must select, pass through, mount, or
 //! fingerprint exactly the credential resolution picks reads

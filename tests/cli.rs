@@ -6674,8 +6674,8 @@ fn remote_set_project_meta_from_file_package_document_fails() {
 
 #[test]
 fn remote_set_project_meta_add_person_live_with_half_set_credentials_fails_with_config_error() {
-    // A live person change needs credentials: the library's
-    // credentials check runs after the dry-run guard.
+    // A live person change needs credentials: resolution and client
+    // construction run before the library call.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -7681,10 +7681,10 @@ fn remote_repo_remove_live_with_half_set_credentials_fails_with_config_error() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "config_error");
-    // The context names the half-set pair, which only the
-    // CLI-level fail-fast produces: the library's own
-    // credentials check reports a missing-credentials message
-    // instead. This pins the fail-fast layer, not just the code.
+    // The context names the half-set pair, which only the CLI-level
+    // fail-fast produces: a missing-credentials refusal reports a
+    // missing-credentials message instead. This pins the fail-fast
+    // layer, not just the code.
     assert!(
         value["error"]["context"]
             .as_str()
@@ -7702,11 +7702,11 @@ fn remote_repo_remove_live_with_half_set_credentials_fails_with_config_error() {
 // before the command runs, and the input checks run before any
 // network, so none of these needs a server.
 
-/// A live remote mutation with half-set credentials fails fast with
-/// a config error (exit 9). The context names the half-set pair,
-/// which only the CLI-level fail-fast produces: the library's own
-/// credentials check reports a missing-credentials message instead.
-/// This pins the fail-fast layer, not just the code.
+/// A live remote mutation with half-set credentials fails fast with a
+/// config error (exit 9). The context names the half-set pair, which
+/// only the CLI-level fail-fast produces: a missing-credentials refusal
+/// reports a missing-credentials message instead. This pins the
+/// fail-fast layer, not just the code.
 fn remote_live_mutation_with_half_set_credentials_fails(args: &[String]) {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -17136,8 +17136,8 @@ fn build_abort_build_live_with_half_set_credentials_fails_with_config_error() {
 #[test]
 fn build_wipe_binaries_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast. The
-    // `--all` scope carries the wipe past the scope refusal to the
-    // credentials check.
+    // `--all` scope carries the wipe past the scope refusal to
+    // credential resolution.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([

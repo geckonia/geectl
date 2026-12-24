@@ -5118,15 +5118,14 @@ fn refuse_unlanded_pin(
 
 /// The revision a pinned checkout updates to: the package's
 /// `_scmsync.obsinfo` revision, re-read from the obsinfo on the
-/// authenticated route; without credentials the call fails closed
-/// before any request. The sync may have landed a newer commit since
-/// the checkout. Refuses when the package
-/// no longer carries a usable obsinfo, or no longer pins a
-/// commit. The obsinfo URL must still name the repo the
-/// checkout was cloned from, and a SHA revision must agree
-/// with the obsinfo `commit:` line: a re-pointed package, or
-/// a revision the sync has not landed, is refused instead of
-/// rebasing onto a foreign or unlanded commit.
+/// authenticated route, with the client's validated credentials. The
+/// sync may have landed a newer commit since the checkout. Refuses when
+/// the package no longer carries a usable obsinfo, or no longer pins a
+/// commit. The obsinfo URL must still name the repo the checkout was
+/// cloned from, and a SHA revision must agree with the obsinfo
+/// `commit:` line: a re-pointed package, or a revision the sync has not
+/// landed, is refused instead of rebasing onto a foreign or unlanded
+/// commit.
 fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, GeectlError> {
     // A hidden package's obsinfo 404s on an unauthenticated
     // read, so the pinned update takes the authenticated read,

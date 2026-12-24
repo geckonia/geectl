@@ -3521,11 +3521,12 @@ impl<'a> ObsClient<'a> {
         )
     }
 
-    /// Rebuild package `package` in `project`/`repository`/`arch` on OBS
-    /// (`POST /build/<project>?cmd=rebuild&repository=<repository>&arch=<arch>&package=<package>`).
-    /// Requires credentials; without them the call fails loudly before
-    /// any request. In dry-run the rebuild is recorded in the plan and
-    /// nothing is rebuilt — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Rebuild package `package` in `project`/`repository`/`arch` on
+    /// OBS (`POST
+    /// /build/<project>?cmd=rebuild&repository=<repository>&arch=<arch>&package=<package>`).
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the rebuild is recorded in the plan and nothing is
+    /// rebuilt.
     ///
     /// An agent rebuilds a package to rerun a build that failed for a
     /// transient reason or to pick up a changed dependency, without
@@ -3575,9 +3576,9 @@ impl<'a> ObsClient<'a> {
     /// Restart the build of package `package` in
     /// `project`/`repository`/`arch` on OBS (`POST
     /// /build/<project>?cmd=restartbuild&repository=<repository>&arch=<arch>&package=<package>`).
-    /// Requires credentials; without them the call fails loudly before
-    /// any request. In dry-run the restart is recorded in the plan and
-    /// nothing is restarted — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the restart is recorded in the plan and nothing is
+    /// restarted.
     ///
     /// An agent restarts a build that is stuck or running against
     /// stale inputs, without touching the sources.
@@ -3626,9 +3627,9 @@ impl<'a> ObsClient<'a> {
     /// Abort the build of package `package` in
     /// `project`/`repository`/`arch` on OBS (`POST
     /// /build/<project>?cmd=abortbuild&repository=<repository>&arch=<arch>&package=<package>`).
-    /// Requires credentials; without them the call fails loudly before
-    /// any request. In dry-run the abort is recorded in the plan and
-    /// nothing is aborted — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the abort is recorded in the plan and nothing is
+    /// aborted.
     ///
     /// An agent aborts a build that is no longer wanted, for example
     /// after superseding the request that triggered it.
@@ -3771,13 +3772,12 @@ impl<'a> ObsClient<'a> {
         )))
     }
 
-    /// Wipe the binary packages of a project, or of one package in
-    /// it, on OBS (`POST /build/<project>?cmd=wipe`, with
-    /// `&package=`, `&arch=`, `&repository=` when set, and one
-    /// request per `code` when status filters are set). Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the wipe is recorded in the plan and
-    /// nothing is wiped — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Wipe the binary packages of a project, or of one package in it,
+    /// on OBS (`POST /build/<project>?cmd=wipe`, with `&package=`,
+    /// `&arch=`, `&repository=` when set, and one request per `code`
+    /// when status filters are set). Requires credentials (validated at
+    /// client construction). In dry-run the wipe is recorded in the
+    /// plan and nothing is wiped.
     ///
     /// An agent wipes binaries to force a clean rebuild surface,
     /// or to drop the binaries of packages in a given build state.
@@ -4777,9 +4777,8 @@ impl<'a> ObsClient<'a> {
         if disable_publish {
             plan.push_str(" with publishing disabled");
         }
-        // The dry-run guard: in dry-run the addition is recorded in
-        // the plan and nothing is added — not even the credentials
-        // check runs.
+        // The dry-run guard: in dry-run the addition is recorded in the
+        // plan and nothing is added —
         Ok(dry_run.allow(&plan))
     }
 
@@ -4789,26 +4788,23 @@ impl<'a> ObsClient<'a> {
     /// repository with the same name already there is an error, not a
     /// no-op — like `osc repo add`, which refuses a duplicate. A
     /// concurrent same-name add that lands mid-edit is not an error
-    /// when the repository already there matches the one asked for
-    /// (the same definition: name, architectures, rebuild paths,
-    /// and the remaining repository settings): the retry
-    /// succeeds, writing only a missing publish-disable entry when
-    /// one was asked for, and nothing at all otherwise. A same-name
-    /// repository with a different definition is an error, like a
-    /// duplicate on the first try. With
-    /// `disable_publish`, the added repository is also publish
-    /// disabled. Requires OBS credentials. In dry-run the
-    /// addition is recorded in the plan and nothing is written — the
-    /// guard answers before the method's internal credentials check, like
-    /// [`ObsClient::create_project`]. Returns what this call
-    /// changed: [`AddRepositoryOutcome::Added`] when the repository
-    /// was added, [`AddRepositoryOutcome::PublishDisabled`] when a
-    /// re-applied add found it already there with the same
+    /// when the repository already there matches the one asked for (the
+    /// same definition: name, architectures, rebuild paths, and the
+    /// remaining repository settings): the retry succeeds, writing only
+    /// a missing publish-disable entry when one was asked for, and
+    /// nothing at all otherwise. A same-name repository with a
+    /// different definition is an error, like a duplicate on the first
+    /// try. With `disable_publish`, the added repository is also
+    /// publish disabled. Requires OBS credentials. In dry-run the
+    /// addition is recorded in the plan and nothing is written. Returns
+    /// what this call changed: [`AddRepositoryOutcome::Added`] when the
+    /// repository was added, [`AddRepositoryOutcome::PublishDisabled`]
+    /// when a re-applied add found it already there with the same
     /// definition and only the publish-disable entry was added, and
-    /// [`AddRepositoryOutcome::Unchanged`] when nothing changed —
-    /// the repository was already there with the same definition (a
-    /// concurrent same-name add that lands mid-edit counts as
-    /// success) — and dry-run always returns `Unchanged`.
+    /// [`AddRepositoryOutcome::Unchanged`] when nothing changed — the
+    /// repository was already there with the same definition (a
+    /// concurrent same-name add that lands mid-edit counts as success)
+    /// — and dry-run always returns `Unchanged`.
     pub fn add_repository(
         &self,
         project: &str,
@@ -4901,16 +4897,16 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Remove the repository named `name` from `project` (`PUT
-    /// /source/<project>/_meta` with the project meta edited in
-    /// place), along with its publish-disable entry when one is set.
-    /// A repository that is not there is not an error — like
-    /// `osc repo remove`, which tolerates a nonexistent name — and
-    /// nothing is written then, unless a stale publish-disable entry
-    /// for it remains: that is removed too, and the write happens.
-    /// Requires OBS credentials. In dry-run the removal is
-    /// recorded in the plan and nothing is written — the guard answers before the method's internal credentials check. Returns true when anything was
-    /// removed: the repository, or its publish-disable entry when the
-    /// repository itself is already gone.
+    /// /source/<project>/_meta` with the project meta edited in place),
+    /// along with its publish-disable entry when one is set. A
+    /// repository that is not there is not an error — like `osc repo
+    /// remove`, which tolerates a nonexistent name — and nothing is
+    /// written then, unless a stale publish-disable entry for it
+    /// remains: that is removed too, and the write happens. Requires
+    /// OBS credentials. In dry-run the removal is recorded in the plan
+    /// and nothing is written. Returns true when anything was removed:
+    /// the repository, or its publish-disable entry when the repository
+    /// itself is already gone.
     pub fn remove_repository(
         &self,
         project: &str,

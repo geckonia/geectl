@@ -3883,22 +3883,19 @@ impl ObsClient<'_> {
     /// behind `prjconf set`. Dry-run by default; `--live` applies
     /// the write. An empty `config` deletes the config.
     ///
-    /// The candidate is evaluated locally before any request, in
-    /// every architecture/repository combination it can be
-    /// active in: a candidate with error findings (a parse error,
-    /// an unclosed `%if`, or a construct the local gate does not
-    /// model — a branch keyed on a conditionally defined,
-    /// redefined or undefined macro, on the inherited-project
-    /// environment, or on a conditional/default expansion, an
-    /// affixed header macro reference, and macro-expanded
-    /// content) refuses with `ValidationFailed`
-    /// and nothing is written, in dry-run as in live. Warning
-    /// findings ride the result. The current config is read
-    /// first: an unchanged
-    /// candidate writes nothing, and a live write re-reads just
-    /// before the PUT and refuses when the config changed in
-    /// between, so an edit in between is never silently
-    /// overwritten. Shares `project_config`'s credential gate and
+    /// The candidate is evaluated locally before any request, in every
+    /// architecture/repository combination it can be active in: a
+    /// candidate with error findings (a parse error, an unclosed `%if`,
+    /// or a construct the local gate does not model — a branch keyed on
+    /// a conditionally defined, redefined or undefined macro, on the
+    /// inherited-project environment, or on a conditional/default
+    /// expansion, an affixed header macro reference, and macro-expanded
+    /// content) refuses with `ValidationFailed` and nothing is written,
+    /// in dry-run as in live. Warning findings ride the result. The
+    /// current config is read first: an unchanged candidate writes
+    /// nothing, and a live write re-reads just before the PUT and
+    /// refuses when the config changed in between, so an edit in
+    /// between is never silently overwritten. Shares `project_config`'s
     /// name check.
     pub fn set_project_config(
         &self,
@@ -3957,23 +3954,21 @@ impl ObsClient<'_> {
     }
 
     /// Validate a project's prjconf across its repositories: every
-    /// repository, every architecture. A `%if` branch is reported
-    /// dead only when it is dead in every evaluation. Exits 24 at
-    /// the CLI when error findings exist; warnings alone do not
-    /// fail the run. One buildconfig fetch per repository; the
-    /// package and owner lookups are cached across evaluations.
-    /// Requires OBS credentials: without them the call fails closed
-    /// before any request. At most 32 repositories are evaluated;
-    /// a project with more is refused.
+    /// repository, every architecture. A `%if` branch is reported dead
+    /// only when it is dead in every evaluation. Exits 24 at the CLI
+    /// when error findings exist; warnings alone do not fail the run.
+    /// One buildconfig fetch per repository; the package and owner
+    /// lookups are cached across evaluations. Requires OBS credentials
+    /// (validated at client construction). At most 32 repositories are
+    /// evaluated; a project with more is refused.
     pub fn validate_project_config(&self, project: &str) -> Result<PrjconfValidation, GeectlError> {
         Ok(self.validate_project_config_full(project)?.validation)
     }
 
-    /// Clean a project's prjconf. Dry-run by default; `--live`
-    /// applies the write. Refuses outright when the config has a
-    /// parse error or when the buildconfig cannot be mapped back to
-    /// the own config. Shares validate's credential gate and
-    /// 32-repository bound.
+    /// Clean a project's prjconf. Dry-run by default; `--live` applies
+    /// the write. Refuses outright when the config has a parse error or
+    /// when the buildconfig cannot be mapped back to the own config.
+    /// Shares validate's 32-repository bound.
     ///
     /// A prjconf is inherited: downstream projects concatenate this
     /// config with different repository paths, architectures and
@@ -4070,19 +4065,17 @@ impl ObsClient<'_> {
         })
     }
 
-    /// Inject rpmcrab as the default linter into a project's
-    /// prjconf: append the rpmcrab stanza (a `Prefer` for
+    /// Inject rpmcrab as the default linter into a project's prjconf:
+    /// append the rpmcrab stanza (a `Prefer` for
     /// `rpmcrab-rpmlint-compat` over `rpmlint`/`rpmlint-mini` and
-    /// `Substitute` lines mapping both to it) to the end of the
-    /// config. Dry-run by default; a live run applies the write.
-    /// Running it twice changes nothing: when the stanza's
-    /// directive lines are already present, nothing is written.
-    /// A partially-present stanza is completed with the missing
-    /// lines, never duplicated. Shares `project_config`'s
-    /// credential gate and name check. The config is re-read just
-    /// before the write and the write is refused when it changed
-    /// in between, so an edit in between is never silently
-    /// overwritten.
+    /// `Substitute` lines mapping both to it) to the end of the config.
+    /// Dry-run by default; a live run applies the write. Running it
+    /// twice changes nothing: when the stanza's directive lines are
+    /// already present, nothing is written. A partially-present stanza
+    /// is completed with the missing lines, never duplicated. Shares
+    /// `project_config`'s name check. The config is re-read just before
+    /// the write and the write is refused when it changed in between,
+    /// so an edit in between is never silently overwritten.
     pub fn inject_rpmcrab_into_project_config(
         &self,
         project: &str,
@@ -4133,10 +4126,8 @@ impl ObsClient<'_> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        // The credential gate runs before any read: `project_meta`
-        // is an authenticated read that fails closed without
-        // credentials, so the read must never precede this gate —
-        // the way `project_config` enforces it.
+        // The `project_meta` read is authenticated with the client's
+        // validated credentials, like `project_config`'s read.
         let meta = self.project_meta(project)?;
         // Past the repository bound the call refuses before any
         // buildconfig fetch: a partial evaluation would hand `clean`

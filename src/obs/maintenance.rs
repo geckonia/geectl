@@ -3092,9 +3092,7 @@ mod tests {
 
     #[test]
     fn patchinfo_dry_run_plans_with_zero_http() {
-        // The client carries credentials: the dry-run check
-        // answers before the method's internal credential check
-        // and the probe, with no I/O.
+        // The dry-run check answers before the probe, with no I/O.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::default();
@@ -3227,11 +3225,10 @@ mod tests {
     fn patchinfo_scope_guard_refuses_non_patchinfo_projects() {
         let http = FakeHttp::new().with_maintenance_search_empty("openSUSE:Factory");
         let client = patchinfo_client(&http);
-        // The guard runs identically for both leaves: the scope
-        // check precedes the dry-run plan, the credential check,
-        // and the probe. A name the predicate matches is refused
-        // without a read; any other name costs the guard one
-        // attribute lookup per leaf.
+        // The guard runs identically for both leaves: the scope check
+        // precedes the dry-run plan and the probe. A name the predicate
+        // matches is refused without a read; any other name costs the
+        // guard one attribute lookup per leaf.
         for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance"] {
             for leaf in ["create", "update"] {
                 let err = match leaf {

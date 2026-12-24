@@ -3674,14 +3674,13 @@ impl<'a> ObsClient<'a> {
     /// Uses the OBS search API, matching on actions targeting the
     /// package in the `new`/`review` states, then keeping only the
     /// requests that carry a submit action: the type filter lives
-    /// client-side in `parse_submit_request_ids` as defence-in-depth
-    /// — the engine does whitelist `action/@type`, so filtering
-    /// server-side is a follow-up, not this change. The
-    /// search has no public equivalent: without credentials it is
-    /// refused here, before any request, instead of made and 401'd —
-    /// a failed check is fail-closed (an error), never "no open SR".
-    /// An unexpected response (no `matches` count) is an error, not
-    /// false.
+    /// client-side in `parse_submit_request_ids` as defence-in-depth —
+    /// the engine does whitelist `action/@type`, so filtering
+    /// server-side is a follow-up, not this change. The search has no
+    /// public equivalent: it runs authenticated with the client's
+    /// validated credentials — a failed check is fail-closed (an
+    /// error), never "no open SR". An unexpected response (no `matches`
+    /// count) is an error, not false.
     pub fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError> {
         Ok(!self.open_target_request_ids(package)?.is_empty())
     }
@@ -3980,14 +3979,14 @@ impl<'a> ObsClient<'a> {
         self.search_action_request_body(target)
     }
 
-    /// File `payload` as a submit request: render it and POST it to
-    /// the OBS API (`POST /request?cmd=create&addrevision=1`) and
-    /// return the new request id and its creator. Requires
-    /// credentials; without them the filing fails loudly before any
-    /// request. The `addrevision=1` pins `source_rev` to the current
-    /// expanded srcmd5 at filing time and refuses to file when the
-    /// source is broken — a submit freezes the exact source it was
-    /// filed against, like an incident or a release.
+    /// File `payload` as a submit request: render it and POST it to the
+    /// OBS API (`POST /request?cmd=create&addrevision=1`) and return
+    /// the new request id and its creator. Requires credentials
+    /// (validated at client construction). The `addrevision=1` pins
+    /// `source_rev` to the current expanded srcmd5 at filing time and
+    /// refuses to file when the source is broken — a submit freezes the
+    /// exact source it was filed against, like an incident or a
+    /// release.
     ///
     /// Private: [`SrFiling`] is the only caller. Filing goes through
     /// the guarded workflow there (payload validation, the cleanup
@@ -4078,12 +4077,11 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Supersede submit request `old_id` with `new_id`: the old
-    /// request moves to state `superseded`, with `superseded_by` set
-    /// to the new id. Requires credentials; without them the call
-    /// fails loudly before any request. Dry-run records the plan
-    /// and posts nothing; the ids validate first, in dry-run as in
-    /// live.
+    /// Supersede submit request `old_id` with `new_id`: the old request
+    /// moves to state `superseded`, with `superseded_by` set to the new
+    /// id. Requires credentials (validated at client construction).
+    /// Dry-run records the plan and posts nothing; the ids validate
+    /// first, in dry-run as in live.
     ///
     /// Semantics, verified against the OBS API server
     /// (`BsRequest#change_state` and
@@ -4208,15 +4206,15 @@ impl<'a> ObsClient<'a> {
         ))
     }
 
-    /// Read submit request `id` (`GET /request/:id`): what it does,
-    /// the state it is in, its reviews, and its history. An agent
-    /// reads a request before acting on it — to see what it changes,
-    /// who filed it, what state it is in, and what has already been
-    /// said about it — and after acting on it, to confirm the state
-    /// it landed in. Requires credentials; without them the call
-    /// fails loudly before any request. A request that does not exist
-    /// reads as `NotFound`, and a document the parser does not
-    /// recognise in full is a server error, never a partial request.
+    /// Read submit request `id` (`GET /request/:id`): what it does, the
+    /// state it is in, its reviews, and its history. An agent reads a
+    /// request before acting on it — to see what it changes, who filed
+    /// it, what state it is in, and what has already been said about it
+    /// — and after acting on it, to confirm the state it landed in.
+    /// Requires credentials (validated at client construction). A
+    /// request that does not exist reads as `NotFound`, and a document
+    /// the parser does not recognise in full is a server error, never a
+    /// partial request.
     ///
     /// The read asks for the history with the request
     /// (`withhistory=1`): the creation entry and the state changes
@@ -4359,15 +4357,12 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// The reason for a source the public directory read 404s on:
-    /// the authenticated meta decides whether the source is really
-    /// gone or merely hidden from the public route — a hidden source
-    /// still answers there, so the reason says gone only for a
-    /// source that is absent for this caller. Without credentials
-    /// there is no deciding read (the authenticated read refuses
-    /// before any request), so the reason says only that the source
-    /// is not readable; any other probe failure reads the same way
-    /// rather than as gone.
+    /// The reason for a source the public directory read 404s on: the
+    /// authenticated meta decides whether the source is really gone or
+    /// merely hidden from the public route — a hidden source still
+    /// answers there, so the reason says gone only for a source that is
+    /// absent for this caller. Any other probe failure reads as not
+    /// readable rather than as gone.
     fn source_not_found_reason(&self, source_project: &str, source_package: &str) -> String {
         match self.package_meta(source_project, source_package) {
             Ok(_) => format!("source not readable: {source_project}/{source_package}"),
@@ -4533,14 +4528,13 @@ impl<'a> ObsClient<'a> {
     ///
     /// In dry-run the hops are resolved and the plan printed, but
     /// nothing is filed; the filed ids read None. The reads (the
-    /// request, the linkinfo listings, the maintenance lookups on
-    /// the link path) run in dry-run too — the plan cannot name
-    /// the hops without them — so a forward dry-run needs
-    /// credentials, unlike a filing dry-run that plans from
-    /// flags alone. The source-vs-base validator registry rides
-    /// `validators`: the forwarded filing runs the same check as
-    /// a direct filing — a forward without one refuses live, like
-    /// [`SrFiling::check_source_validators`].
+    /// request, the linkinfo listings, the maintenance lookups on the
+    /// link path) run in dry-run too — the plan cannot name the hops
+    /// without them — so a forward dry-run reads authenticated, unlike
+    /// a filing dry-run that plans from flags alone. The source-vs-base
+    /// validator registry rides `validators`: the forwarded filing runs
+    /// the same check as a direct filing — a forward without one
+    /// refuses live, like [`SrFiling::check_source_validators`].
     pub fn forward_request(
         &self,
         id: &str,
@@ -5447,16 +5441,15 @@ impl<'a> ObsClient<'a> {
 
     /// Read one request's history (`GET /request/:id` with
     /// `withhistory=1`, returning only the history entries): the
-    /// creation entry first, then each request history element in
-    /// order — state changes, review additions, priority changes,
-    /// supersedes — with who made it, when, and what it was. An
-    /// agent reads the log to audit what happened to a request —
-    /// who declined it and why, when it was superseded — without
-    /// pulling the whole request. Requires credentials; without
-    /// them the call fails loudly before any request. The history
-    /// the server sends with `withhistory` is the request history;
-    /// the reviews' own history is not included, by the server's
-    /// own choice.
+    /// creation entry first, then each request history element in order
+    /// — state changes, review additions, priority changes, supersedes
+    /// — with who made it, when, and what it was. An agent reads the
+    /// log to audit what happened to a request — who declined it and
+    /// why, when it was superseded — without pulling the whole request.
+    /// Requires credentials (validated at client construction). The
+    /// history the server sends with `withhistory` is the request
+    /// history; the reviews' own history is not included, by the
+    /// server's own choice.
     pub fn request_log(&self, id: &str) -> Result<Vec<RequestHistory>, GeectlError> {
         Ok(self.fetch_request(id)?.history)
     }
@@ -5838,12 +5831,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Change submit request `id` to `state` (`POST
-    /// /request/:id?cmd=changestate&newstate=<state>`), with
-    /// `comment` as the message left with the change. Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. Takes the caller's [`DryRun`]: in dry-run the change
-    /// is recorded in the plan and nothing changes, so a dry-run
-    /// caller cannot mutate the server by invoking this directly.
+    /// /request/:id?cmd=changestate&newstate=<state>`), with `comment`
+    /// as the message left with the change. Requires credentials
+    /// (validated at client construction). Takes the caller's
+    /// [`DryRun`]: in dry-run the change is recorded in the plan and
+    /// nothing changes, so a dry-run caller cannot mutate the server by
+    /// invoking this directly.
     ///
     /// Semantics, verified against the OBS API server
     /// (`BsRequest#change_state` and
@@ -6311,33 +6304,32 @@ impl<'a> ObsClient<'a> {
     /// and return whether it happened. A request-side or transport
     /// failure — the request is already closed or does not exist, the
     /// server is unreachable or errored — reports the failure on the
-    /// debug channel (gated on `--debug`) and propagates the error,
-    /// so the decline reason reaches the payload instead of hiding
-    /// behind a bare `false`. An authentication failure does not get
-    /// swallowed: it almost always means
-    /// misconfiguration (wrong or expired credentials), not a missing
-    /// request, so it propagates — a batch with bad credentials fails
-    /// loudly instead of reporting all-false. The one exception is a
-    /// request already in the target state: the server answers a
-    /// changestate on such a request with the same 403 as a genuine
-    /// auth failure, so the status alone cannot tell them apart and
-    /// this reads the request back — already in the target state
-    /// reports `false` (the change is a no-op), while a request in
-    /// another state, or a read that fails itself (bad credentials
-    /// fail the read too), propagates the auth failure. A caller bug
-    /// does not get swallowed either: a malformed id or state, and
-    /// missing credentials ([`ErrorKind::MissingCredentials`]), still return
-    /// an error. In dry-run no POST happens, so nothing validates the
-    /// request: this reads it back first, as [`ObsClient::show_request`]
-    /// does. A request that does not exist is `NotFound`; a request
-    /// already in the target state is a no-op that reports `false`
-    /// (and notes the skip in the plan); only a request in another
-    /// state has its change recorded in the plan and reports `true`.
-    /// The read needs credentials, so a dry run without them fails
-    /// closed — a dry run that cannot read the request cannot say
-    /// what would happen. What the dry-run does not check is whether
-    /// the server accepts the move: a request in `accepted` cannot
-    /// change state at all, and accepting a request in `review`
+    /// debug channel (gated on `--debug`) and propagates the error, so
+    /// the decline reason reaches the payload instead of hiding behind
+    /// a bare `false`. An authentication failure does not get
+    /// swallowed: it almost always means misconfiguration (wrong or
+    /// expired credentials), not a missing request, so it propagates —
+    /// a batch with bad credentials fails loudly instead of reporting
+    /// all-false. The one exception is a request already in the target
+    /// state: the server answers a changestate on such a request with
+    /// the same 403 as a genuine auth failure, so the status alone
+    /// cannot tell them apart and this reads the request back — already
+    /// in the target state reports `false` (the change is a no-op),
+    /// while a request in another state, or a read that fails itself
+    /// (bad credentials fail the read too), propagates the auth
+    /// failure. A caller bug does not get swallowed either: a malformed
+    /// id or state, and missing credentials
+    /// ([`ErrorKind::MissingCredentials`]), still return an error. In
+    /// dry-run no POST happens, so nothing validates the request: this
+    /// reads it back first, as [`ObsClient::show_request`] does. A
+    /// request that does not exist is `NotFound`; a request already in
+    /// the target state is a no-op that reports `false` (and notes the
+    /// skip in the plan); only a request in another state has its
+    /// change recorded in the plan and reports `true`. The read is
+    /// authenticated — a dry run that cannot read the request cannot
+    /// say what would happen. What the dry-run does not check is
+    /// whether the server accepts the move: a request in `accepted`
+    /// cannot change state at all, and accepting a request in `review`
     /// needs `force` — that stays the server's call, as in the live
     /// run.
     pub fn try_change_state(
@@ -6356,13 +6348,12 @@ impl<'a> ObsClient<'a> {
         if dry_run.enabled() {
             // No POST happens in a dry-run, so nothing validates the
             // request: read it back first. A request that does not
-            // exist is not_found (as `request show` reports it), and
-            // a request already in the target state is a no-op that
+            // exist is not_found (as `request show` reports it), and a
+            // request already in the target state is a no-op that
             // reports false; only a request in another state would
-            // change, so only then is the change recorded in the
-            // plan. The read needs credentials, as the read itself
-            // does — a dry run that cannot read the request cannot
-            // say what would happen.
+            // change, so only then is the change recorded in the plan.
+            // The read is authenticated — a dry run that cannot read
+            // the request cannot say what would happen.
             match self.show_request(id) {
                 Ok(request) if request.state.name == state => {
                     self.debug.emit(&format!(
@@ -6427,11 +6418,10 @@ impl<'a> ObsClient<'a> {
     /// state. An agent asks for a review when a request needs eyes it
     /// does not have — a maintainer of the target, a group that owns
     /// the area — and the reason is the ask, so an empty comment is
-    /// refused: a review that says nothing about what it wants is not
-    /// a review. Requires credentials; without them the call fails
-    /// loudly before any request. Takes the caller's [`DryRun`]: in
-    /// dry-run the review is recorded in the plan and nothing is
-    /// asked.
+    /// refused: a review that says nothing about what it wants is not a
+    /// review. Requires credentials (validated at client construction).
+    /// Takes the caller's [`DryRun`]: in dry-run the review is recorded
+    /// in the plan and nothing is asked.
     ///
     /// The target is validated up front ([`ReviewTarget::new`]): at
     /// least one of a user, a group, and a project must be named, and
@@ -6489,16 +6479,15 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Change the state of one review on submit request `id`
-    /// (`POST /request/:id?cmd=changereviewstate&newstate=<state>`
-    /// with the `by_*` target), with `comment` as the message left
-    /// with the change. An agent changes a review's state to answer
-    /// a review it was asked for — accepting it or declining it —
-    /// or to reopen it to `new`. Requires credentials; without them
-    /// the call fails loudly before any request. Takes the caller's
-    /// [`DryRun`]: in dry-run the change is recorded in the plan and
-    /// nothing changes, so a dry-run caller cannot mutate the server
-    /// by invoking this directly.
+    /// Change the state of one review on submit request `id` (`POST
+    /// /request/:id?cmd=changereviewstate&newstate=<state>` with the
+    /// `by_*` target), with `comment` as the message left with the
+    /// change. An agent changes a review's state to answer a review it
+    /// was asked for — accepting it or declining it — or to reopen it
+    /// to `new`. Requires credentials (validated at client
+    /// construction). Takes the caller's [`DryRun`]: in dry-run the
+    /// change is recorded in the plan and nothing changes, so a dry-run
+    /// caller cannot mutate the server by invoking this directly.
     ///
     /// Semantics, verified against the OBS API server
     /// (`BsRequest#change_review_state`,
@@ -6596,13 +6585,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the comments on submit request `id` (`GET
-    /// /comments/request/:id`): who said what, when, and which
-    /// comment each reply answers. The list covers the comments on
-    /// the request and the comments on its actions, in id order.
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. A request with no comments reads as an
-    /// empty list, not an error; a document the parser does not
-    /// recognise in full is a server error.
+    /// /comments/request/:id`): who said what, when, and which comment
+    /// each reply answers. The list covers the comments on the request
+    /// and the comments on its actions, in id order. Requires
+    /// credentials (validated at client construction). A request with
+    /// no comments reads as an empty list, not an error; a document the
+    /// parser does not recognise in full is a server error.
     pub fn list_comments(&self, id: &str) -> Result<Vec<RequestComment>, GeectlError> {
         let id = validate_request_id(id)?;
         let url = build_url(&self.base, &["comments", "request", &id.to_string()], &[]);
@@ -6615,24 +6603,22 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Comment on submit request `id` (`POST
-    /// /comments/request/:id`), with `parent_id` naming the comment
-    /// being replied to, when this is a reply. A new comment cannot
-    /// be anchored to a diff position: the API create takes only
-    /// the body and `parent_id`, so the diff position
-    /// (`diff_file_index`, `diff_line_number`, `source_rev`,
-    /// `target_rev`) has nowhere to go — anchoring a new comment
-    /// needs the server to accept it. Replying to a diff comment
-    /// is the only anchoring the API offers: the reply's
-    /// `parent_id` resolves to the diff comment's action. An agent
-    /// comments to discuss a request — asking a question, leaving a
-    /// note for the reviewer — without changing its state. The
-    /// comment text travels as the request body, as plain text; an
-    /// empty comment is refused, since a comment that says nothing
-    /// is not a comment. Requires credentials; without them the call
-    /// fails loudly before any request. Takes the caller's
-    /// [`DryRun`]: in dry-run the comment is recorded in the plan
-    /// and nothing is posted. Success is the `<status code="ok"/>`
+    /// Comment on submit request `id` (`POST /comments/request/:id`),
+    /// with `parent_id` naming the comment being replied to, when this
+    /// is a reply. A new comment cannot be anchored to a diff position:
+    /// the API create takes only the body and `parent_id`, so the diff
+    /// position (`diff_file_index`, `diff_line_number`, `source_rev`,
+    /// `target_rev`) has nowhere to go — anchoring a new comment needs
+    /// the server to accept it. Replying to a diff comment is the only
+    /// anchoring the API offers: the reply's `parent_id` resolves to
+    /// the diff comment's action. An agent comments to discuss a
+    /// request — asking a question, leaving a note for the reviewer —
+    /// without changing its state. The comment text travels as the
+    /// request body, as plain text; an empty comment is refused, since
+    /// a comment that says nothing is not a comment. Requires
+    /// credentials (validated at client construction). Takes the
+    /// caller's [`DryRun`]: in dry-run the comment is recorded in the
+    /// plan and nothing is posted. Success is the `<status code="ok"/>`
     /// body: any other body is a server error, never success.
     pub fn add_comment(
         &self,
@@ -6672,14 +6658,14 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read the diff of submit request `id` (`POST
-    /// /request/:id?cmd=diff`): what the request changes, as a
-    /// unified diff — or, with `view_xml`, as the request XML with
-    /// the diff injected into it. An agent reads the diff to review
-    /// a request before acting on it: accepting or declining without
-    /// seeing the change is not a review. Requires credentials;
-    /// without them the call fails loudly before any request. The
-    /// diff is returned as the raw response body, unparsed: it is
-    /// caller-consumed text, not a structure the library acts on.
+    /// /request/:id?cmd=diff`): what the request changes, as a unified
+    /// diff — or, with `view_xml`, as the request XML with the diff
+    /// injected into it. An agent reads the diff to review a request
+    /// before acting on it: accepting or declining without seeing the
+    /// change is not a review. Requires credentials (validated at
+    /// client construction). The diff is returned as the raw response
+    /// body, unparsed: it is caller-consumed text, not a structure the
+    /// library acts on.
     ///
     /// The diff is fetched with a POST because that is the only way
     /// the API offers it — but it changes nothing on the server, so
@@ -6697,19 +6683,18 @@ impl<'a> ObsClient<'a> {
 
     /// List the submit requests matching `search` (`GET
     /// /search/request`): the typed list-my-requests operation. An
-    /// agent lists requests to triage — its own open requests, the
-    /// open requests targeting a package, the requests waiting on a
-    /// reviewer — and each result is a whole [`Request`], parsed in
-    /// full, so the caller can filter further without another round
-    /// trip. Requires credentials; without them the call fails loudly
-    /// before any request. An unexpected response is an error, never
-    /// an empty list. When the server refuses the search for
-    /// exceeding its configured result limit, the search is re-read
-    /// page by page (`limit` and `offset`), so a broad search
-    /// returns every match instead of failing; a caller-set limit
-    /// still caps the total read. Without a caller-set limit the
-    /// re-read is bounded by [`Self::SEARCH_PAGE_CAP`] pages and
-    /// fails naming the match to narrow instead of reading
+    /// agent lists requests to triage — its own open requests, the open
+    /// requests targeting a package, the requests waiting on a reviewer
+    /// — and each result is a whole [`Request`], parsed in full, so the
+    /// caller can filter further without another round trip. Requires
+    /// credentials (validated at client construction). An unexpected
+    /// response is an error, never an empty list. When the server
+    /// refuses the search for exceeding its configured result limit,
+    /// the search is re-read page by page (`limit` and `offset`), so a
+    /// broad search returns every match instead of failing; a
+    /// caller-set limit still caps the total read. Without a caller-set
+    /// limit the re-read is bounded by [`Self::SEARCH_PAGE_CAP`] pages
+    /// and fails naming the match to narrow instead of reading
     /// unboundedly.
     pub fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
         let match_expr = search.match_expr()?;

@@ -2024,9 +2024,9 @@ fn merge_gitea_cleanup_text(outcomes: &[AcceptCleanupOutcome], dry_run: &DryRun)
     text
 }
 
-/// One pull-request-level act (`merge` / `decline` /
-/// `withdraw` / `reopen`) through the uniform client: the handle
-/// parses after the any-arm credential check, like `show`.
+/// One pull-request-level act (`merge` / `decline` / `withdraw` /
+/// `reopen`) through the uniform client: the handle parses after the
+/// any-arm credential resolution, like `show`.
 #[allow(clippy::too_many_arguments)]
 fn level_act_with(
     reference: String,

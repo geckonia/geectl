@@ -1064,11 +1064,10 @@ impl ObsClient<'_> {
     }
 
     /// The `_service` definitions behind `trigger_service`'s
-    /// `--service` validation: like [`ObsClient::list_services`],
-    /// but the read uses the authenticated source endpoints when
-    /// the client has credentials — a package that is not publicly
-    /// readable 404s on the public path and would misreport as
-    /// missing — and the public path otherwise.
+    /// `--service` validation: like [`ObsClient::list_services`], but
+    /// the read always uses the authenticated source endpoints — a
+    /// package that is not publicly readable 404s on the public path
+    /// and would misreport as missing.
     fn list_services_for_trigger(
         &self,
         project: &str,
@@ -1111,13 +1110,13 @@ impl ObsClient<'_> {
         ));
         Ok(Some(services))
     }
-    /// Whether `project`/`package` is git-backed (scmsync-managed):
-    /// the package meta's `<scmsync>`, else the `_scmsync.obsinfo`
-    /// `url` — the same detection [`ObsClient::package_scmsync`]
-    /// offers. The meta read is authenticated (credentials are
-    /// required); when the meta carries no `<scmsync>`, detection
-    /// rests on the obsinfo fallback. A missing obsinfo reads as
-    /// not git-backed; any other read error propagates.
+    /// Whether `project`/`package` is git-backed (scmsync-managed): the
+    /// package meta's `<scmsync>`, else the `_scmsync.obsinfo` `url` —
+    /// the same detection [`ObsClient::package_scmsync`] offers. The
+    /// meta read is authenticated; when the meta carries no
+    /// `<scmsync>`, detection rests on the obsinfo fallback. A missing
+    /// obsinfo reads as not git-backed; any other read error
+    /// propagates.
     fn package_is_scmsync(&self, project: &str, package: &str) -> Result<bool, GeectlError> {
         let meta = self.package_meta(project, package)?;
         Ok(self
@@ -1128,23 +1127,18 @@ impl ObsClient<'_> {
     /// Trigger a server-side run of the services of package `package`
     /// in project `project` (`POST
     /// /source/<project>/<package>?cmd=runservice`) and return the
-    /// server's `<status code>`. The trigger only queues the run:
-    /// the server runs the services asynchronously, so success says
-    /// the run was queued, not that it finished; the outcome is read
-    /// with `service_state` — except on the scmsync path below, where
-    /// the re-sync records no service state and the outcome is the
+    /// server's `<status code>`. The trigger only queues the run: the
+    /// server runs the services asynchronously, so success says the run
+    /// was queued, not that it finished; the outcome is read with
+    /// `service_state` — except on the scmsync path below, where the
+    /// re-sync records no service state and the outcome is the
     /// `_scmsync.obsinfo` `commit:` line matching the pushed head.
-    /// Requires credentials; without them the
-    /// call fails loudly before any mutation — live, the credentials
-    /// check runs before the `_service` check, so a live trigger
-    /// without credentials fails closed with MissingCredentials
-    /// (exit 51) instead of reporting the stored file as not
-    /// found. In dry-run the
-    /// trigger is recorded in the plan and nothing is triggered,
-    /// and the result is `None`.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the trigger is recorded in the plan and nothing is
+    /// triggered, and the result is `None`.
     ///
-    /// The server runs the package's server-runnable services:
-    /// there is no per-service server-side run. `service`, when given, names the
+    /// The server runs the package's server-runnable services: there is
+    /// no per-service server-side run. `service`, when given, names the
     /// service the trigger is for: the name must be defined in the
     /// package's stored `_service` — a name that is not is a
     /// fail-closed [`ErrorKind::NotFound`], before any POST — but it
@@ -1153,35 +1147,30 @@ impl ObsClient<'_> {
     /// stored mode never runs on the server (`manual`, `disabled`,
     /// `localonly`, `buildtime`) refuses locally with the local-run
     /// hint, before any POST, and so does a package with no
-    /// server-runnable service at all — the server answers those
-    /// with a bare 404. A mixed package triggers the server-side
-    /// services and reports the rest in
-    /// [`ServiceTrigger::skipped`]; the dry-run plan names them
-    /// too. A
-    /// package with no `_service` file is likewise
-    /// [`ErrorKind::NotFound`]: the server has nothing to run —
-    /// unless the package is git-backed (scmsync-managed): the
+    /// server-runnable service at all — the server answers those with a
+    /// bare 404. A mixed package triggers the server-side services and
+    /// reports the rest in [`ServiceTrigger::skipped`]; the dry-run
+    /// plan names them too. A package with no `_service` file is
+    /// likewise [`ErrorKind::NotFound`]: the server has nothing to run
+    /// — unless the package is git-backed (scmsync-managed): the
     /// backend routes runservice to the scmsync re-sync for such a
-    /// package, so the trigger queues the re-sync instead. That is
-    /// the sync mechanism for the git flow: native scmsync never
-    /// re-syncs on its own (no polling, webhook-driven only), so
-    /// the trigger is how an agent forces the sync after a merge.
-    /// The re-sync records no service state: `service_state` stays
-    /// empty for such a package, so the outcome is the obsinfo
-    /// `commit:` line, not `service_state`.
-    /// A missing package is [`ErrorKind::NotFound`]; any other server
-    /// refusal is the transport's error, never success. The
-    /// `_service` check runs before the dry-run guard, so a dry-run
-    /// trigger for a package with no `_service` file, or with a
-    /// mistyped service, fails instead of reporting a clean plan;
-    /// the check reads the stored file through the authenticated
-    /// endpoints when the client has credentials.
-    /// A read error fails the plan, dry-run and live alike — the
-    /// read cannot tell a hidden package from a missing one, and a
-    /// plan must not promise a trigger the live path refuses. A
-    /// stored `_service` that cannot be parsed fails the plan,
-    /// dry-run and live alike, with [`ErrorKind::ServerError`]
-    /// before any POST.
+    /// package, so the trigger queues the re-sync instead. That is the
+    /// sync mechanism for the git flow: native scmsync never re-syncs
+    /// on its own (no polling, webhook-driven only), so the trigger is
+    /// how an agent forces the sync after a merge. The re-sync records
+    /// no service state: `service_state` stays empty for such a
+    /// package, so the outcome is the obsinfo `commit:` line, not
+    /// `service_state`. A missing package is [`ErrorKind::NotFound`];
+    /// any other server refusal is the transport's error, never
+    /// success. The `_service` check runs before the dry-run guard, so
+    /// a dry-run trigger for a package with no `_service` file, or with
+    /// a mistyped service, fails instead of reporting a clean plan; the
+    /// check reads the stored file through the authenticated endpoints.
+    /// A read error fails the plan, dry-run and live alike — the read
+    /// cannot tell a hidden package from a missing one, and a plan must
+    /// not promise a trigger the live path refuses. A stored `_service`
+    /// that cannot be parsed fails the plan, dry-run and live alike,
+    /// with [`ErrorKind::ServerError`] before any POST.
     ///
     /// The `_project` package is rejected: the server's `runservice`
     /// behaviour on a project's own services is untested.
@@ -2610,8 +2599,8 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 skipped: skipped_mixed(),
             })
         );
-        // The stored file is read first (authed reads: the client
-        // has credentials), then the trigger posts.
+        // The stored file is read first (authed reads), then the
+        // trigger posts.
         assert_eq!(
             http.whole_file_get_calls(),
             vec![
@@ -2646,8 +2635,8 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 skipped: skipped_mixed(),
             })
         );
-        // The stored file is read first (authed reads: the client
-        // has credentials), then the trigger posts.
+        // The stored file is read first (authed reads), then the
+        // trigger posts.
         assert_eq!(
             http.whole_file_get_calls(),
             vec![
@@ -3122,9 +3111,8 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
 
     #[test]
     fn trigger_dry_run_validates_on_the_authenticated_path() {
-        // The name check reads the authenticated `_service`:
-        // the plan is still recorded, and no POST goes out — the
-        // credentials check runs after the dry-run guard.
+        // The name check reads the authenticated `_service`: the plan
+        // is still recorded, and no POST goes out.
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
