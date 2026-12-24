@@ -136,3 +136,5 @@ winapi-util = "0.1"
 # Resolver 3: resolution prefers rust-version-compatible versions.
 [workspace]
 resolver = "3"
+members = [".", "crates/opensuse-source-validator"]
+default-members = ["."]
