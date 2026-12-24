@@ -5908,10 +5908,7 @@ impl<'a> SrFiling<'a> {
     /// counts as none, like the branch-side rule. The check
     /// runs on the live path only, after the dry-run branch, so a
     /// dry-run plan still prints "would file" for a filing the
-    /// live check would refuse, like the freshness check. With no
-    /// credentials configured the check is off: a live filing
-    /// always carries credentials, so the guard always runs live.
-    /// A meta
+    /// live check would refuse, like the freshness check. A meta
     /// read that fails proceeds: the filing POST produces the
     /// authoritative error, and an unreadable target must never
     /// block a filing the server would accept. A 404 — a missing

@@ -247,9 +247,9 @@ impl<'a> ObsClient<'a> {
 
     /// Whether `project`/`package` is git-backed, or None when
     /// the status cannot be determined: the meta read is
-    /// authenticated and fails closed without credentials, so a
-    /// 404 here means the package is absent or hidden from the
-    /// authenticated caller — its git-backed status is unknown,
+    /// authenticated, so a 404 here means the package is absent
+    /// or hidden from the authenticated caller — its git-backed
+    /// status is unknown,
     /// never a proven not-git-backed. Any other failed read is
     /// an error, never None. Callers that refuse on git-backed
     /// must treat None as unknown and fail closed.
@@ -266,10 +266,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The meta read is authenticated and fails closed without
-        // credentials, so a 404 here always means the package is
-        // absent or hidden from the authenticated caller: unknown,
-        // and the refusing caller decides on None. A 410 is gone
+        // The meta read is authenticated, so a 404 here always
+        // means the package is absent or hidden from the
+        // authenticated caller: unknown, and the refusing caller
+        // decides on None. A 410 is gone
         // for good and stays an error.
         let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,

@@ -1060,49 +1060,14 @@ impl ObsClient<'_> {
         project: &str,
         package: &str,
     ) -> Result<Option<Vec<ServiceDef>>, GeectlError> {
-        self.list_services_via(false, project, package)
-    }
-
-    /// The `_service` definitions behind `trigger_service`'s
-    /// `--service` validation: like [`ObsClient::list_services`], but
-    /// the read always uses the authenticated source endpoints — a
-    /// package that is not publicly readable 404s on the public path
-    /// and would misreport as missing.
-    fn list_services_for_trigger(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<Option<Vec<ServiceDef>>, GeectlError> {
-        self.list_services_via(true, project, package)
-    }
-
-    /// The `_service` read shared by [`ObsClient::list_services`]
-    /// and the trigger validation: the directory listing, then the
-    /// file body when the listing carries a `_service` entry.
-    /// `authed` selects the authenticated source endpoints over
-    /// the public path.
-    fn list_services_via(
-        &self,
-        authed: bool,
-        project: &str,
-        package: &str,
-    ) -> Result<Option<Vec<ServiceDef>>, GeectlError> {
-        let listing = if authed {
-            self.authed_directory_listing(project, package, &[])?
-        } else {
-            self.service_directory_listing(project, package)?
-        };
+        let listing = self.service_directory_listing(project, package)?;
         if !listing.entries.iter().any(|entry| entry.name == "_service") {
             self.debug.emit(&format!(
                 "list_services {project}/{package}: no _service file"
             ));
             return Ok(None);
         }
-        let body = if authed {
-            self.authed_cat(project, package, "_service")?
-        } else {
-            self.service_file_body(project, package)?
-        };
+        let body = self.service_file_body(project, package)?;
         let services = parse_services(&body)?;
         self.debug.emit(&format!(
             "list_services {project}/{package}: {} service(s)",
@@ -1110,6 +1075,7 @@ impl ObsClient<'_> {
         ));
         Ok(Some(services))
     }
+
     /// Whether `project`/`package` is git-backed (scmsync-managed): the
     /// package meta's `<scmsync>`, else the `_scmsync.obsinfo` `url` —
     /// the same detection [`ObsClient::package_scmsync`] offers. The
@@ -1212,7 +1178,7 @@ impl ObsClient<'_> {
         // differs there, so the trigger carries it.
         let mut scmsync_path = false;
         let mut skipped: Vec<SkippedService> = Vec::new();
-        match self.list_services_for_trigger(project, package) {
+        match self.list_services(project, package) {
             Ok(None) => {
                 // No `_service` file. The backend routes runservice
                 // to the scmsync re-sync for a git-backed package

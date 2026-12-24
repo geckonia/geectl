@@ -5231,9 +5231,9 @@ impl<'a> ObsClient<'a> {
     /// the expanded form of [`ObsClient::directory_listing`], for
     /// the `pull` read. Returns the listing plus the revision triple
     /// (`rev`, `vrev`, `srcmd5`) from the same body, so the caller
-    /// pins the expanded revision without a second read. The authed
-    /// source route: the expand read is a working-copy operation, and
-    /// the caller holds credentials. The listing passes the same
+    /// pins the expanded revision without a second read. The read
+    /// goes through the authed source route with the client's
+    /// credentials. The listing passes the same
     /// resolved-files check as [`ObsClient::list_files_expanded`]:
     /// another package's name, a link expansion error, a
     /// residual `_link` entry, or contradicting same-stage
@@ -5652,11 +5652,9 @@ impl<'a> ObsClient<'a> {
     /// (`?deleted=1` — the listing of a deleted package, for
     /// asking whether a project ever held it), and parse it,
     /// returning the full listing: files, link target, and service
-    /// state. Requires credentials: the read sends the client's
-    /// credentials — only a deleted listing fails closed without
-    /// them. Shared by the listing readers
-    /// that need more
-    /// than the file entries ([`ObsClient::service_state`]).
+    /// state. The read sends the client's credentials. Shared by
+    /// the listing readers that need more than the file entries
+    /// ([`ObsClient::service_state`]).
     pub(crate) fn directory_listing(
         &self,
         project: &str,
