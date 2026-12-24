@@ -1179,7 +1179,10 @@ fn render_build(record: &BuildRecord) -> String {
             lines.push(format!("root: {}", record.root_path.display()));
         }
         if record.clean_forced {
-            lines.push("clean: forced (previous build in this root failed, or its record is corrupt)".to_string());
+            lines.push(
+                "clean: forced (previous build in this root failed, or its record is corrupt)"
+                    .to_string(),
+            );
         }
         lines.push(format!(
             "container: {}",
@@ -1499,9 +1502,8 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::local_build::{
         BuildLog, BuildRecord, CacheStats, CheckSummary, EnginePlan, EvictedItem, EvictedKind,
-        EvictionReport,
-        PlannedService, PrecheckinOutcome, RpmlintSummary, ServiceRunOutcome, ServiceRunPlan,
-        ShellResult,
+        EvictionReport, PlannedService, PrecheckinOutcome, RpmlintSummary, ServiceRunOutcome,
+        ServiceRunPlan, ShellResult,
     };
     use clap::Parser;
 
