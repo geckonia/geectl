@@ -9934,14 +9934,14 @@ fn live_working_copy_submit_files_a_request() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let spec = format!("{package}.spec");
-    let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
-    let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
+    let v1 = format!("Name: {package}\nVersion: 1.0\n%changelog\n");
+    let v2 = format!("Name: {package}\nVersion: 2.0\n%changelog\n");
     client
         .upload_file(
             &source_project,
             &package,
             &spec,
-            v1,
+            &v1,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
@@ -9958,9 +9958,19 @@ fn live_working_copy_submit_files_a_request() {
     )
     .expect("checkout the package")
     .expect("checkout is live, not a dry run");
-    std::fs::write(wc.root.join(&spec), v2).expect("edit the spec");
+    std::fs::write(wc.root.join(&spec), &v2).expect("edit the spec");
+    // First submission: the whole package is the submission, so
+    // the spec needs its matching changes file carrying the entry.
+    let changes = format!("{package}.changes");
+    std::fs::write(
+        wc.root.join(&changes),
+        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n",
+    )
+    .expect("write the changes file");
     working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
         .expect("stage the edit");
+    working_copy::add(&wc, std::slice::from_ref(&changes), &DryRun::new(false))
+        .expect("stage the changes file");
     working_copy::commit(
         &mut wc,
         Some(&client),
@@ -10020,14 +10030,14 @@ fn live_pull_request_submit_cli_files_a_request() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let spec = format!("{package}.spec");
-    let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
-    let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
+    let v1 = format!("Name: {package}\nVersion: 1.0\n%changelog\n");
+    let v2 = format!("Name: {package}\nVersion: 2.0\n%changelog\n");
     client
         .upload_file(
             &source_project,
             &package,
             &spec,
-            v1,
+            &v1,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
@@ -10044,9 +10054,19 @@ fn live_pull_request_submit_cli_files_a_request() {
     )
     .expect("checkout the package")
     .expect("checkout is live, not a dry run");
-    std::fs::write(wc.root.join(&spec), v2).expect("edit the spec");
+    std::fs::write(wc.root.join(&spec), &v2).expect("edit the spec");
+    // First submission: the whole package is the submission, so
+    // the spec needs its matching changes file carrying the entry.
+    let changes = format!("{package}.changes");
+    std::fs::write(
+        wc.root.join(&changes),
+        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n",
+    )
+    .expect("write the changes file");
     working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
         .expect("stage the edit");
+    working_copy::add(&wc, std::slice::from_ref(&changes), &DryRun::new(false))
+        .expect("stage the changes file");
     working_copy::commit(
         &mut wc,
         Some(&client),

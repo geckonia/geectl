@@ -44,3 +44,8 @@ libc = "0.2"
 # behind the unstable windows_by_handle feature, and the crate
 # forbids unsafe, so the safe wrapper is the route.
 winapi-util = "0.1"
+
+[[bin]]
+name = "opensuse-source-check"
+path = "src/bin/opensuse-source-check.rs"
+

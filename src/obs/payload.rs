@@ -12941,11 +12941,15 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -14973,11 +14977,15 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
@@ -17627,7 +17635,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
@@ -17922,7 +17930,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
@@ -18551,11 +18559,15 @@ mod tests {
             // - the package does not exist yet - so the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                "-------------------------------------------------------------------\nMon Dec 22 10:00:00 UTC 2026 - Packager <packager@example.com>\n\n- Initial package\n",
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -18619,14 +18631,15 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                                "[dry-run] skipped: submission-carries-entry: no target given — pass --target-project/--target-package to compare".to_string(),
-                "[dry-run] skipped: patches-mentioned-in-changelog: no target given — pass --target-project/--target-package to compare".to_string(),
-                "[dry-run] skipped: entry-sequence: no target given — the newest-entry-vs-target check did not run".to_string(),
-                "[dry-run] skipped: changes-file-format: no target given — the older-entries-unchanged check did not run".to_string(),
-                "[dry-run] skipped: upstream-releases: no target given — pass --target-project/--target-package to compare".to_string(),
-                "[dry-run] skipped: spec-change-coverage: no target given — pass --target-project/--target-package to compare".to_string(),
-                "[dry-run] skipped: entry-claims-match-diff: no target given — pass --target-project/--target-package to compare".to_string(),
-                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                                "[dry-run] skipped: copyright-holder: no base given — nothing to compare against".to_string(),
+                                "[dry-run] skipped: submission-carries-entry: no base given — nothing to compare against".to_string(),
+                "[dry-run] skipped: patches-mentioned-in-changelog: no base given — nothing to compare against".to_string(),
+                "[dry-run] skipped: entry-sequence: no base given — the newest-entry-vs-base check did not run".to_string(),
+                "[dry-run] skipped: changes-file-format: no base given — the older-entries-unchanged check did not run".to_string(),
+                "[dry-run] skipped: upstream-releases: no base given — nothing to compare against".to_string(),
+                "[dry-run] skipped: spec-change-coverage: no base given — nothing to compare against".to_string(),
+                "[dry-run] skipped: entry-claims-match-diff: no base given — nothing to compare against".to_string(),
+                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]
@@ -18856,7 +18869,7 @@ mod tests {
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede submit request 1398492 with the new request (unverified: dry-run does not check the old request is open for this target)".to_string(),
                 "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
                 "[dry-run] source has no _link".to_string(),
             ]

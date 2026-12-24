@@ -7322,8 +7322,8 @@ mod tests {
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
@@ -7411,8 +7411,8 @@ mod tests {
         assert_eq!(
             result.validator_skipped,
             vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ]
         );
@@ -7706,7 +7706,7 @@ mod tests {
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
@@ -7774,7 +7774,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
@@ -7955,8 +7955,8 @@ mod tests {
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
@@ -8043,7 +8043,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
@@ -8139,7 +8139,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
@@ -8216,7 +8216,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
@@ -8555,8 +8555,8 @@ mod tests {
                     new_id: Some("1400001".to_string()),
                     validator_findings: Vec::new(),
                     validator_skipped: vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
                 },
@@ -8665,7 +8665,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }]
@@ -8856,8 +8856,8 @@ mod tests {
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
@@ -8955,7 +8955,7 @@ mod tests {
                 new_id: None,
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }
@@ -9138,8 +9138,8 @@ mod tests {
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — the entry author was not compared".to_string(),
                 "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
             ],
             }

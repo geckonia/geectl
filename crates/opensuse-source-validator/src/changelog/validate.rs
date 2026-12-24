@@ -651,7 +651,7 @@ pub struct ValidateOptions<'a> {
     /// author, not NEWS, decides there is nothing to say.
     pub news_section: Option<&'a str>,
     /// The upstream release list for the upstream-releases rule, fetched by the
-    /// caller. `None` means the caller did not fetch one — the rule
+    /// caller. `None` means no upstream release list was supplied — the rule
     /// is skipped with a reason, never passed silently.
     pub releases: Option<UpstreamReleases>,
     /// The resolved submitter identity (`Name <email>`) for the entry-author-matches-submitter
@@ -1117,31 +1117,31 @@ pub fn validate_prepared(
             for (rule, reason) in [
                 (
                     Rule::SubmissionCarriesEntry,
-                    "no target given — pass --target-project/--target-package to compare",
+                    "no base given — nothing to compare against",
                 ),
                 (
                     Rule::PatchesMentionedInChangelog,
-                    "no target given — pass --target-project/--target-package to compare",
+                    "no base given — nothing to compare against",
                 ),
                 (
                     Rule::EntrySequence,
-                    "no target given — the newest-entry-vs-target check did not run",
+                    "no base given — the newest-entry-vs-base check did not run",
                 ),
                 (
                     Rule::ChangesFileFormat,
-                    "no target given — the older-entries-unchanged check did not run",
+                    "no base given — the older-entries-unchanged check did not run",
                 ),
                 (
                     Rule::UpstreamReleases,
-                    "no target given — pass --target-project/--target-package to compare",
+                    "no base given — nothing to compare against",
                 ),
                 (
                     Rule::SpecChangeCoverage,
-                    "no target given — pass --target-project/--target-package to compare",
+                    "no base given — nothing to compare against",
                 ),
                 (
                     Rule::EntryClaimsMatchDiff,
-                    "no target given — pass --target-project/--target-package to compare",
+                    "no base given — nothing to compare against",
                 ),
             ] {
                 report.skipped.push(Skipped {
@@ -1178,7 +1178,7 @@ pub fn validate_prepared(
     if options.expected_author.is_none() {
         report.skipped.push(Skipped {
             rule: Rule::EntryAuthorMatchesSubmitter,
-            reason: "no submitter identity resolved — pass the resolved identity to compare the entry author against"
+            reason: "no submitter identity resolved — the entry author was not compared"
                 .to_string(),
         });
     }
@@ -1400,7 +1400,9 @@ struct SubmissionScope {
 /// the report names the deletion (spec-has-changes-file) instead of passing silently.
 /// Spec-file findings (spec-has-changes-file/spec-has-changelog/changes-file-belongs-to-package/files-referenced-in-spec/version-tag) cannot be
 /// span-checked; they belong to the submission when it touches a
-/// `.changes` file. submission-carries-entry and patches-mentioned-in-changelog are submission-level findings,
+/// `.changes` file, or when there is no target (or an empty one)
+/// and the whole local package is the submission.
+/// submission-carries-entry and patches-mentioned-in-changelog are submission-level findings,
 /// computed from the local/target comparison itself, so scoping
 /// never drops them: submission-carries-entry is the report that the submission is
 /// empty, patches-mentioned-in-changelog that a patch changed without a changelog mention.
@@ -1440,7 +1442,13 @@ fn scope_parsed(
     // A `.changes` file the target has and local lacks was
     // deleted by the submission: it touches the submission even
     // though no local file carries a scope for it.
-    let any_touched = !scopes.is_empty()
+    // With no target (or an empty one) the whole local package
+    // is the submission: spec-file findings belong to it even
+    // when it carries no `.changes` file at all — otherwise a
+    // spec with no `.changes` would pass clean in exactly the
+    // no-base mode a packager runs before submission.
+    let any_touched = target.is_none_or(|t| t.files.is_empty())
+        || !scopes.is_empty()
         || target.is_some_and(|t| {
             t.changes_names()
                 .iter()
@@ -2567,7 +2575,7 @@ fn check_target_rules(
                         file: name.clone(),
                         line: twin.separator_line,
                         upper_line: None,
-                        message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
+                        message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
                             .to_string(),
                     });
                     break;
@@ -2585,7 +2593,7 @@ fn check_target_rules(
                     file: name.clone(),
                     line: twin.separator_line,
                     upper_line: None,
-                    message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
+                    message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
                         .to_string(),
                 });
                 break;
@@ -2605,7 +2613,7 @@ fn check_target_rules(
                     file: name.clone(),
                     line: twin.separator_line,
                     upper_line: None,
-                    message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
+                    message: "an older entry differs from the target beyond the whole-file normalization — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
                         .to_string(),
                 });
                 break;
@@ -4911,8 +4919,7 @@ fn check_release_range(
         None => {
             report.skipped.push(Skipped {
                 rule: Rule::UpstreamReleases,
-                reason: "no upstream release list supplied — the validate caller did not fetch one"
-                    .to_string(),
+                reason: "no upstream release list supplied".to_string(),
             });
             return;
         }
@@ -12611,7 +12618,8 @@ mod tests {
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("did not fetch one")),
+                .any(|s| s.rule == Rule::UpstreamReleases
+                    && s.reason.contains("no upstream release list supplied")),
             "skipped: {:?}",
             report.skipped
         );
@@ -13057,7 +13065,7 @@ mod tests {
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("no target given")),
+                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("no base given")),
             "skipped: {:?}",
             report.skipped
         );
