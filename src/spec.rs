@@ -34,6 +34,11 @@ pub struct SpecInfo {
     /// token, and a trailing comment is not part of it — the same
     /// first-token rule `version` already follows.
     pub url: Option<String>,
+    /// Every `URL:` value in a tag preamble, first token only,
+    /// in order: the main package's and each subpackage's. The
+    /// http warning reads all of them; `url` keeps the first
+    /// for the upstream-detection read.
+    pub urls: Vec<String>,
     /// The primary source: the first `Source0:` value, else the
     /// first bare `Source:` value, first token only — the
     /// upstream-detection read.
@@ -44,9 +49,9 @@ pub struct SpecInfo {
     /// Full subpackage names (the main package name included only
     /// when a bare `%package` names it; see [`parse_spec`]).
     pub subpackages: Vec<String>,
-    /// `Source:` values, in order.
+    /// `Source:` values and `%sourcelist` entries, in order.
     pub sources: Vec<String>,
-    /// `Patch:` values, in order.
+    /// `Patch:` values and `%patchlist` entries, in order.
     pub patches: Vec<String>,
     /// `Requires:` values (any qualifier), in order.
     pub requires: Vec<String>,
@@ -80,31 +85,37 @@ fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(&rest[tag.len()..])
 }
 
-fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = strip_tag_prefix(line, tag)?;
-    // Whitespace before the colon is the same tag spelling
-    // (`Epoch : 2`), as `spec_tag` reads it: reading it as no
-    // tag would hide an epoch or release from its judge.
-    let rest = rest.trim_start().strip_prefix(':')?;
-    Some(rest.trim())
+/// The value after a tag's colon: whitespace before the colon is
+/// a valid spelling (`Name : foo`), so every tag reader trims
+/// before it through this one helper and the readers cannot
+/// disagree about the same spec.
+pub(crate) fn colon_value(rest: &str) -> Option<&str> {
+    rest.trim_start().strip_prefix(':').map(str::trim)
 }
 
-/// The value of a spec tag on `line` (`Summary: value`, whitespace
-/// allowed before the colon, case insensitive), or None when the
-/// line is not that tag. The tag must start the line, like osc's
-/// `^Summary` match. The one case-insensitive tag reader: `parse_spec`
-/// uses it for the URL read and `parse_spec_meta` for Summary/Url,
-/// so the two readers of the same tag agree about the same spec.
-/// `parse_spec`'s other reads stay case-sensitive, as the validator
-/// requires.
-pub(crate) fn spec_tag(line: &str, tag: &str) -> Option<String> {
-    let head = line.get(..tag.len())?;
-    if !head.eq_ignore_ascii_case(tag) {
-        return None;
+fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    // A value that is only a comment (`Name: # foo`) names
+    // nothing: the leading `#` token is a comment, the same
+    // rule `single_token_value` and `requires_value` read by.
+    // Normalising here, in the one tag reader, keeps every
+    // caller — `parse_spec`, `extract_spec_version`, the OBS
+    // meta reader — agreeing that the tag is present-but-empty.
+    // A `#` inside a value (`https://example.com/#frag`,
+    // `Summary: C# tools`) is value text and stays.
+    match colon_value(strip_tag_prefix(line, tag)?) {
+        Some(value) if value.starts_with('#') => Some(""),
+        other => other,
     }
-    let rest = line[tag.len()..].trim_start();
-    let value = rest.strip_prefix(':')?;
-    Some(value.trim().to_string())
+}
+
+/// The value of a spec tag on `line` (`Summary: value`, leading
+/// whitespace and whitespace before the colon allowed, case
+/// insensitive like every tag read here), or None when the line
+/// is not that tag. `parse_spec_meta` reads Summary/Url through
+/// it, so its tag read agrees with `parse_spec` about the same
+/// spec, indented spellings included.
+pub(crate) fn spec_tag(line: &str, tag: &str) -> Option<String> {
+    tag_value(line, tag).map(str::to_string)
 }
 
 /// Whether this (already left-trimmed) line starts the `%changelog`
@@ -152,14 +163,29 @@ fn version_line_value(line: &str) -> Option<&str> {
 /// is the version on every spec rpm accepts, and a trailing
 /// comment never reaches the comparison.
 pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
+    // Tags live in a preamble: a `Version:` in `%description`
+    // prose or a comment is not the version, the same section
+    // rule `parse_spec` reads tags by.
+    let mut in_preamble = true;
     for line in spec_text.lines() {
-        if is_changelog_line(line.trim_start()) {
+        let trimmed = line.trim_start();
+        if is_changelog_line(trimmed) {
             break;
         }
-        if let Some(rest) = version_line_value(line)
-            && let Some(version) = rest.split_whitespace().next()
-        {
-            return Some(version.to_string());
+        let directive = trimmed.split_whitespace().next().unwrap_or_default();
+        if is_spec_section_directive(directive) {
+            in_preamble = directive == "%package";
+            continue;
+        }
+        if !in_preamble || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = version_line_value(line) {
+            // The first `Version:` line is the version the spec
+            // carries: an empty or comment-only first tag reads
+            // as no version, and a later real tag does not hide
+            // it — the empty-first rule `parse_spec` reads by.
+            return rest.split_whitespace().next().map(str::to_string);
         }
     }
     None
@@ -168,11 +194,10 @@ pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
 /// Parse a spec file's text, up to `%changelog`: the prose after
 /// it carries no tags.
 ///
-/// The tag reads are case-sensitive, except the URL: a lowercase
-/// `name:` / `version:` / `source:` tag is not read, so a spec that
-/// only spells its tags lowercase has no name, version, or source
-/// here — the validator reads tags the same way, so the two agree.
-/// The URL read is case-insensitive (see [`spec_tag`]).
+/// The tag reads are case-insensitive and allow whitespace
+/// before the colon, like rpm: a lowercase `name:` or a
+/// `Name :` tag reads the same as `Name:` — the validator reads
+/// tags the same way, so the two agree.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
     // The `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`
@@ -185,19 +210,103 @@ pub fn parse_spec(text: &str) -> SpecInfo {
     // held (fail-closed) and name the guard in the refusal, so the
     // filer can tell it from a real miss and allow it.
     let mut if_depth = 0usize;
+    // The `%sourcelist` / `%patchlist` section being read, when
+    // one is open: its lines name source/patch files one per
+    // line, the list form of the `Source:` / `Patch:` tags.
+    let mut list_section: Option<&str> = None;
+    // Tags live in a preamble — the initial one and each
+    // `%package` subpackage preamble. A tag-shaped line in
+    // `%description` prose, a script section, or a comment is
+    // not a tag: prose `Name:` satisfies no missing tag, a
+    // commented `BuildRequires:` demands nothing, and a prose
+    // `Patch0:` references no file.
+    let mut in_preamble = true;
+    // An empty first `Name:`/`Version:`/`License:` is the tag
+    // the spec carries: it reads as missing, and a later real
+    // tag does not hide it.
+    let mut seen_name = false;
+    let mut seen_version = false;
+    let mut seen_license = false;
     for line in text.lines() {
-        if info.name.is_none()
-            && let Some(value) = tag_value(line, "Name")
-            && !value.is_empty()
-        {
-            info.name = Some(value.to_string());
+        let trimmed = line.trim_start();
+        let directive = trimmed.split_whitespace().next().unwrap_or_default();
+        if is_changelog_line(trimmed) {
+            // The changelog prose is not spec: a `Requires:` line
+            // or a `%if` mention in an entry must not leak into
+            // the tag lists, so collection stops here.
+            info.has_changelog = true;
+            break;
         }
-        if info.version.is_none()
-            && let Some(rest) = version_line_value(line)
-            && !rest.is_empty()
+        // Conditional directives are tracked once, across
+        // preambles, lists, and section bodies alike: rpm
+        // evaluates them before section parsing, so a `%if`
+        // around a subpackage can close after its
+        // `%description` text and the `%endif` there still
+        // closes the block for the next subpackage.
+        if is_if_line(trimmed) {
+            if_depth += 1;
+        } else if is_endif_line(trimmed) {
+            if_depth = if_depth.saturating_sub(1);
+        }
+        if is_spec_section_directive(directive) {
+            list_section = match directive {
+                "%sourcelist" => Some("Source"),
+                "%patchlist" => Some("Patch"),
+                _ => None,
+            };
+            in_preamble = directive == "%package";
+            if directive == "%check" {
+                info.has_check = true;
+            }
+            if directive == "%package" {
+                let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
+                let main = info.name.clone().unwrap_or_default();
+                let sub = subpackage_name(&main, &args);
+                if let Some(sub) = sub
+                    && !info.subpackages.contains(&sub)
+                {
+                    info.subpackages.push(sub);
+                }
+            }
+            continue;
+        }
+        if let Some(kind) = list_section
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
         {
-            info.version_raw = Some(rest.to_string());
-            info.version = rest.split_whitespace().next().map(str::to_string);
+            // Conditional and macro directives inside a list are
+            // directives, not entries: rpm evaluates them before
+            // section parsing, so the entries under a condition
+            // still count and no file named `%if` is demanded.
+            if is_conditional_directive(directive) {
+                continue;
+            }
+            if is_parser_directive(directive) {
+                continue;
+            }
+            let value = directive.to_string();
+            if kind == "Source" {
+                info.sources.push(value);
+            } else {
+                info.patches.push(value);
+            }
+            continue;
+        }
+        if !in_preamble || trimmed.starts_with('#') || directive == "%dnl" {
+            continue;
+        }
+        if !seen_name && let Some(value) = tag_value(line, "Name") {
+            seen_name = true;
+            if !value.is_empty() {
+                info.name = Some(value.to_string());
+            }
+        }
+        if !seen_version && let Some(rest) = version_line_value(line) {
+            seen_version = true;
+            if !rest.is_empty() {
+                info.version_raw = Some(rest.to_string());
+                info.version = rest.split_whitespace().next().map(str::to_string);
+            }
         }
         if info.epoch.is_none()
             && let Some(value) = tag_value(line, "Epoch")
@@ -209,17 +318,21 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         {
             info.release = Some(single_token_value(value));
         }
-        if info.license.is_none()
-            && let Some(value) = tag_value(line, "License")
-            && !value.is_empty()
-        {
-            info.license = Some(value.to_string());
+        if !seen_license && let Some(value) = tag_value(line, "License") {
+            seen_license = true;
+            if !value.is_empty() {
+                info.license = Some(value.to_string());
+            }
         }
-        if info.url.is_none()
-            && let Some(value) = spec_tag(line, "URL")
-            && !value.is_empty()
+        // Every preamble `URL:` counts, indented like every
+        // other tag read here; `url` keeps the first.
+        if let Some(value) = tag_value(line, "URL")
+            && let Some(url) = value.split_whitespace().next()
         {
-            info.url = value.split_whitespace().next().map(str::to_string);
+            if info.url.is_none() {
+                info.url = Some(url.to_string());
+            }
+            info.urls.push(url.to_string());
         }
         if info.source0.is_none() {
             if let Some(value) = tag_value(line, "Source0") {
@@ -232,52 +345,19 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                 info.source0 = value.split_whitespace().next().map(str::to_string);
             }
         }
-        let trimmed = line.trim_start();
-        if is_changelog_line(trimmed) {
-            // The changelog prose is not spec: a `Requires:` line
-            // or a `%if` mention in an entry must not leak into
-            // the tag lists, so collection stops here.
-            info.has_changelog = true;
-            break;
-        }
-        if trimmed == "%check" || trimmed.starts_with("%check ") || trimmed.starts_with("%check\t")
-        {
-            info.has_check = true;
-        }
-        if trimmed == "%package"
-            || trimmed.starts_with("%package ")
-            || trimmed.starts_with("%package\t")
-        {
-            let args: Vec<&str> = trimmed.split_whitespace().skip(1).collect();
-            let main = info.name.clone().unwrap_or_default();
-            let sub = subpackage_name(&main, &args);
-            if let Some(sub) = sub
-                && !info.subpackages.contains(&sub)
-            {
-                info.subpackages.push(sub);
-            }
-        }
-        if is_if_line(trimmed) {
-            if_depth += 1;
-        } else if is_endif_line(trimmed) {
-            if_depth = if_depth.saturating_sub(1);
-        }
         if let Some(value) = tag_value(line, "Provides") {
             info.provides.push(value.to_string());
         }
-        if let Some(value) = tag_value(line, "Source") {
-            // `Source:` with no number, or `Source0:` etc. — the tag
-            // prefix match above takes the longest tag only when the
-            // line starts with it; numbered forms need the digit
-            // stripped first.
-            info.sources.push(value.to_string());
-        } else if let Some(value) = numbered_tag_value(line, "Source") {
-            info.sources.push(value.to_string());
+        // Bare, numbered, and macro-numbered definitions all
+        // reference their file, through the one definition-shape
+        // reader the patch scan uses. An empty numbered
+        // definition is a definition with no file, like the
+        // bare empty form — never invisible.
+        if let Some(definition) = numbered_tag_definition(line, "Source") {
+            info.sources.push(definition.value.to_string());
         }
-        if let Some(value) = tag_value(line, "Patch") {
-            info.patches.push(value.to_string());
-        } else if let Some(value) = numbered_tag_value(line, "Patch") {
-            info.patches.push(value.to_string());
+        if let Some(definition) = numbered_tag_definition(line, "Patch") {
+            info.patches.push(definition.value.to_string());
         }
         if let Some(value) = requires_value(line, "Requires") {
             info.requires.push(value.to_string());
@@ -289,7 +369,6 @@ pub fn parse_spec(text: &str) -> SpecInfo {
     }
     info
 }
-
 impl SpecInfo {
     /// Merge another spec's facts into this one: the union of
     /// every spec file one package ships, for the check that
@@ -303,27 +382,31 @@ impl SpecInfo {
     /// specs with different names pins each spec's `%{name}` /
     /// `%name` with its own name first.
     pub fn merge(&mut self, other: SpecInfo) {
+        // The other spec's name fills a missing `Name:` or joins
+        // `other_names` below, never both.
+        let mut other_name = other.name;
         if self.name.is_none() {
-            self.name = other.name.clone();
+            self.name = other_name.take();
         }
         if self.version.is_none() {
-            self.version = other.version.clone();
-            self.version_raw = other.version_raw.clone();
+            self.version = other.version;
+            self.version_raw = other.version_raw;
         }
         if self.epoch.is_none() {
-            self.epoch = other.epoch.clone();
+            self.epoch = other.epoch;
         }
         if self.release.is_none() {
-            self.release = other.release.clone();
+            self.release = other.release;
         }
         if self.license.is_none() {
-            self.license = other.license.clone();
+            self.license = other.license;
         }
         if self.url.is_none() {
-            self.url = other.url.clone();
+            self.url = other.url;
         }
+        self.urls.extend(other.urls);
         if self.source0.is_none() {
-            self.source0 = other.source0.clone();
+            self.source0 = other.source0;
         }
         self.has_changelog |= other.has_changelog;
         self.has_check |= other.has_check;
@@ -339,7 +422,7 @@ impl SpecInfo {
         self.provides.extend(other.provides);
         self.build_requires.extend(other.build_requires);
         let mut extra: Vec<String> = Vec::new();
-        if let Some(name) = other.name
+        if let Some(name) = other_name
             && self.name.as_deref() != Some(name.as_str())
             && !self.other_names.contains(&name)
         {
@@ -357,60 +440,1437 @@ impl SpecInfo {
     }
 }
 
+/// Whether a directive token opens a spec section, ending any
+/// open `%sourcelist` / `%patchlist` list. File-trigger
+/// scriptlets carry the trigger kind as a suffix.
+pub(crate) fn is_spec_section_directive(token: &str) -> bool {
+    matches!(
+        token,
+        "%package"
+            | "%description"
+            | "%prep"
+            | "%generate_buildrequires"
+            | "%conf"
+            | "%build"
+            | "%install"
+            | "%check"
+            | "%clean"
+            | "%pre"
+            | "%post"
+            | "%preun"
+            | "%postun"
+            | "%pretrans"
+            | "%posttrans"
+            | "%preuntrans"
+            | "%postuntrans"
+            | "%verifyscript"
+            | "%trigger"
+            | "%triggerin"
+            | "%triggerun"
+            | "%triggerpostun"
+            | "%triggerprein"
+            | "%sepolicy"
+            | "%files"
+            | "%end"
+            | "%changelog"
+            | "%sourcelist"
+            | "%patchlist"
+    ) || token.starts_with("%filetrigger")
+        || token.starts_with("%transfiletrigger")
+}
+
+/// Whether a directive token is a conditional directive: the
+/// `%if` family rpm supports, the mid-block `%else`/`%elif`
+/// forms, and `%endif`. One set for every reader that must not
+/// mistake a conditional for content — list sections in
+/// `parse_spec` and in the patch scan alike.
+pub(crate) fn is_conditional_directive(token: &str) -> bool {
+    matches!(
+        token,
+        "%if"
+            | "%ifarch"
+            | "%ifnarch"
+            | "%ifos"
+            | "%ifnos"
+            | "%elif"
+            | "%elifarch"
+            | "%elifos"
+            | "%else"
+            | "%endif"
+    )
+}
+
+/// Whether a directive token is a parser directive rpm evaluates
+/// before section parsing — a macro definition or removal, a
+/// build conditional, an include, or a `%dnl` comment line. Inside
+/// a `%sourcelist` / `%patchlist` list such a line names no file,
+/// in `parse_spec` and in the patch scan alike; a list entry that
+/// is a macro expansion (`%{name}.patch`) is none of these and
+/// still counts.
+pub(crate) fn is_parser_directive(token: &str) -> bool {
+    matches!(
+        token,
+        "%define"
+            | "%global"
+            | "%undefine"
+            | "%bcond"
+            | "%bcond_with"
+            | "%bcond_without"
+            | "%include"
+            | "%dnl"
+    )
+}
+
 /// A conditional-opener line: `%if`, `%ifarch`, `%ifnarch`,
 /// `%ifos`, `%ifnos` — the whole set rpm supports. `%else` /
 /// `%elif` / `%elifarch` / `%elifos` are mid-block and do not
 /// change the depth.
 fn is_if_line(trimmed: &str) -> bool {
-    trimmed == "%if"
-        || trimmed.starts_with("%if ")
-        || trimmed.starts_with("%if\t")
-        || trimmed == "%ifarch"
-        || trimmed.starts_with("%ifarch ")
-        || trimmed.starts_with("%ifarch\t")
-        || trimmed == "%ifnarch"
-        || trimmed.starts_with("%ifnarch ")
-        || trimmed.starts_with("%ifnarch\t")
-        || trimmed == "%ifos"
-        || trimmed.starts_with("%ifos ")
-        || trimmed.starts_with("%ifos\t")
-        || trimmed == "%ifnos"
-        || trimmed.starts_with("%ifnos ")
-        || trimmed.starts_with("%ifnos\t")
+    matches!(
+        trimmed.split_whitespace().next().unwrap_or_default(),
+        "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos"
+    )
 }
 
 /// A `%endif` line: it closes a conditional block.
 fn is_endif_line(trimmed: &str) -> bool {
-    trimmed == "%endif" || trimmed.starts_with("%endif ") || trimmed.starts_with("%endif\t")
+    trimmed.split_whitespace().next() == Some("%endif")
 }
 
-/// `Source0:` / `Patch12:` forms: the tag plus digits, then `:`,
-/// whitespace before the colon allowed like every other tag
-/// (`Source12 : x` is the same tag, never an absent source).
-fn numbered_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = strip_tag_prefix(line, tag)?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
+/// The number of a `Source:`/`Patch:` definition: absent (bare
+/// `Patch:` is Patch0), digits, or a macro expansion
+/// (`Patch%{n}:`, `Patch1%{n}:`) whose number cannot be judged
+/// here — the definition still names its file either way.
+pub(crate) enum TagNumber<'a> {
+    Bare,
+    Numbered(&'a str),
+    Macro,
+}
+
+/// One `Source:`/`Patch:` definition line: its number shape and
+/// the value after the tag colon.
+pub(crate) struct NumberedTagDefinition<'a> {
+    pub(crate) number: TagNumber<'a>,
+    pub(crate) value: &'a str,
+}
+
+/// The file a definition value names: its first token, or
+/// empty when the value is empty or only a comment
+/// (`Patch0: # fix.patch` names no file, like the bare empty
+/// form).
+fn definition_value(value: &str) -> &str {
+    match value.split_whitespace().next() {
+        Some(token) if !token.starts_with('#') => token,
+        _ => "",
     }
-    let rest = rest[digits.len()..].trim_start().strip_prefix(':')?;
-    let value = rest.trim();
-    if value.is_empty() { None } else { Some(value) }
 }
 
-/// `Requires:` / `BuildRequires:`, with an optional `(qualifier)`,
-/// whitespace before the colon allowed like every other tag
-/// (`Requires(post) : x` is the same tag, never an absent dep).
-fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+/// Typed closer stack for one macro span: each `%{`/`%(` opener
+/// is a frame carrying its closer and a plain-delimiter depth.
+/// rpm counts a plain opener anywhere inside a macro of the
+/// matching type, even nested in the other type: in
+/// `%{?with_x:%(echo {)foo}%{P:0}}` the plain `{` is balanced
+/// by the `}` after `foo`, so the expansion stays inside the
+/// conditional. A plain opener therefore increments the
+/// nearest ancestor macro frame of its type, and its closer
+/// decrements that frame; a plain opener with no matching
+/// ancestor (`%(echo {)` ends at its `)`, parenthesised text
+/// in `%{?with_x:(foo)%{P:0}}` closes nothing) and a closer
+/// with no plain depth to balance are ignored. A shell
+/// opener (`${`, `$(`) in a macro body follows the same
+/// ancestor rule, and only with no matching ancestor opens
+/// a shell frame, as does a brace group or subshell with
+/// no matching ancestor — so `${HOME}`, `{ echo; }`, and
+/// `{a,b}` inside `%{expand:` keep the body open, and a
+/// closer whose matching frame sits under shell frames
+/// only still closes that frame: a shell frame never
+/// buries a macro closer (`%(echo {)`,
+/// `%{?with_x:(}foo}`). One model for every macro-span
+/// scan, so the scans cannot drift apart.
+/// What a shell frame's contents are: word text
+/// (`${...}`, an extglob group), array elements
+/// (`a=(...)`), or a command list (`$(...)`, `<(...)`,
+/// a subshell or brace group). The kind travels with
+/// the frame so every scan judges punctuation,
+/// whitespace, redirection, and quotes inside it by
+/// the same class: word/array contents are token text,
+/// a command list starts a command position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellKind {
+    Word,
+    Array,
+    Command,
+}
+
+impl ShellKind {
+    /// Contents are token text, never commands.
+    pub(crate) fn is_word(self) -> bool {
+        matches!(self, ShellKind::Word | ShellKind::Array)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct MacroClosers {
+    frames: Vec<MacroFrame>,
+}
+
+/// One open frame: a macro (`%{`/`%(`) or, in the macro-body
+/// scan, a shell expansion or group (`${`, `$(`, `{`, `(`).
+#[derive(Debug, Clone)]
+struct MacroFrame {
+    closer: char,
+    plain_depth: usize,
+    /// Opened on an earlier line of a macro body: shell
+    /// quotes inside it are body shell state, unlike a
+    /// same-line straddle.
+    carried: bool,
+    /// Shell openers (`${`, `$(`) matching this frame,
+    /// innermost last, each with its kind: a quote
+    /// inside one is a shell quote, unlike one after a
+    /// plain opener, and its kind classifies the
+    /// contents.
+    shell_kinds: Vec<ShellKind>,
+    shell: bool,
+    /// The kind of a shell frame's contents; `None` on
+    /// a macro frame.
+    shell_kind: Option<ShellKind>,
+}
+
+impl MacroClosers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Open frame count, for a scan that must know whether a
+    /// delimiter popped a frame it opened.
+    pub(crate) fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The innermost open frame's closer, when one is open.
+    pub(crate) fn innermost_closer(&self) -> Option<char> {
+        self.frames.last().map(|frame| frame.closer)
+    }
+
+    /// Open a macro frame for a `%{` or `%(` opener.
+    pub(crate) fn open_macro(&mut self, open: char) {
+        self.frames.push(MacroFrame {
+            closer: if open == '{' { '}' } else { ')' },
+            plain_depth: 0,
+            carried: false,
+            shell_kinds: Vec::new(),
+            shell: false,
+            shell_kind: None,
+        });
+    }
+
+    /// Open a shell expansion (`${` or `$(`) in a macro
+    /// body: like a plain opener, it increments the
+    /// nearest ancestor macro frame of its type when one
+    /// exists, so a cross-type macro nested inside the
+    /// expansion (`%{expand:${x:-%(echo })}}`) buries
+    /// nothing; only with no matching ancestor does it
+    /// open a shell frame of its own (`${HOME}` inside
+    /// `%()`, `$(...)` inside `%{}`).
+    pub(crate) fn open_shell(&mut self, open: char) {
+        let kind = if open == '{' {
+            ShellKind::Word
+        } else {
+            ShellKind::Command
+        };
+        self.open_shell_kind(open, kind);
+    }
+
+    /// Open a shell frame of the given kind.
+    pub(crate) fn open_shell_kind(&mut self, open: char, kind: ShellKind) {
+        let closer = if open == '{' { '}' } else { ')' };
+        if let Some(frame) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|frame| !frame.shell && frame.closer == closer)
+        {
+            frame.shell_kinds.push(kind);
+        } else {
+            self.frames.push(MacroFrame {
+                closer,
+                plain_depth: 0,
+                carried: false,
+                shell_kinds: Vec::new(),
+                shell: true,
+                shell_kind: Some(kind),
+            });
+        }
+    }
+
+    /// The innermost shell kind: a shell frame's own
+    /// kind, or the innermost shell opener carried on
+    /// a macro frame.
+    pub(crate) fn innermost_shell_kind(&self) -> Option<ShellKind> {
+        self.frames
+            .last()
+            .and_then(|frame| frame.shell_kinds.last().copied().or(frame.shell_kind))
+    }
+
+    /// Whether the innermost open frame is word text
+    /// (`${...}`, an extglob group; array contents are
+    /// elements, judged separately).
+    pub(crate) fn innermost_word_text(&self) -> bool {
+        self.innermost_shell_kind() == Some(ShellKind::Word)
+    }
+
+    /// Mark every open frame as carried from an earlier
+    /// line (the macro-body scan at a line boundary).
+    pub(crate) fn mark_carried(&mut self) {
+        for frame in &mut self.frames {
+            frame.carried = true;
+        }
+    }
+
+    /// Total shell nesting: shell frames plus shell depth
+    /// carried on macro frames.
+    fn shell_level(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|frame| frame.shell_kinds.len() + usize::from(frame.shell))
+            .sum()
+    }
+
+    /// Whether the shell context sits inside a macro
+    /// body carried from an earlier line: the shell
+    /// frames themselves open on the body line, so any
+    /// carried frame below them marks body shell state,
+    /// unlike a same-line define straddle where no frame
+    /// is carried.
+    fn shell_context_carried(&self) -> bool {
+        self.in_shell_context() && self.frames.iter().any(|frame| frame.carried)
+    }
+
+    /// Whether the innermost open frame is shell context
+    /// (a shell frame, or a macro frame carrying shell
+    /// depth): a quote there is a shell quote.
+    pub(crate) fn in_shell_context(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.shell || !frame.shell_kinds.is_empty())
+    }
+
+    /// Feed one plain delimiter inside a macro span: an
+    /// opener increments the nearest matching ancestor macro
+    /// frame, a closer decrements the frame it balances (the
+    /// innermost frame, or an ancestor still carrying plain
+    /// depth), and the innermost frame pops when its own
+    /// closer arrives at plain depth zero.
+    pub(crate) fn plain_or_close(&mut self, c: char) {
+        self.plain(c, false);
+    }
+
+    /// Feed one plain delimiter inside a macro body: like
+    /// `plain_or_close`, except a plain opener with no
+    /// matching ancestor macro frame opens a shell frame, so
+    /// a brace group or subshell keeps the body open.
+    pub(crate) fn plain_or_shell(&mut self, c: char) {
+        self.plain(c, true);
+    }
+
+    fn plain(&mut self, c: char, shell: bool) {
+        let closer = match c {
+            '{' => '}',
+            '(' => ')',
+            '}' | ')' => c,
+            _ => return,
+        };
+        if matches!(c, '{' | '(') {
+            if let Some(frame) = self
+                .frames
+                .iter_mut()
+                .rev()
+                .find(|frame| !frame.shell && frame.closer == closer)
+            {
+                frame.plain_depth += 1;
+            } else if shell {
+                // A plain group inherits the enclosing
+                // kind: a subshell or brace group is a
+                // command list, a group inside word text
+                // or an array stays word/element text.
+                let kind = self.innermost_shell_kind().unwrap_or(ShellKind::Command);
+                self.frames.push(MacroFrame {
+                    closer,
+                    plain_depth: 0,
+                    carried: false,
+                    shell_kinds: Vec::new(),
+                    shell: true,
+                    shell_kind: Some(kind),
+                });
+            }
+            return;
+        }
+        if let Some(frame) = self.frames.last_mut()
+            && frame.closer == closer
+        {
+            if frame.plain_depth + frame.shell_kinds.len() > 0 {
+                if !frame.shell_kinds.is_empty() {
+                    frame.shell_kinds.pop();
+                } else {
+                    frame.plain_depth -= 1;
+                }
+            } else {
+                self.frames.pop();
+            }
+            return;
+        }
+        if let Some(frame) =
+            self.frames.iter_mut().rev().find(|frame| {
+                frame.closer == closer && frame.plain_depth + frame.shell_kinds.len() > 0
+            })
+        {
+            if !frame.shell_kinds.is_empty() {
+                frame.shell_kinds.pop();
+            } else {
+                frame.plain_depth -= 1;
+            }
+            return;
+        }
+        // A closer whose matching frame is buried under shell
+        // frames only still closes it: the shell frames were
+        // plain text to rpm (`%(echo {)` ends at its `)`).
+        // A matching frame buried under another macro frame
+        // closes nothing here — that shape is rpm-invalid
+        // where it expands, and the longer span only reports
+        // conservative, never a false pass.
+        if let Some(at) = self.frames.iter().rposition(|frame| frame.closer == closer)
+            && self.frames[at + 1..].iter().all(|frame| frame.shell)
+        {
+            self.frames.truncate(at);
+        }
+    }
+}
+
+/// The one quote-state model for every macro-span scan
+/// (macro body, logical-line joiner, shell commands,
+/// brace delta, heredoc), so the scans cannot disagree
+/// about where a macro span ends. A balanced quote inside
+/// a macro span is inert when the span still ends on the
+/// line under that reading: quoted delimiters carry no
+/// brace state and the quote opens no continuation
+/// (`%{expand:echo '}'}` ends at its final `}`). A quote
+/// pair straddling the macro closer is plain macro text:
+/// rpm ends the span at the quoted closer
+/// (`%{expand:echo '} ; echo '` ends at the `}`), so
+/// treating the quote as inert would leave the span open
+/// and swallow the following lines. A quote opened
+/// inside a macro span that does not close on the same
+/// line is plain macro text, never a continuation
+/// (`%{expand:echo '}`, `%{expand:don't }`). A quote in
+/// shell context inside the span (a shell frame or shell
+/// depth, `$(echo '}')`) is a shell quote and inert when
+/// balanced. A quote opened outside a macro span is
+/// shell state and may continue onto the next line.
+/// Inside double quotes a backslash escapes the next
+/// character; inside single quotes it is literal.
+#[derive(Debug, Default)]
+pub(crate) struct QuoteState {
+    open: Option<char>,
+    escaped: bool,
+    /// A quote judged plain macro text (straddling the
+    /// closer): the whole segment until its closing quote
+    /// on the same line is shell-quoted in the expanded
+    /// reading, so it carries no command, separator,
+    /// heredoc, brace, comment, or other-quote state;
+    /// macro-span delimiters still feed the closer stack
+    /// and a macro opener inside it opens a live macro
+    /// frame. The closing quote is macro text too, never
+    /// a shell quote opening a continuation after the
+    /// span ends.
+    plain: Option<char>,
+    /// Backslash escape inside a plain double-quoted
+    /// segment: the next character cannot close it.
+    plain_escaped: bool,
+    /// The open quote is a `$'...'` ANSI-C quote, where
+    /// a backslash escapes the next character.
+    ansi: bool,
+}
+
+impl QuoteState {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some() || self.plain.is_some()
+    }
+
+    /// Whether the scanner is inside a plain-quote
+    /// segment (see `plain`).
+    pub(crate) fn plain_segment(&self) -> bool {
+        self.plain.is_some()
+    }
+
+    /// Whether the next plain-segment character is
+    /// backslash-escaped.
+    pub(crate) fn plain_escaped(&self) -> bool {
+        self.plain_escaped
+    }
+
+    /// The plain-segment quote, when a segment is open.
+    pub(crate) fn plain_quote(&self) -> Option<char> {
+        self.plain
+    }
+
+    /// The shell quote currently open, if any.
+    pub(crate) fn open_quote(&self) -> Option<char> {
+        self.open
+    }
+
+    /// Whether the next quoted character is
+    /// backslash-escaped (`"\$(...)"` is literal text).
+    pub(crate) fn escaped(&self) -> bool {
+        self.escaped
+    }
+
+    /// End the plain segment: expanded text (a quote
+    /// inside a macro nested in the segment) paired
+    /// with its opening quote.
+    pub(crate) fn end_plain(&mut self) {
+        self.plain = None;
+        self.plain_escaped = false;
+    }
+
+    /// Open a `$'...'` ANSI-C quote.
+    pub(crate) fn open_ansi(&mut self) {
+        self.open = Some('\'');
+        self.ansi = true;
+        self.escaped = false;
+    }
+
+    /// Reopen a plain segment a nested macro's expanded
+    /// quote toggled back on.
+    pub(crate) fn reopen_plain(&mut self, quote: char) {
+        self.plain = Some(quote);
+        self.plain_escaped = false;
+    }
+
+    /// Feed one plain-segment character: it is inert
+    /// text; only an unescaped closing quote ends the
+    /// segment, and a backslash inside a plain
+    /// double-quoted segment escapes the next character.
+    pub(crate) fn feed_plain(&mut self, c: char) {
+        if self.plain_escaped {
+            self.plain_escaped = false;
+        } else if c == '\\' && self.plain == Some('"') {
+            self.plain_escaped = true;
+        } else if self.plain == Some(c) {
+            self.plain = None;
+        }
+    }
+
+    /// Feed one character, with the rest of the line after
+    /// it and the macro closer stack at this point (`body`
+    /// for the macro-body scan, whose plain openers open
+    /// shell frames). Returns true when the character is
+    /// quote syntax or quoted text and carries no
+    /// delimiter, separator, or comment state.
+    pub(crate) fn feed(
+        &mut self,
+        c: char,
+        rest: &[char],
+        closers: &MacroClosers,
+        body: bool,
+    ) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return true;
+        }
+        if self.plain.is_some() {
+            self.feed_plain(c);
+            return true;
+        }
+        if let Some(open) = self.open {
+            if c == '\\' && (open == '"' || self.ansi) {
+                self.escaped = true;
+            } else if c == open {
+                self.open = None;
+                self.ansi = false;
+            }
+            return true;
+        }
+        if matches!(c, '\'' | '"') {
+            if !closers.is_empty() && !quote_is_inert(c, rest, closers, body) {
+                if quote_closes_at(c, rest).is_some() {
+                    self.plain = Some(c);
+                    self.plain_escaped = false;
+                }
+                return false;
+            }
+            self.open = Some(c);
+            return true;
+        }
+        false
+    }
+}
+
+/// Whether a quote opening inside a macro span is inert:
+/// it closes on the line, and either the span still ends
+/// on the line with the quoted segment inert, or the
+/// span ends on the line under neither reading (a
+/// multiline body whose closer is on a later line).
+/// Shell context alone does not make it inert: a quote
+/// pair straddling the closer inside a shell frame
+/// (`%{expand:$(echo '} ; echo '`) is plain macro text
+/// like any other straddle, because the shell construct
+/// never closes on the line and only the plain reading
+/// ends the span. The balanced shell quote
+/// (`%{expand:$(echo '}')}`) ends the span under the
+/// inert reading, and a shell quote in a body carried
+/// from an earlier line whose construct closes after
+/// the quote (`echo $(echo '}')` inside a multiline
+/// `%{expand:` body) is body shell state. When only the
+/// plain reading ends the span otherwise, the quote pair
+/// straddles the closer and the quote is plain macro
+/// text.
+fn quote_is_inert(quote: char, rest: &[char], closers: &MacroClosers, body: bool) -> bool {
+    let Some(close_at) = quote_closes_at(quote, rest) else {
+        return false;
+    };
+    // A macro opener inside the quoted segment is live
+    // macro text in the segment (macro expansion
+    // precedes shell quoting), so the quote is a plain
+    // segment even when a plain brace pair inside the
+    // nested macro keeps the span open on the line
+    // under the plain reading.
+    let segment = &rest[..close_at];
+    let mut i = 0;
+    while i < segment.len() {
+        if segment[i] == '%' && segment.get(i + 1) == Some(&'%') {
+            i += 2;
+            continue;
+        }
+        if segment[i] == '%' && matches!(segment.get(i + 1), Some('{' | '(')) {
+            return false;
+        }
+        i += 1;
+    }
+    let inert_after = simulate_span(closers, &rest[close_at + 1..], body);
+    if inert_after.is_empty() {
+        return true;
+    }
+    if closers.in_shell_context()
+        && closers.shell_context_carried()
+        && inert_after.shell_level() < closers.shell_level()
+    {
+        return true;
+    }
+    !simulate_span(closers, rest, body).is_empty()
+}
+
+/// The closer stack after feeding `chars` as macro-span
+/// text: macro and (in the body scan) shell openers open
+/// frames, plain delimiters follow the shared model, and
+/// a backslash escapes the next character, as in rpm.
+fn simulate_span(closers: &MacroClosers, chars: &[char], body: bool) -> MacroClosers {
+    let mut closers = closers.clone();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => i += 1,
+            '%' if matches!(chars.get(i + 1), Some('{' | '(')) => {
+                closers.open_macro(chars[i + 1]);
+                i += 1;
+            }
+            '$' if body && matches!(chars.get(i + 1), Some('{' | '(')) => {
+                closers.open_shell(chars[i + 1]);
+                i += 1;
+            }
+            '{' | '(' | '}' | ')' if body => closers.plain_or_shell(c),
+            '{' | '(' | '}' | ')' => closers.plain_or_close(c),
+            _ => {}
+        }
+        i += 1;
+    }
+    closers
+}
+
+/// Where `quote` closes in `rest`, honouring backslash
+/// escapes inside double quotes.
+fn quote_closes_at(quote: char, rest: &[char]) -> Option<usize> {
+    let mut escaped = false;
+    for (at, &c) in rest.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// What one character is to a scan, under the shared
+/// scanner-state model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanStep {
+    /// Quoted, escaped, or comment text: no delimiter,
+    /// separator, or operator state.
+    Inert,
+    /// A comment starts here and runs to end of line.
+    Comment,
+    /// A `%{`/`%(` opener; the next character is consumed
+    /// with it.
+    MacroOpen,
+    /// A shell-expansion opener (`${`, `$(`, `<(`, `>(`,
+    /// an extglob or array group) with its frame kind;
+    /// the next character is consumed with it.
+    ShellOpen(ShellKind),
+    /// A `%%` literal-percent segment; the next
+    /// character is consumed with it and opens nothing.
+    EscapedPercent,
+    /// A `%{`/`%(` opener inside a plain-quote segment:
+    /// live macro text inside inert segment text; the next
+    /// character is consumed with it.
+    PlainMacroOpen,
+    /// The delimiter closing a macro opened inside a
+    /// plain-quote segment; the segment resumes after it.
+    PlainMacroClose,
+    /// A plain delimiter, already fed to the closer stack
+    /// when inside a macro span.
+    Delimiter,
+    /// Ordinary text.
+    Text,
+}
+
+/// The one scanner-state model every macro-span scan
+/// routes through, so the scans cannot drift apart on
+/// where a span ends or what carries state. The audit
+/// table, state kind by scan:
+///
+/// | state | body/joiner/shell/brace/heredoc | conditional/numbered |
+/// |---|---|---|
+/// | quote | span-scoped `QuoteState`, shell context included; a quote inside a word-text expansion (`${}`, extglob) opens word-quote state protecting the frame closer, and a command opener inside double quotes (word or shell) opens a command frame | blind (rpm span parsing is quote-blind; no shell state is judged there) |
+/// | plain segment | inert until the plain closing quote; span delimiters feed the closer stack and a `%{`/`%(` opener inside it opens a live macro frame whose content feeds segment/shell state as expanded text (its quote toggles the segment, its separator splits) until it closes | blind (macro text) |
+/// | escape | backslash escapes the next character, in and out of a span | same, inside the span |
+/// | comment | `#` at word start outside a span runs to end of line; inside a span or a word-text expansion it is macro/expansion text | blind (macro text) |
+/// | word start | whitespace/separator/redirection and the metacharacter delimiters `(`/`)` outside a span; `{`/`}` are token text and macro or shell-expansion syntax preserves adjacency, so a `#` attached to a brace or an expansion (`${x}#`, `$(...)#`) is token text | n/a |
+/// | macro span | `MacroClosers` ancestor rule | same |
+/// | shell opener | typed `ShellKind` frame (word/array/command) in every scan: word/array contents are token text, a command frame starts a command position; body scan carries kinds on the closer stack, other scans on the shell stack; plain groups inherit the enclosing kind | plain delimiter |
+/// | percent | `%%` is one literal segment in plain segment, nested macro, macro span, and ordinary scans alike; only an unescaped `%{`/`%(` opens a frame | same |
+/// | heredoc delimiter word | one segment composition: escape/quote segments name the word, braces are word characters, a quoted empty segment is the empty delimiter, `%%` is a literal percent, and a literal `%{expand:}` segment expands in place quoted, unquoted, or escaped, and a `$'...'`/`$"..."` segment names the word with escapes decoded; any other macro/`$` segment is unjudgeable | n/a |
+///
+/// A heredoc operator inside a span or a plain segment
+/// is therefore macro/quoted text, never a certain
+/// heredoc, and an escaped or commented closer closes
+/// nothing in any scan.
+///
+/// Bound: plausible spec shapes are judged exactly —
+/// ordinary commands, separators, quotes and escapes
+/// (an escaped shell opener is literal text), typed
+/// word/array/command frames, common heredocs,
+/// function/define bodies, macro conditionals, and
+/// `%%` literal segments in quoted and attached tokens
+/// alike. Exotic composition fails closed as
+/// unjudgeable instead of growing machinery to judge it
+/// exactly: a patch construct inside arithmetic
+/// (`$((...))`, `((...))`), and a shell frame or
+/// comment inside a macro nested in a plain-quote
+/// segment (including a comment spelled in a later
+/// macro after the segment toggled off). The caller
+/// reports those lines skipped, never a silently wrong
+/// applied/not-applied verdict. Named limits inside
+/// the bound: backtick nesting is not tracked (a `#`
+/// attached to a closing backtick still reads as a
+/// comment), a macro opener inside a shell quote or a
+/// comment or behind a backslash outside a plain
+/// segment or a heredoc word is not judged as a macro
+/// command, a conditional expansion that may vanish
+/// still makes an attached `#` token text, and the
+/// plain-closer truncation nit on `MacroClosers`
+/// stands.
+#[derive(Debug)]
+pub(crate) struct ScannerState {
+    closers: MacroClosers,
+    /// Shell-expansion frames outside a macro span, for
+    /// word-start adjacency and delimiter class.
+    shell_closers: MacroClosers,
+    /// Macro frames opened inside a plain-quote segment
+    /// and still open; segment state is suspended while
+    /// one is open.
+    plain_nested: usize,
+    /// The plain segment's quote, remembered while a
+    /// nested macro's expanded quote has toggled the
+    /// segment off.
+    segment_quote: Option<char>,
+    /// Quote state inside a word-text frame: it
+    /// protects the frame closer (`${x:-'}'}`) without
+    /// admitting other shell state.
+    word_quote: Option<char>,
+    word_quote_escaped: bool,
+    /// The word-frame quote is `$'...'` ANSI-C.
+    word_quote_ansi: bool,
+    /// A `$` just fed: a following `'` opens an ANSI-C
+    /// quote, not a plain single quote.
+    ansi_pending: bool,
+    /// Shell-stack depths of command frames opened
+    /// inside double quotes, so their closer pops the
+    /// frame instead of feeding the quote.
+    quoted_command_depths: Vec<usize>,
+    /// An exotic construct beyond the judged bound (a
+    /// shell frame or comment inside a macro nested in a
+    /// plain-quote segment): the caller reports the line
+    /// unjudgeable instead of judging it exactly.
+    exotic_construct: bool,
+    /// A nested macro's expanded quote toggled the plain
+    /// segment off: expanded text after it is shell text,
+    /// and a comment spelled inside a later macro is
+    /// exotic composition.
+    segment_toggled_off: bool,
+    /// The previous character fed, for expanded-text
+    /// word-start checks the caller's token state cannot
+    /// see inside a macro token.
+    prev_char: Option<char>,
+    /// The next character is the delimiter of an escaped
+    /// shell opener (`\$(`, `\${`): token text, never a
+    /// frame or command split.
+    escaped_delimiter: bool,
+    quote: QuoteState,
+    escaped: bool,
+    comment: bool,
+    body: bool,
+    shell_state: bool,
+    /// Whether the next character starts a word, for the
+    /// comment rule. The shell-command scan drives this
+    /// from its token state instead.
+    pub(crate) at_word_start: bool,
+}
+
+impl ScannerState {
+    /// A script-line scan: shell quote/comment state
+    /// outside macro spans, plain delimiters inside.
+    pub(crate) fn span() -> Self {
+        Self::new(MacroClosers::default(), false, true)
+    }
+
+    /// The macro-body scan over a closer stack carried
+    /// across lines: shell openers and plain openers open
+    /// shell frames/depth inside the body.
+    pub(crate) fn body(mut closers: MacroClosers) -> Self {
+        closers.mark_carried();
+        Self::new(closers, true, true)
+    }
+
+    /// A macro-span-only scan (conditional span, macro
+    /// number): quote- and comment-blind like rpm span
+    /// parsing, escape and closer state shared.
+    pub(crate) fn macro_only() -> Self {
+        Self::new(MacroClosers::default(), false, false)
+    }
+
+    fn new(closers: MacroClosers, body: bool, shell_state: bool) -> Self {
+        Self {
+            closers,
+            shell_closers: MacroClosers::default(),
+            plain_nested: 0,
+            segment_quote: None,
+            word_quote: None,
+            word_quote_escaped: false,
+            word_quote_ansi: false,
+            ansi_pending: false,
+            quoted_command_depths: Vec::new(),
+            exotic_construct: false,
+            segment_toggled_off: false,
+            prev_char: None,
+            escaped_delimiter: false,
+            quote: QuoteState::default(),
+            escaped: false,
+            comment: false,
+            body,
+            shell_state,
+            at_word_start: true,
+        }
+    }
+
+    pub(crate) fn in_macro(&self) -> bool {
+        !self.closers.is_empty()
+    }
+
+    /// Whether the scanner is inside a shell expansion
+    /// outside a macro span.
+    pub(crate) fn in_shell_expansion(&self) -> bool {
+        !self.shell_closers.is_empty()
+    }
+
+    /// Whether the innermost shell expansion is word
+    /// text (`${...}`, an extglob group), whose contents
+    /// carry no shell state.
+    pub(crate) fn in_word_text_expansion(&self) -> bool {
+        self.shell_kind() == Some(ShellKind::Word)
+    }
+
+    /// The innermost shell frame kind, on the shell
+    /// stack outside a macro span or carried on the
+    /// closer stack inside one.
+    pub(crate) fn shell_kind(&self) -> Option<ShellKind> {
+        self.shell_closers
+            .innermost_shell_kind()
+            .or_else(|| self.closers.innermost_shell_kind())
+    }
+
+    /// Shell-expansion frames currently open outside a
+    /// macro span.
+    pub(crate) fn shell_frame_count(&self) -> usize {
+        self.shell_closers.frame_count()
+    }
+
+    /// Whether a macro nested in a plain segment is
+    /// open: its content is expanded text, judged as
+    /// shell/macro text, not segment text.
+    pub(crate) fn in_plain_nested(&self) -> bool {
+        self.plain_nested > 0
+    }
+
+    /// Whether a plain-quote segment is currently open
+    /// (a nested macro's expanded quote may have
+    /// toggled it off).
+    pub(crate) fn plain_segment_open(&self) -> bool {
+        self.quote.plain_segment()
+    }
+
+    /// The closer of the innermost macro nested in a
+    /// plain segment, when one is open: expanded text
+    /// ends there, so a heredoc delimiter word inside
+    /// it stops before it.
+    pub(crate) fn plain_nested_closer(&self) -> Option<char> {
+        if self.plain_nested > 0 {
+            self.closers.innermost_closer()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn quote_open(&self) -> bool {
+        self.quote.is_open() || self.word_quote.is_some()
+    }
+
+    pub(crate) fn is_escaped(&self) -> bool {
+        self.escaped
+    }
+
+    /// Whether an exotic construct beyond the judged
+    /// bound stood in the scanned text.
+    pub(crate) fn exotic_construct(&self) -> bool {
+        self.exotic_construct
+    }
+
+    /// Open a macro frame for an opener the caller has
+    /// already consumed (the conditional scan's `%{?`).
+    pub(crate) fn open_macro_frame(&mut self, open: char) {
+        self.closers.open_macro(open);
+    }
+
+    pub(crate) fn into_closers(self) -> MacroClosers {
+        self.closers
+    }
+
+    /// Feed one character, with the rest of the line after
+    /// it (for the span-scoped quote decision) and the
+    /// next character (for opener recognition).
+    pub(crate) fn step(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
+        let step = self.step_inner(c, rest, next);
+        self.prev_char = Some(c);
+        step
+    }
+
+    fn step_inner(&mut self, c: char, rest: &[char], next: Option<char>) -> ScanStep {
+        if self.comment {
+            return ScanStep::Inert;
+        }
+        if self.escaped_delimiter {
+            self.escaped_delimiter = false;
+            if matches!(c, '{' | '(') {
+                self.at_word_start = false;
+                return ScanStep::Inert;
+            }
+        }
+        if self.escaped {
+            self.escaped = false;
+            if self.shell_state && self.shell_opener(c, next).is_some() {
+                if self.plain_nested > 0 && self.quote.plain_segment() {
+                    self.exotic_construct = true;
+                } else if !self.in_macro() || self.plain_nested > 0 {
+                    // Outside a macro span the delimiter of
+                    // an escaped opener is token text; inside
+                    // a span it still feeds the closer stack,
+                    // as rpm span parsing reads it.
+                    self.escaped_delimiter = true;
+                }
+            }
+            self.at_word_start = false;
+            return ScanStep::Inert;
+        }
+        if self.shell_state && (self.quote.plain_segment() || self.plain_nested > 0) {
+            if self.plain_nested > 0 {
+                if self.quote.plain_segment() && self.shell_opener(c, next).is_some() {
+                    // A shell frame inside the segment is
+                    // exotic composition beyond the judged
+                    // bound: flag it unjudgeable rather than
+                    // modelling segment/shell interaction.
+                    self.exotic_construct = true;
+                }
+                if c == '#'
+                    && !self.quote.plain_segment()
+                    && (self.at_word_start
+                        || matches!(
+                            self.prev_char,
+                            Some(':' | ' ' | '\t' | ';' | '|' | '&' | '(' | '{')
+                        ))
+                {
+                    // A comment in expanded nested text is
+                    // likewise exotic composition.
+                    self.exotic_construct = true;
+                }
+                // A macro opened inside the plain segment:
+                // its content is expanded text (macro
+                // expansion precedes shell quoting), fed
+                // through segment and shell state as the
+                // expanded reading judges it — a quote
+                // matching the segment's toggles the
+                // segment, a separator splits commands,
+                // and the segment around it resumes (or
+                // not) when the macro closes.
+                if c == '%' && next == Some('%') {
+                    self.at_word_start = false;
+                    return ScanStep::EscapedPercent;
+                }
+                if c == '%' && matches!(next, Some('{' | '(')) {
+                    self.closers.open_macro(next.expect("checked opener"));
+                    self.plain_nested += 1;
+                    return ScanStep::MacroOpen;
+                }
+                if let Some(kind) = self.shell_opener(c, next)
+                    && !self.quote.plain_segment()
+                {
+                    self.shell_closers
+                        .open_shell_kind(next.expect("checked opener"), kind);
+                    self.at_word_start = kind == ShellKind::Command;
+                    return ScanStep::ShellOpen(kind);
+                }
+                if matches!(c, '\'' | '"') {
+                    let segment = self.quote.plain_quote().or(self.segment_quote);
+                    if segment == Some(c) && !self.quote.plain_escaped() {
+                        if self.quote.plain_segment() {
+                            self.segment_quote = segment;
+                            self.quote.end_plain();
+                            self.segment_toggled_off = true;
+                        } else {
+                            self.quote.reopen_plain(c);
+                            self.segment_toggled_off = false;
+                        }
+                        self.at_word_start = false;
+                        return ScanStep::Inert;
+                    }
+                    if self.quote.plain_segment() {
+                        // The other quote inside the segment
+                        // is segment text.
+                        self.quote.feed_plain(c);
+                        self.at_word_start = false;
+                        return ScanStep::Inert;
+                    }
+                    if self.quote.feed(c, rest, &self.closers, self.body) {
+                        self.at_word_start = false;
+                        return ScanStep::Inert;
+                    }
+                    // The expanded quote straddles the
+                    // nested closer: a new plain segment.
+                    self.segment_quote = Some(c);
+                    self.at_word_start = false;
+                    return ScanStep::Text;
+                }
+                if self.quote.is_open() && !self.quote.plain_segment() {
+                    // A shell quote opened by expanded text
+                    // inside the nested macro.
+                    let _ = self.quote.feed(c, rest, &self.closers, self.body);
+                    self.at_word_start = false;
+                    return ScanStep::Inert;
+                }
+                if c == '\\' {
+                    self.escaped = true;
+                    self.at_word_start = false;
+                    return ScanStep::Inert;
+                }
+                if matches!(c, '{' | '(' | '}' | ')') {
+                    if self.in_shell_expansion()
+                        && (matches!(c, '{' | '(')
+                            || self.shell_closers.innermost_closer() == Some(c))
+                    {
+                        self.shell_closers.plain_or_shell(c);
+                        self.at_word_start = false;
+                        return ScanStep::Delimiter;
+                    }
+                    let before = self.closers.frame_count();
+                    if self.body {
+                        self.closers.plain_or_shell(c);
+                    } else {
+                        self.closers.plain_or_close(c);
+                    }
+                    let popped = before.saturating_sub(self.closers.frame_count());
+                    self.plain_nested = self.plain_nested.saturating_sub(popped);
+                    if self.plain_nested == 0 {
+                        self.segment_quote = None;
+                    }
+                    self.at_word_start = false;
+                    return if self.plain_nested == 0 && popped > 0 {
+                        ScanStep::PlainMacroClose
+                    } else {
+                        ScanStep::Delimiter
+                    };
+                }
+                self.at_word_start = c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | '`' | '<' | '>')
+                    || (c == ':' && self.segment_toggled_off);
+                return ScanStep::Text;
+            }
+            if c == '%' && next == Some('%') {
+                // `%%` inside the segment is a literal
+                // percent segment; the `{` after it opens
+                // nothing.
+                self.quote.feed_plain(c);
+                self.at_word_start = false;
+                return ScanStep::EscapedPercent;
+            }
+            if c == '%' && matches!(next, Some('{' | '(')) {
+                // A macro opener inside the segment is live
+                // macro text even behind the segment's escape
+                // (`\%{expand:}` expands in rpm): it opens a
+                // frame, and the segment resumes when the
+                // frame closes.
+                self.segment_quote = self.quote.plain_quote();
+                self.quote.feed_plain(c);
+                self.closers.open_macro(next.expect("checked opener"));
+                self.plain_nested = 1;
+                return ScanStep::PlainMacroOpen;
+            }
+            // Plain-quote segment: inert shell-quoted text
+            // in the expanded reading; only an unescaped
+            // macro-span delimiter still feeds the closer
+            // stack, so the span ends where rpm ends it
+            // and nothing in the segment carries command,
+            // separator, heredoc, brace, comment, or
+            // other-quote state.
+            if self.in_macro() && !self.quote.plain_escaped() && matches!(c, '{' | '(' | '}' | ')')
+            {
+                if self.body {
+                    self.closers.plain_or_shell(c);
+                } else {
+                    self.closers.plain_or_close(c);
+                }
+            }
+            self.quote.feed_plain(c);
+            self.at_word_start = false;
+            return ScanStep::Inert;
+        }
+        // A command opener inside double quotes (shell or
+        // word-frame) still runs its command list; the
+        // quote resumes when the frame closes.
+        if self.shell_state
+            && (self.quote.open_quote() == Some('"') || self.word_quote == Some('"'))
+            && !self.quote.escaped()
+            && !self.word_quote_escaped
+            && matches!(c, '$' | '<' | '>')
+            && next == Some('(')
+        {
+            self.quoted_command_depths
+                .push(self.shell_closers.frame_count());
+            self.shell_closers.open_shell_kind('(', ShellKind::Command);
+            self.at_word_start = true;
+            return ScanStep::ShellOpen(ShellKind::Command);
+        }
+        if self.shell_state
+            && self
+                .quoted_command_depths
+                .last()
+                .is_some_and(|depth| self.shell_closers.frame_count() == depth + 1)
+            && c == ')'
+            && self.shell_closers.innermost_closer() == Some(')')
+        {
+            self.shell_closers.plain_or_shell(c);
+            self.quoted_command_depths.pop();
+            self.at_word_start = false;
+            return ScanStep::Delimiter;
+        }
+        // Quote state inside a word-text frame protects
+        // its closer without admitting other shell state:
+        // `${x:-'}'}` ends at the final `}`, and the
+        // separator after it judges.
+        if self.shell_state && self.shell_closers.innermost_word_text() {
+            // Word-quote state on the shell stack only:
+            // inside a macro span the span-scoped quote
+            // decision judges the quote (a straddling
+            // quote is a plain segment, not word text).
+            if let Some(open) = self.word_quote {
+                if self.word_quote_escaped {
+                    self.word_quote_escaped = false;
+                } else if c == '\\' && (open == '"' || self.word_quote_ansi) {
+                    self.word_quote_escaped = true;
+                } else if c == open {
+                    self.word_quote = None;
+                    self.word_quote_ansi = false;
+                }
+                self.at_word_start = false;
+                return ScanStep::Inert;
+            }
+            if matches!(c, '\'' | '"') {
+                self.word_quote = Some(c);
+                self.word_quote_ansi = self.ansi_pending && c == '\'';
+                self.ansi_pending = false;
+                self.at_word_start = false;
+                return ScanStep::Inert;
+            }
+        }
+        if self.shell_state && self.ansi_pending && c == '\'' && !self.in_macro() {
+            self.ansi_pending = false;
+            self.quote.open_ansi();
+            self.at_word_start = false;
+            return ScanStep::Inert;
+        }
+        self.ansi_pending = false;
+        if self.shell_state
+            && !self.in_word_text_expansion()
+            && (self.quote.is_open() || matches!(c, '\'' | '"'))
+            && self.quote.feed(c, rest, &self.closers, self.body)
+        {
+            self.at_word_start = false;
+            return ScanStep::Inert;
+        }
+        if self.shell_state
+            && c == '#'
+            && self.in_macro()
+            && self.segment_toggled_off
+            && matches!(
+                self.prev_char,
+                Some(':' | ' ' | '\t' | ';' | '|' | '&' | '(' | '{')
+            )
+        {
+            self.exotic_construct = true;
+        }
+        if self.shell_state
+            && c == '#'
+            && self.at_word_start
+            && !self.in_macro()
+            && !self.in_word_text_expansion()
+        {
+            self.comment = true;
+            return ScanStep::Comment;
+        }
+        if c == '\\' {
+            // An escaped character is text in every scan,
+            // in and out of a macro span: `\}` closes
+            // nothing, as in rpm.
+            self.escaped = true;
+            self.at_word_start = false;
+            return ScanStep::Inert;
+        }
+        if c == '%' && next == Some('%') {
+            // `%%` is one literal percent segment in every
+            // scan: only an unescaped `%{`/`%(` after it
+            // (`%%%{`) opens a macro frame.
+            self.at_word_start = false;
+            return ScanStep::EscapedPercent;
+        }
+        if c == '%' && matches!(next, Some('{' | '(')) {
+            self.closers.open_macro(next.expect("checked opener"));
+            // The expanded content stands where the macro stood:
+            // word-start state carries into it.
+            return ScanStep::MacroOpen;
+        }
+        if self.body && self.in_macro() && c == '$' && matches!(next, Some('{' | '(')) {
+            let kind = if next == Some('{') {
+                ShellKind::Word
+            } else {
+                ShellKind::Command
+            };
+            self.closers
+                .open_shell_kind(next.expect("checked opener"), kind);
+            self.at_word_start = kind == ShellKind::Command;
+            return ScanStep::ShellOpen(kind);
+        }
+        if self.shell_state
+            && !self.in_macro()
+            && let Some(kind) = self.shell_opener(c, next)
+        {
+            // A shell expansion outside a macro span
+            // (`${...}`, `$(...)`, `<(...)`, `>(...)`,
+            // an extglob or array group): a typed
+            // frame, so its closer keeps token
+            // adjacency (`${x}#`, `$(...)#` are token
+            // text), its delimiters carry no brace
+            // state, and its kind classifies the
+            // contents in every scan. A `#` at a
+            // command frame's start is a comment; in
+            // word text it is pattern/operator text.
+            self.shell_closers
+                .open_shell_kind(next.expect("checked opener"), kind);
+            self.at_word_start = kind == ShellKind::Command;
+            return ScanStep::ShellOpen(kind);
+        }
+        if matches!(c, '{' | '(' | '}' | ')') {
+            if self.in_macro() {
+                if self.body {
+                    self.closers.plain_or_shell(c);
+                } else {
+                    self.closers.plain_or_close(c);
+                }
+                // Macro syntax is not shell text: a
+                // delimiter inside or closing a span
+                // preserves word-start state, so a `#`
+                // attached to the expansion
+                // (`%{expand:x}#`) is token text in every
+                // scan, as in the expanded reading.
+            } else if self.in_shell_expansion() {
+                let before = self.shell_closers.innermost_closer();
+                let before_kind = self.shell_closers.innermost_shell_kind();
+                self.shell_closers.plain_or_shell(c);
+                // A subshell delimiter inside a command
+                // expansion starts a word; the expansion's
+                // own closer, and every brace, parameter,
+                // pattern, or array delimiter, is token
+                // text.
+                self.at_word_start = before == Some(')')
+                    && before_kind == Some(ShellKind::Command)
+                    && matches!(c, '(' | ')')
+                    && self.shell_closers.innermost_closer() == Some(')');
+            } else {
+                // Only the metacharacter delimiters start a
+                // word outside a span: `(echo x)#` comments,
+                // while `{`/`}` are token text (`echo }#`,
+                // `{ echo x; }#` read as tokens, and a
+                // following space still starts the word).
+                self.at_word_start = matches!(c, '(' | ')');
+            }
+            return ScanStep::Delimiter;
+        }
+        // `=` and `,` are token text: a `#` attached after
+        // them is token text, not a comment. Inside a
+        // word-text expansion every character is word text.
+        self.at_word_start = !self.in_word_text_expansion()
+            && (c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '`' | '<' | '>')
+                || (c == ':' && self.in_macro() && self.segment_toggled_off));
+        self.ansi_pending = self.shell_state && c == '$' && next == Some('\'');
+        ScanStep::Text
+    }
+
+    /// The frame kind a shell opener at `c`/`next` opens,
+    /// when one stands there: `${`/extglob word text,
+    /// `=(` array elements, `$(`/`<(`/`>(` command list.
+    fn shell_opener(&self, c: char, next: Option<char>) -> Option<ShellKind> {
+        match (c, next) {
+            ('$', Some('{')) => Some(ShellKind::Word),
+            ('!' | '+' | '*' | '?' | '@', Some('(')) => Some(ShellKind::Word),
+            ('=', Some('(')) => Some(ShellKind::Array),
+            ('$' | '<' | '>', Some('(')) => Some(ShellKind::Command),
+            _ => None,
+        }
+    }
+}
+
+/// Read a `Source:`/`Patch:` definition line in every spelling
+/// rpm accepts: bare, numbered, and macro-numbered, whitespace
+/// before the colon included (`Patch0 :`, `Patch%{n} :`). One
+/// reader for `parse_spec` entry collection and the patch scan,
+/// so a definition one of them sees is a definition both see —
+/// a macro number is unjudgeable, never invisible, and its file
+/// stays referenced. The value is the first token after the
+/// colon: a trailing continuation backslash or comment names
+/// no part of the file. A colon inside the macro (`Patch%{?n:1}:`)
+/// is not the tag colon. `None` when the line is not that tag's
+/// definition (`Patchfoo:`, `Patch 1:`).
+pub(crate) fn numbered_tag_definition<'a>(
+    line: &'a str,
+    tag: &str,
+) -> Option<NumberedTagDefinition<'a>> {
     let rest = strip_tag_prefix(line, tag)?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let (digits, after) = rest.split_at(digits_len);
+    if !after.starts_with('%') {
+        // Bare or numbered: whitespace may precede the colon
+        // (`Patch0 :`), nothing else may (`Patch 1:`,
+        // `Patch %{n}:` — a macro number attaches to the tag).
+        let value = after.trim_start().strip_prefix(':')?;
+        return Some(NumberedTagDefinition {
+            number: if digits.is_empty() {
+                TagNumber::Bare
+            } else {
+                TagNumber::Numbered(digits)
+            },
+            value: definition_value(value),
+        });
+    }
+    // Macro-numbered: one or more macro expansions attached to
+    // the tag/digits, then whitespace and the tag colon. Junk
+    // between the macro and the colon (`Patch%{n} junk:`) is a
+    // shape rpm rejects, not a definition. A colon inside the
+    // macro (`Patch%{?n:1}:`) is not the tag colon.
+    let mut rest = after;
+    while rest.starts_with('%') {
+        if !rest[1..].starts_with(['{', '(']) {
+            // Bare macro number (`Patch%n:`): the macro name
+            // attaches to the tag like the braced form.
+            let name_len = rest[1..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if name_len == 0 {
+                return None;
+            }
+            rest = &rest[1 + name_len..];
+            continue;
+        }
+        // `Patch%{?n:{2}}:` ends at the macro's own `}`,
+        // not the brace group's: plain delimiters and
+        // escapes follow the shared scanner-state model.
+        let mut scanner = ScannerState::macro_only();
+        let mut end = None;
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let (at, c) = chars[i];
+            match scanner.step(c, &[], chars.get(i + 1).map(|(_, next)| *next)) {
+                ScanStep::MacroOpen | ScanStep::EscapedPercent => i += 1,
+                ScanStep::Delimiter if !scanner.in_macro() => {
+                    end = Some(at + c.len_utf8());
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        rest = &rest[end?..];
+    }
+    let value = rest.trim_start().strip_prefix(':')?;
+    Some(NumberedTagDefinition {
+        number: TagNumber::Macro,
+        value: definition_value(value),
+    })
+}
+/// `Requires:` / `BuildRequires:`, with an optional
+/// `(qualifier)`, whitespace before the colon allowed like
+/// every other tag, and a trailing comment naming no
+/// requirement (`BuildRequires: foo # rust-packaging`).
+fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let rest = strip_tag_prefix(line, tag)?.trim_start();
     let rest = if let Some(rest) = rest.strip_prefix('(') {
         let (_, after) = rest.split_once(')')?;
         after
     } else {
         rest
     };
-    let rest = rest.trim_start().strip_prefix(':')?;
-    let value = rest.trim();
+    let value = colon_value(rest)?;
+    // The comment starts at the first `#` that begins a
+    // token; a `#` inside a token (`foo#bar`) is value text
+    // and does not hide the comment after it.
+    let value = match value
+        .char_indices()
+        .find(|(at, c)| *c == '#' && (*at == 0 || value[..*at].ends_with(char::is_whitespace)))
+    {
+        Some((at, _)) => value[..at].trim_end(),
+        None => value,
+    };
     if value.is_empty() { None } else { Some(value) }
 }
 
@@ -890,6 +2350,192 @@ mod tests {
     }
 
     #[test]
+    fn macro_closers_count_plain_openers_on_ancestor_frames() {
+        // Feed a span the way the scans do and report whether
+        // it has ended.
+        fn span_ended(text: &str) -> bool {
+            let mut closers = MacroClosers::default();
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '%' && matches!(chars.peek(), Some('{' | '(')) {
+                    closers.open_macro(chars.next().expect("peeked opener"));
+                } else {
+                    closers.plain_or_close(c);
+                }
+            }
+            closers.is_empty()
+        }
+        // A plain opener matching an ancestor delimiter
+        // extends that frame: the closer after `foo`
+        // balances the plain opener, not the conditional.
+        assert!(!span_ended("%{?with_x:%(echo {)foo}"));
+        assert!(span_ended("%{?with_x:%(echo {)foo}%{P:0}}"));
+        // Two plain openers need both closers.
+        assert!(!span_ended("%{?with_x:%(echo {{)foo}}"));
+        assert!(span_ended("%{?with_x:%(echo {{)foo}}%{P:0}}"));
+        // The mirror: a plain `(` inside `%{}` nested in
+        // `%()` extends the paren frame.
+        assert!(!span_ended("%(echo %{?with_x:(}foo)"));
+        assert!(span_ended("%(echo %{?with_x:(}foo))"));
+        // Cross-type plain text with no matching ancestor
+        // extends nothing.
+        assert!(span_ended("%(echo {)"));
+        assert!(!span_ended("%{?with_x:(foo)"));
+        assert!(span_ended("%{?with_x:(foo)%{P:0}}"));
+        assert!(span_ended("%{?with_x:%(echo })}"));
+        // A plain brace group inside the macro number does
+        // not end it early.
+        assert!(!span_ended("%{?n:{2}"));
+        assert!(span_ended("%{?n:{2}}"));
+    }
+
+    #[test]
+    fn macro_closers_shell_frames_never_bury_a_macro_closer() {
+        // Feed a macro body the way `macro_stack_update`
+        // does and report whether it has ended.
+        fn body_ended(text: &str) -> bool {
+            let mut closers = MacroClosers::default();
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '%' if matches!(chars.peek(), Some('{' | '(')) => {
+                        closers.open_macro(chars.next().expect("peeked opener"));
+                    }
+                    '$' if matches!(chars.peek(), Some('{' | '(')) => {
+                        closers.open_shell(chars.next().expect("peeked opener"));
+                    }
+                    _ => closers.plain_or_shell(c),
+                }
+            }
+            closers.is_empty()
+        }
+        // A plain opener matching an ancestor macro frame
+        // extends it, in a define body as in a span.
+        assert!(!body_ended("%{?with_x:%(echo {)foo}"));
+        assert!(body_ended("%{?with_x:%(echo {)foo}bar}"));
+        assert!(body_ended("%(echo %{?with_x:(}foo))"));
+        // A plain opener with no matching ancestor opens a
+        // shell frame, and the macro closer under it still
+        // closes the macro.
+        assert!(body_ended("%(echo {)"));
+        assert!(body_ended("%{?with_x:(}foo}"));
+        // Shell expansions and groups inside the body keep
+        // it open until their own closers and the macro's.
+        assert!(!body_ended("%{expand:${HOME}"));
+        assert!(body_ended("%{expand:${HOME}}"));
+        assert!(!body_ended("%{expand:{ echo; }"));
+        assert!(body_ended("%{expand:{ echo; }}"));
+        assert!(!body_ended("%{expand:{a,b}"));
+        assert!(body_ended("%{expand:{a,b}}"));
+        assert!(!body_ended("%{expand:(echo hi)"));
+        assert!(body_ended("%{expand:(echo hi)}"));
+        assert!(!body_ended("%{expand:$((1 + 2))"));
+        assert!(body_ended("%{expand:$((1 + 2))}"));
+        // A `}` inside a nested command substitution closes
+        // the shell expansion it balances, not the macro.
+        assert!(!body_ended("%{expand:${x:-$(echo }"));
+        assert!(body_ended("%{expand:${x:-$(echo })}}"));
+        // A shell opener matching an ancestor macro frame
+        // increments that frame like a plain opener, even
+        // with a cross-type macro nested inside it: the
+        // shell closer balances the ancestor depth, never
+        // a buried shell frame (rpm 4.20.1 ends each span).
+        assert!(body_ended("%{expand:${x:-%(echo })}"));
+        assert!(body_ended("%(echo $(echo %{expand:)})"));
+        assert!(body_ended("%{?with_x:${y:-%(echo })}"));
+        // A shell opener with no matching macro ancestor
+        // still opens a shell frame of its own.
+        assert!(!body_ended("%(echo ${HOME}"));
+        assert!(body_ended("%(echo ${HOME})"));
+        assert!(!body_ended("%{expand:$(echo hi)"));
+        assert!(body_ended("%{expand:$(echo hi)}"));
+    }
+
+    #[test]
+    fn parse_spec_reads_source_and_patch_lists() {
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%description\nFoo.\n%sourcelist\nextra.tar.gz\n%patchlist\nfix.patch\n# a comment\nother.patch\n%prep\n%autosetup\n",
+        );
+        assert_eq!(info.sources, ["foo-1.0.tar.gz", "extra.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch", "other.patch"]);
+    }
+
+    #[test]
+    fn parse_spec_reads_whitespace_before_the_colon() {
+        // rpm allows whitespace before the colon on every tag
+        // form: plain, numbered, and qualified alike.
+        let info = parse_spec(
+            "Name : foo\nVersion : 1.0\nLicense : GPL-3.0-only\nSource0 : foo-1.0.tar.gz\nPatch0 : fix.patch\nBuildRequires : pkgconfig\nRequires(post) : /bin/sh\n",
+        );
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        assert_eq!(info.license.as_deref(), Some("GPL-3.0-only"));
+        assert_eq!(info.source0.as_deref(), Some("foo-1.0.tar.gz"));
+        assert_eq!(info.sources, ["foo-1.0.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch"]);
+        assert_eq!(info.build_requires, ["pkgconfig"]);
+        assert_eq!(info.requires, ["/bin/sh"]);
+    }
+
+    #[test]
+    fn parse_spec_reads_macro_numbered_definitions() {
+        // The number is a macro expansion, so it cannot be
+        // numbered here, but the definition still references its
+        // file: sources/patches carry the value like the numbered
+        // spellings, whitespace before the colon included, and a
+        // colon inside the macro is not the tag colon.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\nSource%{n}: extra.tar.gz\nSource1%{n} : other.tar.gz\nPatch%{n}: fix.patch\nPatch1%{?n:1}: other.patch\nPatch%{?n:{2}}: braced.patch\nPatch%{?n:%(echo {)2}}: ancestor.patch\n",
+        );
+        assert_eq!(
+            info.sources,
+            ["foo-1.0.tar.gz", "extra.tar.gz", "other.tar.gz"]
+        );
+        // A plain brace group inside the macro number does not
+        // end the macro early: rpm counts plain braces inside
+        // `%{}`, so the definition still references its file.
+        assert_eq!(
+            info.patches,
+            ["fix.patch", "other.patch", "braced.patch", "ancestor.patch"]
+        );
+    }
+
+    #[test]
+    fn parse_spec_list_sections_skip_directives() {
+        // Conditional and macro directives inside a list section
+        // are not entries; the entries under a condition still
+        // count, and a trigger scriptlet ends the list.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%description\nFoo.\n%sourcelist\n%if 0%{?suse_version}\nextra.tar.gz\n%else\nother.tar.gz\n%endif\n%patchlist\n%define fix fix.patch\nfix.patch\n%include patches.inc\n%triggerin -- bar\nnot-a-patch.patch\n%prep\n%autosetup\n",
+        );
+        assert_eq!(info.sources, ["extra.tar.gz", "other.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch"]);
+        for section in [
+            "%triggerin",
+            "%triggerun",
+            "%triggerpostun",
+            "%triggerprein",
+            "%preuntrans",
+            "%postuntrans",
+            "%trigger",
+            "%sepolicy",
+            "%end",
+        ] {
+            let info = parse_spec(&format!(
+                "Name: foo\nVersion: 1.0\n%sourcelist\nextra.tar.gz\n{section} -- bar\nnot-a-source.tar.gz\n"
+            ));
+            assert_eq!(info.sources, ["extra.tar.gz"], "{section} ends %sourcelist");
+        }
+        // Parser directives inside a list are not entries: %dnl
+        // discards its line, %undefine/%bcond_with name no file.
+        let info = parse_spec(
+            "Name: foo\nVersion: 1.0\n%sourcelist\n%dnl extra.tar.gz\nextra.tar.gz\n%patchlist\n%undefine fix\n%bcond_with fix\nfix.patch\n%prep\n%autosetup\n",
+        );
+        assert_eq!(info.sources, ["extra.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch"]);
+    }
+
+    #[test]
     fn parse_spec_version_reads_the_first_token_and_keeps_the_raw_line() {
         // One extractor for filing and changelog: an indented tag
         // counts, a trailing comment never reaches the version, and
@@ -907,6 +2553,45 @@ mod tests {
         let info = parse_spec("Name: foo\n%changelog\n- Version: 9.9\n");
         assert_eq!(info.version, None);
         assert_eq!(info.version_raw, None);
+    }
+
+    #[test]
+    fn comment_only_tag_values_read_as_empty_everywhere() {
+        // One rule at the shared tag reader: a value that is
+        // only a comment names nothing, for every tag reader.
+        let info = parse_spec(
+            "Name: # foo\nVersion: # 1.0\nLicense: # GPL\nURL: # https://example.com\nSource0: # foo.tar.gz\nPatch0: # fix.patch\nProvides: # foo\n",
+        );
+        assert_eq!(info.name, None);
+        assert_eq!(info.version, None);
+        assert_eq!(info.version_raw, None);
+        assert_eq!(info.license, None);
+        assert_eq!(info.url, None);
+        assert!(info.urls.is_empty());
+        assert_eq!(info.source0, None);
+        assert_eq!(info.patches, [""]);
+        assert_eq!(info.provides, [""]);
+        assert_eq!(extract_spec_version("Version: # 1.0\n"), None);
+        // The empty-first rule serves the extractor too: an
+        // empty or comment-only first Version: is the version
+        // the spec carries, a later real tag does not hide it.
+        assert_eq!(
+            extract_spec_version("Name: foo\nVersion:\nVersion: 1.0\n"),
+            None
+        );
+        assert_eq!(extract_spec_version("Version: # 1.0\nVersion: 2.0\n"), None);
+        // A `#` inside a value is value text, not a comment:
+        // a URL fragment, a C# summary, and a trailing comment
+        // after a real token all keep their value.
+        let info =
+            parse_spec("Name: foo\nVersion: 1.0 # comment\nURL: https://example.com/#frag\n");
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        assert_eq!(info.url.as_deref(), Some("https://example.com/#frag"));
+        assert_eq!(
+            spec_tag("Summary: C# tools", "Summary").as_deref(),
+            Some("C# tools")
+        );
+        assert_eq!(spec_tag("Summary: # real", "Summary").as_deref(), Some(""));
     }
 
     #[test]
@@ -1041,6 +2726,32 @@ mod tests {
             info.requires_conditional,
             [true, true, true, true, true, true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn parse_spec_conditional_closing_after_description_does_not_leak() {
+        // A `%if` around a subpackage can close after its
+        // `%description` text: the `%endif` in the section body
+        // still closes the block, so the next subpackage's
+        // unconditional `Requires:` is plain, not guarded. The
+        // mirror shape counts too: a `%if` opened in a section
+        // body guards the subpackage preamble inside it.
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if %{with bar}\n%package bar\nSummary: bar\n%description bar\nBar text.\n%endif\n%package baz\nSummary: baz\nRequires: bar\n",
+        );
+        assert_eq!(info.requires, ["bar"]);
+        assert_eq!(info.requires_conditional, [false]);
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\n%description\nFoo text.\n%if %{with bar}\n%package bar\nSummary: bar\nRequires: bar\n%endif\n%package baz\nSummary: baz\nRequires: baz\n",
+        );
+        assert_eq!(info.requires, ["bar", "baz"]);
+        assert_eq!(info.requires_conditional, [true, false]);
+        // A close in a `%files` body counts the same way.
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if %{with bar}\n%package bar\nSummary: bar\n%files bar\n%{_docdir}/foo\n%endif\n%package baz\nSummary: baz\nRequires: bar\n",
+        );
+        assert_eq!(info.requires, ["bar"]);
+        assert_eq!(info.requires_conditional, [false]);
     }
 
     #[test]
@@ -1206,16 +2917,25 @@ mod tests {
     }
 
     #[test]
-    fn numbered_tags_parse() {
-        assert_eq!(
-            numbered_tag_value("Source12: foo.tar.gz", "Source"),
-            Some("foo.tar.gz")
-        );
-        assert_eq!(numbered_tag_value("Source: foo.tar.gz", "Source"), None);
-        assert_eq!(
-            numbered_tag_value("Patch0: a.patch", "Patch"),
-            Some("a.patch")
-        );
+    fn numbered_tag_definitions_parse() {
+        let definition = numbered_tag_definition("Source12: foo.tar.gz", "Source").unwrap();
+        assert!(matches!(definition.number, TagNumber::Numbered("12")));
+        assert_eq!(definition.value, "foo.tar.gz");
+        let definition = numbered_tag_definition("Source: foo.tar.gz", "Source").unwrap();
+        assert!(matches!(definition.number, TagNumber::Bare));
+        assert_eq!(definition.value, "foo.tar.gz");
+        let definition = numbered_tag_definition("Patch0: a.patch", "Patch").unwrap();
+        assert!(matches!(definition.number, TagNumber::Numbered("0")));
+        assert_eq!(definition.value, "a.patch");
+        let definition = numbered_tag_definition("Patch%{n}: a.patch", "Patch").unwrap();
+        assert!(matches!(definition.number, TagNumber::Macro));
+        assert_eq!(definition.value, "a.patch");
+        let definition = numbered_tag_definition("Patch0: a.patch \\", "Patch").unwrap();
+        assert_eq!(definition.value, "a.patch");
+        let definition = numbered_tag_definition("Patch%{n}: a.patch # fix", "Patch").unwrap();
+        assert_eq!(definition.value, "a.patch");
+        assert!(numbered_tag_definition("Patchfoo: a.patch", "Patch").is_none());
+        assert!(numbered_tag_definition("Patch 1: a.patch", "Patch").is_none());
     }
 
     #[test]

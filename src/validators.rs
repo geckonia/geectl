@@ -6,20 +6,22 @@
 //!
 //! A new validator is one implementation of [`SourceValidator`]
 //! plus one registration line in [`ValidatorRegistry::new`]: no
-//! new plumbing, no new call sites. The changelog validation is
-//! the second: it runs the whole changelog validation over the new
-//! and base `.changes` files, returning one error finding per rule
-//! breach. The source-files cross-check is the third: it runs the
-//! `check source-files` both-directions check over the new file
-//! set, returning one error finding per missing entry or stray file.
-//! The version-downgrade guard is the fourth: it refuses a filed
-//! EVR older than the target's on a release target, and allows
-//! it on Tumbleweed. The source-URL check is the fifth: it
-//! downloads every URL `Source:` in the new file set and compares it with
-//! the committed file, returning one error finding per mismatch or
-//! unreachable URL. It is the one validator that fetches: its
-//! downloader and committed side arrive through the run context,
-//! never through the view.
+//! new plumbing, no new call sites. In registration order: the
+//! copyright-holder warning, the changelog validation over the new
+//! and base `.changes` files, the source-files cross-check (the
+//! `check source-files` both-directions check, plus the invalid
+//! filename rule), the patches-applied check (every defined patch
+//! applied, every applied patch defined), the spec-shape check
+//! (`Name:`/`Version:` shape and the deprecated `rust-packaging`
+//! build requirement), the version-downgrade guard (a filed EVR
+//! older than the target's refuses on a release target
+//! and passes on Tumbleweed), and the source-URL check. The
+//! source-URL check downloads every URL `Source:` in the new file
+//! set and compares it with the committed file, and warns on
+//! `http:` URLs from the pure scan whether or not a download runs.
+//! It is the one validator that fetches: its downloader and
+//! committed side arrive through the run context, never through
+//! the view.
 
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{
@@ -32,7 +34,10 @@ use crate::changelog::validate::{
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
-use crate::spec::extract_spec_version;
+use crate::spec::{
+    MacroClosers, ScanStep, ScannerState, ShellKind, TagNumber, colon_value, extract_spec_version,
+    is_conditional_directive, is_parser_directive, numbered_tag_definition,
+};
 use crate::text::has_suffix_ci;
 use crate::version::{Evr, compare_versions, is_evr_part};
 use crate::working_copy::md5_of_file;
@@ -44,7 +49,7 @@ use std::path::Path;
 
 /// The severity of one validator finding: a warning is reported
 /// and the run proceeds; an error refuses the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Warning,
@@ -309,6 +314,8 @@ impl ValidatorRegistry {
                 &CopyrightHolderValidator,
                 &ChangelogValidator,
                 &SourceFilesValidator,
+                &PatchesAppliedValidator,
+                &SpecShapeValidator,
                 &VersionDowngradeValidator,
                 &SourceUrlValidator,
             ],
@@ -808,6 +815,50 @@ fn echo_spec_token(value: &str) -> String {
     stripped.chars().take(64).collect()
 }
 
+/// The first whitespace-delimited token of a spec line.
+fn first_token(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or_default()
+}
+
+/// Whether a package file name is invalid: shell metacharacters
+/// (including glob, brace, escape, comment, and history forms),
+/// control characters, whitespace, a path separator, or a
+/// leading `-` an argument parser would read as a flag. The
+/// server source validator refuses the same set.
+fn invalid_filename(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '[' | ']'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '$'
+                        | '\''
+                        | '"'
+                        | '`'
+                        | '*'
+                        | '?'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | '#'
+                        | '!'
+                        | '/'
+                )
+        })
+}
+
 /// Sanitize a Source: value (or a basename derived from one) for
 /// a diagnostic: URL-shaped values redact, plain file names render
 /// verbatim.
@@ -831,11 +882,23 @@ impl SourceValidator for SourceFilesValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let file_names: Vec<String> = new_files.names().into_iter().map(str::to_string).collect();
+        let mut findings = Vec::new();
+        // An invalid file name refuses regardless of the spec: the
+        // name alone is the problem, so the rule runs even on a
+        // spec-less set. The name renders debug-quoted: a name
+        // carrying a newline must not break the diagnostic line.
+        for file in &file_names {
+            if invalid_filename(file) {
+                findings.push(Finding::error(
+                    "invalid-filename",
+                    format!("{file:?} is not a valid package file name"),
+                ));
+            }
+        }
         let entries = source_entries(new_files);
         if entries.is_empty() && !new_files.has_spec() {
-            return Vec::new();
+            return findings;
         }
-        let mut findings = Vec::new();
         // Every entry resolves to a file in the new set: the value's
         // `%{name}`/`%{version}` pin to its own spec's tags, so a
         // Source: naming one version while another is committed
@@ -882,7 +945,9 @@ impl SourceValidator for SourceFilesValidator {
         // spec names is unreferenced, and its Source: is missing —
         // the two findings describe one drift from both sides.
         for file in &file_names {
-            if needs_no_source_line(file) {
+            if needs_no_source_line(file) || invalid_filename(file) {
+                // An invalid name already refused above; the
+                // unreferenced voice would only repeat it.
                 continue;
             }
             let named = entries.iter().any(|entry| {
@@ -900,7 +965,2871 @@ impl SourceValidator for SourceFilesValidator {
                 ));
             }
         }
+        dedupe_findings(findings)
+    }
+}
+
+/// One voice per distinct finding: duplicate definitions and
+/// identical entries report once, never once per copy.
+fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut seen: HashSet<(Severity, &'static str, String)> = HashSet::new();
+    findings
+        .into_iter()
+        .filter(|finding| seen.insert((finding.severity, finding.rule, finding.message.clone())))
+        .collect()
+}
+
+/// One defined patch of a spec: its number, the file it names,
+/// and whether a `%patchlist` entry defined it (the message
+/// names the definition site).
+struct PatchDef {
+    number: u32,
+    value: String,
+    from_list: bool,
+}
+
+/// The patches an auto form applies: every defined patch, the
+/// `-m`/`-M` ranges, and the positional numbers of
+/// `%autopatch 1 3`. One shape for the live, commented-out,
+/// macro-mentioned, and function-mentioned auto forms, so they
+/// cannot drift.
+#[derive(Default)]
+struct PatchAuto {
+    all: bool,
+    ranges: Vec<(u32, u32)>,
+    numbers: HashSet<u32>,
+}
+
+impl PatchAuto {
+    fn applies(&self, number: u32) -> bool {
+        self.all
+            || self.numbers.contains(&number)
+            || self
+                .ranges
+                .iter()
+                .any(|(low, high)| *low <= number && number <= *high)
+    }
+
+    fn merge(&mut self, other: PatchAuto) {
+        self.all |= other.all;
+        self.ranges.extend(other.ranges);
+        self.numbers.extend(other.numbers);
+    }
+}
+
+/// The patch facts of one spec, from a line scan: definitions,
+/// applications, and the shapes the scan cannot judge. A patch
+/// application inside `%if` counts as applied: the condition is
+/// not evaluated, the same stance the `Requires:` scan takes.
+#[derive(Default)]
+struct PatchScan {
+    defs: Vec<PatchDef>,
+    applied: HashSet<u32>,
+    commented: HashSet<u32>,
+    /// Applications inside a macro definition body.
+    macro_mentioned: HashSet<u32>,
+    /// Applications inside a shell function body.
+    function_mentioned: HashSet<u32>,
+    /// Live `%autosetup` (without `-N`), `%autopatch`, and
+    /// `BuildSystem:` applications.
+    auto: PatchAuto,
+    /// The same auto forms commented out: a deliberate disable
+    /// warns instead of refusing.
+    commented_auto: PatchAuto,
+    /// The same auto forms inside a macro definition: the
+    /// expansion cannot be judged here, so it warns.
+    macro_auto: PatchAuto,
+    /// The same auto forms inside a shell function: the body
+    /// may or may not be called, so it warns.
+    function_auto: PatchAuto,
+    /// Why the scan cannot judge this spec, when it cannot: a
+    /// macro or out-of-range patch number, a `%{patches}`
+    /// expansion, or an `%include` whose definitions live
+    /// outside the view. Every distinct reason reports, never
+    /// only the last one seen.
+    unjudgeable: Vec<&'static str>,
+    /// Definitions may hide outside the view (an `%include`, a
+    /// macro-numbered definition), so a referenced number may
+    /// be defined there: undefined errors suppress.
+    hidden_defs: bool,
+}
+
+impl PatchScan {
+    fn auto_applies(&self, number: u32) -> bool {
+        self.auto.applies(number)
+    }
+
+    fn add_unjudgeable(&mut self, reason: &'static str) {
+        if !self.unjudgeable.contains(&reason) {
+            self.unjudgeable.push(reason);
+        }
+    }
+}
+
+/// Which part of a spec the patch scan is in: definitions live in
+/// the preamble, applications in script sections, prose sections
+/// carry neither, and a `%patchlist` section defines by listing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchSection {
+    Preamble,
+    Script,
+    Prose,
+    PatchList,
+    SourceList,
+}
+
+/// The section kind a directive opens, or `None` for a directive
+/// that opens no section. `%package` returns to a tag preamble.
+fn patch_section(token: &str) -> Option<PatchSection> {
+    match token {
+        "%package" => Some(PatchSection::Preamble),
+        "%prep"
+        | "%generate_buildrequires"
+        | "%conf"
+        | "%build"
+        | "%install"
+        | "%check"
+        | "%clean"
+        | "%pre"
+        | "%post"
+        | "%preun"
+        | "%postun"
+        | "%pretrans"
+        | "%posttrans"
+        | "%preuntrans"
+        | "%postuntrans"
+        | "%verifyscript"
+        | "%trigger"
+        | "%triggerin"
+        | "%triggerun"
+        | "%triggerpostun"
+        | "%triggerprein" => Some(PatchSection::Script),
+        "%description" | "%files" | "%sepolicy" | "%end" => Some(PatchSection::Prose),
+        "%patchlist" => Some(PatchSection::PatchList),
+        "%sourcelist" => Some(PatchSection::SourceList),
+        _ if token.starts_with("%filetrigger") || token.starts_with("%transfiletrigger") => {
+            Some(PatchSection::Script)
+        }
+        _ => None,
+    }
+}
+
+/// A `Patch:` / `PatchN:` definition line: the number (bare
+/// `Patch:` is Patch0) and the file it names, or the reason a
+/// definition-shaped line cannot be judged — a macro number
+/// (`Patch%{n}:`, `Patch1%{n}:`) or a number beyond `u32` is a
+/// definition the scan cannot number, never a silently
+/// invisible one.
+enum PatchDefinition {
+    Defined(u32, String),
+    Unjudgeable(&'static str),
+}
+
+fn patch_definition(line: &str) -> Option<PatchDefinition> {
+    let definition = numbered_tag_definition(line, "Patch")?;
+    let number = match definition.number {
+        TagNumber::Macro => {
+            return Some(PatchDefinition::Unjudgeable("a macro patch number"));
+        }
+        TagNumber::Bare => 0,
+        TagNumber::Numbered(digits) => match digits.parse() {
+            Ok(number) => number,
+            Err(_) => {
+                return Some(PatchDefinition::Unjudgeable("a patch number out of range"));
+            }
+        },
+    };
+    // An empty numbered definition is a definition with no
+    // file, like the bare empty form: it reports, never
+    // silently passes.
+    let value = first_token(definition.value);
+    Some(PatchDefinition::Defined(number, value.to_string()))
+}
+
+/// A patch number token: the number, or why it cannot be
+/// judged — all digits beyond `u32` is out of range, anything
+/// else is a macro expansion.
+fn patch_number(text: &str) -> Result<u32, &'static str> {
+    text.parse().map_err(|_| {
+        if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
+            "a patch number out of range"
+        } else {
+            "a macro patch number"
+        }
+    })
+}
+
+/// Split one spec line into shell commands: token lists split
+/// at command separators (`;`, `|`, `&`, parentheses, braces),
+/// with `=`, backticks, and commas as token delimiters and a
+/// `#` at a word start ending the line as a comment. The scan
+/// is shell-lexical, not a punctuation split: single/double
+/// quote state and backslash escapes suppress separator and
+/// comment meaning (`echo "; %patch0"` is echo text,
+/// `echo '#'; %patch0` still applies), a quoted token still
+/// reads as its text (`'%autopatch'`), and a redirection
+/// operator consumes its target (`%patch >2` is bare Patch0,
+/// `%autosetup >-N` carries no `-N`), fd-dup forms included.
+/// Macro expansions stay one token (`%{P:0}`, `%patch%{n}`,
+/// `%(...)`): separators inside them are macro text, not
+/// shell. One tokenizer for script, macro, and comment
+/// application reading, so an attached separator
+/// (`%autopatch;echo`, `%patch 1;echo`) and a compound line
+/// (`%setup -q; %patch0`) read the same in all three.
+/// One shell command: its tokens and its redirection targets,
+/// kept apart — a target is never an option-tail token
+/// (`%patch >2` is bare Patch0), but `patch -p1 < %{P:0}`
+/// applies through its target.
+struct ShellCommand<'a> {
+    tokens: Vec<&'a str>,
+    /// Redirection targets other than a plain `<` input: an
+    /// expansion there names a file the command writes, never
+    /// a patch it applies.
+    targets: Vec<&'a str>,
+    /// Plain `<` input targets: `patch -p1 < %{P:0}` applies
+    /// through its input, `patch -p1 > %{P:0}` does not.
+    input_targets: Vec<&'a str>,
+}
+
+fn shell_commands(line: &str) -> (Vec<ShellCommand<'_>>, bool) {
+    /// One command-list context: the line itself, or a
+    /// command frame (`$(...)`, `<(...)`) nested in it.
+    /// Entering a command frame suspends the outer
+    /// context; its closer resumes it, so the frame
+    /// start is a command position and the outer token
+    /// stream continues after it.
+    #[derive(Default)]
+    struct Ctx<'a> {
+        command: Vec<&'a str>,
+        targets: Vec<&'a str>,
+        input_targets: Vec<&'a str>,
+        token_start: Option<usize>,
+        target_token: bool,
+        target_input: bool,
+        pending_input: bool,
+        expect_target: bool,
+    }
+
+    fn flush_token<'a>(line: &'a str, ctx: &mut Ctx<'a>, end: usize, drop_fd: bool) {
+        if let Some(start) = ctx.token_start.take() {
+            let token = line[start..end].trim_matches(|c| c == '\'' || c == '"');
+            // A digit run attached to a redirection is its file
+            // descriptor (`2>log`), never a positional patch
+            // number, and a redirection target is consumed by
+            // its operator, never an option-tail token.
+            if !token.is_empty() && !(drop_fd && token.chars().all(|c| c.is_ascii_digit())) {
+                if ctx.target_token && ctx.target_input {
+                    ctx.input_targets.push(token);
+                } else if ctx.target_token {
+                    ctx.targets.push(token);
+                } else {
+                    ctx.command.push(token);
+                }
+            }
+        }
+        ctx.target_token = false;
+        ctx.target_input = false;
+    }
+
+    fn flush_command<'a>(commands: &mut Vec<ShellCommand<'a>>, ctx: &mut Ctx<'a>) {
+        if !ctx.command.is_empty() {
+            commands.push(ShellCommand {
+                tokens: std::mem::take(&mut ctx.command),
+                targets: std::mem::take(&mut ctx.targets),
+                input_targets: std::mem::take(&mut ctx.input_targets),
+            });
+        } else {
+            ctx.targets.clear();
+            ctx.input_targets.clear();
+        }
+    }
+
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
+    let mut commands = Vec::new();
+    let mut ctxs: Vec<Ctx<'_>> = vec![Ctx::default()];
+    // Shell-stack depth after each command frame this
+    // scan entered, so its own closer (not a plain
+    // subshell's) resumes the outer context.
+    let mut command_frame_depths: Vec<usize> = Vec::new();
+    // The shared scanner-state model: macro spans, the
+    // span-scoped quote decision, escapes, comments, and
+    // typed shell frame kinds read the same here as in
+    // every other scan.
+    let mut scanner = ScannerState::span();
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        let was_in_macro = scanner.in_macro() && !scanner.in_plain_nested();
+        let kind_before = scanner.shell_kind();
+        let frames_before = scanner.shell_frame_count();
+        let word_frame = kind_before.is_some_and(|kind| kind.is_word());
+        if ctxs.last().expect("outer context").expect_target
+            && !was_in_macro
+            && !word_frame
+            && !scanner.quote_open()
+            && !scanner.is_escaped()
+        {
+            let ctx = ctxs.last_mut().expect("outer context");
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == '#' {
+                break;
+            }
+            if !matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}') {
+                ctx.target_token = true;
+                ctx.target_input = ctx.pending_input;
+            }
+            ctx.expect_target = false;
+        }
+        // A comment starts only where a token could start:
+        // no token is open and the scanner's delimiter class
+        // starts a word here, so a `#` attached to a brace
+        // or an expansion closer is token text.
+        scanner.at_word_start =
+            ctxs.last().expect("outer context").token_start.is_none() && scanner.at_word_start;
+        match scanner.step(c, &plain[i + 1..], chars.get(i + 1).map(|(_, next)| *next)) {
+            ScanStep::Comment => break,
+            ScanStep::MacroOpen => {
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 2;
+                continue;
+            }
+            ScanStep::EscapedPercent => {
+                // A literal percent segment is token text;
+                // the brace after it opens nothing.
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 2;
+                continue;
+            }
+            ScanStep::ShellOpen(ShellKind::Command) => {
+                // A command frame starts a command
+                // position: suspend the outer context and
+                // judge its contents as commands.
+                let ctx = ctxs.last_mut().expect("outer context");
+                flush_token(line, ctx, at, false);
+                command_frame_depths.push(scanner.shell_frame_count());
+                ctxs.push(Ctx::default());
+                i += 2;
+                continue;
+            }
+            ScanStep::ShellOpen(_) => {
+                // A word/array frame is token text; its
+                // contents carry no command state.
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 2;
+                continue;
+            }
+            ScanStep::PlainMacroOpen => {
+                // A macro opened inside a plain-quote segment
+                // judges as its own macro command; the inert
+                // segment text before it is a separate command.
+                let ctx = ctxs.last_mut().expect("outer context");
+                flush_token(line, ctx, at, false);
+                flush_command(&mut commands, ctx);
+                ctx.token_start = Some(at);
+                i += 2;
+                continue;
+            }
+            ScanStep::PlainMacroClose => {
+                // The nested macro token ends at its closer;
+                // the plain segment after it is inert text in
+                // a separate command.
+                let ctx = ctxs.last_mut().expect("outer context");
+                flush_token(line, ctx, at + c.len_utf8(), false);
+                flush_command(&mut commands, ctx);
+                i += 1;
+                continue;
+            }
+            ScanStep::Inert => {
+                // Quoted or escaped text is token text, never
+                // a separator or comment start.
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 1;
+                continue;
+            }
+            ScanStep::Delimiter | ScanStep::Text if was_in_macro => {
+                // Macro text: the span ends where the shared
+                // model says, and its contents are one token.
+                i += 1;
+                continue;
+            }
+            ScanStep::Delimiter if word_frame => {
+                // A delimiter inside (or closing) a
+                // word/array frame is token text.
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 1;
+                continue;
+            }
+            ScanStep::Delimiter => {
+                let ctx = ctxs.last_mut().expect("outer context");
+                flush_token(line, ctx, at, false);
+                flush_command(&mut commands, ctx);
+                // The closer of a command frame this scan
+                // entered resumes the outer context.
+                if command_frame_depths.last() == Some(&frames_before)
+                    && scanner.shell_frame_count() + 1 == frames_before
+                    && ctxs.len() > 1
+                {
+                    command_frame_depths.pop();
+                    ctxs.pop();
+                }
+                i += 1;
+                continue;
+            }
+            ScanStep::Text if word_frame => {
+                // Separator, whitespace, and redirection
+                // inside a word/array frame are token text.
+                let ctx = ctxs.last_mut().expect("outer context");
+                if ctx.token_start.is_none() {
+                    ctx.token_start = Some(at);
+                }
+                i += 1;
+                continue;
+            }
+            ScanStep::Text => {}
+        }
+        if c == '<' || c == '>' {
+            let ctx = ctxs.last_mut().expect("outer context");
+            // A digit token attached to the operator is its
+            // fd (`2<file`); `-p1<file` is a strip count and a
+            // plain input redirection.
+            let fd_prefix = ctx.token_start.is_some_and(|start| {
+                let token = &line[start..at];
+                !token.is_empty() && token.chars().all(|c| c.is_ascii_digit())
+            });
+            flush_token(line, ctx, at, true);
+            // Consume the operator run (`>>`, `<<`, `<<<`,
+            // `<>`), an attached fd-dup or clobber suffix
+            // (`>&`, `<&`, `>|`), and a heredoc strip marker
+            // (`<<-`); the target token after it is discarded.
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j].1, '<' | '>') {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j].1, '&' | '|') {
+                j += 1;
+            }
+            if c == '<' && j - i >= 2 && j < chars.len() && chars[j].1 == '-' {
+                j += 1;
+            }
+            // Only a plain `<` with no fd prefix feeds the
+            // command's stdin; `>`, `>>`, `2>`, `<<`, `<<<`,
+            // `<>`, and fd-dup forms name other files.
+            ctx.pending_input = c == '<' && j - i == 1 && !fd_prefix;
+            i = j;
+            ctx.expect_target = true;
+            continue;
+        }
+        let separator = matches!(c, ';' | '|' | '&');
+        // `=` is token text, not a delimiter: an env-prefix
+        // assignment (`FOO=1 %patch0`) and a macro assignment
+        // (`%define apply=%autopatch`) read as one token each,
+        // and the command-position reader skips the former.
+        let delimiter = c.is_whitespace() || matches!(c, '`' | ',');
+        // A `#` reaching here is token text (a comment
+        // start already broke the scan): it neither flushes
+        // the token nor ends the command.
+        if separator || delimiter {
+            let ctx = ctxs.last_mut().expect("outer context");
+            flush_token(line, ctx, at, false);
+            if separator {
+                flush_command(&mut commands, ctx);
+            }
+            i += 1;
+            continue;
+        }
+        let ctx = ctxs.last_mut().expect("outer context");
+        if ctx.token_start.is_none() {
+            ctx.token_start = Some(at);
+        }
+        i += 1;
+    }
+    while let Some(mut ctx) = ctxs.pop() {
+        flush_token(line, &mut ctx, line.len(), false);
+        flush_command(&mut commands, &mut ctx);
+    }
+    (commands, scanner.exotic_construct())
+}
+
+/// Whether a patch construct stands inside arithmetic
+/// (`$((...))` or a bare `((...))` command): arithmetic is
+/// expression text, and a patch application spelled there
+/// is exotic composition the scan reports unjudgeable
+/// rather than modelling arithmetic exactly. Arithmetic
+/// beside a real application judges as before.
+fn arithmetic_patch_construct(line: &str) -> bool {
+    const CONSTRUCTS: &[&str] = &[
+        "%patch",
+        "%autopatch",
+        "%autosetup",
+        "%buildsystem_prep",
+        "%{P:",
+        "%{PATCH",
+        "%{Patch",
+        "%{patches}",
+        "%{patch",
+        "%{autopatch",
+        "%{autosetup",
+        "%{buildsystem_prep",
+    ];
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if !line.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let dollar = line[i..].starts_with("$((");
+        let bare = line[i..].starts_with("((")
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b'=' | b'`'
+                ));
+        if !dollar && !bare {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut j = if dollar { i + 1 } else { i };
+        while j < bytes.len() {
+            match bytes[j] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let span = &line[i..j.min(line.len())];
+        if CONSTRUCTS.iter().any(|construct| span.contains(construct)) {
+            return true;
+        }
+        i = j.max(i + 1);
+    }
+    false
+}
+
+/// Whether a line ends inside an open single/double quote, so
+/// the next physical line is still quoted text. Macro
+/// expansions and a comment tail carry no quote state.
+fn ends_in_quote(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    // The shared scanner-state model, as in the
+    // macro-body scan: a balanced quote inside the macro
+    // span opens no continuation, a straddling or
+    // unclosed one is plain macro text, and a comment
+    // tail carries no quote state.
+    let mut scanner = ScannerState::span();
+    let mut i = 0;
+    while i < chars.len() {
+        match scanner.step(chars[i], &chars[i + 1..], chars.get(i + 1).copied()) {
+            ScanStep::Comment => break,
+            ScanStep::MacroOpen
+            | ScanStep::PlainMacroOpen
+            | ScanStep::ShellOpen(_)
+            | ScanStep::EscapedPercent => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    scanner.quote_open()
+}
+
+/// The tokens of one shell command from its command position:
+/// leading shell keywords (`then`, `do`, `if`, ...) are syntax
+/// around the command, not the command itself, and neither are
+/// the `command`/`sudo`/`env` prefixes (with their flags and
+/// env assignments): `sudo FOO=1 %patch0` applies at `%patch0`.
+fn command_tokens<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        if matches!(
+            *token,
+            "if" | "elif" | "then" | "else" | "while" | "until" | "do" | "!" | "time"
+        ) || is_env_assignment(token)
+        {
+            at += 1;
+            continue;
+        }
+        if matches!(command_name(token), "command" | "sudo" | "env") {
+            // Argument-taking flags are per-prefix: `sudo -p`
+            // takes a prompt and `env -u` a name, but
+            // `command -p` takes nothing — reading it as
+            // argument-taking would consume the patch command
+            // itself.
+            let arg_flags: &[&str] = match command_name(token) {
+                "sudo" => &["-u", "-g", "-h", "-p", "-C", "-T"],
+                "env" => &["-u", "-C", "--unset"],
+                _ => &[],
+            };
+            at += 1;
+            // Prefix flags are syntax too; `sudo -u user` and
+            // kin take their argument with them.
+            while let Some(flag) = tokens.get(at) {
+                if !flag.starts_with('-') || *flag == "-" {
+                    break;
+                }
+                at += 1;
+                if arg_flags.contains(flag) {
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    &tokens[at.min(tokens.len())..]
+}
+
+/// A command token's name: `/usr/bin/patch` and `./patch` are
+/// the `patch` command.
+fn command_name(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+/// A shell env-prefix assignment token (`FOO=1`): syntax
+/// around the command, not the command itself.
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// One piece of an application line's option tail: a positional
+/// token, a bare short flag, a short flag with its argument, or
+/// an argument-taking flag at the end of the line.
+enum OptionToken<'a> {
+    Positional(&'a str),
+    Flag(char),
+    Argument(char, &'a str),
+    MissingArgument(char),
+}
+
+/// Scan an option tail the way getopt reads it: short flags
+/// cluster (`-EP1`, `-qm1`), and an argument-taking flag takes
+/// the rest of its cluster or, at the cluster's end, the next
+/// token — so `-Ep 1` reads `1` as the strip count and `-EP1`
+/// reads it as the patch number. One scan for `%patch`,
+/// `%autopatch`, and `%autosetup`, so the three cannot disagree
+/// about the same cluster.
+fn scan_option_tokens<'a>(tokens: &[&'a str], arg_flags: &[char]) -> Vec<OptionToken<'a>> {
+    let mut scanned = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        i += 1;
+        let Some(cluster) = token
+            .strip_prefix('-')
+            .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+        else {
+            scanned.push(OptionToken::Positional(token));
+            continue;
+        };
+        for (at, flag) in cluster.char_indices() {
+            if arg_flags.contains(&flag) {
+                let rest = &cluster[at + flag.len_utf8()..];
+                if !rest.is_empty() {
+                    scanned.push(OptionToken::Argument(flag, rest));
+                } else if i < tokens.len() {
+                    scanned.push(OptionToken::Argument(flag, tokens[i]));
+                    i += 1;
+                } else {
+                    scanned.push(OptionToken::MissingArgument(flag));
+                }
+                break;
+            }
+            scanned.push(OptionToken::Flag(flag));
+        }
+    }
+    scanned
+}
+
+/// The patch applications one line names: numbers, auto forms,
+/// and why a shape cannot be judged.
+#[derive(Default)]
+struct LineApplications {
+    numbers: Vec<u32>,
+    auto: PatchAuto,
+    unjudgeable: Vec<&'static str>,
+}
+
+impl LineApplications {
+    fn unjudgeable(&mut self, reason: &'static str) {
+        if !self.unjudgeable.contains(&reason) {
+            self.unjudgeable.push(reason);
+        }
+    }
+}
+
+/// How a command treats a `%{P:N}` expansion in its tokens:
+/// an applying command (`patch`, `git apply`, the `%patch`
+/// macros) applies it, a print/read/no-op command names it as
+/// text and applies nothing, and an unknown command cannot be
+/// judged — skipped, never a silent pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpansionMode {
+    Apply,
+    Ignore,
+    Unjudged,
+}
+
+fn expansion_mode(tokens: &[&str]) -> ExpansionMode {
+    let Some(first) = tokens.first() else {
+        return ExpansionMode::Ignore;
+    };
+    let name = command_name(first);
+    // The `%patch`/`%autopatch`/`%autosetup`/`%buildsystem_prep`
+    // macros record their application through
+    // `command_application`; an expansion in their option tail
+    // is not a second application (`%autosetup -N %{P:0}`
+    // applies nothing, `%autopatch -m 1 %{P:0}` applies its
+    // range), so it records nothing here.
+    if name.starts_with("%patch")
+        || matches!(name, "%autopatch" | "%autosetup" | "%buildsystem_prep")
+        || name.starts_with("%{patch")
+        || name.starts_with("%{autopatch")
+        || name.starts_with("%{autosetup")
+        || name.starts_with("%{buildsystem_prep")
+        || name.starts_with("%{expand:")
+    {
+        return ExpansionMode::Ignore;
+    }
+    // Only a clear applying form counts: a dry-run, reverse,
+    // check, stat, or help form of an applying command applies
+    // nothing, and `quilt import` registers a patch in the
+    // series without applying it — skipped, never applied.
+    if name == "patch" {
+        return if non_applying_flag(
+            &tokens[1..],
+            &[
+                'b', 'B', 'd', 'D', 'F', 'g', 'i', 'o', 'p', 'r', 'V', 'x', 'Y', 'z',
+            ],
+            &["--dry-run", "--reverse", "--help", "--version", "--check"],
+            &['R', 'h', 'v'],
+        ) {
+            ExpansionMode::Ignore
+        } else {
+            ExpansionMode::Apply
+        };
+    }
+    if name == "git" && matches!(tokens.get(1), Some(&"apply")) {
+        return if non_applying_flag(
+            &tokens[2..],
+            &['p', 'C'],
+            &[
+                "--check",
+                "--reverse",
+                "--stat",
+                "--numstat",
+                "--summary",
+                "--help",
+            ],
+            &['R', 'h'],
+        ) {
+            ExpansionMode::Ignore
+        } else {
+            ExpansionMode::Apply
+        };
+    }
+    if name == "git" && matches!(tokens.get(1), Some(&"am")) {
+        return if non_applying_flag(
+            &tokens[2..],
+            &['p', 'C', 'S'],
+            &[
+                "--abort",
+                "--skip",
+                "--quit",
+                "--show-current-patch",
+                "--help",
+            ],
+            &['h'],
+        ) {
+            ExpansionMode::Ignore
+        } else {
+            ExpansionMode::Apply
+        };
+    }
+    if name == "quilt" && matches!(tokens.get(1), Some(&"push")) {
+        return if non_applying_flag(&tokens[2..], &['F'], &["--dry-run", "--help"], &['h']) {
+            ExpansionMode::Ignore
+        } else {
+            ExpansionMode::Apply
+        };
+    }
+    if name == "quilt" && matches!(tokens.get(1), Some(&"import")) {
+        return ExpansionMode::Unjudged;
+    }
+    if matches!(
+        name,
+        "echo"
+            | "printf"
+            | "export"
+            | "local"
+            | "declare"
+            | "readonly"
+            | "typeset"
+            | "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "test"
+            | "["
+            | "true"
+            | "false"
+            | ":"
+            | "ls"
+            | "stat"
+            | "file"
+            | "md5sum"
+            | "sha1sum"
+            | "sha256sum"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "ln"
+            | "chmod"
+            | "chown"
+            | "touch"
+            | "mkdir"
+            | "rmdir"
+            | "install"
+            | "dd"
+            | "basename"
+            | "dirname"
+            | "readlink"
+            | "realpath"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "diff"
+            | "cmp"
+            | "tar"
+            | "unzip"
+            | "zip"
+            | "gzip"
+            | "gunzip"
+            | "xz"
+            | "bzip2"
+            | "zstd"
+            | "pwd"
+            | "cd"
+            | "pushd"
+            | "popd"
+            | "sleep"
+            | "date"
+            | "id"
+            | "whoami"
+            | "hostname"
+            | "uname"
+            | "printenv"
+            | "which"
+            | "type"
+            | "set"
+            | "unset"
+            | "shift"
+            | "umask"
+            | "wait"
+            | "kill"
+            | "sed"
+            | "awk"
+            | "perl"
+    ) {
+        return ExpansionMode::Ignore;
+    }
+    ExpansionMode::Unjudged
+}
+
+/// Whether an option tail carries a flag that makes its
+/// command apply nothing (dry-run, reverse, check, stat,
+/// help): long flags exact or `--flag=value`, short flags
+/// through the shared cluster scan, so an argument-taking
+/// flag's argument (`patch -pR`) never reads as the flag.
+fn non_applying_flag(
+    tail: &[&str],
+    arg_flags: &[char],
+    long_flags: &[&str],
+    short_flags: &[char],
+) -> bool {
+    scan_option_tokens(tail, arg_flags)
+        .iter()
+        .any(|piece| match piece {
+            OptionToken::Flag(flag) => short_flags.contains(flag),
+            OptionToken::Positional(token) => long_flags.iter().any(|long| {
+                *token == *long
+                    || token
+                        .strip_prefix(long)
+                        .is_some_and(|rest| rest.starts_with('='))
+            }),
+            _ => false,
+        })
+}
+
+/// Whether the expansion in `tokens[at]` names an option
+/// value rather than the patch being applied
+/// (`patch -o %{P:0}`, `git apply --directory=%{P:0}`): only
+/// a positional expansion, a plain `<` input target, or
+/// `patch --input=`/`-i` names the applied patch. An
+/// assignment-shaped token (`FOO=%{P:0}`) names a value too.
+fn expansion_is_option_value(tokens: &[&str], at: usize) -> bool {
+    let token = tokens[at];
+    if !token.contains("%{") {
+        return false;
+    }
+    if is_env_assignment(token) {
+        return true;
+    }
+    let name = command_name(tokens[0]);
+    if let Some((flag, _)) = token.split_once('=')
+        && flag.starts_with("--")
+    {
+        return !(name == "patch" && flag == "--input");
+    }
+    // The previous token is an argument-taking flag whose
+    // value this token is, unless it is `patch -i`.
+    if at > 0 {
+        let prev = tokens[at - 1];
+        let arg_flags: &[&str] = if name == "patch" {
+            &[
+                "-b",
+                "-B",
+                "-d",
+                "-D",
+                "-F",
+                "-g",
+                "-o",
+                "-p",
+                "-r",
+                "-V",
+                "-x",
+                "-Y",
+                "-z",
+                "--output",
+                "--directory",
+                "--reject-file",
+                "--prefix",
+                "--basename-prefix",
+                "--suffix",
+                "--fuzz",
+                "--strip",
+                "--version-control",
+                "--get",
+                "--define",
+            ]
+        } else if name == "git" {
+            &[
+                "-p",
+                "-C",
+                "-S",
+                "--directory",
+                "--exclude",
+                "--include",
+                "--whitespace",
+                "--build-fake-ancestor",
+                "--patch-format",
+            ]
+        } else if name == "quilt" {
+            &["-F", "--fuzz"]
+        } else {
+            &[]
+        };
+        if arg_flags.contains(&prev) {
+            return true;
+        }
+    }
+    // An attached short-flag argument (`-o%{P:0}`): the first
+    // argument-taking flag in the cluster takes the rest,
+    // expansion included, as its value — `patch -i%{P:0}`
+    // excepted, whose value is the applied patch.
+    if let Some(cluster) = token
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+    {
+        let arg_flags: &[char] = if name == "patch" {
+            &[
+                'b', 'B', 'd', 'D', 'F', 'g', 'i', 'o', 'p', 'r', 'V', 'x', 'Y', 'z',
+            ]
+        } else if name == "git" {
+            &['p', 'C', 'S']
+        } else if name == "quilt" {
+            &['F']
+        } else {
+            &[]
+        };
+        for flag in cluster.chars() {
+            if !flag.is_ascii_alphanumeric() {
+                break;
+            }
+            if arg_flags.contains(&flag) {
+                return !(name == "patch" && flag == 'i');
+            }
+        }
+    }
+    false
+}
+
+/// Read the applications in one line through the shared shell
+/// tokenizer: every command position (`%setup -q; %patch0`
+/// applies at the second command, `echo %patch0` at none), plus
+/// the `%{P:N}` / `%{PATCHN}` expansions and `%{patches}` in
+/// the tokens (and redirection targets) of an applying
+/// command, which a script applies by hand. A macro definition
+/// line drops its `%define`/`%global` prefix first, so the
+/// body reads at its own command positions; the same scan
+/// serves script, macro, function, and comment lines, and only
+/// the recording (applied, macro-mentioned, function-mentioned,
+/// commented-out) differs.
+fn line_applications(line: &str) -> LineApplications {
+    let mut applications = LineApplications::default();
+    let (mut commands, exotic) = shell_commands(line);
+    if exotic {
+        applications.unjudgeable("a shell construct inside a macro nested in a quoted segment");
+        return applications;
+    }
+    if arithmetic_patch_construct(line) {
+        applications.unjudgeable("a patch application inside arithmetic");
+        return applications;
+    }
+    if let Some(first) = commands.first_mut()
+        && matches!(first.tokens.first(), Some(&"%define" | &"%global"))
+    {
+        // The directive and the macro name are the definition
+        // prefix; the body after them is the command text. An
+        // assignment spelling (`%define apply=%autopatch`)
+        // carries the body as the assignment's value.
+        if let Some(name) = first.tokens.get(1)
+            && let Some((_, body)) = name.split_once('=')
+        {
+            first.tokens.drain(..1);
+            if body.is_empty() {
+                first.tokens.drain(..1);
+            } else {
+                first.tokens[0] = body;
+            }
+        } else {
+            let count = first.tokens.len().min(2);
+            first.tokens.drain(..count);
+        }
+    }
+    for command in &commands {
+        let tokens = command_tokens(&command.tokens);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let mode = expansion_mode(tokens);
+        // A macro command records through `command_application`
+        // even though its option-tail expansions record
+        // nothing; every other Ignore command records nothing
+        // at all.
+        let macro_command = {
+            let name = command_name(first);
+            name.starts_with("%patch")
+                || matches!(name, "%autopatch" | "%autosetup" | "%buildsystem_prep")
+                || name.starts_with("%{patch")
+                || name.starts_with("%{autopatch")
+                || name.starts_with("%{autosetup")
+                || name.starts_with("%{buildsystem_prep")
+                || name.starts_with("%{expand:")
+        };
+        if mode == ExpansionMode::Ignore && !macro_command {
+            continue;
+        }
+        let numbers_before = applications.numbers.len();
+        let unjudgeable_before = applications.unjudgeable.len();
+        if mode != ExpansionMode::Ignore {
+            for (at, token) in tokens.iter().enumerate() {
+                // An expansion naming an option value is not
+                // the patch being applied.
+                if mode == ExpansionMode::Apply && expansion_is_option_value(tokens, at) {
+                    continue;
+                }
+                scan_patch_expansions(token, &mut applications, mode);
+            }
+        }
+        // Only a plain `<` input target can carry the applied
+        // patch, and only for a command that reads it
+        // (`patch`, `git apply`/`am`); an output target names
+        // a file the command writes and records nothing.
+        let reads_input = command_name(first) == "patch"
+            || (command_name(first) == "git" && matches!(tokens.get(1), Some(&"apply" | &"am")));
+        if reads_input || mode == ExpansionMode::Unjudged {
+            for token in &command.input_targets {
+                scan_patch_expansions(token, &mut applications, mode);
+            }
+        }
+        let hand = (mode == ExpansionMode::Apply
+            && (command_name(first) == "patch"
+                || (command_name(first) == "git"
+                    && matches!(tokens.get(1), Some(&"apply" | &"am")))
+                || (command_name(first) == "quilt" && matches!(tokens.get(1), Some(&"push")))))
+            || (command_name(first) == "quilt" && matches!(tokens.get(1), Some(&"import")));
+        // An expansion in an output target with no filename
+        // or input form beside it is the would-be patch
+        // misdirected to a file the command writes: it
+        // applies nothing and no hand form excuses it.
+        let output_expansion = command.targets.iter().any(|target| {
+            target.contains("%{P:")
+                || target.contains("%{PATCH")
+                || target.contains("%{Patch")
+                || target.contains("%{patches}")
+        });
+        let hand_form = !command.input_targets.is_empty()
+            || tokens[1..]
+                .iter()
+                .any(|token| !token.starts_with('-') && !token.contains("%{"));
+        if hand
+            && (!output_expansion || hand_form)
+            && applications.numbers.len() == numbers_before
+            && applications.unjudgeable.len() == unjudgeable_before
+        {
+            // A hand application by filename or redirection
+            // cannot be numbered here: skipped, never refused
+            // as not-applied and never silently passed.
+            applications.unjudgeable("a hand patch application");
+        }
+        command_application(tokens, &mut applications, false);
+    }
+    applications
+}
+
+/// Whether a patch expansion or application sits inside a
+/// macro conditional (`%{?with_x:%{P:0}}`, `%{!?with_x:%patch0}`)
+/// in this token: the conditional span is read by nesting, so
+/// an expansion after the conditional
+/// (`%{?with_x:foo}-%{P:0}`) is not inside it.
+fn conditional_patch_expansion(token: &str) -> bool {
+    for opener in ["%{?", "%{!?"] {
+        let mut search = 0;
+        while let Some(at) = token[search..].find(opener).map(|found| search + found) {
+            // The shared scanner-state model, macro-span
+            // only: quote- and comment-blind like rpm span
+            // parsing, with the shared escape rule, so an
+            // escaped closer (`%{?with_x:\\}%{P:0}}`) does
+            // not end the conditional early.
+            let mut scanner = ScannerState::macro_only();
+            scanner.open_macro_frame('{');
+            let chars: Vec<(usize, char)> = token.char_indices().collect();
+            let mut i = chars
+                .iter()
+                .position(|(byte, _)| *byte >= at + opener.len())
+                .unwrap_or(chars.len());
+            let mut end = token.len();
+            while i < chars.len() {
+                let (byte, c) = chars[i];
+                match scanner.step(c, &[], chars.get(i + 1).map(|(_, next)| *next)) {
+                    ScanStep::MacroOpen | ScanStep::EscapedPercent => i += 1,
+                    ScanStep::Delimiter if !scanner.in_macro() => {
+                        end = byte + c.len_utf8();
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let i = end;
+            let span = &token[at..i.min(token.len())];
+            if span.contains("%{P:")
+                || span.contains("%{PATCH")
+                || span.contains("%{Patch")
+                || span.contains("%{patches}")
+                || span.contains(":%patch")
+                || span.contains(":%autopatch")
+                || span.contains(":%autosetup")
+            {
+                return true;
+            }
+            search = at + opener.len();
+        }
+    }
+    false
+}
+
+/// The `%{P:N}` / `%{PATCHN}` expansions and `%{patches}` in
+/// one shell token, plus a macro-conditional application
+/// (`%{?with_foo:%patch0}`) whose expansion cannot be judged.
+/// Token-scoped, so the shell tokenizer has already dropped
+/// comments and echo text never reaches here.
+fn scan_patch_expansions(token: &str, applications: &mut LineApplications, mode: ExpansionMode) {
+    // A patch expansion inside a macro conditional
+    // (`%{?with_x:%{P:0}}`) applies only when the condition
+    // holds, which this scan does not evaluate: skipped,
+    // never recorded applied.
+    if conditional_patch_expansion(token) {
+        applications.unjudgeable("a macro-conditional patch application");
+        return;
+    }
+    // `%%` is one literal percent segment, consumed as a
+    // pair: `%%{P:0}` names the literal file `%{P:0}` and
+    // records nothing, while `%%%{P:0}` is a literal
+    // percent plus a live expansion.
+    let mut search = 0;
+    while search < token.len() {
+        let Some(open) = token[search..].find('%').map(|found| search + found) else {
+            break;
+        };
+        if token[open..].starts_with("%%") {
+            search = open + 2;
+            continue;
+        }
+        if !token[open..].starts_with("%{") {
+            search = open + 1;
+            continue;
+        }
+        search = open + 2;
+        let rest = &token[open + 2..];
+        if rest.starts_with("patches}") {
+            applications.unjudgeable("a %{patches} expansion");
+            continue;
+        }
+        if !rest.starts_with("expand:")
+            && (rest.contains(":%patch")
+                || rest.contains(":%autopatch")
+                || rest.contains(":%autosetup"))
+        {
+            applications.unjudgeable("a macro-conditional patch application");
+            continue;
+        }
+        let Some(rest) = rest
+            .strip_prefix("P:")
+            .or_else(|| rest.strip_prefix("PATCH"))
+            .or_else(|| rest.strip_prefix("Patch"))
+        else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() && rest[digits.len()..].starts_with('}') {
+            match (mode, patch_number(&digits)) {
+                (ExpansionMode::Apply, Ok(number)) => applications.numbers.push(number),
+                (_, Err(reason)) => applications.unjudgeable(reason),
+                // An unknown command consuming the expansion
+                // cannot be judged either way.
+                _ => applications.unjudgeable("a patch expansion in an unjudged command"),
+            }
+        } else if rest.starts_with('%') || rest[digits.len()..].starts_with('%') {
+            // `%{P:%{n}}` and `%{P:1%{n}}` alike: the number
+            // is partly or wholly a macro expansion.
+            applications.unjudgeable("a macro patch number");
+        }
+    }
+}
+/// Read one command at its command position: `%autosetup`,
+/// `%autopatch`, and `%patch` forms, with the option tail
+/// bounded by the command's end — the next command's words are
+/// never this command's positionals.
+fn command_application(tokens: &[&str], applications: &mut LineApplications, braced: bool) {
+    let Some(first) = tokens.first() else {
+        return;
+    };
+    // Braced spellings expand to the same command:
+    // `%{patch0}`, `%{autopatch -p1}`, `%{expand:%patch0}`,
+    // nested expands included. Arguments inside the braces
+    // precede the tokens after them.
+    if let Some(inner) = first
+        .strip_prefix("%{")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let inner = inner.strip_prefix("expand:").unwrap_or(inner).trim_start();
+        if inner.starts_with("%{") {
+            // Nested `%{expand:%{expand:%patch0}}`.
+            let mut unwrapped: Vec<&str> = vec![inner];
+            unwrapped.extend_from_slice(&tokens[1..]);
+            command_application(&unwrapped, applications, braced);
+            return;
+        }
+        // `%{patch0}` names the macro without its `%`;
+        // `%{expand:%patch0}` keeps it.
+        let inner = inner.strip_prefix('%').unwrap_or(inner);
+        if inner.starts_with("patch")
+            || inner.starts_with("autopatch")
+            || inner.starts_with("autosetup")
+            || inner.starts_with("buildsystem_prep")
+        {
+            let mut unwrapped: Vec<&str> = inner.split_whitespace().collect();
+            unwrapped.extend_from_slice(&tokens[1..]);
+            command_application(&unwrapped, applications, true);
+            return;
+        }
+    }
+    match *first {
+        "autopatch" | "autosetup" | "buildsystem_prep" if braced => {
+            let mut unwrapped: Vec<&str> = vec![match *first {
+                "autopatch" => "%autopatch",
+                "autosetup" => "%autosetup",
+                _ => "%buildsystem_prep",
+            }];
+            unwrapped.extend_from_slice(&tokens[1..]);
+            command_application(&unwrapped, applications, false);
+        }
+        "%buildsystem_prep" => {
+            applications.auto.all = true;
+        }
+        "%autosetup" => {
+            if !autosetup_no_patch(tokens) {
+                applications.auto.all = true;
+            }
+        }
+        "%autopatch" => {
+            let (auto, reason) = autopatch_application(tokens);
+            applications.auto.merge(auto);
+            if let Some(reason) = reason {
+                applications.unjudgeable(reason);
+            }
+        }
+        _ => {
+            if let Some(rest) = first
+                .strip_prefix("%patch")
+                .or_else(|| first.strip_prefix("patch").filter(|_| braced))
+            {
+                patch_command_application(rest, tokens, applications);
+            }
+        }
+    }
+}
+
+/// The patch numbers one `%patch` command applies, or the
+/// reason the command cannot be judged. Handles `%patchN`,
+/// `%patch` with positional numbers (the rpm >= 4.18 form,
+/// `%patch 1 -p1`), repeated `-P` numbers (attached, separate,
+/// or clustered as `-EP1`, accumulating), and bare `%patch`
+/// (Patch0, only when no number is named).
+fn patch_command_application(rest: &str, tokens: &[&str], applications: &mut LineApplications) {
+    if rest.is_empty() {
+        // Positional and `-P` numbers accumulate; bare `%patch`
+        // with no number named is Patch0. The other
+        // argument-taking flags (`-p` strip count, `-b` suffix,
+        // `-d` directory, `-F` fuzz, `-o` output, `-z` backup)
+        // consume their argument in the scan, clustered or
+        // separate, so it never reads as a positional number.
+        let mut explicit = false;
+        for piece in scan_option_tokens(&tokens[1..], &['P', 'b', 'd', 'F', 'o', 'p', 'z']) {
+            match piece {
+                OptionToken::Argument('P', value) => {
+                    explicit = true;
+                    match patch_number(value) {
+                        Ok(number) => applications.numbers.push(number),
+                        Err(reason) => applications.unjudgeable(reason),
+                    }
+                }
+                OptionToken::MissingArgument('P') => {
+                    explicit = true;
+                    applications.unjudgeable("a macro patch number");
+                }
+                OptionToken::Positional(token) => {
+                    // A positional is a patch number or it
+                    // cannot be judged (`%patch foo`, `%patch
+                    // $n`): never bare Patch0 by default.
+                    explicit = true;
+                    if token.chars().all(|c| c.is_ascii_digit()) {
+                        match patch_number(token) {
+                            Ok(number) => applications.numbers.push(number),
+                            Err(reason) => applications.unjudgeable(reason),
+                        }
+                    } else {
+                        applications.unjudgeable("a macro patch number");
+                    }
+                }
+                OptionToken::Flag(flag) if flag.is_ascii_digit() => {
+                    // `%patch -1` names no readable number.
+                    explicit = true;
+                    applications.unjudgeable("a macro patch number");
+                }
+                OptionToken::Flag(_)
+                | OptionToken::Argument(..)
+                | OptionToken::MissingArgument(_) => {}
+            }
+        }
+        if !explicit {
+            applications.numbers.push(0);
+        }
+    } else if rest.chars().all(|c| c.is_ascii_digit()) {
+        match patch_number(rest) {
+            Ok(number) => applications.numbers.push(number),
+            Err(reason) => applications.unjudgeable(reason),
+        }
+    } else if rest != "list" {
+        // `%patch%{n}` and kin: the number is a macro.
+        applications.unjudgeable("a macro patch number");
+    }
+}
+
+/// Whether an `%autosetup` line carries `-N` (apply no patches),
+/// read through the shared cluster scan: `-a`/`-b`/`-n`/`-p`/`-S`
+/// take the rest of the cluster or the next token as their
+/// argument, so `-qN` applies nothing and `-p1N` still applies.
+fn autosetup_no_patch(tokens: &[&str]) -> bool {
+    scan_option_tokens(&tokens[1..], &['a', 'b', 'n', 'p', 'S'])
+        .iter()
+        .any(|piece| matches!(piece, OptionToken::Flag('N')))
+}
+
+/// What one `%autopatch` line applies: every patch, the
+/// `-m`/`-M` range, the positional numbers, or a combination;
+/// a macro or out-of-range bound or number cannot be judged.
+/// Clustered bounds (`-qm1`) and a clustered strip count
+/// (`-qp 1`) read through the shared scan.
+fn autopatch_application(tokens: &[&str]) -> (PatchAuto, Option<&'static str>) {
+    let mut auto = PatchAuto::default();
+    let mut restricted = false;
+    let mut low = None;
+    let mut high = None;
+    for piece in scan_option_tokens(&tokens[1..], &['m', 'M', 'p']) {
+        match piece {
+            OptionToken::Argument(flag @ ('m' | 'M'), value) => {
+                restricted = true;
+                match patch_number(value) {
+                    Ok(parsed) if flag == 'm' => low = Some(parsed),
+                    Ok(parsed) => high = Some(parsed),
+                    Err(reason) => return (auto, Some(reason)),
+                }
+            }
+            OptionToken::MissingArgument('m' | 'M') => {
+                return (auto, Some("a macro %autopatch range"));
+            }
+            OptionToken::Positional(token) => {
+                // A positional is a patch number or it cannot
+                // be judged (`%autopatch foo`): never apply-all
+                // by default.
+                restricted = true;
+                if token.chars().all(|c| c.is_ascii_digit()) {
+                    match patch_number(token) {
+                        Ok(number) => {
+                            auto.numbers.insert(number);
+                        }
+                        Err(reason) => return (auto, Some(reason)),
+                    }
+                } else {
+                    return (auto, Some("a macro %autopatch range"));
+                }
+            }
+            OptionToken::Flag(flag) if flag.is_ascii_digit() => {
+                return (auto, Some("a macro %autopatch range"));
+            }
+            OptionToken::Flag(_) | OptionToken::Argument(..) | OptionToken::MissingArgument(_) => {}
+        }
+    }
+    if low.is_some() || high.is_some() {
+        auto.ranges
+            .push((low.unwrap_or(0), high.unwrap_or(u32::MAX)));
+    }
+    if !restricted {
+        auto.all = true;
+    }
+    (auto, None)
+}
+
+/// Where a mentioned application sits: a macro definition body
+/// or a shell function body. The warning names the context, so
+/// the two record separately.
+#[derive(Clone, Copy)]
+enum MentionContext {
+    MacroDefinition,
+    ShellFunction,
+}
+
+/// Record a macro definition, macro body, or shell function
+/// body line: the applications it names are mentioned in that
+/// context, and a shape it cannot judge (`%{patches}`, a macro
+/// number) makes the spec unjudgeable rather than refused.
+fn record_mentioned_line(scan: &mut PatchScan, line: &str, context: MentionContext) {
+    let applications = line_applications(line);
+    let (mentioned, auto) = match context {
+        MentionContext::MacroDefinition => (&mut scan.macro_mentioned, &mut scan.macro_auto),
+        MentionContext::ShellFunction => (&mut scan.function_mentioned, &mut scan.function_auto),
+    };
+    mentioned.extend(applications.numbers);
+    auto.merge(applications.auto);
+    for reason in applications.unjudgeable {
+        scan.add_unjudgeable(reason);
+    }
+}
+
+/// Record a commented-out application line (the `#` already
+/// stripped): a deliberate disable warns instead of refusing,
+/// including the auto forms and a macro-numbered application
+/// whose patch cannot be named — that warns for every
+/// otherwise-unapplied patch rather than refusing one.
+fn record_commented_line(scan: &mut PatchScan, line: &str) {
+    if is_build_system_tag(line) {
+        scan.commented_auto.all = true;
+        return;
+    }
+    let applications = line_applications(line);
+    scan.commented.extend(applications.numbers);
+    scan.commented_auto.merge(applications.auto);
+    if !applications.unjudgeable.is_empty() {
+        scan.commented_auto.all = true;
+    }
+}
+
+/// Update the macro-body closer stack for one line: `%{`/`%(`
+/// open a macro, `${`/`$(` and a shell brace group or
+/// subshell open shell frames, and plain delimiters follow
+/// the shared `MacroClosers` model — so `${HOME}`,
+/// `{ echo; }`, and awk `'}'` inside a macro body never exit
+/// the macro early, and a balanced define line
+/// (`%define foo %{?with_x:%(echo {)foo}bar}`) never swallows
+/// the lines after it. Quoted spans follow the shared
+/// `QuoteState` model and a comment tail outside a macro
+/// span carries no brace state. One helper for the
+/// logical-line joiner and the patch scan, so the two
+/// cannot disagree about where a macro body ends.
+fn macro_stack_update(stack: &mut MacroClosers, line: &str) {
+    let chars: Vec<char> = line.chars().collect();
+    // The shared scanner-state model in body mode: shell
+    // openers and plain openers open shell frames/depth,
+    // the span-scoped quote decision and the escape rule
+    // read as in every other scan, and a comment tail
+    // outside a macro span carries no brace state.
+    let mut scanner = ScannerState::body(std::mem::take(stack));
+    let mut i = 0;
+    while i < chars.len() {
+        match scanner.step(chars[i], &chars[i + 1..], chars.get(i + 1).copied()) {
+            ScanStep::Comment => break,
+            ScanStep::MacroOpen
+            | ScanStep::PlainMacroOpen
+            | ScanStep::ShellOpen(_)
+            | ScanStep::EscapedPercent => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    *stack = scanner.into_closers();
+}
+
+/// What a heredoc operator opens: a delimiter word read
+/// through the shared escape/quote/macro state, or an
+/// unjudgeable delimiter (a macro or `$` segment that
+/// cannot be read literally) whose body cannot be
+/// bounded here and reports skipped, never a certain
+/// non-heredoc or a truncated delimiter.
+enum HeredocDelimiter {
+    Word(String),
+    Unjudgeable,
+}
+
+/// The body state a heredoc delimiter leaves: the word
+/// itself, or a sentinel no line can equal for an
+/// unjudgeable delimiter.
+fn heredoc_body_state(delimiter: Option<HeredocDelimiter>) -> Option<String> {
+    match delimiter {
+        Some(HeredocDelimiter::Word(word)) => Some(word),
+        Some(HeredocDelimiter::Unjudgeable) => Some("\0heredoc-unjudgeable".to_string()),
+        None => None,
+    }
+}
+
+/// Decode one ANSI-C escape at `at` (a backslash) in a
+/// `$'...'` segment: the decoded character and the end
+/// past the escape. `None` for an escape this reader
+/// does not decode, which the caller reports
+/// unjudgeable rather than misnaming the delimiter.
+fn ansi_c_escape(chars: &[char], at: usize) -> Option<(char, usize)> {
+    let simple = match chars.get(at + 1)? {
+        'a' => '\u{7}',
+        'b' => '\u{8}',
+        'e' | 'E' => '\u{1b}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\u{b}',
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        '?' => '?',
+        'x' | 'u' | 'U' => {
+            let (digits, max) = match chars[at + 1] {
+                'x' => (16, 2),
+                'u' => (16, 4),
+                _ => (16, 8),
+            };
+            let mut value = 0u32;
+            let mut count = 0;
+            while count < max
+                && let Some(digit) = chars.get(at + 2 + count).and_then(|c| c.to_digit(digits))
+            {
+                value = value * digits + digit;
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            return char::from_u32(value).map(|decoded| (decoded, at + 2 + count));
+        }
+        c @ '0'..='7' => {
+            let mut value = c.to_digit(8)?;
+            let mut count = 1;
+            while count < 3
+                && let Some(digit) = chars.get(at + 1 + count).and_then(|c| c.to_digit(8))
+            {
+                value = value * 8 + digit;
+                count += 1;
+            }
+            return char::from_u32(value).map(|decoded| (decoded, at + 1 + count));
+        }
+        'c' => {
+            // `\cX` is the control character X & 0x1f.
+            let control = *chars.get(at + 2)?;
+            let value = if control == '?' {
+                0x7f
+            } else {
+                (control as u32) & 0x1f
+            };
+            return char::from_u32(value).map(|decoded| (decoded, at + 3));
+        }
+        // An unknown escape keeps its backslash in bash
+        // (`$'\q'` names `\q`); only the backslash is
+        // consumed here and the character follows as text.
+        _ => return Some(('\\', at + 1)),
+    };
+    Some((simple, at + 2))
+}
+
+/// Read one heredoc delimiter word at `start` as one
+/// segment composition over escape, quote, and macro
+/// state: `\EOF`, `'EO'F`, `"EO"F`, and `E\OF` all name
+/// `EOF`, braces are word characters (`<<EOF}` names
+/// `EOF}`), a quoted empty segment is the empty
+/// delimiter, `%%` is a literal percent, and a literal
+/// `%{expand:EOF}` segment expands in place quoted,
+/// unquoted, or escaped, because macro expansion
+/// precedes shell quoting. Any other macro, `$`, or
+/// backtick segment makes the word unjudgeable. `None`
+/// when no word stands there (a bare digit word is an
+/// arithmetic shift operand, not a delimiter).
+fn heredoc_word(
+    chars: &[char],
+    start: usize,
+    stop_closer: Option<char>,
+) -> Option<(HeredocDelimiter, usize)> {
+    heredoc_word_segments(chars, start, stop_closer).map(|(delimiter, end, _)| (delimiter, end))
+}
+
+/// The delimiter word, its end, and whether a quote or
+/// escape segment contributed (so an empty or digit word
+/// still names a delimiter).
+fn heredoc_word_segments(
+    chars: &[char],
+    start: usize,
+    stop_closer: Option<char>,
+) -> Option<(HeredocDelimiter, usize, bool)> {
+    let mut word = String::new();
+    let mut unjudgeable = false;
+    let mut quoted_or_escaped = false;
+    let mut macro_segment = false;
+    // Plain-delimiter depth against the nested macro's
+    // closer: a brace pair inside the word is word
+    // text, the closer that ends the nested macro ends
+    // the word.
+    let mut plain_depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if stop_closer == Some(c) && plain_depth == 0 {
+            break;
+        }
+        if matches!((stop_closer, c), (Some('}'), '{') | (Some(')'), '(')) {
+            plain_depth += 1;
+        } else if stop_closer == Some(c) {
+            plain_depth -= 1;
+        }
+        if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
+            break;
+        }
+        match c {
+            '\\' => {
+                quoted_or_escaped = true;
+                match chars.get(i + 1) {
+                    // `\\%%EOF` expands to `\%EOF`: the
+                    // percent pair is one literal segment
+                    // behind the escape.
+                    Some('%') if chars.get(i + 2) == Some(&'%') => {
+                        word.push('%');
+                        i += 3;
+                    }
+                    // `\%{expand:EOF}` expands in rpm with
+                    // the backslash retained, escaping the
+                    // first expanded character; a literal
+                    // plain expansion names the same word.
+                    Some('%') if matches!(chars.get(i + 2), Some('{' | '(')) => {
+                        let (expanded, end, quoted) = heredoc_macro_segment(chars, i + 1);
+                        match expanded {
+                            Some(expanded)
+                                if !quoted
+                                    && !expanded.is_empty()
+                                    && expanded.chars().all(|c| {
+                                        !c.is_whitespace()
+                                            && !matches!(
+                                                c,
+                                                ';' | '|'
+                                                    | '&'
+                                                    | '<'
+                                                    | '>'
+                                                    | '('
+                                                    | ')'
+                                                    | '\''
+                                                    | '"'
+                                                    | '\\'
+                                                    | '$'
+                                                    | '`'
+                                                    | '%'
+                                            )
+                                    }) =>
+                            {
+                                word.push_str(&expanded);
+                            }
+                            _ => unjudgeable = true,
+                        }
+                        i = end;
+                    }
+                    Some(next) => {
+                        word.push(*next);
+                        i += 2;
+                    }
+                    None => {
+                        unjudgeable = true;
+                        i += 1;
+                    }
+                }
+            }
+            '\'' | '"' => {
+                quoted_or_escaped = true;
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    let inner = chars[i];
+                    if inner == c {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if inner == '%' {
+                        // A macro segment inside the quoted
+                        // segment expands-or-unjudgeable like
+                        // an unquoted one.
+                        let (expanded, end, _) = heredoc_macro_segment(chars, i);
+                        match expanded {
+                            Some(expanded) => word.push_str(&expanded),
+                            None => unjudgeable = true,
+                        }
+                        i = end;
+                        continue;
+                    }
+                    if inner == '\\' && c == '"' {
+                        // Inside double quotes a backslash is
+                        // literal except before `$`, a
+                        // backtick, `"`, or a backslash.
+                        match chars.get(i + 1) {
+                            Some(next @ ('$' | '`' | '"' | '\\')) => {
+                                word.push(*next);
+                                i += 2;
+                            }
+                            _ => {
+                                word.push('\\');
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    word.push(inner);
+                    i += 1;
+                }
+                if !closed {
+                    unjudgeable = true;
+                }
+            }
+            '%' => {
+                macro_segment = true;
+                let (expanded, end, quoted) = heredoc_macro_segment(chars, i);
+                match expanded {
+                    Some(expanded) => {
+                        word.push_str(&expanded);
+                        quoted_or_escaped |= quoted;
+                    }
+                    None => unjudgeable = true,
+                }
+                i = end;
+            }
+            '$' if matches!(chars.get(i + 1), Some('\'' | '"')) => {
+                // A `$'...'` ANSI-C quote segment (escapes
+                // decoded) or a `$"..."` quote segment:
+                // both name the word, composed with the
+                // segments around them, and a macro segment
+                // inside expands like a quoted one.
+                quoted_or_escaped = true;
+                let quote = chars[i + 1];
+                i += 2;
+                let mut closed = false;
+                while i < chars.len() {
+                    let inner = chars[i];
+                    if inner == quote {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if inner == '%' {
+                        let (expanded, end, _) = heredoc_macro_segment(chars, i);
+                        match expanded {
+                            Some(expanded) => word.push_str(&expanded),
+                            None => unjudgeable = true,
+                        }
+                        i = end;
+                        continue;
+                    }
+                    if inner == '\\' {
+                        if quote == '"' {
+                            match chars.get(i + 1) {
+                                Some(next @ ('$' | '`' | '"' | '\\')) => {
+                                    word.push(*next);
+                                    i += 2;
+                                }
+                                _ => {
+                                    word.push('\\');
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        match ansi_c_escape(chars, i) {
+                            Some((decoded, end)) => {
+                                word.push(decoded);
+                                i = end;
+                            }
+                            None => {
+                                // An escape that cannot be
+                                // decoded here is
+                                // unjudgeable, never a
+                                // misnamed delimiter.
+                                unjudgeable = true;
+                                i += 2;
+                            }
+                        }
+                        continue;
+                    }
+                    word.push(inner);
+                    i += 1;
+                }
+                if !closed {
+                    unjudgeable = true;
+                }
+            }
+            '$' => {
+                // A `$` expansion segment: its value cannot
+                // be read literally.
+                let name_len = chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                    .count();
+                if matches!(chars.get(i + 1), Some('{' | '(')) {
+                    let mut closers = MacroClosers::default();
+                    closers.open_macro(chars[i + 1]);
+                    i += 2;
+                    while i < chars.len() && !closers.is_empty() {
+                        let inner = chars[i];
+                        if inner == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if matches!(inner, '{' | '(' | '}' | ')') {
+                            closers.plain_or_close(inner);
+                        }
+                        i += 1;
+                    }
+                    unjudgeable = true;
+                } else if name_len > 0 {
+                    unjudgeable = true;
+                    i += 1 + name_len;
+                } else {
+                    word.push(c);
+                    i += 1;
+                }
+            }
+            '`' => {
+                unjudgeable = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '`' {
+                    i += 1;
+                }
+                i = (i + 1).min(chars.len());
+            }
+            _ => {
+                word.push(c);
+                i += 1;
+            }
+        }
+    }
+    if unjudgeable {
+        return Some((HeredocDelimiter::Unjudgeable, i, quoted_or_escaped));
+    }
+    if word.is_empty() && !quoted_or_escaped && macro_segment {
+        // An empty expansion alone (`<<%{expand:}`) names
+        // no delimiter here: the word after it in the
+        // expanded reading cannot be bounded.
+        return Some((HeredocDelimiter::Unjudgeable, i, quoted_or_escaped));
+    }
+    if (word.is_empty() && !quoted_or_escaped)
+        || (!quoted_or_escaped && word.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((HeredocDelimiter::Word(word), i, quoted_or_escaped))
+}
+
+/// One macro segment in a heredoc delimiter word at `at`
+/// (a `%`): the literal text it expands to, its end, and
+/// whether a quote or escape segment inside it
+/// contributed. A literal `%{expand:}` segment expands
+/// in place, `%%` is a literal percent, and a bare `%`
+/// is literal; every other macro segment is
+/// unjudgeable.
+fn heredoc_macro_segment(chars: &[char], at: usize) -> (Option<String>, usize, bool) {
+    match chars.get(at + 1) {
+        Some('%') => (Some("%".to_string()), at + 2, false),
+        Some('{' | '(') => {
+            let mut closers = MacroClosers::default();
+            closers.open_macro(chars[at + 1]);
+            let mut i = at + 2;
+            while i < chars.len() && !closers.is_empty() {
+                let inner = chars[i];
+                if inner == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if inner == '%' && matches!(chars.get(i + 1), Some('{' | '(')) {
+                    closers.open_macro(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if matches!(inner, '{' | '(' | '}' | ')') {
+                    closers.plain_or_close(inner);
+                }
+                i += 1;
+            }
+            if !closers.is_empty() {
+                return (None, i, false);
+            }
+            let raw: String = chars[at..i].iter().collect();
+            let expanded = raw
+                .strip_prefix("%{expand:")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .and_then(|inner| {
+                    if inner.is_empty() {
+                        return Some((String::new(), false));
+                    }
+                    let inner_chars: Vec<char> = inner.chars().collect();
+                    match heredoc_word_segments(&inner_chars, 0, None) {
+                        Some((HeredocDelimiter::Word(word), end, quoted))
+                            if end == inner_chars.len() =>
+                        {
+                            Some((word, quoted))
+                        }
+                        _ => None,
+                    }
+                });
+            match expanded {
+                Some((expanded, quoted)) => (Some(expanded), i, quoted),
+                None => (None, i, false),
+            }
+        }
+        _ => {
+            let name_len = chars[at + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .count();
+            if name_len > 0 {
+                (None, at + 1 + name_len, false)
+            } else {
+                (Some("%".to_string()), at + 1, false)
+            }
+        }
+    }
+}
+
+/// The heredoc delimiter a script line opens (`<<EOF`,
+/// `<<-EOF`, `<<\"EOF\"`, `<<EOF-1`), or `None`. A herestring
+/// (`<<<`) opens no body, and a `<<` inside quotes, a comment,
+/// a macro span, or arithmetic (`$((a << b))`) is not an
+/// operator. The body lines are text, not commands.
+fn heredoc_delimiter(line: &str) -> Option<HeredocDelimiter> {
+    let chars: Vec<char> = line.chars().collect();
+    // The shared scanner-state model: a `<<` inside
+    // quotes, a comment, or a macro span is not an
+    // operator — a macro expansion that expands to a
+    // comment (`%{expand:# <<EOF}`) opens no heredoc, and
+    // a `<<` inside a span is unjudgeable, never a certain
+    // heredoc swallowing the following lines.
+    let mut scanner = ScannerState::span();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (!scanner.in_macro() || (scanner.in_plain_nested() && !scanner.plain_segment_open()))
+            && !scanner.quote_open()
+            && !scanner.is_escaped()
+            && !scanner.in_word_text_expansion()
+        {
+            let arithmetic =
+                (c == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'('))
+                    || (c == '(' && chars.get(i + 1) == Some(&'(') && scanner.at_word_start);
+            if arithmetic {
+                // Arithmetic: `<<` inside is a shift, not a
+                // heredoc. A bare `((` whose span does not
+                // close on the line is a nested subshell,
+                // and a heredoc inside it still opens.
+                let mut depth = 0usize;
+                let mut j = if c == '$' { i + 1 } else { i };
+                while j < chars.len() {
+                    match chars[j] {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    i = j;
+                    scanner.at_word_start = false;
+                    continue;
+                }
+            }
+            if c == '<' && chars.get(i + 1) == Some(&'<') {
+                if chars.get(i + 2) == Some(&'<') {
+                    // Herestring: no body follows.
+                    i += 3;
+                    scanner.at_word_start = false;
+                    continue;
+                }
+                let mut j = i + 2;
+                if chars.get(j) == Some(&'-') {
+                    j += 1;
+                }
+                while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                // The delimiter word reads through escape,
+                // quote, and macro state, never truncated
+                // at the first quote or macro.
+                if let Some((delimiter, _)) = heredoc_word(&chars, j, scanner.plain_nested_closer())
+                {
+                    return Some(delimiter);
+                }
+                i = j;
+                scanner.at_word_start = false;
+                continue;
+            }
+        }
+        match scanner.step(c, &chars[i + 1..], chars.get(i + 1).copied()) {
+            ScanStep::Comment => break,
+            ScanStep::MacroOpen
+            | ScanStep::PlainMacroOpen
+            | ScanStep::ShellOpen(_)
+            | ScanStep::EscapedPercent => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The spec's logical lines for the patch scan, joined
+/// section-aware: a backslash continuation (or an open quote)
+/// in a script section or a macro body joins the next line as
+/// an argument to the previous command, so `echo applying \`
+/// continued onto `%patch0` applies nothing, and a macro
+/// definition joins its continued body. A preamble tag, prose,
+/// or list continuation never joins, so it cannot swallow the
+/// next definition, section, or entry. The splice is
+/// shell-exact: backslash-newline vanishes with no inserted
+/// space (a mid-token `%pat\` + `ch0` applies), and
+/// backslash-space is an escaped space, not a continuation.
+fn logical_lines(content: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    // The pending head and whether it splices with no space
+    // (backslash) or one space (open quote).
+    let mut pending: Option<(String, bool)> = None;
+    let mut section = PatchSection::Preamble;
+    // Closers of a macro definition body still open: lines
+    // inside are macro body, joined like script lines.
+    let mut macro_stack = MacroClosers::default();
+    let mut heredoc: Option<String> = None;
+    let mut stopped = false;
+    for line in content.lines() {
+        let joined = match pending.take() {
+            Some((mut head, true)) => {
+                head.push_str(line);
+                head
+            }
+            Some((mut head, false)) => {
+                head.push(' ');
+                head.push_str(line.trim());
+                head
+            }
+            None => line.to_string(),
+        };
+        if stopped {
+            lines.push(joined);
+            continue;
+        }
+        if let Some(delimiter) = &heredoc {
+            if joined.trim() == delimiter {
+                heredoc = None;
+            }
+            lines.push(joined);
+            continue;
+        }
+        let trimmed = joined.trim_start();
+        let token = first_token(trimmed);
+        let in_macro_body = !macro_stack.is_empty();
+        let is_define = token == "%define" || token == "%global";
+        let joinable = patch_section(token).is_none()
+            && token != "%changelog"
+            && (in_macro_body || section == PatchSection::Script || is_define);
+        let trailing_backslashes = joined.chars().rev().take_while(|c| *c == '\\').count();
+        let backslash_continuation = trailing_backslashes % 2 == 1;
+        let quote_continuation = (in_macro_body || section == PatchSection::Script || is_define)
+            && !trimmed.starts_with('#')
+            && ends_in_quote(&joined);
+        if joinable && (backslash_continuation || quote_continuation) {
+            if backslash_continuation {
+                pending = Some((joined[..joined.len() - 1].to_string(), true));
+            } else {
+                pending = Some((joined, false));
+            }
+            continue;
+        }
+        if token == "%changelog" {
+            stopped = true;
+        } else if let Some(next) = patch_section(token) {
+            section = next;
+        }
+        if section == PatchSection::Script && !in_macro_body && !is_define {
+            heredoc = heredoc_body_state(heredoc_delimiter(&joined));
+        }
+        if in_macro_body || is_define {
+            macro_stack_update(&mut macro_stack, &joined);
+        }
+        lines.push(joined);
+    }
+    if let Some((head, _)) = pending {
+        lines.push(head);
+    }
+    lines
+}
+/// Scan one spec's patch definitions and applications. The scan
+/// stops at `%changelog`: the prose after it carries no tags.
+/// A `%define`/`%global` or `%include` is a parser directive in
+/// any section, so it reads the same in a script, prose, or
+/// list section as in the preamble.
+fn scan_patches(content: &str) -> PatchScan {
+    let mut scan = PatchScan::default();
+    let mut section = PatchSection::Preamble;
+    // Closers of a macro definition body still open: lines
+    // inside are macro body, not applications.
+    let mut macro_stack = MacroClosers::default();
+    // A `BuildSystem:` tag generates `%prep` (applying every
+    // patch) only when the spec defines no `%prep` of its
+    // own; an explicit `%prep` without `%buildsystem_prep`
+    // applies nothing by itself.
+    let mut build_system = false;
+    let mut saw_prep = false;
+    // The heredoc body being read, when one is open: its
+    // lines are text, not commands.
+    let mut heredoc: Option<String> = None;
+    // Brace depth inside a shell function definition: its
+    // body may or may not be called, so applications there
+    // warn like macro mentions instead of passing silently.
+    let mut function_depth: Option<i32> = None;
+    // A function definition whose body brace opens on the
+    // next line (`apply_fix()` then `{`).
+    let mut pending_function = false;
+    for line in logical_lines(content) {
+        let trimmed = line.trim_start();
+        if first_token(trimmed) == "%changelog" {
+            break;
+        }
+        if !macro_stack.is_empty() {
+            macro_stack_update(&mut macro_stack, &line);
+            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
+            continue;
+        }
+        if let Some(delimiter) = &heredoc {
+            if trimmed.trim_end() == delimiter {
+                heredoc = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // A commented application in a script or the preamble
+            // is a deliberate disable: recorded, not applied.
+            if matches!(section, PatchSection::Script | PatchSection::Preamble) {
+                record_commented_line(&mut scan, trimmed.trim_start_matches('#').trim_start());
+            }
+            continue;
+        }
+        let token = first_token(trimmed);
+        if let Some(next) = patch_section(token) {
+            section = next;
+            if token == "%prep" {
+                saw_prep = true;
+            }
+            function_depth = None;
+            pending_function = false;
+            continue;
+        }
+        if token == "%include" {
+            scan.hidden_defs = true;
+            scan.add_unjudgeable("an %include outside the view");
+            continue;
+        }
+        if token == "%define" || token == "%global" {
+            // The definition line itself names the macro; an
+            // application in its body may or may not expand
+            // where it is invoked.
+            record_mentioned_line(&mut scan, trimmed, MentionContext::MacroDefinition);
+            macro_stack_update(&mut macro_stack, &line);
+            continue;
+        }
+        if section == PatchSection::Script
+            && (function_depth.is_some() || pending_function || is_function_definition(trimmed))
+        {
+            let opens = function_body_opens(trimmed);
+            let depth = function_depth.unwrap_or(0) + brace_delta(trimmed);
+            record_mentioned_line(&mut scan, trimmed, MentionContext::ShellFunction);
+            if depth > 0 {
+                function_depth = Some(depth);
+                pending_function = false;
+            } else if function_depth.is_some() {
+                function_depth = None;
+                pending_function = false;
+            } else {
+                // Definition line with no body opener yet:
+                // the brace may open on the next line.
+                pending_function = !opens;
+                function_depth = None;
+            }
+            continue;
+        }
+        match section {
+            PatchSection::PatchList => {
+                if !trimmed.is_empty()
+                    && !is_conditional_directive(token)
+                    && !is_parser_directive(token)
+                {
+                    // List entries take sequential numbers after
+                    // the highest tag definition so far; past
+                    // the highest representable number the entry
+                    // cannot be numbered and the spec reports
+                    // skipped instead of wrapping onto Patch0.
+                    match scan.defs.iter().map(|def| def.number).max() {
+                        None => scan.defs.push(PatchDef {
+                            number: 0,
+                            value: first_token(trimmed).to_string(),
+                            from_list: true,
+                        }),
+                        Some(highest) => match highest.checked_add(1) {
+                            Some(number) => scan.defs.push(PatchDef {
+                                number,
+                                value: first_token(trimmed).to_string(),
+                                from_list: true,
+                            }),
+                            None => {
+                                scan.add_unjudgeable("a patch number out of range");
+                            }
+                        },
+                    }
+                }
+            }
+            PatchSection::SourceList | PatchSection::Prose => {}
+            PatchSection::Preamble => match patch_definition(trimmed) {
+                Some(PatchDefinition::Defined(number, value)) => {
+                    scan.defs.push(PatchDef {
+                        number,
+                        value,
+                        from_list: false,
+                    });
+                }
+                Some(PatchDefinition::Unjudgeable(reason)) => {
+                    if reason == "a macro patch number" {
+                        scan.hidden_defs = true;
+                    }
+                    scan.add_unjudgeable(reason);
+                }
+                None => {
+                    if is_build_system_tag(trimmed) {
+                        build_system = true;
+                    }
+                }
+            },
+            PatchSection::Script => {
+                let applications = line_applications(trimmed);
+                scan.applied.extend(applications.numbers);
+                scan.auto.merge(applications.auto);
+                for reason in applications.unjudgeable {
+                    scan.add_unjudgeable(reason);
+                }
+                match heredoc_delimiter(trimmed) {
+                    Some(HeredocDelimiter::Unjudgeable) => {
+                        scan.add_unjudgeable("a heredoc delimiter macro");
+                        heredoc = heredoc_body_state(Some(HeredocDelimiter::Unjudgeable));
+                    }
+                    delimiter => heredoc = heredoc_body_state(delimiter),
+                }
+            }
+        }
+    }
+    if build_system && !saw_prep {
+        scan.auto.all = true;
+    }
+    scan
+}
+
+/// Whether a script line opens a shell function definition:
+/// `name() {`, `name () {`, `function name {`,
+/// `function name() {`, a subshell body `name() (`, or the
+/// definition alone with its brace on the next line. The
+/// body runs only if called.
+fn is_function_definition(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace().peekable();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let name = if first == "function" {
+        let Some(word) = words.next() else {
+            return false;
+        };
+        word.strip_suffix("()").unwrap_or(word)
+    } else if let Some(name) = first.strip_suffix("()") {
+        name
+    } else if words.peek().is_some_and(|word| word.starts_with("()")) {
+        first
+    } else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Whether a function definition line opens its body on the
+/// same line (a `{` brace group or a `(` subshell).
+fn function_body_opens(trimmed: &str) -> bool {
+    trimmed.contains('{') || trimmed.trim_end().ends_with('(')
+}
+
+/// Net body-brace delta of one line outside quotes and macro
+/// expansions: `{`/`}` brace groups and `(`/`)` subshells
+/// both nest a function body.
+fn brace_delta(line: &str) -> i32 {
+    // The shared scanner-state model: delimiters inside
+    // quotes, a comment, a macro span, or a shell
+    // expansion carry no brace state, and an escaped or
+    // commented closer (`apply() { echo \}`,
+    // `apply() { # }`) closes nothing, as in every other
+    // scan. A brace attached to a `#` (`echo }#`,
+    // `echo {#`, `echo x#}`) is token text and counts
+    // nothing.
+    let mut scanner = ScannerState::span();
+    let mut delta = 0i32;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let was_in_macro = scanner.in_macro() && !scanner.in_plain_nested();
+        let was_in_shell = scanner.in_shell_expansion();
+        match scanner.step(c, &chars[i + 1..], chars.get(i + 1).copied()) {
+            ScanStep::Comment => break,
+            ScanStep::MacroOpen
+            | ScanStep::PlainMacroOpen
+            | ScanStep::ShellOpen(_)
+            | ScanStep::EscapedPercent => i += 1,
+            ScanStep::Delimiter if !was_in_macro && !was_in_shell => {
+                let hash_attached =
+                    chars.get(i + 1) == Some(&'#') || (i > 0 && chars[i - 1] == '#');
+                delta += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    '{' if !hash_attached => 1,
+                    '}' if !hash_attached => -1,
+                    _ => 0,
+                };
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+/// Whether a preamble line is a `BuildSystem:` tag with a value:
+/// the build-system macros apply the defined patches in `%prep`.
+fn is_build_system_tag(trimmed: &str) -> bool {
+    let Some(head) = trimmed.get(.."BuildSystem".len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("BuildSystem") {
+        return false;
+    }
+    // A comment-only value (`BuildSystem: # cmake`) names no
+    // build system, like every other tag reader.
+    colon_value(&trimmed["BuildSystem".len()..])
+        .is_some_and(|value| !value.is_empty() && !value.starts_with('#'))
+}
+
+/// Every defined patch is applied and every applied patch is
+/// defined: an unapplied patch is a silently missing fix, and an
+/// application of an undefined patch fails the build. A commented
+/// or mentioned application warns instead of refusing: the
+/// disable is deliberate, or the expansion or call cannot be
+/// judged here.
+/// A spec the scan cannot judge reports skipped, never passed.
+pub struct PatchesAppliedValidator;
+
+impl SourceValidator for PatchesAppliedValidator {
+    fn name(&self) -> &'static str {
+        "patches-applied"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for (name, content) in new_files.files() {
+            if !has_suffix_ci(name, ".spec") {
+                continue;
+            }
+            let scan = scan_patches(content);
+            let defined: HashSet<u32> = scan.defs.iter().map(|def| def.number).collect();
+            if !scan.hidden_defs {
+                let mut referenced: Vec<u32> = scan.applied.iter().copied().collect();
+                referenced.sort_unstable();
+                for number in referenced {
+                    if !defined.contains(&number) {
+                        findings.push(Finding::error(
+                            "patch-undefined",
+                            format!(
+                                "{name}: %patch{number} applies Patch{number}, which is not defined"
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !scan.unjudgeable.is_empty() {
+                continue;
+            }
+            // Duplicate definitions of one number report once.
+            let mut seen_defs: HashSet<u32> = HashSet::new();
+            for def in &scan.defs {
+                if !seen_defs.insert(def.number) {
+                    continue;
+                }
+                if scan.applied.contains(&def.number) || scan.auto_applies(def.number) {
+                    continue;
+                }
+                let site = if def.from_list {
+                    format!("%patchlist entry {}", def.value)
+                } else {
+                    format!("Patch{}: {}", def.number, def.value)
+                };
+                // One warning voice per patch, even when it is
+                // both commented out and mentioned.
+                let mut warned = false;
+                if scan.commented.contains(&def.number) || scan.commented_auto.applies(def.number) {
+                    findings.push(Finding::warning(
+                        "patch-commented-out",
+                        format!("{name}: {site} is applied only in a comment"),
+                    ));
+                    warned = true;
+                } else {
+                    let in_macro = scan.macro_mentioned.contains(&def.number)
+                        || scan.macro_auto.applies(def.number);
+                    let in_function = scan.function_mentioned.contains(&def.number)
+                        || scan.function_auto.applies(def.number);
+                    if in_macro || in_function {
+                        let context = if in_macro && in_function {
+                            "a macro definition or shell function"
+                        } else if in_macro {
+                            "a macro definition"
+                        } else {
+                            "a shell function"
+                        };
+                        findings.push(Finding::warning(
+                            "patch-macro-mentioned",
+                            format!("{name}: {site} is applied only inside {context}"),
+                        ));
+                        warned = true;
+                    }
+                }
+                if !warned {
+                    findings.push(Finding::error(
+                        "patch-not-applied",
+                        format!("{name}: {site} is defined but never applied"),
+                    ));
+                }
+            }
+        }
         findings
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        if !new_files.has_spec() {
+            return vec!["skipped: patches-applied: no .spec file".to_string()];
+        }
+        new_files
+            .files()
+            .iter()
+            .filter(|(name, _)| has_suffix_ci(name, ".spec"))
+            .flat_map(|(name, content)| {
+                scan_patches(content)
+                    .unjudgeable
+                    .into_iter()
+                    .map(|reason| format!("skipped: patches-applied: {name}: {reason}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+/// The base spec the version-downgrade guard compares a new spec
+/// against: the same file name first, then the same `Name:` tag.
+/// One match rule for the guard and for the spec-shape check's
+/// duplicate suppression, so the two cannot disagree about which
+/// specs the guard judges.
+fn matched_base_spec<'a>(
+    new_spec: &SpecIdentity,
+    base_specs: &'a [SpecIdentity],
+) -> Option<&'a SpecIdentity> {
+    base_specs
+        .iter()
+        .find(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
+        .or_else(|| {
+            new_spec.name.as_ref().and_then(|name| {
+                base_specs
+                    .iter()
+                    .find(|base| base.name.as_deref() == Some(name.as_str()))
+            })
+        })
+}
+
+/// The version-downgrade guard's decision for one matched pair:
+/// every refusal cause named, so the guard renders its diagnostic
+/// from the verdict and the spec-shape check suppresses its
+/// duplicate voice exactly where the verdict is an error. One
+/// decision for both, so the two cannot disagree about which
+/// shape errors the guard already voices.
+enum DowngradeVerdict {
+    FiledVersionMissing,
+    FiledVersionMacro,
+    BaseVersionMissing,
+    BaseVersionMacro,
+    FiledEpochInvalid,
+    BaseEpochInvalid,
+    /// The filed EVR is older: epoch or version below the base,
+    /// or a concrete release drop on an epoch+version tie. The
+    /// parsed epochs ride along for the EVR spelling.
+    Downgrade {
+        filed_epoch: u64,
+        current_epoch: u64,
+    },
+    /// An epoch+version tie with a missing or empty `Release:`
+    /// on either side.
+    ReleaseMissing,
+    /// No downgrade: newer, or a tie whose release spellings
+    /// claim no ordering (identical, differing macro, or the
+    /// build-counter placeholder against a concrete release).
+    Ok,
+}
+
+impl DowngradeVerdict {
+    fn is_error(&self) -> bool {
+        !matches!(self, DowngradeVerdict::Ok)
+    }
+}
+
+/// The epoch a spec names: absent is 0, a present spelling that
+/// is not a plain integer (empty, a macro, overflowing) is
+/// unreadable — guessing 0 there would hide an epoch drop.
+fn parse_epoch(epoch: Option<&str>) -> Option<u64> {
+    match epoch {
+        None => Some(0),
+        Some(epoch) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            epoch.parse::<u64>().ok()
+        }
+        Some(_) => None,
+    }
+}
+
+/// Decide the downgrade guard for a matched pair. Epoch and
+/// version decide first; on a tie the release decides only
+/// where both spellings are concrete EVR releases, identical
+/// literal spellings tie, and the OBS build-counter placeholder
+/// ties against a concrete release. A differing macro or
+/// malformed release spelling claims no ordering.
+fn downgrade_verdict(new_spec: &SpecIdentity, base: &SpecIdentity) -> DowngradeVerdict {
+    let Some(filed) = new_spec.version.as_deref() else {
+        return DowngradeVerdict::FiledVersionMissing;
+    };
+    if filed.contains('%') {
+        return DowngradeVerdict::FiledVersionMacro;
+    }
+    let Some(current) = base.version.as_deref() else {
+        return DowngradeVerdict::BaseVersionMissing;
+    };
+    if current.contains('%') {
+        return DowngradeVerdict::BaseVersionMacro;
+    }
+    let Some(filed_epoch) = parse_epoch(new_spec.epoch.as_deref()) else {
+        return DowngradeVerdict::FiledEpochInvalid;
+    };
+    let Some(current_epoch) = parse_epoch(base.epoch.as_deref()) else {
+        return DowngradeVerdict::BaseEpochInvalid;
+    };
+    match filed_epoch
+        .cmp(&current_epoch)
+        .then_with(|| compare_versions(filed, current))
+    {
+        Ordering::Less => DowngradeVerdict::Downgrade {
+            filed_epoch,
+            current_epoch,
+        },
+        Ordering::Greater => DowngradeVerdict::Ok,
+        Ordering::Equal => {
+            let filed_release = new_spec.release.as_deref();
+            let current_release = base.release.as_deref();
+            if matches!(filed_release, None | Some(""))
+                || matches!(current_release, None | Some(""))
+            {
+                return DowngradeVerdict::ReleaseMissing;
+            }
+            let release_ordering = match (filed_release, current_release) {
+                (Some(filed_release), Some(current_release))
+                    if filed_release == current_release =>
+                {
+                    Some(Ordering::Equal)
+                }
+                (Some(filed_release), Some(current_release))
+                    if is_evr_part(filed_release) && is_evr_part(current_release) =>
+                {
+                    Some(compare_versions(filed_release, current_release))
+                }
+                // The OBS build-counter placeholder carries no
+                // release ordering: against a concrete release
+                // it ties, in either direction.
+                (Some("<CI_CNT>.<B_CNT>"), Some(current_release))
+                    if is_evr_part(current_release) =>
+                {
+                    Some(Ordering::Equal)
+                }
+                (Some(filed_release), Some("<CI_CNT>.<B_CNT>")) if is_evr_part(filed_release) => {
+                    Some(Ordering::Equal)
+                }
+                _ => None,
+            };
+            if release_ordering == Some(Ordering::Less) {
+                DowngradeVerdict::Downgrade {
+                    filed_epoch,
+                    current_epoch,
+                }
+            } else {
+                DowngradeVerdict::Ok
+            }
+        }
+    }
+}
+
+/// Whether a `BuildRequires:` token names `rust-packaging`:
+/// the bare name, a capability form (`rust-packaging(...)`), an
+/// attached comparison (`rust-packaging>=1`), or a boolean
+/// spelling (`(rust-packaging or cargo-packaging)`) — never a
+/// longer name that merely starts with it
+/// (`rust-packaging-foo`, `rust-packagingfoo>=1`).
+fn is_rust_packaging_token(token: &str) -> bool {
+    let token = token.trim_start_matches('(').trim_end_matches([',', ')']);
+    let Some(rest) = token.strip_prefix("rust-packaging") else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with('(')
+        || rest.starts_with(">=")
+        || rest.starts_with("<=")
+        || rest.starts_with("!=")
+        || rest.starts_with('=')
+        || rest.starts_with('<')
+        || rest.starts_with('>')
+}
+
+/// The shape of a spec's own tags: a missing `Name:`, a missing,
+/// empty, or dashed `Version:`, `Version: AUTO` without the
+/// `get_version_number.sh` it requires, a macro `Version:`
+/// warning, and the deprecated `rust-packaging` build
+/// requirement. Where the version-downgrade guard already errors
+/// on a missing or macro version (release target, matched base),
+/// this check stays quiet on that spec: one refusal, one voice.
+pub struct SpecShapeValidator;
+
+impl SourceValidator for SpecShapeValidator {
+    fn name(&self) -> &'static str {
+        "spec-shape"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        let base_specs = base_files.map(|base| base.specs()).unwrap_or_default();
+        let downgrade_judges = |identity: &SpecIdentity| {
+            ctx.target_kind == Some(TargetKind::Release)
+                && base_files.is_some()
+                && matched_base_spec(identity, &base_specs).is_some()
+        };
+        // The downgrade guard errors on a filed EVR older than
+        // the matched base (and on an unreadable version, epoch,
+        // or release): where it does, the AUTO/dash shape errors
+        // stay quiet — one refusal, one voice. Where it does
+        // not (a newer dashed version, a tie whose release
+        // spellings claim no ordering), the shape error is the
+        // only voice and stands. The verdict is the guard's own
+        // decision, shared, so suppression cannot drift from it.
+        let downgrade_errors = |identity: &SpecIdentity| {
+            downgrade_judges(identity)
+                && matched_base_spec(identity, &base_specs)
+                    .is_some_and(|base| downgrade_verdict(identity, base).is_error())
+        };
+        for (name, content) in new_files.files() {
+            if !has_suffix_ci(name, ".spec") {
+                continue;
+            }
+            let parsed = parse_spec(content);
+            if parsed.name.is_none() {
+                findings.push(Finding::error(
+                    "spec-name-missing",
+                    format!("{name}: no Name: tag"),
+                ));
+            }
+            let identity = SpecIdentity {
+                file: name.clone(),
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+                epoch: parsed.epoch.clone(),
+                release: parsed.release.clone(),
+            };
+            match parsed.version.as_deref() {
+                None => {
+                    if !downgrade_judges(&identity) {
+                        findings.push(Finding::error(
+                            "spec-version-missing",
+                            format!("{name}: no Version: tag"),
+                        ));
+                    }
+                }
+                Some("AUTO") => {
+                    if !downgrade_errors(&identity)
+                        && !new_files.names().contains(&"get_version_number.sh")
+                    {
+                        findings.push(Finding::error(
+                            "spec-version-auto",
+                            format!(
+                                "{name}: Version: AUTO requires get_version_number.sh in the package"
+                            ),
+                        ));
+                    }
+                }
+                Some(version) if version.contains('%') => {
+                    // A macro version's expansion decides the dash
+                    // rule too, so the warning is the whole voice.
+                    if !downgrade_judges(&identity) {
+                        findings.push(Finding::warning(
+                            "spec-version-macro",
+                            format!("{name}: Version: {version} contains a macro"),
+                        ));
+                    }
+                }
+                Some(version) if version.contains('-') => {
+                    if !downgrade_errors(&identity) {
+                        findings.push(Finding::error(
+                            "spec-version-dash",
+                            format!("{name}: Version: {version} contains a dash"),
+                        ));
+                    }
+                }
+                Some(_) => {}
+            }
+            // Token match: attached, boolean, and multi-dep
+            // spellings fire, `rust-packaging-foo` does not.
+            let rust_packaging = parsed.build_requires.iter().any(|value| {
+                value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .any(is_rust_packaging_token)
+            });
+            if rust_packaging {
+                findings.push(Finding::error(
+                    "buildrequires-rust-packaging",
+                    format!(
+                        "{name}: BuildRequires: rust-packaging is deprecated, use cargo-packaging"
+                    ),
+                ));
+            }
+        }
+        findings
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        _ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        if new_files.has_spec() {
+            Vec::new()
+        } else {
+            vec!["skipped: spec-shape: no .spec file".to_string()]
+        }
     }
 }
 
@@ -1408,202 +4337,86 @@ impl SourceValidator for VersionDowngradeValidator {
             // disjoint case is reported by `skipped`, not refused
             // here: a rename is legitimate, and refusing it would
             // make renamed specs unfilable.
-            let Some(matched) = base_specs
-                .iter()
-                .find(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
-                .or_else(|| {
-                    new_spec.name.as_ref().and_then(|name| {
-                        base_specs
-                            .iter()
-                            .find(|base| base.name.as_deref() == Some(name.as_str()))
-                    })
-                })
-            else {
+            let Some(matched) = matched_base_spec(new_spec, &base_specs) else {
                 continue;
             };
-            let Some(filed) = &new_spec.version else {
-                findings.push(Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: cannot read the Version of the new spec (it carries no Version:)",
-                        new_spec.file
-                    ),
-                ));
-                continue;
-            };
-            if filed.contains('%') {
-                findings.push(Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: cannot compare versions: the filed Version {:?} contains a macro, so no ordering exists",
-                        new_spec.file,
-                        echo_spec_token(filed)
-                    ),
-                ));
-                continue;
-            }
-            let Some(current) = &matched.version else {
-                findings.push(Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: cannot read the Version of the base spec (it carries no Version:)",
-                        new_spec.file
-                    ),
-                ));
-                continue;
-            };
-            if current.contains('%') {
-                findings.push(Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: cannot compare versions: the target Version {:?} contains a macro, so no ordering exists",
-                        new_spec.file,
-                        echo_spec_token(current)
-                    ),
-                ));
-                continue;
-            }
-            // The epoch each side names: absent is 0, a present
-            // spelling that is not a plain integer (empty, a
-            // macro, overflowing) refuses — guessing 0 there
-            // would hide an epoch drop.
-            let epoch_of = |spec: &SpecIdentity, side: &str| -> Result<u64, Finding> {
-                match spec.epoch.as_deref() {
-                    None => Ok(0),
-                    Some(epoch)
-                        if !epoch.is_empty()
-                            && epoch.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
-                        epoch.parse::<u64>().map_err(|_| {
-                            Finding::error(
-                                "version-downgrade",
-                                format!(
-                                    "{}: cannot compare versions: the {side} Epoch {:?} is not a plain integer, so no ordering exists",
-                                    new_spec.file,
-                                    echo_spec_token(epoch)
-                                ),
-                            )
-                        })
-                    }
-                    Some(epoch) => Err(Finding::error(
-                        "version-downgrade",
-                        format!(
-                            "{}: cannot compare versions: the {side} Epoch {:?} is not a plain integer, so no ordering exists",
-                            new_spec.file,
-                            echo_spec_token(epoch)
-                        ),
-                    )),
-                }
-            };
-            let filed_epoch = match epoch_of(new_spec, "filed") {
-                Ok(epoch) => epoch,
-                Err(finding) => {
-                    findings.push(finding);
-                    continue;
-                }
-            };
-            let current_epoch = match epoch_of(matched, "target") {
-                Ok(epoch) => epoch,
-                Err(finding) => {
-                    findings.push(finding);
-                    continue;
-                }
-            };
-            let evr_of = |spec: &SpecIdentity, epoch: u64, version: &str| Evr {
-                epoch: spec.epoch.as_ref().map(|_| epoch),
-                version: version.to_string(),
-                release: spec.release.clone().filter(|release| !release.is_empty()),
-            };
-            let filed_evr = evr_of(new_spec, filed_epoch, filed);
-            let current_evr = evr_of(matched, current_epoch, current);
-            let decided = filed_epoch
-                .cmp(&current_epoch)
-                .then_with(|| compare_versions(filed, current));
-            if decided == Ordering::Less {
-                findings.push(Finding::error(
-                    "version-downgrade",
+            // The shared verdict decides; this renders its
+            // diagnostic. The spec-shape check suppresses its
+            // duplicate voice from the same verdict.
+            let message = match downgrade_verdict(new_spec, matched) {
+                DowngradeVerdict::Ok => continue,
+                DowngradeVerdict::FiledVersionMissing => format!(
+                    "{}: cannot read the Version of the new spec (it carries no Version:)",
+                    new_spec.file
+                ),
+                DowngradeVerdict::FiledVersionMacro => format!(
+                    "{}: cannot compare versions: the filed Version {:?} contains a macro, so no ordering exists",
+                    new_spec.file,
+                    echo_spec_token(new_spec.version.as_deref().unwrap_or_default())
+                ),
+                DowngradeVerdict::BaseVersionMissing => format!(
+                    "{}: cannot read the Version of the base spec (it carries no Version:)",
+                    new_spec.file
+                ),
+                DowngradeVerdict::BaseVersionMacro => format!(
+                    "{}: cannot compare versions: the target Version {:?} contains a macro, so no ordering exists",
+                    new_spec.file,
+                    echo_spec_token(matched.version.as_deref().unwrap_or_default())
+                ),
+                DowngradeVerdict::FiledEpochInvalid => format!(
+                    "{}: cannot compare versions: the filed Epoch {:?} is not a plain integer, so no ordering exists",
+                    new_spec.file,
+                    echo_spec_token(new_spec.epoch.as_deref().unwrap_or_default())
+                ),
+                DowngradeVerdict::BaseEpochInvalid => format!(
+                    "{}: cannot compare versions: the target Epoch {:?} is not a plain integer, so no ordering exists",
+                    new_spec.file,
+                    echo_spec_token(matched.epoch.as_deref().unwrap_or_default())
+                ),
+                DowngradeVerdict::Downgrade {
+                    filed_epoch,
+                    current_epoch,
+                } => {
+                    let evr_of = |spec: &SpecIdentity, epoch: u64| Evr {
+                        epoch: spec.epoch.as_ref().map(|_| epoch),
+                        version: spec.version.clone().unwrap_or_default(),
+                        release: spec.release.clone().filter(|release| !release.is_empty()),
+                    };
                     format!(
                         "{}: filed EVR {} is older than {} in the target — a downgrade",
                         new_spec.file,
-                        echo_spec_token(&filed_evr.to_string()),
-                        echo_spec_token(&current_evr.to_string())
-                    ),
-                ));
-                continue;
-            }
-            if decided == Ordering::Greater {
-                continue;
-            }
-            // Epoch and version tie: the release decides where
-            // it can be judged (see the validator doc).
-            let filed_release = new_spec.release.as_deref();
-            let current_release = matched.release.as_deref();
-            if matches!(filed_release, None | Some(""))
-                || matches!(current_release, None | Some(""))
-            {
-                let (side, reason) = if matches!(filed_release, None | Some("")) {
-                    (
-                        "new",
-                        if filed_release.is_none() {
-                            "the spec carries no Release: tag"
-                        } else {
-                            "the Release: tag carries no value"
-                        },
+                        echo_spec_token(&evr_of(new_spec, filed_epoch).to_string()),
+                        echo_spec_token(&evr_of(matched, current_epoch).to_string())
                     )
-                } else {
-                    (
-                        "base",
-                        if current_release.is_none() {
-                            "the spec carries no Release: tag"
-                        } else {
-                            "the Release: tag carries no value"
-                        },
-                    )
-                };
-                findings.push(Finding::error(
-                    "version-downgrade",
+                }
+                DowngradeVerdict::ReleaseMissing => {
+                    let filed_release = new_spec.release.as_deref();
+                    let (side, reason) = if matches!(filed_release, None | Some("")) {
+                        (
+                            "new",
+                            if filed_release.is_none() {
+                                "the spec carries no Release: tag"
+                            } else {
+                                "the Release: tag carries no value"
+                            },
+                        )
+                    } else {
+                        (
+                            "base",
+                            if matched.release.is_none() {
+                                "the spec carries no Release: tag"
+                            } else {
+                                "the Release: tag carries no value"
+                            },
+                        )
+                    };
                     format!(
                         "{}: cannot read the Release of the {side} spec ({reason})",
                         new_spec.file
-                    ),
-                ));
-                continue;
-            }
-            let release_ordering = match (filed_release, current_release) {
-                (Some(filed_release), Some(current_release))
-                    if filed_release == current_release =>
-                {
-                    Some(Ordering::Equal)
+                    )
                 }
-                (Some(filed_release), Some(current_release))
-                    if is_evr_part(filed_release) && is_evr_part(current_release) =>
-                {
-                    Some(compare_versions(filed_release, current_release))
-                }
-                // The OBS build-counter placeholder carries no
-                // release ordering: against a concrete release
-                // it ties, in either direction.
-                (Some("<CI_CNT>.<B_CNT>"), Some(current_release))
-                    if is_evr_part(current_release) =>
-                {
-                    Some(Ordering::Equal)
-                }
-                (Some(filed_release), Some("<CI_CNT>.<B_CNT>")) if is_evr_part(filed_release) => {
-                    Some(Ordering::Equal)
-                }
-                _ => None,
             };
-            if release_ordering == Some(Ordering::Less) {
-                findings.push(Finding::error(
-                    "version-downgrade",
-                    format!(
-                        "{}: filed EVR {} is older than {} in the target — a downgrade",
-                        new_spec.file,
-                        echo_spec_token(&filed_evr.to_string()),
-                        echo_spec_token(&current_evr.to_string())
-                    ),
-                ));
-            }
+            findings.push(Finding::error("version-downgrade", message));
         }
         findings
     }
@@ -2045,6 +4858,47 @@ pub fn source_url_mechanism_finding(err: &crate::error::GeectlError) -> Finding 
     )
 }
 
+/// The `http:` URL warnings of the pure scan: every `Source:` /
+/// `Patch:` value and `URL:` tag naming an `http://` URL, whether
+/// or not a download runs. Plain http is a supply-chain warning,
+/// never a refusal, and the value renders sanitized like the
+/// download findings.
+fn http_url_warnings(new_files: &EffectivePackage) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for entry in source_entries(new_files) {
+        if entry.value.to_ascii_lowercase().starts_with("http://") {
+            findings.push(Finding::warning(
+                "source-url-http",
+                format!(
+                    "{}: {} {} uses http://, not https://",
+                    entry.spec,
+                    entry.kind,
+                    sanitize_source_value(&entry.value)
+                ),
+            ));
+        }
+    }
+    for (name, content) in new_files.files() {
+        if !has_suffix_ci(name, ".spec") {
+            continue;
+        }
+        // Every preamble URL: the main package's and each
+        // subpackage's, indented spellings included.
+        for url in parse_spec(content).urls {
+            if url.to_ascii_lowercase().starts_with("http://") {
+                findings.push(Finding::warning(
+                    "source-url-http",
+                    format!(
+                        "{name}: URL {} uses http://, not https://",
+                        sanitize_source_value(&url)
+                    ),
+                ));
+            }
+        }
+    }
+    dedupe_findings(findings)
+}
+
 impl SourceValidator for SourceUrlValidator {
     fn name(&self) -> &'static str {
         "source-urls"
@@ -2056,6 +4910,9 @@ impl SourceValidator for SourceUrlValidator {
         _base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
+        // The http warning is pure-scan: it fires with no
+        // downloader and no committed side alike.
+        let mut findings = http_url_warnings(new_files);
         let Some(downloader) = ctx.downloader else {
             // No downloader, so nothing downloads — but a scan
             // failure is still a mechanism error, not a silent
@@ -2065,18 +4922,19 @@ impl SourceValidator for SourceUrlValidator {
             if let Some(committed) = ctx.committed
                 && let Err(err) = scan_url_sources(&source_entries(new_files), committed)
             {
-                return vec![source_url_mechanism_finding(&err)];
+                findings.push(source_url_mechanism_finding(&err));
             }
-            return Vec::new();
+            return findings;
         };
         let Some(committed) = ctx.committed else {
-            return Vec::new();
+            return findings;
         };
         let entries = source_entries(new_files);
         let reports = match check_url_sources(downloader, &entries, committed) {
             Ok(reports) => reports,
             Err(err) => {
-                return vec![source_url_mechanism_finding(&err)];
+                findings.push(source_url_mechanism_finding(&err));
+                return findings;
             }
         };
         // The source is sanitized at the Finding boundary, like the
@@ -2084,7 +4942,6 @@ impl SourceValidator for SourceUrlValidator {
         // — the downloader fetches it — and only the diagnostics
         // redact, so a credentialed Source: URL never reaches the
         // precommit-gate error, the text, or the JSON payload.
-        let mut findings = Vec::new();
         for report in reports {
             match report.status {
                 UrlSourceStatus::Differs => findings.push(Finding::error(
@@ -2851,10 +5708,13 @@ mod tests {
         let view =
             url_view("Name: foo\nVersion: 2.0\nSource0: HTTP://example.com/foo-2.0.tar.gz\n");
         let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
-        assert!(
-            findings.is_empty(),
-            "an uppercase scheme downloads: {findings:?}"
+        assert_eq!(
+            findings.len(),
+            1,
+            "an uppercase scheme downloads, with the http warning: {findings:?}"
         );
+        assert_eq!(findings[0].rule, "source-url-http");
+        assert_eq!(findings[0].severity, Severity::Warning);
         assert_eq!(
             downloader.seen(),
             vec!["HTTP://example.com/foo-2.0.tar.gz".to_string()],
@@ -3146,7 +6006,10 @@ mod tests {
             Some(&base),
             ValidationCtx::default(),
         );
-        assert!(!findings.is_empty(), "findings still reported");
+        // Pin the findings exactly: the entry-less submission
+        // error, downgraded — nothing else rides along masked.
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule, "submission-carries-entry");
         assert!(
             findings
                 .iter()
@@ -5080,6 +7943,3479 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule == "version-downgrade"),
             "no target named: the version validator stays quiet"
+        );
+    }
+    /// Registry findings for one spec plus extra name-only files.
+    fn shape_findings(spec: &str, extra: &[&str]) -> Vec<Finding> {
+        let mut files = vec![("foo.spec".to_string(), spec.to_string())];
+        for name in extra {
+            files.push((name.to_string(), String::new()));
+        }
+        let view = EffectivePackage::new(files);
+        ValidatorRegistry::new().run(&view, None, ValidationCtx::default())
+    }
+
+    /// Registry findings for one spec plus extra name-only files,
+    /// as `(severity, rule)` pairs.
+    fn shape_rules(spec: &str, extra: &[&str]) -> Vec<(Severity, &'static str)> {
+        shape_findings(spec, extra)
+            .iter()
+            .map(|finding| (finding.severity, finding.rule))
+            .collect()
+    }
+
+    /// Registry skipped lines for one spec plus extra name-only
+    /// files.
+    fn skipped_lines(spec: &str, extra: &[&str]) -> Vec<String> {
+        let mut files = vec![("foo.spec".to_string(), spec.to_string())];
+        for name in extra {
+            files.push((name.to_string(), String::new()));
+        }
+        let view = EffectivePackage::new(files);
+        ValidatorRegistry::new().skipped(&view, None, ValidationCtx::default())
+    }
+
+    fn has_rule(rules: &[(Severity, &'static str)], severity: Severity, rule: &str) -> bool {
+        rules
+            .iter()
+            .any(|(sev, name)| *sev == severity && *name == rule)
+    }
+
+    const PATCH_SPEC_HEAD: &str = "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n";
+
+    #[test]
+    fn patches_defined_but_not_applied_error() {
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "defined-not-applied errors: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patches_applied_forms_pass() {
+        for prep in [
+            "%patch0 -p1",
+            "%patch -P 0 -p1",
+            "%patch -P0 -p1",
+            "%patch -p1",
+            "%autosetup -p1",
+            "%autopatch -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} is judged applied, not skipped"
+            );
+        }
+        // Unnumbered Patch: is Patch0, bare %patch applies it.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch: fix.patch\n%prep\n%setup -q\n%patch -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "unnumbered patch applied: {rules:?}"
+        );
+        // BuildSystem: applies patches itself.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}BuildSystem: cmake\nPatch0: fix.patch\n%prep\n%buildsystem_prep\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "BuildSystem auto-applies: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn autosetup_no_patch_flag_does_not_apply() {
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -N -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup -N applies nothing: {rules:?}"
+        );
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -N -p1\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "manual %patch0 after -N applies: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn autopatch_range_applies_only_the_range() {
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\nPatch2: c.patch\nPatch3: d.patch\n%prep\n%setup -q\n%autopatch -m 1 -M 2 -p1\n"
+        );
+        let rules = shape_rules(
+            &spec,
+            &["foo-1.0.tar.gz", "a.patch", "b.patch", "c.patch", "d.patch"],
+        );
+        let count = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+            .count();
+        assert_eq!(count, 2, "Patch0 and Patch3 outside the range: {rules:?}");
+    }
+
+    #[test]
+    fn patch_referenced_but_not_defined_errors() {
+        for prep in ["%patch3 -p1", "%patch -P 3 -p1", "%patch -P3 -p1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} with no Patch3 errors: {rules:?}"
+            );
+        }
+        // A plain opener of the other delimiter type inside a
+        // macro does not extend it: rpm counts a plain `{`
+        // only inside `%{}` and a plain `(` only inside
+        // `%()`, so the macro ends at its own closer and the
+        // command after it still applies.
+        for prep in [
+            "echo %(echo {) ; %patch9 -p1",
+            "echo %(grep -c '{' f) ; %patch9 -p1",
+            "echo %{?with_x:(BAR} ; %patch9 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} still applies Patch9: {rules:?}"
+            );
+        }
+        // A plain opener matching an ancestor delimiter
+        // extends the macro: the `}` after `foo` balances
+        // the plain `{` inside `%()`, so the separator and
+        // `%patch9` after it are still conditional text,
+        // never a command. The mirror holds for a plain
+        // `(` inside `%{}` nested in `%()`.
+        for prep in [
+            "echo %{?with_x:%(echo {)foo};%patch9 -p1}",
+            "echo %(echo %{?with_x:(}foo);%patch9 -p1)",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // Prose mentioning a patch macro is not an application.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nDownstream applies %patch9 by hand.\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "description prose is not an application: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn macro_ancestor_plain_openers_extend_quote_and_brace_scans() {
+        // The plain `{` inside `%()` matches the ancestor
+        // `%{}` frame, so the macro is still open at the
+        // quote / brace group: neither carries shell state.
+        assert!(!ends_in_quote("%{?with_x:%(echo {)foo}\""));
+        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}{"), 0);
+        // Once the conditional really ends, shell state
+        // counts again.
+        assert!(ends_in_quote("%{?with_x:%(echo {)foo}%{P:0}}\""));
+        assert_eq!(brace_delta("%{?with_x:%(echo {)foo}%{P:0}}{"), 1);
+        // One shared quote model: a balanced quote inside
+        // a macro span is inert in the joiner and the
+        // brace scan alike, and an unclosed quote inside
+        // the macro is plain text, never a continuation.
+        assert!(!ends_in_quote("%{expand:echo '}'}"));
+        assert_eq!(brace_delta("%{expand:echo '}'} {"), 1);
+        assert!(!ends_in_quote("%{expand:echo '}"));
+        assert_eq!(brace_delta("%{expand:echo '} {"), 1);
+        // The command scan reads the same span: the
+        // command after the macro still applies.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%prep\n%setup -q\necho %{{expand:echo '}}'}} ; %patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined"),
+            "quoted closer inside macro ends nothing early: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn balanced_define_plain_openers_do_not_swallow_following_lines() {
+        // A plain opener matching an ancestor macro frame
+        // extends that frame, and a plain opener with no
+        // matching ancestor closes nothing: each define line
+        // is balanced (rpm 4.20.1 expands them cleanly), so
+        // the Patch0 definition and %patch9 after it are
+        // judged, never read as macro body.
+        for define in [
+            "%define foo %{?with_x:%(echo {)foo}bar}",
+            "%define foo %(echo %{?with_x:(}foo))",
+            "%define foo %(echo {)",
+            "%define foo %{?with_x:(}foo}",
+            // A shell opener matching an ancestor macro
+            // frame increments it like a plain opener, so
+            // the cross-type macro nested inside the shell
+            // expansion buries nothing.
+            "%define foo %{expand:${x:-%(echo })}",
+            "%define foo %(echo $(echo %{expand:)})",
+            "%define foo %{?with_x:${y:-%(echo })}",
+            // A balanced quote inside the macro carries no
+            // brace state and opens no continuation; an
+            // unclosed quote inside the macro is plain
+            // text, so the macro still ends at its closer.
+            "%define foo %{expand:echo '}'}",
+            "%define foo %{expand:echo \"}\"}",
+            "%define foo %{expand:awk '{print}'}",
+            "%define foo %{expand:echo '}",
+            "%define foo %{expand:don't }",
+            // A comment tail inside the macro is macro
+            // text, not a comment: the closer after it
+            // still ends the body, as in every other scan.
+            "%define foo %{expand:echo # }",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}{define}\nPatch0: fix.patch\n%prep\n%setup -q\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined")
+                    && has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{define} swallows nothing: {rules:?}"
+            );
+        }
+        // Shell frames inside a macro body still keep it
+        // open: a subshell, arithmetic, and a nested
+        // command substitution close with their own
+        // closers, never with the macro's `}`.
+        for body in [
+            "(echo hi\n%patch0 -p1\n)",
+            "echo $((1 + 2))\n%patch0 -p1",
+            "echo ${x:-$(echo '}')}\n%patch0 -p1",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() %{{expand:\n{body}\n}}\n%prep\n%setup -q\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "shell body {body:?} keeps macro body open: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_state_straddle_escape_comment_and_macro_heredoc() {
+        // A quote pair straddling the macro closer is plain
+        // macro text: rpm ends the span at the quoted closer,
+        // so the definition and application after it judge.
+        for define in [
+            "%define foo %{expand:echo '} ; echo '",
+            "%define foo %{expand:echo \"} ; echo \"",
+            "%define foo %(echo ') ; echo '",
+            "%define foo %{expand:{ echo '} ; echo '}",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}{define}\nPatch0: fix.patch\n%prep\n%setup -q\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined")
+                    && has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{define} swallows nothing: {rules:?}"
+            );
+        }
+        // An escaped or commented closer does not close a
+        // shell function body: the application inside warns.
+        for opener in ["apply() { echo \\}", "apply() { # }"] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n}}\n%setup -q\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{opener} keeps the function body open: {rules:?}"
+            );
+        }
+        // An escaped closer inside a conditional does not end
+        // it: the patch expansion stays conditional, skipped.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\npatch -p1 < %{{?with_x:\\}}%{{P:0}}}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "conditional escape reports skipped: {rules:?}"
+        );
+        // The nested straddle reads the same: neither
+        // frame stays open past the line.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo %{{?with_x:%{{expand:echo '}} ; echo '}}\nPatch0: fix.patch\n%prep\n%setup -q\n%patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined")
+                && has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested straddle swallows nothing: {rules:?}"
+        );
+        // A comment inside a macro span closes no function
+        // body either: the macro closer after it is macro
+        // text ending the span, not the body.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo %{{expand:# }}\n%patch0 -p1\n}}\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "comment in macro keeps the function body open: {rules:?}"
+        );
+        // A heredoc operator inside a macro expansion that
+        // expands to a comment opens no heredoc.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:# <<EOF}}\n%patch9 -p1\nEOF\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined"),
+            "macro-contained heredoc operator swallows nothing: {rules:?}"
+        );
+        // A real heredoc after a macro span still opens,
+        // and one inside a conditional span does not.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat %{{expand:x}} <<EOF\n%patch0 -p1\nEOF\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "heredoc after macro still opens: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat %{{?with_x:<<EOF}}\n%patch9 -p1\nEOF\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined"),
+            "conditional heredoc operator swallows nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_constructs_shell_quote_plain_segment_delimiter_word_adjacency() {
+        // A quote pair straddling the macro closer inside a
+        // shell frame is plain macro text like any other
+        // straddle: the shell construct never closes on the
+        // line, so rpm ends the span at the quoted closer
+        // and the following definition/application judge.
+        for define in [
+            "%define foo %{expand:$(echo '} ; echo '",
+            "%define foo %(echo ${x:-') ; echo '",
+            "%define foo %{expand:(echo '} ; echo '",
+            "%define foo %{expand:$(echo \"} ; echo \"",
+            // Balanced shell quote control: the shell
+            // construct closes after the quote and the span
+            // ends on the line; nothing is swallowed either.
+            "%define foo %{expand:$(echo '}')}",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}{define}\nPatch0: fix.patch\n%prep\n%setup -q\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined")
+                    && has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{define} swallows nothing: {rules:?}"
+            );
+        }
+        // The segment between a straddling quote pair is
+        // shell-quoted in the expanded reading: separators,
+        // applications, other quotes, heredoc operators,
+        // and braces inside it carry no state until the
+        // plain closing quote.
+        for prep in [
+            "echo %{expand:echo '} ; %patch0 -p1 ; echo '",
+            "echo %{expand:echo \"} ; %patch0 -p1 ; echo \"",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        for prep in [
+            "echo %{expand:echo '} \" ; echo '",
+            "echo %{expand:echo \"} ' ; echo \"",
+            "echo %{expand:echo '} <<EOF ; echo '",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n%patch9 -p1\nEOF\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} swallows nothing: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo %{{expand:echo '}} ; }} ; echo '\n%patch0 -p1\n}}\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "plain segment brace closes no function body: {rules:?}"
+        );
+        // The heredoc delimiter word follows escape, quote,
+        // and macro state: `\EOF`, `'EO'F`, `"EO"F`,
+        // `E\OF`, and a literal expand all name EOF, so the
+        // body is text and the line after the terminator
+        // judges again.
+        for opener in [
+            r"cat <<\EOF",
+            "cat <<'EO'F",
+            "cat <<\"EO\"F",
+            r"cat <<E\OF",
+            "cat <<%{expand:EOF}",
+            "cat <<%{expand:EO}F",
+            r"cat <<-\EOF",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens an EOF heredoc: {rules:?}"
+            );
+        }
+        // A macro delimiter that cannot be read literally
+        // is unjudgeable, never a certain non-heredoc.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat <<%{{foo}}\n%patch9 -p1\nEOF\n"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "macro heredoc delimiter reports skipped"
+        );
+        // A `$` delimiter segment is unjudgeable the
+        // same way.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat <<$EOF\n%patch9 -p1\nEOF\n");
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "$ heredoc delimiter reports skipped"
+        );
+        // A `#` attached to a macro expansion is token
+        // text in every scan, as in the expanded reading:
+        // the quote after it opens a continuation and the
+        // heredoc operator after it still opens.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:x}}# '\n%patch0 -p1\n'\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "macro-adjacent # opens no comment: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat %{{expand:x}}# <<EOF\n%patch0 -p1\nEOF\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "heredoc after macro-adjacent # still opens: {rules:?}"
+        );
+        // Spaced control: a `#` at word start after the
+        // expansion is a comment and its quote is inert.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:x}} # '\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "spaced # after macro is a comment: {rules:?}"
+        );
+        // `=` is token text, so a `#` attached after it is
+        // token text in every scan too.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho x=# '\n%patch0 -p1\n'\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "=-adjacent # opens no comment: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_segment_composition_word_start() {
+        // Only shell-metacharacter delimiters start a word
+        // outside a span: `{`/`}` are token text, and a shell
+        // expansion closer (`${x}`, `$(...)`, `<(...)`, an
+        // extglob or array group) keeps token adjacency, so an
+        // attached `#` is token text in the shell-command scan.
+        for prep in [
+            "echo }# ; %patch0 -p1",
+            "echo {# ; %patch0 -p1",
+            "echo ${x}# ; %patch0 -p1",
+            "echo $(echo x)# ; %patch0 -p1",
+            "echo <(echo x)# ; %patch0 -p1",
+            "echo !(x)# ; %patch0 -p1",
+            "a=(1 2)# ; %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // A spaced `#` after a brace is a comment to end of
+        // line; the application on the next line judges.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho }} # comment\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "spaced # after a brace comments to end of line: {rules:?}"
+        );
+        // A subshell closer is a metacharacter: the attached
+        // `#` starts a comment and swallows the application.
+        for prep in ["(echo x)# ; %patch0 -p1", "echo x;# %patch0 -p1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // The same adjacency in the joiner scan: the quote
+        // after the attached `#` opens a continuation and the
+        // application line is quoted text.
+        for opener in [
+            "echo }# '",
+            "echo {# '",
+            "echo ${x}# '",
+            "echo $(echo x)# '",
+            "echo <(echo x)# '",
+            "echo !(x)# '",
+        ] {
+            let spec =
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n'\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{opener} quote continuation swallows the application: {rules:?}"
+            );
+        }
+        for opener in ["(echo x)# '", "echo } # '"] {
+            let spec =
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{opener} comment quote is inert: {rules:?}"
+            );
+        }
+        // The same adjacency in the heredoc scan: the operator
+        // after the attached `#` still opens its body.
+        for opener in [
+            "cat }# <<EOF",
+            "cat {# <<EOF",
+            "cat ${x}# <<EOF",
+            "cat $(echo x)# <<EOF",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens an EOF heredoc: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat (echo x)# <<EOF\n%patch9 -p1\nEOF\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "subshell-adjacent # comments out the heredoc operator: {rules:?}"
+        );
+        // The same adjacency in the brace scan: a `}#` token
+        // closes no function body, and the quote after it
+        // joins the application into the body line.
+        for opener in [
+            "apply() { echo }# '",
+            "apply() { echo ${x}# '",
+            "apply() { echo $(echo x)# '",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n'\n%patch0 -p1\n}}\n%setup -q\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{opener} keeps the function body open: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ (echo x)# '\n}}\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned"),
+            "subshell-adjacent # comment quote closes nothing: {rules:?}"
+        );
+        // The same adjacency on a macro-definition tail: the
+        // quote joins the definition line after it.
+        for define in [
+            "%define foo %{expand:x} echo }# '",
+            "%define foo %{expand:x} echo ${x}# '",
+            "%define foo %{expand:x} echo $(echo x)# '",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}{define}\nPatch0: fix.patch\n'\n%prep\n%setup -q\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-undefined")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{define} quote continuation joins the Patch0 line: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo %{{expand:x}} (echo x)# '\nPatch0: fix.patch\n%prep\n%setup -q\n%patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined")
+                && has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "comment quote on a define tail joins nothing: {rules:?}"
+        );
+        // Word-text expansion contents carry no shell state:
+        // a `#`, quote, or heredoc operator inside `${...}`
+        // or an extglob group is pattern/operator text.
+        for prep in [
+            "echo ${x:-a # b} ; %patch0 -p1",
+            "echo !(x|#y) ; %patch0 -p1",
+            "cat ${x:-<<EOF} ; %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_segment_composition_heredoc_delimiter_word() {
+        // The heredoc delimiter word is a segment composition:
+        // a macro segment inside a quoted segment expands (or
+        // is unjudgeable) like an unquoted one, because macro
+        // expansion precedes shell quoting.
+        for opener in [
+            "cat <<'%{expand:EOF}'",
+            "cat <<\"%{expand:EOF}\"",
+            "cat <<'EO%{expand:F}'",
+            "cat <<'%{expand:EO}F'",
+            "cat <<'%{expand:%{expand:EOF}}'",
+            r"cat <<\%{expand:EOF}",
+            "cat <<%{expand:'EOF'}",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens an EOF heredoc: {rules:?}"
+            );
+        }
+        for opener in ["cat <<'%{foo}'", "cat <<'%foo'", "cat <<\"%(echo EOF)\""] {
+            let spec =
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch9 -p1\nEOF\n");
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{opener} delimiter reports skipped"
+            );
+        }
+        // `%%` is a literal percent in the delimiter word,
+        // quoted or not; a backslash inside double quotes is
+        // literal before an ordinary character.
+        for (opener, terminator) in [
+            ("cat <<%%EOF", "%EOF"),
+            ("cat <<'%%EOF'", "%EOF"),
+            ("cat <<\"\\EOF\"", "\\EOF"),
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n{terminator}\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens a {terminator} heredoc: {rules:?}"
+            );
+        }
+        // Braces are word characters in the delimiter word:
+        // they neither break it nor name a shorter delimiter.
+        for (opener, terminator) in [
+            ("cat <<EOF}", "EOF}"),
+            ("cat <<{EOF}", "{EOF}"),
+            ("cat <<EOF{x}", "EOF{x}"),
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch9 -p1\nEOF\n%patch0 -p1\n{terminator}\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens a {terminator} heredoc: {rules:?}"
+            );
+        }
+        // A quoted empty word is the empty delimiter, ending
+        // at the blank line; an empty segment beside a word
+        // names that word.
+        for opener in [
+            "cat <<''",
+            "cat <<\"\"",
+            "cat <<-''",
+            "cat <<'%{expand:}'",
+            "cat <<%{expand:''}",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens an empty-delimiter heredoc: {rules:?}"
+            );
+        }
+        for opener in ["cat <<''EOF", "cat <<%{expand:}EOF"] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens an EOF heredoc: {rules:?}"
+            );
+        }
+        // A quoted `$` segment names the literal delimiter;
+        // an empty expansion alone names none and reports
+        // skipped instead of judging the body as commands.
+        for (opener, terminator) in [
+            ("cat <<\"$EOF\"", "$EOF"),
+            ("cat <<'$EOF'", "$EOF"),
+            ("cat <<\"\\$EOF\"", "$EOF"),
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n{terminator}\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens a {terminator} heredoc: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat <<%{{expand:}}\n%patch0 -p1\nEOF\n"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "empty expand delimiter reports skipped"
+        );
+    }
+
+    #[test]
+    fn scanner_segment_composition_plain_segment_macro() {
+        // A macro opener inside a plain-quote segment is live
+        // macro text: the nested macro judges as a macro
+        // command, while the segment around it stays inert.
+        for prep in [
+            "echo %{expand:echo '} %{expand:%patch0} ; echo '",
+            "echo %{expand:echo '%{expand:%patch0} } ; echo '",
+            "echo %(echo ') %{expand:%patch0} ; echo '",
+            "echo %{expand:echo \"} %{expand:%patch0} ; echo \"",
+            "echo %{expand:echo '} %{patch0} ; echo '",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned"),
+                "{prep} nested macro applies Patch0: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} is judged applied, not skipped"
+            );
+        }
+        for prep in [
+            "echo %{expand:echo '} %patch0 ; echo '",
+            "echo %{expand:echo '} %{expand:echo hi} ; echo '",
+            "echo %{expand:echo '} %(echo hi) ; echo '",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // The nested macro in a definition or function body
+        // warns as macro-mentioned, like any body application.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo %{{expand:echo '}} %{{expand:%patch0}} ; echo '\nPatch0: fix.patch\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested macro in a define body is macro-mentioned: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo %{{expand:echo '}} %{{expand:%patch0}} ; echo '\n}}\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested macro in a function body is macro-mentioned: {rules:?}"
+        );
+        // An escaped opener inside the segment still
+        // expands in rpm.
+        for prep in [
+            "echo %{expand:echo \"} \\%{expand:%patch0} ; echo \"",
+            "echo %{expand:echo '} \\%{expand:%patch0} ; echo '",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} nested macro applies Patch0: {rules:?}"
+            );
+        }
+        // A heredoc operator inside the nested macro is macro
+        // text and opens no heredoc.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:echo '}} %{{expand:<<EOF}} ; echo '\n%patch9 -p1\nEOF\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined"),
+            "nested-macro heredoc operator swallows nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_frame_kind_quote_nested_percent_heredoc_dollar() {
+        // Frame kind reaches the shell-command scan: word,
+        // pattern, and array contents are token text even
+        // after a separator, delimiter, or space inside the
+        // frame, so an application spelled there applies
+        // nothing.
+        for prep in [
+            "echo ${x:-a;%patch0}",
+            "echo ${x:-a|%patch0}",
+            "echo ${x:-(%patch0)}",
+            "echo ${x:-a&&%patch0}",
+            "echo !(a;%patch0)",
+            "[[ x == !(a;%patch0) ]]",
+            "a=( %patch0 )",
+            "a=(1 %patch0 2)",
+            "a=('a b' %patch0)",
+            "echo ${x:-%patch0}",
+            "echo !( %patch0 )",
+            "a=(%patch0)",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // A command-list frame starts a command position at
+        // its start, not only after a separator inside it;
+        // a command frame nested in a word frame still runs.
+        for prep in [
+            "echo $(%patch0)",
+            "echo $( %patch0 )",
+            "echo <(%patch0)",
+            "echo $(patch -p1 < %{P:0})",
+            "echo $(echo a ; %patch0)",
+            "echo ${x:-$(%patch0)}",
+            "( %patch0 )",
+            "{ %patch0; }",
+            "patch -p1 < <(%{P:0})",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        for prep in [
+            "echo \"$(%patch0)\"",
+            "echo ${x:-\"$(%patch0)\"}",
+            "a=($(%patch0))",
+            "echo $'E\\'OF' ; %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // Quote state inside a word-text frame protects its
+        // closer: the quoted `}` or `)` is word text and the
+        // quote pair ends inside the frame.
+        for prep in [
+            "echo ${x:-'}'} ; %patch0 -p1",
+            "echo ${x:-\"} \"} ; %patch0 -p1",
+            "echo $(echo ${x:-'}'}) ; %patch0 -p1",
+            "echo !(a')'b) ; %patch0 -p1",
+            "echo ${x:-'a b'} ; %patch0 -p1",
+            "echo ${x:-\"a b\"} ; %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // Nested-macro content feeds plain-segment state as
+        // expanded text: a quote inside it ends the segment,
+        // and a separator inside it splits commands.
+        for prep in [
+            "echo %(echo ') %{expand:echo '} ; %patch0 -p1 ; echo '",
+            "echo %{expand:echo '} %{expand:echo ' { } ; %patch0 -p1 ; echo '",
+            "echo %{expand:echo '} %{expand:; %patch0 -p1} ; echo '",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %(echo ') %{{expand:echo '}} <<EOF\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied")
+                && has_rule(&rules, Severity::Error, "patch-undefined"),
+            "segment ended in nested macro, heredoc opens: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %(echo ') %{{expand:echo '}} ; %patch0 -p1\n%patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && has_rule(&rules, Severity::Error, "patch-undefined"),
+            "segment ended in nested macro, no quote join: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo %(echo ') %{{expand:echo '}} ; %patch0 -p1 ; echo '\n}}\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested-expanded application in function body mentioned: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define foo %(echo ') %{{expand:echo '}} ; %patch0 -p1 ; echo '\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested-expanded application in define body mentioned: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:echo '}} %{{expand:echo ' <<EOF}}\n%patch0 -p1\nEOF\n%patch9 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied")
+                && has_rule(&rules, Severity::Error, "patch-undefined"),
+            "heredoc operator in expanded nested macro opens: {rules:?}"
+        );
+        // `%%` is one literal segment: only an unescaped
+        // `%{`/`%(` opens a macro frame, in a plain segment
+        // and at command position alike.
+        for prep in [
+            "echo %{expand:echo '} %%{expand:%patch0} ; echo '",
+            "echo %{expand:echo '} %%%%{expand:%patch0} ; echo '",
+            "%%{expand:%patch0}",
+            "%%{patch0}",
+            "echo %%{expand:%patch0}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho %{{expand:echo '}} %%%{{expand:%patch0}} ; echo '\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "literal percent plus live macro applies: {rules:?}"
+        );
+        // A `$'...'`/`$"..."` heredoc delimiter segment names
+        // the word, escapes decoded, composed with the
+        // segments around it.
+        for (opener, terminator) in [
+            ("cat <<$'EOF'", "EOF"),
+            ("cat <<$\"EOF\"", "EOF"),
+            ("cat <<$'EO'F", "EOF"),
+            ("cat <<$'EOF'X", "EOFX"),
+            ("cat <<''$'EOF'", "EOF"),
+            (r"cat <<$'\x45OF'", "EOF"),
+            ("cat <<$'%{expand:EOF}'", "EOF"),
+            (r"cat <<$'E\'OF'", "E'OF"),
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{opener}\n%patch0 -p1\n{terminator}\n%patch9 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{opener} opens a {terminator} heredoc: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_bound_plausible_judged_exotic_unjudgeable() {
+        // Bound contract: plausible spec shapes are judged
+        // exactly; exotic shell/macro composition that could
+        // carry an application is unjudgeable (skipped), never
+        // a silently wrong applied/not-applied verdict.
+        let assert_not_applied = |prep: &str| {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} is judged, not skipped"
+            );
+        };
+        let assert_applied = |prep: &str| {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} is judged applied, not skipped"
+            );
+        };
+        let assert_unjudgeable_spec = |spec: &str, label: &str| {
+            let rules = shape_rules(spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined")
+                    && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Warning, "patch-commented-out"),
+                "{label} is unjudgeable, not misjudged: {rules:?}"
+            );
+            assert!(
+                skipped_lines(spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{label} reports skipped"
+            );
+        };
+        let assert_unjudgeable = |prep: &str| {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            assert_unjudgeable_spec(&spec, prep);
+        };
+
+        // An escaped shell opener is literal text, in double
+        // quotes and out of them; the unescaped and
+        // double-escaped forms still run their command.
+        for prep in [
+            "echo \"\\$(%patch0)\"",
+            "echo \"a\\$(%patch0)b\" ; echo hi",
+            "echo \"\\<(%patch0)\"",
+            "echo \"\\>(%patch0)\"",
+            "echo \\$(%patch0)",
+            "echo \\${x:-%patch0}",
+            "echo ${x:-\"\\$(%patch0)\"}",
+        ] {
+            assert_not_applied(prep);
+        }
+        for prep in [
+            "echo \"$(%patch0)\"",
+            "echo \"\\\\$(%patch0)\"",
+            "echo \"\\\"$(%patch0)\\\"\"",
+            "echo ${x:-\"$(%patch0)\"}",
+        ] {
+            assert_applied(prep);
+        }
+
+        // `%%` is a literal percent in a quoted or attached
+        // patch-expansion token too: the named file is the
+        // literal `%{P:0}`, a hand application the scan
+        // cannot number, never Patch0 applied. A literal
+        // percent plus a live expansion still applies.
+        for prep in [
+            "patch -p1 < \"%%{P:0}\"",
+            "patch -p1 \"%%{P:0}\"",
+            "git apply \"%%{P:0}\"",
+            "patch -p1 < '%%{P:0}'",
+            "patch -p1 x\"%%{P:0}\"y",
+            "patch -p1 \"%%{PATCH0}\"",
+            "patch -p1 \"%%%%{P:0}\"",
+        ] {
+            assert_unjudgeable(prep);
+        }
+        assert_applied("patch -p1 \"%%%{P:0}\"");
+
+        // Arithmetic is expression text: a patch construct
+        // inside `$((...))`/`((...))` is exotic and
+        // unjudgeable, while arithmetic beside a real
+        // application judges exactly.
+        for prep in [
+            "echo $(( %patch0 ))",
+            "(( %patch0 ))",
+            "x=$(( %patch0 ))",
+            "echo $(( 1 ; %patch0 ))",
+            "a=( $(( %patch0 )) )",
+            "echo $(echo $(( %patch0 )))",
+            "echo $(( $(%patch0) + 1 ))",
+            "echo $(( %{P:0} ))",
+        ] {
+            assert_unjudgeable(prep);
+        }
+        for prep in [
+            "echo $((1 + 2)) ; %patch0 -p1",
+            "x=$((1 + 2)) ; %patch0 -p1",
+            "for ((i=0;i<1;i++)); do %patch0 -p1; done",
+            "((x = a << b))
+%patch0 -p1",
+            "echo \"$((1 << 2))\" ; %patch0 -p1",
+        ] {
+            assert_applied(prep);
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo echo $(( %patch0 ))\nPatch0: fix.patch\n%prep\n%setup -q\n"
+        );
+        assert_unjudgeable_spec(&spec, "arithmetic in a define body");
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo $(( %patch0 )); }}\n%setup -q\n"
+        );
+        assert_unjudgeable_spec(&spec, "arithmetic in a function body");
+
+        // A shell frame or comment inside a macro nested in
+        // a plain-quote segment is exotic composition:
+        // unjudgeable, never judged by segment machinery.
+        // The same constructs after the segment toggles off
+        // are ordinary expanded text and judge exactly.
+        for prep in [
+            "echo %{expand:echo '} %{expand:${x:-a;%patch0}} ; echo '",
+            "echo %{expand:echo '} %{expand:a=( %patch0 )} ; echo '",
+            "echo %{expand:echo '} %{expand:!(a;%patch0)} ; echo '",
+            "echo %{expand:echo '} %{expand:${x:-%patch0}} ; echo '",
+            "echo %(echo ') %{expand:echo '} %{expand:# foo} ; %patch0 -p1 ; echo '",
+        ] {
+            assert_unjudgeable(prep);
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%define foo %{{expand:echo '}} %{{expand:${{x:-a;%patch0}}}} ; echo '\nPatch0: fix.patch\n%prep\n%setup -q\n"
+        );
+        assert_unjudgeable_spec(&spec, "plain-nested shell frame in a define body");
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply() {{ echo %(echo ') %{{expand:echo '}} %{{expand:# foo}} ; %patch0 -p1 ; echo '\n}}\n%setup -q\n"
+        );
+        assert_unjudgeable_spec(&spec, "plain-nested comment in a function body");
+        assert_not_applied("echo %(echo ') %{expand:echo '} ${x:-a;%patch0} ; echo '");
+        assert_not_applied("echo %(echo ') %{expand:echo '} # foo ; %patch0 -p1");
+    }
+
+    #[test]
+    fn patch_commented_out_or_macro_mentioned_warns_not_errors() {
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-commented-out")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "commented application warns: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply_fix %patch0 -p1\n%prep\n%setup -q\n%apply_fix\n"
+        );
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.severity == Severity::Warning
+                    && finding.rule == "patch-macro-mentioned"
+                    && finding.message
+                        == "foo.spec: Patch0: fix.patch is applied only inside a macro definition"
+            }) && !findings
+                .iter()
+                .any(|finding| finding.rule == "patch-not-applied"),
+            "macro-mentioned application warns naming the macro definition: {findings:?}"
+        );
+        // Mentioned in both a macro definition and a shell
+        // function: one warning naming both contexts.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply_fix %patch0 -p1\n%prep\napply_fix() {{\n%patch0 -p1\n}}\n%setup -q\n"
+        );
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        let warnings: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| finding.rule == "patch-macro-mentioned")
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning voice: {findings:?}");
+        assert_eq!(
+            warnings[0].message,
+            "foo.spec: Patch0: fix.patch is applied only inside a macro definition or shell function",
+            "both contexts named: {findings:?}"
+        );
+        // The auto form inside a macro definition reads the same.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply_fix %autopatch -p1\n%prep\n%setup -q\n"
+        );
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.rule == "patch-macro-mentioned"
+                    && finding.message
+                        == "foo.spec: Patch0: fix.patch is applied only inside a macro definition"
+            }),
+            "macro auto form warns naming the macro definition: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn patchlist_patches_need_an_application() {
+        let head = format!("{PATCH_SPEC_HEAD}%description\nFoo.\n");
+        let spec = format!("{head}%patchlist\nfix.patch\nother.patch\n%prep\n%autosetup -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch", "other.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%patchlist with %autosetup applies: {rules:?}"
+        );
+        let spec = format!("{head}%patchlist\nfix.patch\nother.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch", "other.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%patchlist without application errors: {rules:?}"
+        );
+        let spec = format!(
+            "{head}%patchlist\nfix.patch\nother.patch\n%prep\n%setup -q\n%patch -P 0 -p1\n%patch -P 1 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch", "other.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "%patchlist entries take sequential numbers: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_macro_number_reports_skipped_not_error() {
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n%patch%{{n}} -p1\n");
+        let view = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), spec),
+            ("foo-1.0.tar.gz".to_string(), String::new()),
+            ("fix.patch".to_string(), String::new()),
+        ]);
+        let registry = ValidatorRegistry::new();
+        let findings = registry.run(&view, None, ValidationCtx::default());
+        assert!(
+            !findings.iter().any(|f| f.rule == "patch-not-applied"),
+            "a macro patch number cannot judge application: {findings:?}"
+        );
+        assert!(
+            registry
+                .skipped(&view, None, ValidationCtx::default())
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "the unjudged rule reports skipped"
+        );
+    }
+
+    #[test]
+    fn patches_positional_and_repeated_p_forms_apply() {
+        // rpm >= 4.18 positional numbers: `%patch 1` applies
+        // Patch1 (not Patch0), and several positionals apply each.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\nPatch2: c.patch\n%prep\n%setup -q\n%patch 1 -p1\n%patch 0 2 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch", "c.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "positional %patch numbers apply: {rules:?}"
+        );
+        // A positional number with no definition is undefined, and
+        // does not also claim Patch0.
+        let spec = format!("{PATCH_SPEC_HEAD}%prep\n%setup -q\n%patch 3 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-undefined"),
+            "positional %patch 3 with no Patch3 errors: {rules:?}"
+        );
+        // Repeated -P accumulates instead of overwriting.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n%patch -P0 -P 1 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "repeated -P accumulates: {rules:?}"
+        );
+        // %autopatch positional numbers apply exactly those, not
+        // every patch.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\nPatch2: c.patch\n%prep\n%setup -q\n%autopatch 1 2 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch", "c.patch"]);
+        let count = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+            .count();
+        assert_eq!(count, 1, "only Patch0 outside %autopatch 1 2: {rules:?}");
+        // A macro positional number cannot be judged.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n%patch %{{n}} -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "macro positional does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "macro positional reports skipped"
+        );
+    }
+
+    #[test]
+    fn patch_unjudgeable_shapes_warn_or_skip_not_error() {
+        // Each spec defines Patch0 and applies it only through a
+        // shape the scan cannot fully judge: a warning or a
+        // skipped line, never a patch-not-applied refusal.
+        for (label, spec, warning, skipped) in [
+            (
+                "define continuation",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() \\\n%patch0 -p1\n%prep\n%setup -q\n%apply\n"
+                ),
+                Some("patch-macro-mentioned"),
+                false,
+            ),
+            (
+                "define in script section",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n%define apply %patch0 -p1\n%apply\n"
+                ),
+                Some("patch-macro-mentioned"),
+                false,
+            ),
+            (
+                "define %{patches}",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %{{patches}}\n%prep\n%setup -q\n%apply\n"
+                ),
+                None,
+                true,
+            ),
+            (
+                "define macro number",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %patch%{{n}} -p1\n%prep\n%setup -q\n%apply\n"
+                ),
+                None,
+                true,
+            ),
+            (
+                "define autopatch",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %autopatch -p1\n%prep\n%setup -q\n%apply\n"
+                ),
+                Some("patch-macro-mentioned"),
+                false,
+            ),
+            (
+                "commented autosetup",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %autosetup -p1\n"),
+                Some("patch-commented-out"),
+                false,
+            ),
+            (
+                "commented autopatch",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %autopatch -p1\n"),
+                Some("patch-commented-out"),
+                false,
+            ),
+            (
+                "commented macro number",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %patch%{{n}} -p1\n"
+                ),
+                Some("patch-commented-out"),
+                false,
+            ),
+        ] {
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{label} does not refuse: {rules:?}"
+            );
+            // Exact mechanism: a warning shape warns and does
+            // not skip; a skipped shape skips and does not warn.
+            match warning {
+                Some(rule) => assert!(
+                    has_rule(&rules, Severity::Warning, rule),
+                    "{label} warns {rule}: {rules:?}"
+                ),
+                None => assert!(
+                    !has_rule(&rules, Severity::Warning, "patch-commented-out")
+                        && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned"),
+                    "{label} does not warn: {rules:?}"
+                ),
+            }
+            assert_eq!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                skipped,
+                "{label} skipped={skipped}"
+            );
+        }
+        // An %include in a script section hides definitions and
+        // applications alike: skipped, and an applied number the
+        // include may define is not undefined.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n%include patches.inc\n%patch3 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "script %include does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "script %include reports skipped"
+        );
+        // A commented %autopatch range covers only its range.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n# %autopatch -m 0 -M 0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-commented-out")
+                && has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "commented range warns in range, errors outside: {rules:?}"
+        );
+        // A macro-numbered definition hides which number it
+        // defines: an application may be it, so neither side
+        // refuses and the rule reports skipped.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch%{{n}}: fix.patch\n%prep\n%setup -q\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "macro-numbered definition does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "macro-numbered definition reports skipped"
+        );
+    }
+
+    #[test]
+    fn patch_number_overflow_is_unjudgeable_not_a_panic() {
+        // The highest u32 patch number plus a %patchlist entry:
+        // the list numbering cannot continue, reported skipped.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch4294967295: a.patch\n%description\nFoo.\n%patchlist\nb.patch\n%prep\n%autosetup -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "patchlist after Patch4294967295 does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "patchlist overflow reports skipped"
+        );
+        // A definition number beyond u32 is unjudgeable, not
+        // silently invisible.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch99999999999: fix.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "overflow definition does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "overflow definition reports skipped"
+        );
+        // An application number beyond u32 likewise, in both the
+        // attached and the -P spelling.
+        for prep in ["%patch99999999999 -p1", "%patch -P99999999999 -p1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} does not refuse: {rules:?}"
+            );
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_patchlist_entries_are_not_directives() {
+        // Conditionals inside %patchlist are directives, not
+        // entries: the entries under them take the sequential
+        // numbers and no file named %if/%endif is demanded.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\n%if 0%{{?suse_version}}\nfix.patch\n%else\nother.patch\n%endif\n%prep\n%setup -q\n%patch0 -p1\n%patch1 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch", "other.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined")
+                && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+            "conditional %patchlist entries number sequentially: {rules:?}"
+        );
+        // A trigger scriptlet ends a list section: its body is
+        // not list entries.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\nfix.patch\n%triggerin -- bar\necho triggered\n%prep\n%setup -q\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+            "%triggerin ends %patchlist: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn whitespace_before_the_colon_is_a_tag() {
+        // `Name : foo` is the same tag to rpm: no missing-tag
+        // refusal, the AUTO and rust-packaging rules see their
+        // values, and Source/Patch entries resolve.
+        let spec = "Name : foo\nVersion : AUTO\nSource0 : foo.tar.gz\nPatch0 : fix.patch\nBuildRequires : rust-packaging\n%prep\n%autosetup -p1\n";
+        let rules = shape_rules(spec, &["foo.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "spec-name-missing")
+                && !has_rule(&rules, Severity::Error, "spec-version-missing")
+                && has_rule(&rules, Severity::Error, "spec-version-auto")
+                && has_rule(&rules, Severity::Error, "buildrequires-rust-packaging")
+                && !has_rule(&rules, Severity::Error, "source-file-unreferenced")
+                && !has_rule(&rules, Severity::Error, "source-entry-unresolved")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "whitespace-before-colon tags read: {rules:?}"
+        );
+        let rules = shape_rules("Name : foo\nVersion : 1.0\n", &[]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "spec-name-missing")
+                && !has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "clean whitespace-before-colon shape: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_sibling_shapes_do_not_false_refuse() {
+        // A separate strip count is not a patch number: bare
+        // `%patch -p 1` is Patch0, `%autopatch -p 1` is all.
+        for prep in ["%patch -p 1", "%autopatch -p 1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // A commented `%autosetup -N` applies nothing even
+        // uncommented, so the refusal stands.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %autosetup -N -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "commented -N still refuses: {rules:?}"
+        );
+        // A macro body naming %{P:0} and a commented %{P:0} both
+        // warn instead of refusing.
+        for (label, spec, warning) in [
+            (
+                "define %{P:0}",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply patch %{{P:0}}\n%prep\n%setup -q\n%apply\n"
+                ),
+                "patch-macro-mentioned",
+            ),
+            (
+                "commented %{P:0}",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# patch %{{P:0}}\n"),
+                "patch-commented-out",
+            ),
+        ] {
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, warning)
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{label} warns {warning} not errors: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{label} warns, not skips"
+            );
+        }
+        // Macro and overflow %autopatch numbers report skipped.
+        for prep in ["%autopatch %{{n}} -p1", "%autopatch 99999999999 -p1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} does not refuse: {rules:?}"
+            );
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_clustered_short_options_apply() {
+        // A flag cluster ending in an argument-taking flag: the
+        // rest of the cluster, or the next token, is that flag's
+        // argument — never a positional patch number, and a `-P`
+        // at the end of a cluster still names its patch.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch1: fix.patch\n%prep\n%setup -q\n%patch -EP1 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "%patch -EP1 applies Patch1: {rules:?}"
+        );
+        for prep in ["%patch -Ep 1", "%patch -Eb 1", "%autopatch -qp 1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0, its argument is not a number: {rules:?}"
+            );
+        }
+        // A clustered range bound restricts %autopatch exactly
+        // like the separate spelling.
+        for prep in ["%autopatch -qm1 -p1", "%autopatch -vm1 -p1"] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n{prep}\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+            let count = rules
+                .iter()
+                .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+                .count();
+            assert_eq!(count, 1, "only Patch0 below {prep}: {rules:?}");
+        }
+        // %autosetup clusters read the same way: -N inside a
+        // cluster applies nothing, an argument swallowing the N
+        // does not.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -qN -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup -qN applies nothing: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -p1N\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup -p1N strip argument is not -N: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_macro_suffixed_number_is_unjudgeable() {
+        // Digits then a macro is still a macro patch number: the
+        // definition is unjudgeable with hidden definitions, so
+        // neither side refuses and the rule reports skipped.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch1%{{n}}: fix.patch\n%prep\n%setup -q\n%patch1 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-undefined")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "Patch1%{{n}}: definition does not refuse: {rules:?}"
+        );
+        assert!(
+            skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "Patch1%{{n}}: definition reports skipped"
+        );
+        // The application spelling likewise: %{P:1%{n}} names no
+        // judgeable number.
+        for prep in ["patch %{P:1%{n}}", "patch %{PATCH1%{n}}"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} does not refuse: {rules:?}"
+            );
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_punctuation_boundaries_warn_or_apply() {
+        // Shell punctuation around a bare application form is a
+        // token boundary: a macro body or comment naming it warns
+        // instead of refusing.
+        for (label, spec) in [
+            (
+                "define autopatch semicolon",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %autopatch; echo\n%prep\n%setup -q\n%apply\n"
+                ),
+            ),
+            (
+                "define autopatch parentheses",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply (%autopatch)\n%prep\n%setup -q\n%apply\n"
+                ),
+            ),
+            (
+                "define autopatch equals",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply=%autopatch\n%prep\n%setup -q\n%apply\n"
+                ),
+            ),
+            (
+                "define autopatch quoted",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply '%autopatch'\n%prep\n%setup -q\n%apply\n"
+                ),
+            ),
+        ] {
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{label} warns: {rules:?}"
+            );
+        }
+        for comment in ["# %autosetup;", "# %autopatch;", "# %patch;"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{comment}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-commented-out")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{comment} warns: {rules:?}"
+            );
+        }
+        // The same punctuation in a script section still applies.
+        for prep in ["%autopatch;", "(%patch0 -p1)", "%patch0;"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        let spec = format!("{PATCH_SPEC_HEAD}Patch1: fix.patch\n%prep\n%setup -q\n%patch 1;\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "%patch 1; applies Patch1: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_compound_shell_commands_apply_or_warn() {
+        // Attached shell punctuation ends the command, not the
+        // application: `%autopatch;echo` applies like
+        // `%autopatch`, in a script, a macro body, and a comment
+        // alike, and the command after the separator is not part
+        // of the application's option tail.
+        for prep in [
+            "%autopatch;echo",
+            "%autosetup;echo",
+            "%autopatch; echo done",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // `%patch 1;echo` applies Patch1, never Patch0.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch1: fix.patch\n%prep\n%setup -q\n%patch 1;echo\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "%patch 1;echo applies Patch1: {rules:?}"
+        );
+        // Compound script lines apply at every command position.
+        for (label, prep) in [
+            ("setup then patch", "%setup -q; %patch0 -p1"),
+            ("setup then autopatch", "%setup -q; %autopatch -p1"),
+            ("echo and patch", "echo done && %patch0 -p1"),
+            ("patch or true", "%patch0 -p1 || true"),
+            ("grouped patch", "{ %patch0 -p1; }"),
+            ("conditional patch", "if true; then %patch0 -p1; fi"),
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{label} applies Patch0: {rules:?}"
+            );
+        }
+        // Two applications on one compound line both apply.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n%patch0 -p1; %patch1 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined"),
+            "compound %patch0 and %patch1 both apply: {rules:?}"
+        );
+        // Macro and comment compound forms warn instead of refusing.
+        for (label, spec, warning) in [
+            (
+                "define autopatch attached",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %autopatch;echo\n%prep\n%setup -q\n%apply\n"
+                ),
+                "patch-macro-mentioned",
+            ),
+            (
+                "define compound patch",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply %setup -q; %patch0 -p1\n%prep\n%apply\n"
+                ),
+                "patch-macro-mentioned",
+            ),
+            (
+                "commented autosetup attached",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n# %autosetup;echo\n"
+                ),
+                "patch-commented-out",
+            ),
+            (
+                "commented compound patch",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n# %setup -q; %patch0 -p1\n"),
+                "patch-commented-out",
+            ),
+        ] {
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, warning)
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{label} warns: {rules:?}"
+            );
+        }
+        // A mention at no command position is not an application,
+        // and a comment tail names nothing.
+        for prep in ["echo %patch0", "%setup -q # %patch0"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // Attached separators after an option tail, pipes, and
+        // subshells read the same way, and a redirection file
+        // descriptor is not a positional number.
+        for prep in [
+            "%patch0 -p1;echo",
+            "%patch0|cat",
+            "(%patch0 -p1)",
+            "%patch 2>log",
+            "%autopatch 2>log",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        for prep in ["%patch -P1;echo", "%patch -P 1;echo", "%autopatch -m1;echo"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch1: fix.patch\n%prep\n%setup -q\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch1: {rules:?}"
+            );
+        }
+        // `-N` in the next command does not disable this one, and
+        // `-N` in this one still applies nothing.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup;echo -N\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup;echo -N applies Patch0: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -N;echo\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup -N;echo applies nothing: {rules:?}"
+        );
+        // Both commands of a macro body or comment warn.
+        for (label, spec, warning) in [
+            (
+                "define two patches",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%define apply %patch0 -p1; %patch1 -p1\n%prep\n%apply\n"
+                ),
+                "patch-macro-mentioned",
+            ),
+            (
+                "commented two patches",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n# %patch0 -p1; %patch1 -p1\n"
+                ),
+                "patch-commented-out",
+            ),
+        ] {
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, warning)
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{label} warns for both: {rules:?}"
+            );
+        }
+        // The next command's words are not option-tail positionals:
+        // `%autopatch -m 1; echo 0` still leaves Patch0 unapplied.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n%autopatch -m 1 -p1; echo 0\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        let count = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+            .count();
+        assert_eq!(count, 1, "only Patch0 below the compound range: {rules:?}");
+    }
+
+    #[test]
+    fn patch_quoted_and_redirected_forms_read_lexically() {
+        // A separator or comment character inside quotes or
+        // escaped is echo text, not a command boundary: the
+        // application after it is an argument and applies
+        // nothing.
+        for prep in [
+            "echo \"; %patch0\"",
+            "echo '; %autopatch'",
+            "echo \\; %patch0",
+            "echo \"# %patch0\"",
+            "echo ';' %patch0",
+            "echo done >%patch0",
+            "echo \"x\\\"; %patch0\"",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+        }
+        // The same characters quoted or escaped before a real
+        // separator do not hide the application after it, and a
+        // quoted application at command position still applies.
+        for prep in [
+            "echo '#'; %patch0 -p1",
+            "echo \";\"; %patch0 -p1",
+            "echo \\;; %patch0 -p1",
+            "echo 'x;y'; %autopatch -p1",
+            "'%patch0' -p1",
+            "\"%patch0\" -p1",
+            "echo 'x\\'; %patch0 -p1",
+            "echo \"a'b\"; %patch0 -p1",
+            "echo hi >&2; %patch0 -p1",
+            ">log %patch0 -p1",
+            "2>log %autopatch -p1",
+            "%patch0>>log",
+            "%patch>2",
+            "%patch <2",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{prep} applies Patch0: {rules:?}"
+            );
+        }
+        // A redirection target is consumed by its operator: a
+        // numeric, macro, or flag-shaped target is never a
+        // positional number, a range bound, or the `-N` flag.
+        for (label, spec, files) in [
+            (
+                "patch redirect numeric",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%patch >2\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "patch positional redirect numeric",
+                format!("{PATCH_SPEC_HEAD}Patch1: fix.patch\n%prep\n%patch 1 >2\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "autopatch redirect numeric",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%autopatch >2\n"
+                ),
+                vec!["foo-1.0.tar.gz", "a.patch", "b.patch"],
+            ),
+            (
+                "autopatch redirect macro",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%autopatch >%{{log}}\n"
+                ),
+                vec!["foo-1.0.tar.gz", "a.patch", "b.patch"],
+            ),
+            (
+                "autopatch redirect spaced macro",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autopatch > %{{log}}\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "autosetup redirect flag-shaped",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup >-N\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "autosetup redirect spaced flag-shaped",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup > -N\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "patch append and input redirects",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%patch >>log <input\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "autopatch fd dup redirect",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autopatch 2>&1\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "patch fd dup redirect",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%patch >&2\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+        ] {
+            let rules = shape_rules(&spec, &files);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined"),
+                "{label} applies: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &files)
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{label} is judgeable"
+            );
+        }
+        // A target after a range bound is not a positional
+        // number, and a real `-N` before a redirection still
+        // applies nothing.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: a.patch\nPatch1: b.patch\n%prep\n%setup -q\n%autopatch -m 1 >0\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "a.patch", "b.patch"]);
+        let count = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+            .count();
+        assert_eq!(
+            count, 1,
+            "only Patch0 below the redirected range: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%autosetup -N >log\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%autosetup -N >log applies nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_continuations_join_by_section() {
+        // A generic script continuation joins the next line as
+        // an argument to the previous command: no patch runs.
+        for prep in [
+            "echo applying \\\n%patch0 -p1",
+            "%setup -q \\\n%patch0 -p1",
+            "# echo \\\n%patch0 -p1",
+            "echo applying \\\n%autopatch -p1",
+            "echo \"applying\n%patch0 -p1\"",
+            "echo 'applying\n%patch0 -p1'",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep:?} applies nothing: {rules:?}"
+            );
+        }
+        // An escaped backslash is not a continuation, and a
+        // commented application continued onto its flags still
+        // warns as a deliberate disable.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho applying \\\\\n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "escaped backslash does not join: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n# %patch0 \\\n-p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-commented-out")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "continued commented application warns: {rules:?}"
+        );
+        // A macro body continuation joins the same way, so an
+        // application continued onto an echo line is not a
+        // macro mention; a definition continued onto its body
+        // still warns.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() %{{expand:\necho \\\n%patch0 -p1\n}}\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Warning, "patch-macro-mentioned"),
+            "macro body echo continuation mentions nothing: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply \\\n%patch0 -p1\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "continued definition warns: {rules:?}"
+        );
+        // Preamble, prose, and list continuations never swallow
+        // the next definition, section, or entry.
+        for (label, spec, files) in [
+            (
+                "preamble tag continuation",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: a.patch \\\nPatch1: b.patch\n%prep\n%patch0 -p1\n%patch1 -p1\n"
+                ),
+                vec!["foo-1.0.tar.gz", "a.patch", "b.patch"],
+            ),
+            (
+                "preamble comment continuation",
+                format!("{PATCH_SPEC_HEAD}# %patch0 \\\nPatch0: fix.patch\n%prep\n%patch0 -p1\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "prose continuation",
+                format!(
+                    "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%description\nFoo \\\n%prep\n%patch0 -p1\n"
+                ),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "patchlist entry continuation",
+                format!(
+                    "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\na.patch \\\nb.patch\n%prep\n%autosetup -p1\n"
+                ),
+                vec!["foo-1.0.tar.gz", "a.patch", "b.patch"],
+            ),
+            (
+                "preamble apostrophe continuation",
+                format!(
+                    "{PATCH_SPEC_HEAD}Summary: don't \\\nPatch0: fix.patch\n%prep\n%patch0 -p1\n"
+                ),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "script comment apostrophe",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n# don't\n%patch0 -p1\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+            (
+                "section directive continuation",
+                format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep \\\n%patch0 -p1\n"),
+                vec!["foo-1.0.tar.gz", "fix.patch"],
+            ),
+        ] {
+            let rules = shape_rules(&spec, &files);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "patch-undefined")
+                    && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+                "{label} swallows nothing: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macro_numbered_definitions_reference_their_files() {
+        // A macro patch/source number cannot be judged, but the
+        // definition still names its file: the registry must not
+        // refuse the file as unreferenced.
+        for definition in ["Patch%{n}: fix.patch", "Patch1%{n}: fix.patch"] {
+            let spec = format!("{PATCH_SPEC_HEAD}{definition}\n%prep\n%setup -q\n%patch0 -p1\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-undefined")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "source-file-unreferenced")
+                    && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+                "{definition} references fix.patch at registry level: {rules:?}"
+            );
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{definition} reports skipped"
+            );
+        }
+        for definition in ["Source%{n}: extra.tar.gz", "Source1%{n}: extra.tar.gz"] {
+            let spec = format!("{PATCH_SPEC_HEAD}{definition}\n%prep\n%setup -q\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "extra.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "source-file-unreferenced")
+                    && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+                "{definition} references extra.tar.gz at registry level: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patchlist_directives_and_trans_scriptlets() {
+        // Parser directives inside %patchlist are not entries:
+        // %dnl discards its line, %undefine/%bcond_with name no
+        // file.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\n%dnl fix.patch\n%undefine fix\n%bcond_with fix\nfix.patch\n%prep\n%setup -q\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !has_rule(&rules, Severity::Error, "patch-undefined")
+                && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+            "directives in %patchlist are not entries: {rules:?}"
+        );
+        // A trans scriptlet ends a list section like a trigger
+        // scriptlet: its body is not list entries.
+        for section in [
+            "%preuntrans",
+            "%postuntrans",
+            "%trigger",
+            "%sepolicy",
+            "%end",
+        ] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\nfix.patch\n{section}\necho done\n%prep\n%setup -q\n%patch0 -p1\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+                "{section} ends %patchlist: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_shape_name_and_version_errors() {
+        let rules = shape_rules("Version: 1.0\nSource0: foo.tar.gz\n", &["foo.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-name-missing"),
+            "{rules:?}"
+        );
+        let rules = shape_rules("Name:\nVersion: 1.0\n", &[]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-name-missing"),
+            "empty Name: {rules:?}"
+        );
+        let rules = shape_rules("Name: foo\nSource0: foo.tar.gz\n", &["foo.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "{rules:?}"
+        );
+        let rules = shape_rules("Name: foo\nVersion:\n", &[]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "empty Version: {rules:?}"
+        );
+        let rules = shape_rules("Name: foo\nVersion: 1.0-rc1\n", &[]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-version-dash"),
+            "{rules:?}"
+        );
+        let rules = shape_rules("Name: foo\nVersion: 1.0\n", &[]);
+        for rule in [
+            "spec-name-missing",
+            "spec-version-missing",
+            "spec-version-dash",
+        ] {
+            assert!(
+                !has_rule(&rules, Severity::Error, rule),
+                "clean shape: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_version_auto_needs_the_version_script() {
+        let spec = "Name: foo\nVersion: AUTO\nSource0: foo.tar.gz\n";
+        let rules = shape_rules(spec, &["foo.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-version-auto"),
+            "AUTO without get_version_number.sh errors: {rules:?}"
+        );
+        // The legit AUTO package: the script the rule requires must
+        // not itself be refused as unreferenced.
+        let rules = shape_rules(spec, &["foo.tar.gz", "get_version_number.sh"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "spec-version-auto")
+                && !has_rule(&rules, Severity::Error, "source-file-unreferenced"),
+            "AUTO with its script passes: {rules:?}"
+        );
+        for exempt in ["config-dist.sh", "get_release_number.sh", "check-build.sh"] {
+            let rules = shape_rules(
+                "Name: foo\nVersion: 1.0\nSource0: foo.tar.gz\n",
+                &["foo.tar.gz", exempt],
+            );
+            assert!(
+                !has_rule(&rules, Severity::Error, "source-file-unreferenced"),
+                "{exempt} needs no Source: line: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_version_macro_warns_unless_downgrade_errors() {
+        let rules = shape_rules("Name: foo\nVersion: %{upstream_version}\n", &[]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "spec-version-macro"),
+            "macro Version warns: {rules:?}"
+        );
+        // Release target with a matched base: the downgrade
+        // validator errors on the macro, so no second voice.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: %{upstream_version}\n".to_string(),
+        )]);
+        let base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\n".to_string(),
+        )]);
+        let ctx = ValidationCtx {
+            target_kind: Some(TargetKind::Release),
+            ..ValidationCtx::default()
+        };
+        let findings = ValidatorRegistry::new().run(&new, Some(&base), ctx);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "version-downgrade" && f.severity == Severity::Error),
+            "downgrade errors on the macro: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule == "spec-version-macro"),
+            "no duplicate macro warning: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_packaging_buildrequires_errors() {
+        for line in [
+            "BuildRequires: rust-packaging",
+            "BuildRequires: rust-packaging >= 1",
+            "BuildRequires: cargo-packaging rust-packaging",
+            "BuildRequires: rust-packaging>=1",
+            "BuildRequires: rust-packaging=1",
+            "BuildRequires: rust-packaging<2",
+            "BuildRequires: (rust-packaging or cargo-packaging)",
+            "BuildRequires: (rust-packaging>=1 or cargo-packaging)",
+            "BuildRequires: rust-packaging,cargo-packaging",
+        ] {
+            let spec = format!("Name: foo\nVersion: 1.0\n{line}\n");
+            let rules = shape_rules(&spec, &[]);
+            assert!(
+                has_rule(&rules, Severity::Error, "buildrequires-rust-packaging"),
+                "{line} errors: {rules:?}"
+            );
+        }
+        for line in [
+            "BuildRequires: cargo-packaging",
+            "BuildRequires: rust-packaging-foo",
+            "BuildRequires: my-rust-packaging",
+            "BuildRequires: (rust-packaging-foo or cargo-packaging)",
+            "BuildRequires: rust-packagingfoo>=1",
+        ] {
+            let spec = format!("Name: foo\nVersion: 1.0\n{line}\n");
+            let rules = shape_rules(&spec, &[]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "buildrequires-rust-packaging"),
+                "{line} passes: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_filenames_error() {
+        for name in [
+            "bad name.tar.gz",
+            "-evil.patch",
+            "a;b.tar.gz",
+            "a|b",
+            "a$b",
+            "a(b).tar.gz",
+            "a*b",
+            "a?b",
+            "a{b}",
+            "a\\b",
+            "a#b",
+            "a!b",
+            "a/b",
+            "a\u{1b}b",
+        ] {
+            let rules = shape_rules(
+                "Name: foo\nVersion: 1.0\nSource0: foo.tar.gz\n",
+                &["foo.tar.gz", name],
+            );
+            assert!(
+                has_rule(&rules, Severity::Error, "invalid-filename"),
+                "{name} is invalid: {rules:?}"
+            );
+        }
+        let rules = shape_rules(
+            "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n",
+            &["foo-1.0.tar.gz", "_service:download_files:foo.tar.gz"],
+        );
+        assert!(
+            !has_rule(&rules, Severity::Error, "invalid-filename"),
+            "ordinary and service names pass: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn http_urls_warn_without_a_downloader() {
+        for spec in [
+            "Name: foo\nVersion: 1.0\nSource0: http://example.com/foo-1.0.tar.gz\n",
+            "Name: foo\nVersion: 1.0\nURL: http://example.com/foo\nSource0: foo-1.0.tar.gz\n",
+            "Name: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\nPatch0: http://example.com/fix.patch\n%prep\n%autosetup\n",
+            "Name: foo\nVersion: 1.0\nSource0: HTTP://example.com/foo-1.0.tar.gz\n",
+        ] {
+            let rules = shape_rules(spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "source-url-http"),
+                "http warns with no downloader ctx: {spec} {rules:?}"
+            );
+        }
+        let rules = shape_rules(
+            "Name: foo\nVersion: 1.0\nURL: https://example.com/foo\nSource0: https://example.com/foo-1.0.tar.gz\n",
+            &["foo-1.0.tar.gz"],
+        );
+        assert!(
+            !has_rule(&rules, Severity::Warning, "source-url-http"),
+            "https passes: {rules:?}"
+        );
+    }
+    #[test]
+    fn buildsystem_tag_alone_does_not_override_explicit_prep() {
+        // Explicit %prep without %buildsystem_prep/%autopatch:
+        // the tag generates nothing, the patch never applies.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}BuildSystem: cmake\nPatch0: fix.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "explicit %prep overrides BuildSystem auto-apply: {rules:?}"
+        );
+        // No %prep at all: the generated prep applies patches.
+        let spec = format!("{PATCH_SPEC_HEAD}BuildSystem: cmake\nPatch0: fix.patch\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "generated prep applies: {rules:?}"
+        );
+        assert!(
+            !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                .iter()
+                .any(|line| line.contains("patches-applied")),
+            "generated prep is judged, not skipped"
+        );
+    }
+
+    #[test]
+    fn patch_expansion_in_echo_or_comment_applies_nothing() {
+        for prep in [
+            "echo \"%{P:0}\"",
+            "echo %{P:0}",
+            "echo \"%{patches}\"",
+            "%setup -q # patch %{P:0}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} applies nothing: {rules:?}"
+            );
+            assert!(
+                !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} is judged, not skipped"
+            );
+        }
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%setup -q\npatch %{{P:0}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "hand patch of %{{P:0}} applies: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn macro_body_shell_braces_do_not_exit_the_macro() {
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() %{{expand:\necho ${{HOME}}\n{{ echo hi; }}\nawk '{{print}}' file\n%patch0 -p1\n}}\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "shell braces keep the macro body open: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn spec_tags_in_prose_or_comments_do_not_count() {
+        let spec = "Source0: foo.tar.gz\n%description\nName: foo\nVersion: 1.0\nPatch0: fix.patch\nBuildRequires: rust-packaging\n";
+        let rules = shape_rules(spec, &["foo.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-name-missing")
+                && has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "prose Name:/Version: satisfy nothing: {rules:?}"
+        );
+        assert!(
+            !has_rule(&rules, Severity::Error, "buildrequires-rust-packaging"),
+            "prose BuildRequires: is not a tag: {rules:?}"
+        );
+        assert!(
+            has_rule(&rules, Severity::Error, "source-file-unreferenced")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "prose Patch0: references nothing: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}# BuildRequires: rust-packaging\n# Patch0: fix.patch\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "buildrequires-rust-packaging")
+                && has_rule(&rules, Severity::Error, "source-file-unreferenced"),
+            "commented tags are not tags: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn bcond_directive_in_lists_is_not_an_entry() {
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nFoo.\n%patchlist\n%bcond fix 1\nfix.patch\n%prep\n%patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "source-entry-unresolved")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "%bcond in %patchlist names no file: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}%description\nFoo.\n%sourcelist\n%bcond extra 1\nextra.tar.gz\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "extra.tar.gz"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+            "%bcond in %sourcelist names no file: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn empty_numbered_definitions_error_like_bare() {
+        // Empty Patch0: is an unresolved entry and a patch
+        // that never applies; empty Source0: is unresolved.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0:\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "source-entry-unresolved")
+                && has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "empty Patch0: errors unresolved + not-applied: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Source0:\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "source-entry-unresolved"),
+            "empty Source0: errors unresolved: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn non_numeric_patch_positionals_report_skipped() {
+        for prep in ["%patch foo", "%patch $n", "%patch -1", "%autopatch foo"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "{prep} cannot be judged, not refused: {rules:?}"
+            );
+            assert!(
+                skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn define_open_quote_continuation_joins() {
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply \"echo hi\nthere\"; %patch0 -p1\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "open-quote define continuation joins: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn continuation_splice_is_shell_exact() {
+        // Backslash-newline vanishes: a mid-token splice applies.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%pat\\\nch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "mid-token continuation applies: {rules:?}"
+        );
+        // Backslash-space is an escaped space, not a continuation:
+        // the next line is its own command.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\necho foo\\ \n%patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "backslash-space swallows nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn http_url_indented_and_subpackage_warn() {
+        let spec =
+            "Name: foo\nVersion: 1.0\n  URL: http://example.com/foo\nSource0: foo-1.0.tar.gz\n";
+        let rules = shape_rules(spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "source-url-http"),
+            "indented URL: warns: {rules:?}"
+        );
+        let spec = "Name: foo\nVersion: 1.0\nURL: https://example.com/foo\nSource0: foo-1.0.tar.gz\n%package sub\nURL: http://example.com/sub\n";
+        let rules = shape_rules(spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "source-url-http"),
+            "subpackage URL: warns: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn heredoc_and_function_bodies_do_not_apply() {
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ncat <<EOF\n%patch0 -p1\nEOF\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "heredoc text applies nothing: {rules:?}"
+        );
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply_fix() {{\n%patch0 -p1\n}}\n%setup -q\n"
+        );
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.severity == Severity::Warning
+                    && finding.rule == "patch-macro-mentioned"
+                    && finding.message
+                        == "foo.spec: Patch0: fix.patch is applied only inside a shell function"
+            }) && !findings
+                .iter()
+                .any(|finding| finding.rule == "patch-not-applied"),
+            "uncalled function body warns naming the shell function: {findings:?}"
+        );
+        // The auto form inside a shell function reads the same.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\napply_fix() {{\n%autopatch -p1\n}}\n%setup -q\n"
+        );
+        let findings = shape_findings(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            findings.iter().any(|finding| {
+                finding.rule == "patch-macro-mentioned"
+                    && finding.message
+                        == "foo.spec: Patch0: fix.patch is applied only inside a shell function"
+            }),
+            "function auto form warns naming the shell function: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn env_prefix_and_macro_conditional_applications() {
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\nFOO=1 %patch0 -p1\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "env-prefixed application applies, no skipped: {rules:?}"
+        );
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%{{?with_foo:%patch0 -p1}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "macro-conditional application reports skipped: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn braced_and_hand_patch_forms() {
+        for prep in ["%{patch0} -p1", "%{autopatch} -p1", "%{expand:%patch0} -p1"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies, no skipped: {rules:?}"
+            );
+        }
+        for prep in ["patch -p1 < fix.patch", "patch -p1 fix.patch"] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped, not refused: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_findings_report_once() {
+        // Commented and macro-mentioned: one warning voice.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply_fix %patch0 -p1\n%prep\n# %patch0 -p1\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        let warnings = rules
+            .iter()
+            .filter(|(sev, _)| *sev == Severity::Warning)
+            .count();
+        assert_eq!(warnings, 1, "one warning for one patch: {rules:?}");
+        // Duplicate Patch0: definitions: one not-applied error.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\nPatch0: fix.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        let errors = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Error && *rule == "patch-not-applied")
+            .count();
+        assert_eq!(errors, 1, "duplicate definition, one error: {rules:?}");
+        // Identical http sources: one warning.
+        let spec = "Name: foo\nVersion: 1.0\nSource0: http://example.com/foo.tar.gz\nSource1: http://example.com/foo.tar.gz\n";
+        let rules = shape_rules(spec, &["foo.tar.gz"]);
+        let warnings = rules
+            .iter()
+            .filter(|(sev, rule)| *sev == Severity::Warning && *rule == "source-url-http")
+            .count();
+        assert_eq!(warnings, 1, "identical http sources warn once: {rules:?}");
+    }
+
+    #[test]
+    fn spec_less_set_reports_skipped_and_invalid_once() {
+        let view = EffectivePackage::new(vec![("bad name.patch".to_string(), String::new())]);
+        let registry = ValidatorRegistry::new();
+        let findings = registry.run(&view, None, ValidationCtx::default());
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .count(),
+            1,
+            "invalid name is the only error: {findings:?}"
+        );
+        let skipped = registry.skipped(&view, None, ValidationCtx::default());
+        for rule in ["patches-applied", "spec-shape", "source-urls"] {
+            assert!(
+                skipped.iter().any(|line| line.contains(rule)),
+                "spec-less set reports {rule} skipped: {skipped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn downgrade_guard_suppresses_missing_auto_and_dash_voices() {
+        for (new_version, suppressed) in [
+            (None, "spec-version-missing"),
+            (Some("AUTO"), "spec-version-auto"),
+            (Some("0.9-rc1"), "spec-version-dash"),
+        ] {
+            let version_line = new_version
+                .map(|version| format!("Version: {version}\n"))
+                .unwrap_or_default();
+            let new = EffectivePackage::new(vec![(
+                "foo.spec".to_string(),
+                format!("Name: foo\n{version_line}"),
+            )]);
+            let base = EffectivePackage::new(vec![(
+                "foo.spec".to_string(),
+                "Name: foo\nVersion: 1.0\n".to_string(),
+            )]);
+            let ctx = ValidationCtx {
+                target_kind: Some(TargetKind::Release),
+                ..ValidationCtx::default()
+            };
+            let findings = ValidatorRegistry::new().run(&new, Some(&base), ctx);
+            assert!(
+                findings.iter().any(|f| f.rule == "version-downgrade"),
+                "downgrade voices {new_version:?}: {findings:?}"
+            );
+            assert!(
+                !findings.iter().any(|f| f.rule == suppressed),
+                "no second {suppressed} voice: {findings:?}"
+            );
+        }
+        // An epoch drop is a downgrade even with a newer dashed
+        // version: the dash voice stays quiet there too.
+        let new = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0-rc1\nRelease: 1\n".to_string(),
+        )]);
+        let base = EffectivePackage::new(vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nEpoch: 1\nVersion: 1.0\nRelease: 1\n".to_string(),
+        )]);
+        let ctx = ValidationCtx {
+            target_kind: Some(TargetKind::Release),
+            ..ValidationCtx::default()
+        };
+        let findings = ValidatorRegistry::new().run(&new, Some(&base), ctx);
+        assert!(
+            findings.iter().any(|f| f.rule == "version-downgrade"),
+            "epoch drop voices downgrade: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule == "spec-version-dash"),
+            "no second dash voice on epoch drop: {findings:?}"
+        );
+        // On an epoch+version tie the release decides the
+        // suppression exactly as it decides the guard: a
+        // concrete release drop or a missing release is the
+        // guard's error alone, while identical or differing
+        // macro spellings and the build-counter placeholder
+        // claim no ordering, so the dash voice stands.
+        for (new_release, base_release, guard_errors) in [
+            (Some("1"), Some("2"), true),
+            (None, Some("1"), true),
+            (Some(""), Some("1"), true),
+            (Some("0%{?dist}"), Some("0%{?dist}"), false),
+            (Some("0%{?dist}"), Some("1%{?dist}"), false),
+            (Some("<CI_CNT>.<B_CNT>"), Some("1"), false),
+            (Some("1"), Some("<CI_CNT>.<B_CNT>"), false),
+            (Some("2"), Some("1"), false),
+        ] {
+            let spec = |release: Option<&str>| {
+                let release_line = release
+                    .map(|release| format!("Release: {release}\n"))
+                    .unwrap_or_default();
+                EffectivePackage::new(vec![(
+                    "foo.spec".to_string(),
+                    format!("Name: foo\nVersion: 1.0-rc1\n{release_line}"),
+                )])
+            };
+            let findings =
+                ValidatorRegistry::new().run(&spec(new_release), Some(&spec(base_release)), ctx);
+            assert_eq!(
+                findings.iter().any(|f| f.rule == "version-downgrade"),
+                guard_errors,
+                "guard voice for {new_release:?} vs {base_release:?}: {findings:?}"
+            );
+            assert_eq!(
+                findings.iter().any(|f| f.rule == "spec-version-dash"),
+                !guard_errors,
+                "dash voice for {new_release:?} vs {base_release:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentialed_http_source_redacts_in_warning() {
+        let spec =
+            "Name: foo\nVersion: 1.0\nSource0: http://user:secretpass@example.com/foo.tar.gz\n";
+        let view = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), spec.to_string()),
+            ("foo.tar.gz".to_string(), String::new()),
+        ]);
+        let findings = ValidatorRegistry::new().run(&view, None, ValidationCtx::default());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "source-url-http" && !f.message.contains("secretpass")),
+            "credentialed http warning redacts: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn multiple_unjudgeable_reasons_all_report() {
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n%patch%{{n}} -p1\n%include patches.inc\n"
+        );
+        let skipped = skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        let patch_skips: Vec<&String> = skipped
+            .iter()
+            .filter(|line| line.contains("patches-applied"))
+            .collect();
+        assert_eq!(patch_skips.len(), 2, "both reasons report: {skipped:?}");
+        assert!(
+            patch_skips
+                .iter()
+                .any(|line| line.contains("macro patch number"))
+                && patch_skips.iter().any(|line| line.contains("%include")),
+            "exact unjudgeable reasons: {skipped:?}"
+        );
+    }
+    #[test]
+    fn brace_expansion_in_macro_body_keeps_body_open() {
+        for body in ["echo {a,b}", "echo {1..3}", "if true; then echo {a,b}; fi"] {
+            let spec = format!(
+                "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() %{{expand:\n{body}\n%patch0 -p1\n}}\n%prep\n%setup -q\n"
+            );
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "brace expansion {body:?} keeps macro body open: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_applying_commands_record_no_patch_expansion() {
+        for prep in [
+            "cat %{P:0}",
+            "head %{P:0}",
+            "tail %{P:0}",
+            "grep foo %{P:0}",
+            "test -f %{P:0}",
+            "[ -f %{P:0} ]",
+            "true %{P:0}",
+            ": %{P:0}",
+            "ls %{P:0}",
+            "stat %{P:0}",
+            "md5sum %{P:0}",
+            "cp %{P:0} .",
+            "mv %{P:0} x.patch",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies nothing and skips nothing: {rules:?}"
+            );
+        }
+        // An unknown command consuming the expansion cannot be
+        // judged: skipped, never a silent pass or a refusal.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\nmytool %{{P:0}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "unknown command reports skipped: {rules:?}"
+        );
+        // git apply is a hand application: expansion applies,
+        // filename reports skipped.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ngit apply %{{P:0}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "git apply expansion applies: {rules:?}"
+        );
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\ngit apply fix.patch\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "git apply by filename reports skipped: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn heredoc_false_openers_swallow_nothing() {
+        for prep in [
+            "echo \"<<EOF\"\n%patch0 -p1",
+            "echo '<<EOF'\n%patch0 -p1",
+            "%setup -q # <<EOF\n%patch0 -p1",
+            "x=$((a << EOF))\n%patch0 -p1",
+            "cat <<EOF-1\ntext\nEOF-1\n%patch0 -p1",
+            "cat <<'E.O.F'\ntext\nE.O.F\n%patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "heredoc form {prep:?} swallows no application: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_definition_forms_warn() {
+        for prep in [
+            "function apply_fix {\n%patch0 -p1\n}",
+            "function apply_fix() {\n%patch0 -p1\n}",
+            "apply_fix()\n{\n%patch0 -p1\n}",
+            "apply_fix() (\n%patch0 -p1\n)",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n%setup -q\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                    && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+                "function form {prep:?} warns: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn braced_args_inside_and_nested_expand_apply() {
+        for prep in [
+            "%{autopatch -p1}",
+            "%{expand:%autopatch -p1}",
+            "%{patch0 -p1}",
+            "%{expand:%patch0 -p1}",
+            "%{expand:%{expand:%patch0}} -p1",
+            "%{expand: %patch0 -p1}",
+            "%{buildsystem_prep}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies with no skipped: {rules:?}"
+            );
+        }
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%define apply() %{{expand:%{{expand:%patch0}}}}\n%prep\n%setup -q\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Warning, "patch-macro-mentioned")
+                && !has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "nested expand in define body warns: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn patch_path_and_prefix_forms() {
+        for prep in [
+            "/usr/bin/patch -p1 < fix.patch",
+            "./patch -p1 < fix.patch",
+            "command patch -p1 < fix.patch",
+            "sudo patch -p1 < fix.patch",
+            "env patch -p1 < fix.patch",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} reports skipped hand patch: {rules:?}"
+            );
+        }
+        for prep in [
+            "command %patch0 -p1",
+            "command -p %patch0 -p1",
+            "sudo %patch0 -p1",
+            "env FOO=1 %patch0 -p1",
+            "command FOO=1 %patch0 -p1",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies: {rules:?}"
+            );
+        }
+        // The canonical redirected expansion applies.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\npatch -p1 < %{{P:0}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "patch < expansion applies: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn non_applying_patch_forms_record_no_expansion() {
+        // A dry-run/reverse/check/stat/help form, an output
+        // redirection target, and `%autosetup -N` apply
+        // nothing: the expansion in them is not an application
+        // and no skipped line excuses it.
+        for prep in [
+            "patch --dry-run -p1 < %{P:0}",
+            "patch -R -p1 < %{P:0}",
+            "patch --reverse -p1 %{P:0}",
+            "patch --help %{P:0}",
+            "patch -v %{P:0}",
+            "patch -vp1 %{P:0}",
+            "git apply --check %{P:0}",
+            "git apply -R %{P:0}",
+            "git apply --stat %{P:0}",
+            "git am --abort %{P:0}",
+            "quilt push --dry-run %{P:0}",
+            "%autosetup -N %{P:0}",
+            "patch -p1 > %{P:0}",
+            "patch -p1 2> %{P:0}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies nothing and skips nothing: {rules:?}"
+            );
+        }
+        // `quilt import` registers the patch in the series; it
+        // does not apply it, so it reports skipped, never a
+        // silent pass and never a refusal.
+        let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\nquilt import %{{P:0}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "quilt import reports skipped: {rules:?}"
+        );
+        // A macro-conditional expansion cannot be judged: the
+        // conditional may not hold, so it reports skipped with
+        // the conditional reason, never applied.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\npatch -p1 < %{{?with_x:%{{P:0}}}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("macro-conditional")),
+            "conditional expansion reports skipped: {rules:?}"
+        );
+        // Multibyte text inside a macro conditional is read
+        // without slicing inside a character: the conditional
+        // still cannot be judged and reports skipped.
+        let spec =
+            format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\npatch -p1 < %{{?with_x:\u{e9}}}\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "multibyte conditional reports skipped: {rules:?}"
+        );
+        // A multibyte character before the patch expansion
+        // inside the conditional still reads as conditional.
+        let spec = format!(
+            "{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\npatch -p1 < %{{?with_x:\u{e9}%{{P:0}}}}\n"
+        );
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "patch-not-applied")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("macro-conditional")),
+            "multibyte before conditional expansion reports skipped: {rules:?}"
+        );
+        // Parenthesised text inside the conditional does not
+        // close it: a `)` closes only a `%(` opener, never the
+        // `%{` conditional, so the expansion after it is still
+        // conditional and reports skipped, never applied. The
+        // mirror holds for a `}` inside a nested `%(`.
+        for prep in [
+            "patch -p1 < %{?with_x:(foo)%{P:0}}",
+            "patch -p1 < %{?with_x:%(echo })%{P:0}}",
+            // A plain brace group inside the conditional does
+            // not close it either: rpm counts plain braces
+            // inside `%{}`, so the expansion stays conditional.
+            "patch -p1 < %{?with_x:{foo}%{P:0}}",
+            // A plain opener matching an ancestor delimiter
+            // counts too: rpm counts a plain `{` anywhere
+            // inside `%{}`, even nested in `%()`, so the `}`
+            // after `foo` balances it and the expansion stays
+            // conditional. Two plain openers need both
+            // closers before the conditional can end.
+            "patch -p1 < %{?with_x:%(echo {)foo}%{P:0}}",
+            "patch -p1 < %{?with_x:%(echo {{)foo}}%{P:0}}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("macro-conditional")),
+                "{prep} conditional expansion reports skipped: {rules:?}"
+            );
+        }
+        // An expansion naming an option value (output file,
+        // directory) is not the patch being applied; the hand
+        // application by filename still reports skipped.
+        for prep in [
+            "patch -p1 -o %{P:0} < fix.patch",
+            "patch -p1 --output=%{P:0} < fix.patch",
+            "git apply --directory=%{P:0} fix.patch",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} option value applies nothing, hand form skips: {rules:?}"
+            );
+        }
+        // The clear applying forms still apply.
+        for prep in [
+            "patch -p1 %{P:0}",
+            "patch -p1 --input=%{P:0}",
+            "git apply %{P:0}",
+            "quilt push %{P:0}",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}Patch0: fix.patch\n%prep\n{prep}\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "patch-not-applied")
+                    && !skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                        .iter()
+                        .any(|line| line.contains("patches-applied")),
+                "{prep} applies: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn comment_only_tag_values_name_nothing() {
+        let spec = "Name: # foo\nVersion: # 1.0\nSource0: foo-1.0.tar.gz\n";
+        let rules = shape_rules(spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-name-missing")
+                && has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "comment-only Name/Version read missing: {rules:?}"
+        );
+        // A comment-only BuildSystem: generates no prep section.
+        let spec = format!("{PATCH_SPEC_HEAD}BuildSystem: # cmake\nPatch0: fix.patch\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "patch-not-applied"),
+            "comment-only BuildSystem applies nothing: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn trailing_comment_names_no_build_requirement() {
+        for line in [
+            "BuildRequires: foo # rust-packaging",
+            "BuildRequires: # rust-packaging",
+            "BuildRequires: foo#bar # rust-packaging",
+        ] {
+            let spec = format!("{PATCH_SPEC_HEAD}{line}\n%prep\n%setup -q\n");
+            let rules = shape_rules(&spec, &["foo-1.0.tar.gz"]);
+            assert!(
+                !has_rule(&rules, Severity::Error, "buildrequires-rust-packaging"),
+                "{line} fires nothing: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_first_tag_is_not_invisible() {
+        let spec = "Name: foo\nVersion:\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n";
+        let rules = shape_rules(spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-version-missing"),
+            "empty first Version: errors: {rules:?}"
+        );
+        let spec = "Name:\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n";
+        let rules = shape_rules(spec, &["foo-1.0.tar.gz"]);
+        assert!(
+            has_rule(&rules, Severity::Error, "spec-name-missing"),
+            "empty first Name: errors: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn bare_macro_numbered_definition_reports_skipped() {
+        let spec = format!("{PATCH_SPEC_HEAD}%define n 0\nPatch%n: fix.patch\n%prep\n%setup -q\n");
+        let rules = shape_rules(&spec, &["foo-1.0.tar.gz", "fix.patch"]);
+        assert!(
+            !has_rule(&rules, Severity::Error, "source-file-unreferenced")
+                && skipped_lines(&spec, &["foo-1.0.tar.gz", "fix.patch"])
+                    .iter()
+                    .any(|line| line.contains("patches-applied")),
+            "Patch%n: references its file and reports skipped: {rules:?}"
         );
     }
 }

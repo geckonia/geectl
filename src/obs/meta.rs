@@ -23,7 +23,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
 use crate::plan::plan_bypass_suffix;
-use crate::spec::spec_tag;
+use crate::spec::{is_spec_section_directive, spec_tag};
 use crate::text::has_suffix_ci;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
@@ -995,26 +995,43 @@ struct SpecMeta {
 /// and the first bare `%description` section, whose lines run
 /// until a line starting with `%`. An absent or empty value
 /// clears the field, like osc. The tag scan stays its own reader
-/// instead of the shared `parse_spec`: rpm and osc read tags
-/// case-insensitively, and real specs spell the URL tag `Url:`
-/// as well as `URL:` — `parse_spec` is case-sensitive by design,
-/// so routing the meta read through it would drop the URL of
-/// every `Url:` spec. What the scan shares with `parse_spec` is
-/// the `%changelog` stop and the `spec_tag` reader: a tag inside
-/// changelog prose is not a tag. The `%description` body stays
-/// hand-rolled too, since it is not in `parse_spec`'s output.
+/// instead of the shared `parse_spec`: `Summary:` is not in
+/// `parse_spec`'s output, and an empty or comment-only first
+/// tag blocks nothing here where `parse_spec` reads an empty
+/// first `Name:`/`Version:` as missing. What the scan shares
+/// with `parse_spec` is the `%changelog` stop, the section
+/// rule, and the `spec_tag` reader — case-insensitive, space
+/// before the colon, comment-only value naming nothing — so
+/// the two agree about the same spec. The `%description` body
+/// stays hand-rolled too, since it is not in `parse_spec`'s
+/// output.
 fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut title = None;
     let mut url = None;
+    // Tags live in a preamble: a Summary:/Url: line in
+    // %description prose or a comment is not a tag, the same
+    // section rule parse_spec reads tags by.
+    let mut in_preamble = true;
     for line in spec.lines() {
         if is_changelog_section(line) {
             break;
         }
+        let trimmed = line.trim_start();
+        let directive = trimmed.split_whitespace().next().unwrap_or_default();
+        if is_spec_section_directive(directive) {
+            in_preamble = directive == "%package";
+            continue;
+        }
+        if !in_preamble || trimmed.starts_with('#') {
+            continue;
+        }
+        // An empty first tag names nothing: it must not block
+        // the real tag after it.
         if title.is_none() {
-            title = spec_tag(line, "Summary");
+            title = spec_tag(line, "Summary").filter(|v| !v.is_empty());
         }
         if url.is_none() {
-            url = spec_tag(line, "Url");
+            url = spec_tag(line, "Url").filter(|v| !v.is_empty());
         }
     }
     let mut description = None;
@@ -6016,6 +6033,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_spec_meta_comment_only_values_name_nothing() {
+        let parsed = parse_spec_meta("Summary: # real\nUrl: # https://example.com\n");
+        assert_eq!(parsed.title, None);
+        assert_eq!(parsed.url, None);
+        // A comment-only first tag blocks nothing, like an
+        // empty one; a `#` inside the value is value text.
+        let parsed =
+            parse_spec_meta("Summary: # real\nSummary: C# tools\nUrl: https://example.com/#frag\n");
+        assert_eq!(parsed.title.as_deref(), Some("C# tools"));
+        assert_eq!(parsed.url.as_deref(), Some("https://example.com/#frag"));
+    }
+
+    #[test]
     fn parse_spec_meta_tags_are_case_insensitive_and_allow_space_before_the_colon() {
         let parsed = parse_spec_meta("summary:   lower case\nURL : https://example.com/x\n");
         assert_eq!(parsed.title.as_deref(), Some("lower case"));
@@ -6031,6 +6061,23 @@ mod tests {
             "Name: foo\nSummary: A foo package\nUrl: https://example.com/foo\n%changelog\n- Update to 2.0\n- Summary: evil\n",
         );
         assert_eq!(parsed.title.as_deref(), Some("A foo package"));
+        assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
+    }
+
+    #[test]
+    fn parse_spec_meta_tags_in_prose_or_comments_do_not_count() {
+        let parsed = parse_spec_meta(
+            "# Summary: commented\n%description\nSummary: prose\nUrl: https://example.com/prose\n",
+        );
+        assert_eq!(parsed.title, None);
+        assert_eq!(parsed.url, None);
+        let parsed = parse_spec_meta("  Summary: indented\n  Url: https://example.com/foo\n");
+        assert_eq!(parsed.title.as_deref(), Some("indented"));
+        assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
+        // An empty first tag blocks nothing.
+        let parsed =
+            parse_spec_meta("Summary:\nSummary: real\nUrl:\nUrl: https://example.com/foo\n");
+        assert_eq!(parsed.title.as_deref(), Some("real"));
         assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
     }
 

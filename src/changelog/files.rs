@@ -6,11 +6,14 @@
 //! the server source validator's skip list
 //! (`obs-service-source_validator`, `20-files-present-and-referenced`)
 //! and geectl's established exemptions. Where the union is wider than
-//! the server validator — `baselibs.conf` and `*rpmlintrc` are warned on
-//! by the script when unmentioned, not skipped, and `*.keyring` has no
-//! skip entry there — the wider exemption is kept so `check
-//! source-files` does not regress: those are build-side state no spec
-//! ever names.
+//! the server validator — `baselibs.conf`, `*rpmlintrc`, and the
+//! special build scripts (`config-dist.sh`, `get_version_number.sh`,
+//! `get_release_number.sh`, `check-build.sh`) are reviewed by the
+//! script when unmentioned, not skipped, and `*.keyring` has no skip
+//! entry there — the wider exemption is kept so `check source-files`
+//! does not refuse build-side state no spec ever names. A
+//! `Version: AUTO` package carries `get_version_number.sh` by
+//! requirement, so exempting it is what lets such a package pass.
 
 use crate::text::has_suffix_ci;
 
@@ -37,6 +40,10 @@ pub fn needs_no_source_line(file: &str) -> bool {
         || file == "appimage.yml"
         || file == "AGENTS.md"
         || file == "baselibs.conf"
+        || file == "config-dist.sh"
+        || file == "get_version_number.sh"
+        || file == "get_release_number.sh"
+        || file == "check-build.sh"
         || file == "pre_checkin.sh"
         || file == "Makefile"
         || file == "README.autobuild"
@@ -49,7 +56,7 @@ pub fn needs_no_source_line(file: &str) -> bool {
         || file == "MD5SUMS"
         || file == "MD5SUMS.meta"
         || file.ends_with(".keyring")
-        || file.ends_with("-rpmlintrc")
+        || file.ends_with("rpmlintrc")
         || is_debian_packaging_file(file)
 }
 
@@ -80,9 +87,15 @@ mod tests {
             ".gitignore",
             ".osc",
             "baselibs.conf",
+            "config-dist.sh",
+            "get_version_number.sh",
+            "get_release_number.sh",
+            "check-build.sh",
             "pre_checkin.sh",
             "foo.keyring",
             "foo-rpmlintrc",
+            "rpmlintrc",
+            "foo.rpmlintrc",
             "build.specials.obscpio",
             "foo-1.0.obscpio",
             "node_modules.obscpio",
