@@ -377,34 +377,94 @@ fn format_release(bug: &str, base_build: &str, seq: u32) -> Result<String, Geect
     Ok(format!("<CI_CNT>.{base_build}.PTF.{bug}.{seq}"))
 }
 
-fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlError> {
-    let mut offset = 0;
-    let mut range = None;
-    let mut continued = false;
-    let mut macro_depths = [0; 3];
-    let mut conditional_depth = 0usize;
-    let mut inactive_depth = None;
-    // A section directive inside a live conditional poisons the scan for good:
-    // when the conditional is true, a Release after its %endif belongs to
-    // the subpackage, not the main package, and the scanner cannot tell
-    // which branch rpm takes, so the refusal stays fail-closed.
-    let mut conditional_section = false;
-    for raw in content.split_inclusive(|&byte| byte == b'\n') {
-        let line = raw.trim_ascii_end();
-        let start = offset;
-        offset += raw.len();
-        let previous_continued = continued || macro_depths != [0; 3];
-        continued = line.ends_with(b"\\");
-        scan_macro_nesting(line, &mut macro_depths);
-        if previous_continued {
-            continue;
+/// One physical spec line as the shared preamble scan reads it:
+/// the Release scan here and the patch-placement scan in
+/// create.rs both consume this, so line splitting, continuation
+/// and macro nesting, directive extraction, and conditional
+/// tracking cannot drift between them. Each consumer keeps its
+/// own policy over the classified lines (the Release scan stops
+/// at the first unconditional section and refuses a conditional
+/// Release; patch placement tracks `%prep` / `%autosetup` and
+/// Patch tags across sections).
+struct PreambleLine<'a> {
+    /// Byte offset of the line in the spec.
+    start: usize,
+    /// The line without its trailing whitespace (the newline
+    /// included).
+    line: &'a [u8],
+    /// The literal directive: the first whitespace-delimited
+    /// token, truncated at a second `%` so `%prep%{?foo}` reads
+    /// as `%prep`. Empty on a blank line.
+    directive: &'a [u8],
+    /// Conditional nesting after this line's own conditional
+    /// directive, if any.
+    conditional_depth: usize,
+    /// Inside a literal `%if 0` block (before its `%else` /
+    /// `%elif` / `%endif`), after this line's own update.
+    inactive: bool,
+    /// A continuation of the previous logical line (backslash
+    /// continuation or unclosed macro nesting): the line carries
+    /// no classification of its own, only the state update.
+    skipped: bool,
+    /// The line leaves a continuation open: it ends with a
+    /// backslash or macro nesting is still unclosed after it.
+    open_continuation: bool,
+}
+
+/// The shared preamble scanner over spec bytes. Conditional
+/// state updates only on lines that are not continuations, in
+/// the order the Release scan always applied: a conditional
+/// open increments before the line is judged, `%else` /
+/// `%elif*` clear a literal-`%if 0` inactive block at their own
+/// depth, and `%endif` decrements after clearing.
+struct PreambleScanner<'a> {
+    rest: &'a [u8],
+    offset: usize,
+    continued: bool,
+    macro_depths: [usize; 3],
+    conditional_depth: usize,
+    inactive_depth: Option<usize>,
+}
+
+impl<'a> PreambleScanner<'a> {
+    fn new(content: &'a [u8]) -> Self {
+        PreambleScanner {
+            rest: content,
+            offset: 0,
+            continued: false,
+            macro_depths: [0; 3],
+            conditional_depth: 0,
+            inactive_depth: None,
         }
+    }
+}
+
+impl<'a> Iterator for PreambleScanner<'a> {
+    type Item = PreambleLine<'a>;
+
+    fn next(&mut self) -> Option<PreambleLine<'a>> {
+        let end = self
+            .rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(self.rest.len(), |idx| idx + 1);
+        if end == 0 {
+            return None;
+        }
+        let (raw, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        let line = raw.trim_ascii_end();
+        let start = self.offset;
+        self.offset += raw.len();
+        let skipped = self.continued || self.macro_depths != [0; 3];
+        self.continued = line.ends_with(b"\\");
+        scan_macro_nesting(line, &mut self.macro_depths);
         let directive = line
             .trim_ascii_start()
             .split(|byte| byte.is_ascii_whitespace())
             .next()
             .unwrap_or_default();
-        let literal = directive
+        let directive = directive
             .get(1..)
             .and_then(|rest| {
                 rest.iter()
@@ -412,31 +472,54 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
                     .map(|idx| &directive[..idx + 1])
             })
             .unwrap_or(directive);
-        match literal {
-            _ if is_conditional_open(literal) => {
-                conditional_depth += 1;
-                if directive == b"%if"
-                    && line.trim_ascii_start()[3..].trim_ascii() == b"0"
-                    && inactive_depth.is_none()
-                {
-                    inactive_depth = Some(conditional_depth);
+        if !skipped {
+            match directive {
+                _ if is_conditional_open(directive) => {
+                    self.conditional_depth += 1;
+                    if directive == b"%if"
+                        && line.trim_ascii_start()[3..].trim_ascii() == b"0"
+                        && self.inactive_depth.is_none()
+                    {
+                        self.inactive_depth = Some(self.conditional_depth);
+                    }
                 }
+                b"%else" | b"%elif" | b"%elifarch" | b"%elifos" | b"%endif" => {
+                    if self.inactive_depth == Some(self.conditional_depth) {
+                        self.inactive_depth = None;
+                    }
+                    if directive == b"%endif" {
+                        self.conditional_depth = self.conditional_depth.saturating_sub(1);
+                    }
+                }
+                _ => {}
             }
-            b"%else" | b"%elif" | b"%elifarch" | b"%elifos" | b"%endif" => {
-                if inactive_depth == Some(conditional_depth) {
-                    inactive_depth = None;
-                }
-                if literal == b"%endif" {
-                    conditional_depth = conditional_depth.saturating_sub(1);
-                }
-            }
-            _ => {}
         }
-        if inactive_depth.is_some() {
+        Some(PreambleLine {
+            start,
+            line,
+            directive,
+            conditional_depth: self.conditional_depth,
+            inactive: self.inactive_depth.is_some(),
+            skipped,
+            open_continuation: self.continued || self.macro_depths != [0; 3],
+        })
+    }
+}
+
+fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlError> {
+    let mut range = None;
+    // A section directive inside a live conditional poisons the scan for good:
+    // when the conditional is true, a Release after its %endif belongs to
+    // the subpackage, not the main package, and the scanner cannot tell
+    // which branch rpm takes, so the refusal stays fail-closed.
+    let mut conditional_section = false;
+    for scanned in PreambleScanner::new(content) {
+        if scanned.skipped || scanned.inactive {
             continue;
         }
-        if is_spec_section(literal) {
-            if conditional_depth == 0 {
+        let line = scanned.line;
+        if is_spec_section(scanned.directive) {
+            if scanned.conditional_depth == 0 {
                 break;
             }
             conditional_section = true;
@@ -455,7 +538,7 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
                 "cannot identify an unconditional Release: tag after a conditional section",
             ));
         }
-        if conditional_depth != 0 {
+        if scanned.conditional_depth != 0 {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "cannot identify an unconditional Release: tag in the spec preamble",
@@ -475,13 +558,13 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
             ));
         }
         let old = line[colon + 1..].trim_ascii_start();
-        if continued || macro_depths != [0; 3] || old.is_empty() {
+        if scanned.open_continuation || old.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "Release: must have a nonempty single-line value",
             ));
         }
-        let value_start = start + line.len() - old.len();
+        let value_start = scanned.start + line.len() - old.len();
         range = Some(value_start..value_start + old.len());
     }
     range.ok_or_else(|| {
@@ -492,9 +575,8 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     })
 }
 
-/// Whether a directive opens a spec conditional. Shared by the
-/// Release scan here and the patch-placement scan in create.rs
-/// so the two preamble scanners cannot drift on the set.
+/// Whether a directive opens a spec conditional, for the
+/// shared preamble scanner.
 fn is_conditional_open(directive: &[u8]) -> bool {
     matches!(
         directive,

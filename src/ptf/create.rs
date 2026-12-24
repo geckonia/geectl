@@ -456,45 +456,40 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
     let mut prep = false;
     let mut in_preamble = true;
     let mut autosetup = false;
-    let mut conditional_depth = 0usize;
-    let mut macro_depths = [0; 3];
     let mut insertion = None;
-    let mut offset = 0;
     if spec.contains('\u{fffd}') {
         return Err(invalid("cannot place a PTF patch in a non-UTF-8 spec"));
     }
-    for raw in spec.split_inclusive('\n') {
-        let start = offset;
-        offset += raw.len();
-        let line = raw.trim();
-        let nested = macro_depths != [0; 3];
-        if !line.starts_with('#') {
-            super::scan_macro_nesting(line.as_bytes(), &mut macro_depths);
-        }
-        if nested || line.is_empty() || line.starts_with('#') {
+    // The shared preamble scan classifies every line (continuation
+    // and macro nesting, literal directive, conditional depth);
+    // the policy below is patch placement's own. Inactive
+    // (`%if 0`) lines still count here, unlike the Release scan:
+    // a dead Patch tag reserves its number and a dead section or
+    // `%autosetup` refuses, so placement never trusts a branch
+    // the scanner cannot prove rpm takes.
+    for scanned in super::PreambleScanner::new(spec.as_bytes()) {
+        let line = std::str::from_utf8(scanned.line).unwrap_or_default();
+        let trimmed = line.trim_ascii();
+        if scanned.skipped || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let directive = line.split_ascii_whitespace().next().unwrap_or_default();
-        match directive {
-            _ if super::is_conditional_open(directive.as_bytes()) => conditional_depth += 1,
-            "%endif" => conditional_depth = conditional_depth.saturating_sub(1),
-            "%include" | "%patchlist" => {
-                return Err(invalid(
-                    "cannot place a PTF patch in a spec with %include or %patchlist",
-                ));
-            }
-            _ => {}
+        let directive = scanned.directive;
+        let conditional_depth = scanned.conditional_depth;
+        if matches!(directive, b"%include" | b"%patchlist") {
+            return Err(invalid(
+                "cannot place a PTF patch in a spec with %include or %patchlist",
+            ));
         }
-        let section = super::is_spec_section(directive.as_bytes());
+        let section = super::is_spec_section(directive);
         if section && insertion.is_none() {
-            if conditional_depth != 0 || range.end > start {
+            if conditional_depth != 0 || range.end > scanned.start {
                 return Err(invalid(
                     "the spec has no unconditional patch declaration boundary",
                 ));
             }
-            insertion = Some(start);
+            insertion = Some(scanned.start);
         }
-        if directive == "%prep" {
+        if directive == b"%prep" {
             if prep || autosetup || conditional_depth != 0 {
                 return Err(invalid(
                     "conditional or multiple %prep sections make patch placement ambiguous",
@@ -507,9 +502,9 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
                 return Err(invalid("no unconditional %autosetup applies the PTF patch"));
             }
             prep = false;
-            in_preamble = directive == "%package";
+            in_preamble = directive == b"%package";
         } else if prep {
-            if directive != "%autosetup"
+            if directive != b"%autosetup"
                 || autosetup
                 || conditional_depth != 0
                 || line
@@ -622,6 +617,40 @@ mod tests {
         ] {
             assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
         }
+    }
+
+    #[test]
+    fn patch_placement_shares_the_release_preamble_scan() {
+        // A backslash-continued tag value swallows the next physical
+        // line: the `%prep` below is Summary text, not a section.
+        let continued = "Name: example\nVersion: 1.0\nRelease: 0\nSummary: example \\\n%prep\n%description\nExample.\n%prep\n%autosetup -p1\n%build\nmake\n";
+        let updated = patch_spec(continued, "fix.patch", "1").unwrap();
+        assert!(
+            updated.contains("Patch1: fix.patch\n%description\n"),
+            "{updated}"
+        );
+        // A section directive carrying a macro suffix is still the
+        // section boundary, as the Release scan reads it: the patch
+        // declaration lands before it, not inside the description.
+        let suffixed = SPEC.replace("%description\n", "%description%{?foo}\n");
+        let updated = patch_spec(&suffixed, "fix.patch", "1").unwrap();
+        assert!(
+            updated.contains("Patch5: fix.patch\n%description%{?foo}\n"),
+            "{updated}"
+        );
+        // Macro nesting counts on comment lines too, as in the
+        // Release scan: an unclosed macro in a comment leaves the
+        // rest of the spec nested, so placement refuses.
+        let commented = format!("# %{{unclosed\n{SPEC}");
+        assert!(patch_spec(&commented, "fix.patch", "1").is_err());
+        // A Patch tag inside `%if 0` still reserves its number:
+        // placement stays conservative over dead declarations.
+        let dead = SPEC.replace(
+            "%description\n",
+            "%if 0\nPatch99: dead.patch\n%endif\n%description\n",
+        );
+        let updated = patch_spec(&dead, "fix.patch", "1").unwrap();
+        assert!(updated.contains("Patch100: fix.patch\n"), "{updated}");
     }
 
     #[test]
