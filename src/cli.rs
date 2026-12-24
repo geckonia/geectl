@@ -478,11 +478,10 @@ pub enum ConfigCommand {
 
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
 /// generator: the derive tree plus leaf-scoped flags parsed apart from the
-/// public variants, so the variants keep their exact shape: `--reviewer-group`
+/// variants, so the variants keep their exact shape: `--reviewer-group`
 /// on `request search`, and `--expect-cve` / `--expect-bug` on `changelog
-/// validate`. Each rides the parse layer instead: [`try_parse_cli`] reads the
-/// reviewer group back out of the matches for dispatch, and
-/// [`try_parse_cli_with_flags`] reads the expect flags. The expect flags are leaf-scoped
+/// validate`. Each rides the parse layer instead: [`try_parse_cli`] reads
+/// them back out of the matches for dispatch. The expect flags are leaf-scoped
 /// (not group globals) so the generator's leaf man page for `changelog
 /// validate` lists them: clap propagates globals only at parse/help time.
 pub fn cli_command() -> clap::Command {
@@ -550,7 +549,7 @@ fn restore_subcommand_order(mut cmd: clap::Command, order: &[String]) -> clap::C
 /// Flags parsed apart from the derive tree, returned alongside the
 /// parsed [`Cli`] for dispatch: `--reviewer-group` for `request search`
 /// and `--expect-cve` / `--expect-bug` for `changelog validate`. Each
-/// lives in the tree, not on the public command variant, so the variant
+/// lives in the tree, not on the command variant, so the variant
 /// keeps its exact shape. Each list is empty unless its leaf carries
 /// the flag.
 #[derive(Debug, Default)]
@@ -563,43 +562,14 @@ pub struct ParsedFlags {
     pub expect_bug: Vec<String>,
 }
 
-/// Parse the CLI the way the shipped binary does: the shared command
-/// tree ([`cli_command`]) plus the separately-parsed `--reviewer-group`
-/// filter for `request search`. The flag lives in the tree, not on the
-/// public `RequestCommand::Search` variant, so it is returned apart from
-/// the parsed [`Cli`] for dispatch; it is empty unless the command is
-/// `request search` carrying the flag. The expanded leaf flags
-/// (`--expect-cve` / `--expect-bug` for `changelog validate`) are
-/// parsed by [`try_parse_cli_with_flags`] instead: this signature
-/// keeps the pre-existing `(Cli, Vec<String>)` result, so a
-/// downstream caller binding that tuple keeps compiling — and this
-/// entry point rejects those flags when they are given, because it
-/// cannot return them: a caller binding the old tuple would
-/// otherwise silently run without the requested checks.
-pub fn try_parse_cli<I, T>(args: I) -> Result<(Cli, Vec<String>), clap::Error>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
-{
-    let (cli, flags) = parse_cli(args)?;
-    if !flags.expect_cve.is_empty() || !flags.expect_bug.is_empty() {
-        return Err(clap::Error::raw(
-            clap::error::ErrorKind::ValueValidation,
-            "--expect-cve/--expect-bug cannot be returned by try_parse_cli; use try_parse_cli_with_flags",
-        ));
-    }
-    Ok((cli, flags.reviewer_group))
-}
-
-/// Parse the CLI the way the shipped binary does, with the expanded
-/// leaf flags: the shared command tree ([`cli_command`]) plus the
-/// separately-parsed leaf flags — the `--reviewer-group` filter for
-/// `request search` and `--expect-cve` / `--expect-bug` for
-/// `changelog validate`. The flags live in the tree, not on the
-/// public command variants, so they are returned apart from the
-/// parsed [`Cli`] for dispatch; each is empty unless its leaf
-/// carries the flag.
-pub fn try_parse_cli_with_flags<I, T>(args: I) -> Result<(Cli, ParsedFlags), clap::Error>
+/// Parse the CLI the way the shipped binary does: the shared
+/// command tree ([`cli_command`]) plus the separately-parsed leaf
+/// flags — the `--reviewer-group` filter for `request search` and
+/// `--expect-cve` / `--expect-bug` for `changelog validate`. The
+/// flags live in the tree, not on the command variants, so
+/// they are returned apart from the parsed [`Cli`] for dispatch;
+/// each is empty unless its leaf carries the flag.
+pub fn try_parse_cli<I, T>(args: I) -> Result<(Cli, ParsedFlags), clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,

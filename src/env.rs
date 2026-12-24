@@ -1,8 +1,10 @@
 //! Environment access: the one place the library reads process
 //! environment variables, builds child-process commands, and
 //! spawns threads. The binary entry points (`src/main.rs`,
-//! `src/bin/`) read argv and their startup variables directly;
-//! everything else in the library goes through here.
+//! `src/bin/`) spawn their entry thread directly and the
+//! dispatch (`src/cli_dispatch.rs`) reads argv directly;
+//! environment variables everywhere, dispatch included, go
+//! through here.
 //! Production scratch directories are created under
 //! [`temp_dir`] (see [`scratch_dir`]). Clippy's
 //! `disallowed_methods`

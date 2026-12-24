@@ -2,9 +2,10 @@
 //! for every `--backend` parse and every backend `as_str`, the
 //! arm enum the unscoped searches plan over, and the unknown-value
 //! error for a parsed flag value. This is the library layer — the
-//! CLI layer re-exports it — so the library families
-//! (`PullRequestBackend`, `PersonBackend`, `MembershipKind`) can
-//! share the spelling without importing the CLI layer.
+//! CLI builders in `crate::cli_arms` re-export it — so the
+//! library families (`PullRequestBackend`, `PersonBackend`,
+//! `MembershipKind`) can share the spelling without importing the
+//! CLI layer.
 
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};

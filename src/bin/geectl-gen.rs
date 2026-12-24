@@ -1,7 +1,7 @@
 //! Generator for man pages and shell completions.
 //!
 //! Built only with `--features gen`; it shares the clap `Command` definition
-//! with the shipped binary (see [`geectl::cli::cli_command`]) so the two can
+//! with the shipped binary (see [`geectl::cli_command`]) so the two can
 //! never drift. Output is written under `{man,completions}` at the repo root
 //! and is checked in; CI fails if a clap change leaves the committed assets
 //! stale (the assets-drift job).
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap_complete::Shell;
-use geectl::cli::cli_command;
+use geectl::cli_command;
 
 /// One leaf command, with its dashed man-page name and spaced invocation.
 struct Leaf {

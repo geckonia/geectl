@@ -211,21 +211,6 @@ pub enum ChangelogCommand {
     },
 }
 
-/// Run a `changelog` subcommand with no expected ids: `validate`
-/// runs without the completeness half of bug-references, exactly as
-/// before the expected-id flags existed. The expanded entry point is
-/// [`run_changelog_with_expected`]: this signature keeps the
-/// pre-existing four-argument form, so a downstream caller keeps
-/// compiling.
-pub fn run_changelog(
-    command: ChangelogCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    run_changelog_with_expected(command, Vec::new(), Vec::new(), debug, live, instance)
-}
-
 /// Run a `changelog` subcommand, requiring the new entries to mention
 /// the expected CVE ids / bug references on `validate`.
 pub fn run_changelog_with_expected(
@@ -1881,12 +1866,9 @@ mod tests {
     }
 
     #[test]
-    fn run_changelog_keeps_the_four_argument_runner() {
-        // Downstream fixture: the pre-existing four-argument
-        // `run_changelog` stays a working entry point — a caller
-        // compiled against it keeps working, with no expected ids
-        // required. The expanded flags live on
-        // `run_changelog_with_expected` instead.
+    fn run_changelog_with_no_expected_ids_validates() {
+        // With no expected ids, `validate` runs without the
+        // completeness half of bug-references.
         let sep = "-".repeat(67);
         let dir = tempfile::tempdir().unwrap();
         let (debug, _) = Debug::captured(true, false);
@@ -1909,7 +1891,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("foo-fix.patch"), "--- a/foo.c\n").unwrap();
-        let (payload, text) = run_changelog(
+        let (payload, text) = run_changelog_with_expected(
             ChangelogCommand::Validate {
                 dir: dir.path().to_path_buf(),
                 target_project: None,
@@ -1920,11 +1902,13 @@ mod tests {
                 git_ref: None,
                 submission: false,
             },
+            Vec::new(),
+            Vec::new(),
             &Debug::disabled(),
             false,
             None,
         )
-        .expect("the four-argument runner validates a clean package");
+        .expect("validate with no expected ids validates a clean package");
         assert_eq!(payload["verdict"], "pass");
         assert!(text.contains("OK: clean"), "{text}");
     }

@@ -20891,7 +20891,7 @@ fn cli_leaf_is_documented(doc: &str, leaf: &str) -> bool {
 #[test]
 fn cli_md_covers_every_leaf_command() {
     let doc = cli_md();
-    let missing: Vec<String> = cli_leaf_commands(&geectl::cli::cli_command())
+    let missing: Vec<String> = cli_leaf_commands(&geectl::cli_command())
         .into_iter()
         .filter(|leaf| !cli_leaf_is_documented(&doc, leaf))
         .collect();
@@ -20941,7 +20941,7 @@ fn cli_md_leaf_bullet_is_required() {
 fn cli_md_has_a_section_for_every_command_group() {
     let doc = cli_md();
     let mut missing = Vec::new();
-    for group in geectl::cli::cli_command().get_subcommands() {
+    for group in geectl::cli_command().get_subcommands() {
         if group.get_subcommands().next().is_none() {
             continue;
         }

@@ -1331,7 +1331,7 @@ mod tests {
     use clap::Parser;
 
     /// The binary's CLI shape for parsing tests only: the `branch`
-    /// group as it is registered in `main.rs`.
+    /// group as it is registered in `cli.rs`.
     #[derive(Debug, Parser)]
     #[command(name = "geectl")]
     struct TestCli {
