@@ -748,9 +748,8 @@ fn target_coordinates(action: &RequestAction) -> Option<(String, String)> {
 
 /// Fill the target revision of every OBS action whose target names
 /// a package: the target package's current srcmd5 at read time,
-/// read off the authenticated source listing when the client holds
-/// credentials (the public listing cannot see a private package),
-/// the public listing otherwise. One lookup per distinct target:
+/// read off the authenticated source listing (the public listing
+/// cannot see a private package). One lookup per distinct target:
 /// repeated actions targeting the same package share the one read,
 /// so a response never reports different hashes for it. A target
 /// without a package, or one whose revision cannot be read
