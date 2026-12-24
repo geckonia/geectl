@@ -2315,7 +2315,7 @@ complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_sub
 complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_subcommand_from staging-search" -l type -d 'The staging state to select' -r -f -a "backlog\t''
 in-progress\t''
 on-hold\t''"
-complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_subcommand_from staging-search" -l package-review-state -d 'The review state required of referenced package pull requests: `approved` needs at least one approval and every reviewer\'s latest verdict approved; `all` takes every referenced package' -r -f -a "approved\t''
+complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_subcommand_from staging-search" -l package-review-state -d 'The review state required of referenced package pull requests: `approved` needs each package pull request open and not a draft, with at least one approval recorded against its current head and every reviewer\'s latest verdict such an approval; `all` takes every referenced package' -r -f -a "approved\t''
 all\t''"
 complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_subcommand_from staging-search" -l target-branch -d 'Only pull requests targeting this branch; repeatable' -r
 complete -c geectl -n "__fish_geectl_using_subcommand gitea; and __fish_seen_subcommand_from staging-search" -l format -d 'Output format for the result payload. Applies to every command. Default: the `GEECTL_FORMAT` environment variable, else the `format` key in the config file, else `json`' -r -f -a "json\t''

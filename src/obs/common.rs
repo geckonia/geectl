@@ -3076,5 +3076,16 @@ mod tests {
         assert!(!is_production_obs_base("https://api.example.com"));
         assert!(!is_production_obs_base("https://api.example.com:443"));
         assert!(!is_production_obs_base("api.opensuse.org"));
+        // A fragment/query or encoded @ is not userinfo:
+        // the real host is the one before it.
+        assert!(!is_production_obs_base(
+            "https://api.example.com#@api.opensuse.org"
+        ));
+        assert!(!is_production_obs_base(
+            "https://api.example.com?@api.opensuse.org"
+        ));
+        assert!(!is_production_obs_base(
+            "https://api.example.com%40api.opensuse.org"
+        ));
     }
 }

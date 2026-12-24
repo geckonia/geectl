@@ -3865,7 +3865,7 @@ pub(crate) fn metadata_attr(
 /// no string escape). A backslash is literal in XPath, but OBS
 /// reuses the literal as a SQL LIKE pattern, where it escapes the
 /// next character — a trailing backslash escapes the appended `%`
-/// and silently turns a prefix search into an exact match.
+/// wildcard and silently changes what the search matches.
 pub(crate) fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
     if term.is_empty() {
         return Err(GeectlError::new(
@@ -3898,7 +3898,7 @@ pub(crate) fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
 /// The value goes into the match through
 /// `xpath_string_literal`, which owns quoting, so a quote in the
 /// value cannot break out of the literal. The quote and backslash
-/// bans in `validate_search_term` guard LIKE prefix searches, not
+/// bans in `validate_search_term` guard LIKE-pattern searches, not
 /// equality matches: a person search matches a login by equality,
 /// and a server-valid login carrying a quote (`o'brien`) is
 /// checked, not refused.
@@ -7084,7 +7084,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        self.search_packages_paged(&match_expr, userid)
+        self.search_packages_paged(&match_expr, &format!("person {userid:?}"))
     }
 
     /// Read every page of a project search (`limit=1000` pages): a
@@ -7153,7 +7153,7 @@ impl<'a> ObsClient<'a> {
     fn search_packages_paged(
         &self,
         match_expr: &str,
-        userid: &str,
+        label: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
         let mut all = Vec::new();
         let mut offset = 0usize;
@@ -7178,7 +7178,7 @@ impl<'a> ObsClient<'a> {
                 None => {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
-                        format!("unexpected OBS package search response for person {userid:?}"),
+                        format!("unexpected OBS package search response for {label}"),
                     ));
                 }
             };
@@ -7195,7 +7195,7 @@ impl<'a> ObsClient<'a> {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
                         format!(
-                            "incomplete OBS search response for person {userid:?}: pages do not add up to the advertised total"
+                            "incomplete OBS search response for {label}: pages do not add up to the advertised total"
                         ),
                     ));
                 }
@@ -7405,21 +7405,36 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Search packages by their scmsync URL (`GET
-    /// /search/package?match=starts-with(scmsync,'...')`): the
-    /// packages whose git source starts with `repo_url` — the
-    /// repo URL without a branch fragment, so `.git` and
-    /// `#branch` spellings still match. A prefix search, not an
-    /// exact one: a repo name that prefixes another (`foo` vs
-    /// `foobar`) matches both, so the caller verifies each hit
-    /// against the package's own scmsync URL before trusting it.
-    /// Requires credentials; without them the search fails loudly
-    /// before any request. An unexpected response (no `matches`
-    /// count) is an error, never an empty list.
+    /// /search/package?match=contains(scmsync,'...')`): the
+    /// packages whose git source contains `repo_url` (without a
+    /// branch fragment, so `.git` and `#branch` spellings of the
+    /// stored value still match), case-insensitively — Gitea
+    /// owner and repo names do not differ by case, and the
+    /// stored scmsync may spell them in another case than the
+    /// repo URL, so discovery folds
+    /// like the caller's verification does instead of missing
+    /// the package outright. OBS XPath has no `translate()`
+    /// (the server defines only contains/boolean/not/
+    /// starts-with/ends-with and rejects anything else);
+    /// `contains()` LOWERs both sides server-side, so the
+    /// lowercased repo URL matches the stored spelling in any
+    /// case. A substring search, not a prefix one: the repo
+    /// URL may sit inside a longer stored URL, and LIKE
+    /// wildcards (`_`, `%`) in it widen the match further —
+    /// both only add candidates, and the caller verifies
+    /// each hit against the package's own scmsync URL before
+    /// trusting it. The listing pages (`limit=1000`) to
+    /// completeness: pages that do not add up to the
+    /// advertised total are an error, never a silently
+    /// truncated candidate set. Requires credentials; without
+    /// them the search fails loudly before any request. An
+    /// unexpected response (no `matches` count) is an error,
+    /// never an empty list.
     pub fn search_packages_by_scmsync(
         &self,
         repo_url: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
-        // The prefix is normalised the way `parse_scmsync_url`
+        // The term is normalised the way `parse_scmsync_url`
         // normalises a stored scmsync URL — a `git+` scheme prefix,
         // userinfo, default ports, a trailing `.git` — so a stored
         // spelling the parser accepts is found by the search too,
@@ -7434,32 +7449,37 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let match_expr = format!("starts-with(scmsync,'{repo_url}')");
-        let url = build_url(
-            &self.base,
-            &["search", "package"],
-            &[("match", &match_expr)],
-        );
-        let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search_complete(&body).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS package search response for scmsync URL {repo_url:?}"),
-            )
-        })
+        let match_expr = format!("contains(scmsync,'{}')", repo_url.to_ascii_lowercase());
+        self.search_packages_paged(&match_expr, &format!("scmsync URL {repo_url:?}"))
     }
 
     /// Search packages by exact name (`GET
-    /// /search/package?match=@name='...'`): the packages whose
-    /// name is exactly `name`. The forward-resolution discovery
-    /// arm for Factory packages: their meta carries no
-    /// `<scmsync>`, so the scmsync-prefix search cannot see
-    /// them, and the package name is the repo name by
-    /// convention — the caller verifies each hit against its
-    /// own `_scmsync.obsinfo` before trusting it. Requires
-    /// credentials; without them the search fails loudly
-    /// before any request. An unexpected response (no
-    /// `matches` count) is an error, never an empty list.
+    /// /search/package?match=contains(@name,'...')`, exact
+    /// case-insensitive matches kept client-side): the
+    /// packages whose name is exactly `name`,
+    /// case-insensitively — the package name is the repo
+    /// name by convention, but the repo may spell it with
+    /// case the package does not carry, so discovery folds
+    /// like the caller's verification does. OBS XPath has
+    /// no `translate()` (the server defines only
+    /// contains/boolean/not/starts-with/ends-with and
+    /// rejects anything else); `contains()` LOWERs both
+    /// sides server-side, so the lowercased name
+    /// substring-matches in any case, and the exact fold is
+    /// then judged here — substring-only hits (and LIKE
+    /// wildcard widenings) never reach the caller. The
+    /// listing pages (`limit=1000`) to completeness: pages
+    /// that do not add up to the advertised total are an
+    /// error, never a silently truncated candidate set.
+    /// The forward-resolution discovery arm for Factory
+    /// packages: their meta carries no `<scmsync>`, so the
+    /// scmsync search cannot see them, and the package name
+    /// is the repo name by convention — the caller verifies
+    /// each hit against its own `_scmsync.obsinfo` before
+    /// trusting it. Requires credentials; without them the
+    /// search fails loudly before any request. An unexpected
+    /// response (no `matches` count) is an error, never an
+    /// empty list.
     pub fn search_packages_by_name(&self, name: &str) -> Result<Vec<PackageMatch>, GeectlError> {
         let name = validate_search_term(name)?;
         if !self.has_auth() {
@@ -7470,22 +7490,11 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let match_expr = format!("@name='{name}'");
-        let url = build_url(
-            &self.base,
-            &["search", "package"],
-            &[("match", &match_expr)],
-        );
-        let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search_complete(&body).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected OBS package search response for name {:?}",
-                    crate::url::sanitize_url_for_error(name)
-                ),
-            )
-        })
+        let match_expr = format!("contains(@name,'{}')", name.to_ascii_lowercase());
+        let label = format!("name {:?}", crate::url::sanitize_url_for_error(name));
+        let mut matches = self.search_packages_paged(&match_expr, &label)?;
+        matches.retain(|found| found.name.eq_ignore_ascii_case(name));
+        Ok(matches)
     }
 
     /// Count the projects whose scmsync URL starts with `url_prefix`
@@ -21936,16 +21945,22 @@ mod tests {
 
     #[test]
     fn search_packages_by_scmsync_sends_the_scmsync_match_authed() {
-        let match_expr = "starts-with(scmsync,'https://src.opensuse.org/pool/systemd')";
+        // Discovery folds case like the verification does:
+        // the stored scmsync may spell owner/repo in another
+        // case than the repo URL. OBS XPath has no translate();
+        // contains() LOWERs both sides server-side, so the
+        // lowercased repo URL substring-matches the stored
+        // value in any case. The listing pages to completeness.
+        let match_expr = "contains(scmsync,'https://src.opensuse.org/xmpp/libstrophe')";
         let url = build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", match_expr)],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
         );
         let http = FakeHttp::new().with_get(&url, PACKAGE_SEARCH_FIXTURE);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let matches = client
-            .search_packages_by_scmsync("https://src.opensuse.org/pool/systemd")
+            .search_packages_by_scmsync("https://src.opensuse.org/XMPP/LibStrophe")
             .unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].name, "foo");
@@ -21954,16 +21969,16 @@ mod tests {
     }
 
     #[test]
-    fn search_packages_by_scmsync_normalises_the_prefix_like_the_parser() {
+    fn search_packages_by_scmsync_normalises_the_term_like_the_parser() {
         // A spelling the parser accepts — `git+`, userinfo, the
         // default port, a trailing `.git` — sends the normalised
-        // prefix: the stored scmsync URL is found instead of
+        // term: the stored scmsync URL is found instead of
         // resolving to Skipped after the merge.
-        let match_expr = "starts-with(scmsync,'https://src.opensuse.org/pool/systemd')";
+        let match_expr = "contains(scmsync,'https://src.opensuse.org/pool/systemd')";
         let url = build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", match_expr)],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
         );
         let http = FakeHttp::new().with_get(&url, PACKAGE_SEARCH_FIXTURE);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -21976,17 +21991,31 @@ mod tests {
 
     #[test]
     fn search_packages_by_name_sends_the_exact_name_match_authed() {
-        let match_expr = "@name='libstrophe'";
+        // The package name is the repo name by convention,
+        // but the repo may spell it with case the package
+        // does not carry. OBS XPath has no translate();
+        // contains() LOWERs both sides server-side and
+        // substring-matches, so the arm reads the complete
+        // paged superset and keeps only the exact
+        // case-insensitive name matches client-side: the
+        // substring-only hit never reaches the caller.
+        let match_expr = "contains(@name,'libstrophe')";
         let url = build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", match_expr)],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
         );
-        let http = FakeHttp::new().with_get(&url, PACKAGE_SEARCH_FIXTURE);
+        let body = "<collection matches=\"3\">\
+            <package name=\"libstrophe\" project=\"openSUSE:Factory\"/>\
+            <package name=\"LibStrophe\" project=\"devel:libraries:c_c++\"/>\
+            <package name=\"libstrophe-extra\" project=\"openSUSE:Factory\"/>\
+            </collection>";
+        let http = FakeHttp::new().with_get(&url, body);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let matches = client.search_packages_by_name("libstrophe").unwrap();
+        let matches = client.search_packages_by_name("LibStrophe").unwrap();
         assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].name, "foo");
+        assert_eq!(matches[0].name, "libstrophe");
+        assert_eq!(matches[1].name, "LibStrophe");
         // The search carries credentials.
         assert_eq!(http.get_calls(), vec![(url, true)]);
     }
@@ -21997,11 +22026,11 @@ mod tests {
         // a URL-shaped name must not carry its credential into
         // the error, like the neighbouring search sites.
         let name = "https://user:MARKER@github.com/openSUSE/";
-        let match_expr = format!("@name='{name}'");
+        let match_expr = format!("contains(@name,'{}')", name.to_ascii_lowercase());
         let url = build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", &match_expr)],
+            &[("match", &match_expr), ("limit", "1000"), ("offset", "0")],
         );
         let http = FakeHttp::new().with_get(&url, "not a collection");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -22014,6 +22043,31 @@ mod tests {
             "{}",
             err.context
         );
+    }
+
+    #[test]
+    fn search_packages_by_scmsync_incomplete_listing_is_an_error() {
+        // The contains() listing must be complete: pages that
+        // do not add up to the advertised total are an error,
+        // never a silently truncated candidate set — the
+        // delete guard and the forward resolution judge
+        // absence from this list.
+        let match_expr = "contains(scmsync,'https://src.opensuse.org/xmpp/libstrophe')";
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let body = "<collection matches=\"5\">\
+            <package name=\"libstrophe\" project=\"openSUSE:Factory\"/>\
+            <package name=\"other\" project=\"devel:libraries:c_c++\"/>\
+            </collection>";
+        let http = FakeHttp::new().with_get(&url, body);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_packages_by_scmsync("https://src.opensuse.org/XMPP/LibStrophe")
+            .expect_err("an incomplete listing fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
