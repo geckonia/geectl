@@ -5054,7 +5054,10 @@ impl<'a> GiteaClient<'a> {
     /// /api/v1/repos/{owner}/{repo}/pulls/{number}/reviews`) and
     /// return the created review. With `commit_id` the review is
     /// recorded against that head commit server-side; without it
-    /// the review carries no pin. DryRun-guarded like `fork_repo`:
+    /// the review carries no pin. The created review is verified
+    /// against the event: its id, state, body, and recorded
+    /// commit must match what was asked for, like `repo_create`
+    /// verifies the created repo. DryRun-guarded like `fork_repo`:
     /// the guard runs before the POST, and the result is `None`
     /// in dry-run.
     #[allow(clippy::too_many_arguments)]
@@ -5113,6 +5116,53 @@ impl<'a> GiteaClient<'a> {
             )
         })?;
         review.commit_id = validated_review_commit_id(review.commit_id.as_deref())?;
+        // The id is the evidence handle a consumer records, so
+        // a missing, zero, or negative id is no id at all: the
+        // same no-id shape `pr_comment_add` and `pr_create`
+        // refuse.
+        if review.id.is_none_or(|id| id <= 0) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the server answered with no review id"
+                ),
+            ));
+        }
+        if review.state != event.as_str() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the server answered with state {}, not {}",
+                    review.state,
+                    event.as_str()
+                ),
+            ));
+        }
+        if let Some(want) = request.body.as_deref()
+            && !body_matches(review.body.as_deref(), want)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the server answered with body {:?}, not {want:?}",
+                    review.body
+                ),
+            ));
+        }
+        if let Some(want) = request.commit_id.as_deref()
+            && !review
+                .commit_id
+                .as_deref()
+                .is_some_and(|got| got.eq_ignore_ascii_case(want))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the server answered with commit_id {:?}, not {want}",
+                    review.commit_id
+                ),
+            ));
+        }
         Ok(Some(review))
     }
 
@@ -5148,7 +5198,9 @@ impl<'a> GiteaClient<'a> {
 
     /// Comment on a pull request (`POST
     /// /api/v1/repos/{owner}/{repo}/issues/{number}/comments`) and
-    /// return the created comment. DryRun-guarded like
+    /// return the created comment. The created comment is
+    /// verified against the body that was posted, like
+    /// `repo_create` verifies the created repo. DryRun-guarded like
     /// `fork_repo`: the guard runs before the POST, and the result
     /// is `None` in dry-run. An empty or blank body is refused client-side before the guard: a comment with no text says nothing.
     pub fn pr_comment_add(
@@ -5201,6 +5253,23 @@ impl<'a> GiteaClient<'a> {
                 ),
             )
         })?;
+        if comment.id == 0 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea comment response for pull request {owner}/{repo}#{number}: the server answered with no comment id"
+                ),
+            ));
+        }
+        if !body_matches(Some(&comment.body), &request.body) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea comment response for pull request {owner}/{repo}#{number}: the server answered with body {:?}, not {:?}",
+                    comment.body, request.body
+                ),
+            ));
+        }
         Ok(Some(comment))
     }
 
@@ -5211,7 +5280,11 @@ impl<'a> GiteaClient<'a> {
     /// cancel flag accepts. The lists are the resolved pending
     /// set — the caller reads the reviews first and passes only
     /// reviewers with a pending request, since the server answers
-    /// 204 even for a reviewer with no pending request. Both
+    /// 204 even for a reviewer with no pending request. The
+    /// cancel is verified by re-reading the pending set, like
+    /// `collaborator_add` re-reads the permission: a request
+    /// still pending after the DELETE fails here instead of
+    /// reporting a cancel that did not happen. Both
     /// lists empty is refused client-side instead of sending a
     /// DELETE that cancels nothing. DryRun-guarded like
     /// `fork_repo`: the guard runs before the DELETE, and the
@@ -5267,6 +5340,27 @@ impl<'a> GiteaClient<'a> {
             &[],
         );
         self.http.delete_json_with(&url, &body, &self.credentials)?;
+        let reviews = self.pr_reviews(owner, repo, number)?;
+        for user in reviewers {
+            if review_request_pending(&reviews, Some(user), None) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the review request of {user} is still pending after the cancel"
+                    ),
+                ));
+            }
+        }
+        for team in team_reviewers {
+            if review_request_pending(&reviews, None, Some(team)) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea review response for pull request {owner}/{repo}#{number}: the review request of @{team} is still pending after the cancel"
+                    ),
+                ));
+            }
+        }
         Ok(Some(cancelled))
     }
 
@@ -5276,7 +5370,7 @@ impl<'a> GiteaClient<'a> {
     /// logins as themselves, team names with the `@` prefix the
     /// review flags accept. Both lists empty is refused
     /// client-side instead of sending a POST that asks nobody.
-    /// Team reviewers resolve against the organization first, like labels: a team the org does not carry is refused before the POST, since the server would answer 422 on a typo.
+    /// Team reviewers resolve against the organization first, like labels: a team the org does not carry is refused before the POST, since the server would answer 422 on a typo. The ask is verified by re-reading the pending set, like `collaborator_add` re-reads the permission: a reviewer with no pending request after the POST fails here instead of reporting an ask that did not land.
     /// DryRun-guarded like `fork_repo`: the guard runs before
     /// the resolve read and the POST, and the result is `None` in dry-run.
     ///
@@ -5324,8 +5418,8 @@ impl<'a> GiteaClient<'a> {
         let mut requested: Vec<String> = reviewers.clone();
         requested.extend(team_reviewers.iter().map(|team| format!("@{team}")));
         let request = RequestReviewersRequest {
-            reviewers,
-            team_reviewers,
+            reviewers: reviewers.clone(),
+            team_reviewers: team_reviewers.clone(),
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -5348,6 +5442,27 @@ impl<'a> GiteaClient<'a> {
             &[],
         );
         self.http.post_json_with(&url, &body, &self.credentials)?;
+        let reviews = self.pr_reviews(owner, repo, number)?;
+        for user in &reviewers {
+            if !review_request_pending(&reviews, Some(user), None) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea review response for pull request {owner}/{repo}#{number}: no pending review request for {user} after the ask"
+                    ),
+                ));
+            }
+        }
+        for team in &team_reviewers {
+            if !review_request_pending(&reviews, None, Some(team)) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea review response for pull request {owner}/{repo}#{number}: no pending review request for @{team} after the ask"
+                    ),
+                ));
+            }
+        }
         Ok(Some(requested))
     }
 
@@ -5440,7 +5555,9 @@ impl<'a> GiteaClient<'a> {
     /// return the labels on the pull request afterwards: the server
     /// answers the full list. The labels are named by name; a name
     /// the repo does not carry is refused before the POST, since the
-    /// server would silently ignore it. DryRun-guarded like
+    /// server would silently ignore it. The answered list is
+    /// verified to carry every added label, like `repo_create`
+    /// verifies the created repo. DryRun-guarded like
     /// `pr_review`: the guard runs before the resolve read, and the
     /// result is `None` in dry-run.
     pub fn pr_labels_add(
@@ -5499,6 +5616,20 @@ impl<'a> GiteaClient<'a> {
                 ),
             )
         })?;
+        for want in &resolved {
+            if !labels
+                .iter()
+                .any(|label| label.id == want.id && label.name == want.name)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea labels response for pull request {owner}/{repo}#{number}: the server answered without the added label {:?}",
+                        want.name
+                    ),
+                ));
+            }
+        }
         Ok(Some(labels))
     }
 
@@ -5508,8 +5639,12 @@ impl<'a> GiteaClient<'a> {
     /// are named by name and resolved to ids through the repo labels
     /// first: a name the repo does not carry is refused before any
     /// DELETE. A label the repo carries but the pull request does
-    /// not is a no-op on the server (204), so no read of the pull
-    /// request is needed, and the name is still reported. DryRun-guarded like
+    /// not is a no-op on the server (204), so the removal is
+    /// verified by re-reading the pull request, like
+    /// `collaborator_add` re-reads the permission: a label still
+    /// on it after the DELETE calls fails here instead of reporting a
+    /// removal that did not happen, and a label that was never on
+    /// it still reports removed. DryRun-guarded like
     /// `pr_review_cancel_request`: the guard runs before the resolve
     /// read, and the result is `None` in dry-run.
     pub fn pr_labels_remove(
@@ -5553,6 +5688,22 @@ impl<'a> GiteaClient<'a> {
                 &[],
             );
             self.http.delete(&url, &self.credentials)?;
+        }
+        let pr = self.pr_get(owner, repo, number)?;
+        for want in &resolved {
+            if pr
+                .labels
+                .iter()
+                .any(|label| label.id == want.id || label.name == want.name)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea labels response for pull request {owner}/{repo}#{number}: the label {:?} is still on the pull request after the remove",
+                        want.name
+                    ),
+                ));
+            }
         }
         Ok(Some(
             resolved.iter().map(|label| label.name.clone()).collect(),
@@ -5887,8 +6038,10 @@ impl<'a> GiteaClient<'a> {
 
     /// Edit a pull request with the full field set
     /// ([`PrEditOptions`]): the title, the body, and whether
-    /// base-branch maintainers may push to the head branch.
-    /// DryRun-guarded like `pr_edit`.
+    /// base-branch maintainers may push to the head branch. The
+    /// edited pull request is verified against the edit, like
+    /// `repo_edit` verifies the edited repo. DryRun-guarded like
+    /// `pr_edit`.
     pub fn pr_edit_options(
         &self,
         owner: &str,
@@ -5928,14 +6081,56 @@ impl<'a> GiteaClient<'a> {
             &[],
         );
         let response = self.http.patch_json_with(&url, &body, &self.credentials)?;
-        let pr: GiteaPullRequest = serde_json::from_str(&response).map_err(|err| {
-            GeectlError::new(
+        let pr = parse_pull_request(&response, owner, repo, number)?;
+        if let Some(base_repo) = &pr.base.repo
+            && !base_repo
+                .full_name
+                .eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+        {
+            return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "unexpected Gitea pull request response for pull request {owner}/{repo}#{number}: {err}"
+                    "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered for {}",
+                    base_repo.full_name
                 ),
-            )
-        })?;
+            ));
+        }
+        if let Some(title) = &options.title
+            && pr.title != *title
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered with title {:?}, not {title:?}",
+                    pr.title
+                ),
+            ));
+        }
+        // A cleared body echoes empty or absent, like a cleared
+        // repo description; a set body echoes as sent, modulo a
+        // dropped trailing newline.
+        if let Some(body) = &options.body
+            && !body_matches(pr.body.as_deref(), body)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered with body {:?}, not {body:?}",
+                    pr.body
+                ),
+            ));
+        }
+        if let Some(allow) = options.allow_maintainer_edit
+            && pr.allow_maintainer_edit != allow
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered with allow_maintainer_edit={}, not {allow}",
+                    pr.allow_maintainer_edit
+                ),
+            ));
+        }
         Ok(Some(pr))
     }
 
@@ -6037,7 +6232,13 @@ impl<'a> GiteaClient<'a> {
 
     /// Create a pull request (`POST
     /// /api/v1/repos/{owner}/{repo}/pulls`) and return the created
-    /// PR. DryRun-guarded like `pr_review`: the guard runs before
+    /// PR. The created pull request is verified against what was
+    /// asked for — title, body, draft and maintainer-edit flags,
+    /// head and base branches and repos, labels, and the open
+    /// state — like `repo_create` verifies the created repo; the
+    /// head-pin check runs first, so a filing on a moved head is
+    /// closed again before any field mismatch is reported.
+    /// DryRun-guarded like `pr_review`: the guard runs before
     /// the POST, and the result is `None` in dry-run.
     pub fn pr_create(
         &self,
@@ -6075,15 +6276,15 @@ impl<'a> GiteaClient<'a> {
         )) {
             return Ok(None);
         }
-        let labels = if options.labels.is_empty() {
+        let resolved_labels = if options.labels.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_label_names(owner, repo, &options.labels)?
+        };
+        let labels = if resolved_labels.is_empty() {
             None
         } else {
-            Some(
-                self.resolve_label_names(owner, repo, &options.labels)?
-                    .iter()
-                    .map(|label| label.id)
-                    .collect(),
-            )
+            Some(resolved_labels.iter().map(|label| label.id).collect())
         };
         let request = PrCreateRequest {
             head: options.head.clone(),
@@ -6163,6 +6364,130 @@ impl<'a> GiteaClient<'a> {
                 },
             );
         }
+        // The create is verified against what was asked for: a
+        // server that opened the pull request with another
+        // title, body, flag, branch, or label set must not report
+        // success — the options are the caller's instruction, not
+        // a hint. The created pull request stands either way, so
+        // every mismatch names it.
+        let created = format!("{owner}/{repo}#{}", parsed.number);
+        let mismatch = |detail: String| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull-request response for the created pull request {created}: {detail}"
+                ),
+            )
+        };
+        if parsed.number == 0 {
+            return Err(mismatch(
+                "the server answered with no pull request number".to_string(),
+            ));
+        }
+        if parsed.state != "open" || parsed.merged {
+            return Err(mismatch(format!(
+                "the server answered with state {} (merged={}), not open",
+                parsed.state, parsed.merged
+            )));
+        }
+        if parsed.title != options.title {
+            return Err(mismatch(format!(
+                "the server answered with title {:?}, not {:?}",
+                parsed.title, options.title
+            )));
+        }
+        if let Some(body) = &options.body
+            && !body_matches(parsed.body.as_deref(), body)
+        {
+            return Err(mismatch(format!(
+                "the server answered with body {:?}, not {body:?}",
+                parsed.body
+            )));
+        }
+        // A WIP-titled pull request is a draft server-side
+        // whatever the flag said: Gitea marks the title prefixes
+        // it is configured with (WIP:, [WIP]) as drafts, so
+        // that answer matches the title that was asked for. Any
+        // other draft mismatch is a server that did not do what
+        // was asked for.
+        let title_marks_draft = ["wip:", "[wip]"].iter().any(|prefix| {
+            options
+                .title
+                .trim_start()
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        });
+        if parsed.draft != options.draft && !(parsed.draft && title_marks_draft) {
+            return Err(mismatch(format!(
+                "the server answered with draft={}, not {}",
+                parsed.draft, options.draft
+            )));
+        }
+        if parsed.allow_maintainer_edit != options.allow_maintainer_edit {
+            return Err(mismatch(format!(
+                "the server answered with allow_maintainer_edit={}, not {}",
+                parsed.allow_maintainer_edit, options.allow_maintainer_edit
+            )));
+        }
+        if parsed.base.branch != options.base {
+            return Err(mismatch(format!(
+                "the server answered with base branch {}, not {}",
+                parsed.base.branch, options.base
+            )));
+        }
+        if let Some(base_repo) = &parsed.base.repo
+            && !base_repo
+                .full_name
+                .eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+        {
+            return Err(mismatch(format!(
+                "the server answered for {}",
+                base_repo.full_name
+            )));
+        }
+        let (head_owner, head_branch) = match options.head.split_once(':') {
+            Some((head_owner, branch)) => (Some(head_owner), branch),
+            None => (None, options.head.as_str()),
+        };
+        if parsed.head.branch != head_branch {
+            return Err(mismatch(format!(
+                "the server answered with head branch {}, not {head_branch}",
+                parsed.head.branch
+            )));
+        }
+        // The head repo is checked when the server names it: a
+        // qualified head lives on that owner's fork (under a
+        // possibly renamed name, so only the owner is checked),
+        // an unqualified head on the target repo itself.
+        if let Some(head_repo) = &parsed.head.repo {
+            let head_repo_ok = match head_owner {
+                Some(head_owner) => head_repo
+                    .full_name
+                    .split_once('/')
+                    .is_some_and(|(repo_owner, _)| repo_owner.eq_ignore_ascii_case(head_owner)),
+                None => head_repo
+                    .full_name
+                    .eq_ignore_ascii_case(&format!("{owner}/{repo}")),
+            };
+            if !head_repo_ok {
+                return Err(mismatch(format!(
+                    "the server answered with head repo {}, not {}",
+                    head_repo.full_name, options.head
+                )));
+            }
+        }
+        for want in &resolved_labels {
+            if !parsed
+                .labels
+                .iter()
+                .any(|label| label.id == want.id && label.name == want.name)
+            {
+                return Err(mismatch(format!(
+                    "the server answered without the requested label {:?}",
+                    want.name
+                )));
+            }
+        }
         Ok(Some(parsed))
     }
 
@@ -6211,6 +6536,61 @@ impl<'a> GiteaClient<'a> {
                 ),
             )
         })?;
+        // The state edit is verified against what was asked for:
+        // another number, another repository, a merged pull
+        // request, or a state that did not move must not report
+        // a close or reopen that did not happen. A merged pull
+        // request is already closed, so closing it again is a
+        // no-op the state alone cannot tell from a close, and
+        // reopening one is the server's call on a merged issue:
+        // the merged flag in the answer refuses both, on the
+        // same kind the `close_gitea` and `reopen_gitea`
+        // pre-reads refuse with, so a merge landing between a
+        // pre-read and this PATCH is the same refusal.
+        if issue.number != number {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea issue response for pull request {owner}/{repo}#{number}: the server answered for pull request {}",
+                    issue.number
+                ),
+            ));
+        }
+        if !issue
+            .repository
+            .full_name
+            .eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea issue response for pull request {owner}/{repo}#{number}: the server answered for {}",
+                    issue.repository.full_name
+                ),
+            ));
+        }
+        if issue
+            .pull_request
+            .as_ref()
+            .is_some_and(|pull_request| pull_request.merged)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "pull request {owner}/{repo}#{number} is already merged; refusing to {verb} it"
+                ),
+            )
+            .with_remediation("the pull request is already merged; nothing further to do"));
+        }
+        if issue.state != state {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea issue response for pull request {owner}/{repo}#{number}: the server answered with state {}, not {state}",
+                    issue.state
+                ),
+            ));
+        }
         Ok(Some(issue))
     }
 
@@ -8065,6 +8445,38 @@ fn parse_repository_body(body: &str, context: &str) -> Result<GiteaRepository, G
     })
 }
 
+/// Whether an echoed body matches the body that was sent,
+/// ignoring trailing whitespace: the server may drop the final
+/// newline a generated body ends with, and that is not a
+/// different body. Any other difference is a mismatch.
+fn body_matches(got: Option<&str>, want: &str) -> bool {
+    got.unwrap_or("").trim_end() == want.trim_end()
+}
+
+/// Whether `reviews` carries a pending (`REQUEST_REVIEW`) entry
+/// for the named user or team: the outcome a review request
+/// creates and a cancel removes, read back from the review list
+/// because the request POST and cancel DELETE answers do not
+/// prove it. Logins compare case-insensitively, like every
+/// Gitea login comparison; team names compare exactly, as the
+/// resolve step matched them against the organization.
+fn review_request_pending(reviews: &[GiteaReview], user: Option<&str>, team: Option<&str>) -> bool {
+    reviews.iter().any(|review| {
+        review.state == "REQUEST_REVIEW"
+            && match (user, team) {
+                (Some(user), _) => review
+                    .user
+                    .as_ref()
+                    .is_some_and(|reviewer| reviewer.login.eq_ignore_ascii_case(user)),
+                (_, Some(team)) => review
+                    .team
+                    .as_ref()
+                    .is_some_and(|reviewer| reviewer.name == team),
+                _ => false,
+            }
+    })
+}
+
 /// Parse a Gitea pull request out of a response body. A body that
 /// is not a pull request is a server error naming the PR, never a
 /// silent empty value — the caller asked for this PR. A body that
@@ -8718,6 +9130,17 @@ mod tests {
     ) -> String {
         format!(
             r#"{{"id": 122, "number": {number}, "user": {{"login": "scarabeusiv", "future_field": 1}}, "title": "change_review_state", "body": "A test PR body.", "labels": [{{"id": 1, "name": "bug", "future_field": true}}], "state": "{state}", "draft": false, "merged": {merged}, "mergeable": true, "head": {{"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "{head_sha}", "repo": {{"full_name": "scarabeusiv/geectl", "future_field": 1}}}}, "base": {{"label": "main", "ref": "main", "sha": "{base_sha}", "repo": {{"full_name": "openSUSE/geectl", "future_field": 1}}}}, "future_field": "tolerated"}}"#
+        )
+    }
+
+    /// A created pull-request JSON body answering the default
+    /// create options (`feature` into `main`, title `Add
+    /// feature`, body `The feature body.`): the response a
+    /// server that did what was asked for sends.
+    fn created_pr_json() -> String {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        format!(
+            r#"{{"id": 123, "number": 123, "user": {{"login": "scarabeusiv"}}, "title": "Add feature", "body": "The feature body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "allow_maintainer_edit": false, "head": {{"label": "feature", "ref": "feature", "sha": "{sha}", "repo": {{"full_name": "openSUSE/geectl"}}}}, "base": {{"label": "main", "ref": "main", "sha": "{sha}", "repo": {{"full_name": "openSUSE/geectl"}}}}}}"#
         )
     }
 
@@ -12749,7 +13172,7 @@ mod tests {
     fn pr_create_posts_the_create() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-            &pr_json(123, "open", false),
+            &created_pr_json(),
         );
         let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
         options.body = Some("The feature body.".to_string());
@@ -12758,8 +13181,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(created.number, 123);
-        assert_eq!(created.title, "change_review_state");
-        assert_eq!(created.head.branch, "change-review-state");
+        assert_eq!(created.title, "Add feature");
+        assert_eq!(created.head.branch, "feature");
         assert_eq!(created.base.branch, "main");
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
@@ -12774,7 +13197,7 @@ mod tests {
     fn pr_create_without_body_omits_it() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-            &pr_json(123, "open", false),
+            &created_pr_json().replace("The feature body.", ""),
         );
         let options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
         client(&http)
@@ -12790,7 +13213,11 @@ mod tests {
     fn pr_create_draft_sends_draft_true() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-            &pr_json(123, "open", false),
+            &created_pr_json()
+                .replace("The feature body.", "")
+                .replace(r#""draft": false"#, r#""draft": true"#)
+                .replace(r#""label": "feature""#, r#""label": "scarabeusiv:feature""#)
+                .replacen("openSUSE/geectl", "scarabeusiv/geectl", 1),
         );
         let mut options =
             PrCreateOptions::new("scarabeusiv:feature", "main", "Add feature").unwrap();
@@ -12848,7 +13275,10 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+                &created_pr_json().replace("The feature body.", "").replace(
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                    CHECKED_HEAD,
+                ),
             );
         let options = PrCreateOptions::new("feature", "main", "Add feature")
             .unwrap()
@@ -12913,7 +13343,14 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+                &created_pr_json()
+                    .replace("The feature body.", "")
+                    .replace(
+                        "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                        CHECKED_HEAD,
+                    )
+                    .replace(r#""label": "feature""#, r#""label": "scarabeusiv:feature""#)
+                    .replacen("openSUSE/geectl", "scarabeusiv/geectl", 1),
             );
         let options = PrCreateOptions::new("scarabeusiv:feature", "main", "Add feature")
             .unwrap()
@@ -13015,7 +13452,18 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/upstream/pkg/pulls",
-                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+                &created_pr_json()
+                    .replace("The feature body.", "")
+                    .replace(
+                        "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                        CHECKED_HEAD,
+                    )
+                    .replace(
+                        r#""label": "feature", "ref": "feature""#,
+                        r#""label": "alice:topic", "ref": "topic""#,
+                    )
+                    .replacen("openSUSE/geectl", "alice/pkg-fork", 1)
+                    .replace("openSUSE/geectl", "upstream/pkg"),
             );
         let options = PrCreateOptions::new("alice:topic", "main", "Add feature")
             .unwrap()
@@ -13086,7 +13534,18 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/upstream/pkg/pulls",
-                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+                &created_pr_json()
+                    .replace("The feature body.", "")
+                    .replace(
+                        "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                        CHECKED_HEAD,
+                    )
+                    .replace(
+                        r#""label": "feature", "ref": "feature""#,
+                        r#""label": "alice:topic", "ref": "topic""#,
+                    )
+                    .replacen("openSUSE/geectl", "alice/pkg-fork", 1)
+                    .replace("openSUSE/geectl", "upstream/pkg"),
             );
         let options = PrCreateOptions::new("alice:topic", "main", "Add feature")
             .unwrap()
@@ -13117,7 +13576,10 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-                &pr_json_with_shas(123, "open", false, CHECKED_HEAD, MOVED_HEAD),
+                &created_pr_json().replace("The feature body.", "").replace(
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                    CHECKED_HEAD,
+                ),
             );
         let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
         options.expected_head_sha = Some(format!(" {} ", CHECKED_HEAD.to_ascii_uppercase()));
@@ -13166,7 +13628,16 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-                &pr_json(123, "open", false),
+                &created_pr_json()
+                    .replace("The feature body.", "")
+                    .replace(
+                        r#""labels": []"#,
+                        r#""labels": [{"id": 11, "name": "staging/In Progress"}]"#,
+                    )
+                    .replace(
+                        r#""allow_maintainer_edit": false"#,
+                        r#""allow_maintainer_edit": true"#,
+                    ),
             );
         let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
         options.labels = vec!["staging/In Progress".to_string()];
@@ -13200,7 +13671,12 @@ mod tests {
     fn pr_edit_options_sends_only_set_fields() {
         let http = FakeHttp::new().with_patch(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/123",
-            &pr_json(123, "open", false),
+            &pr_json(123, "open", false)
+                .replace("A test PR body.", "PR: pool/vim#3")
+                .replace(
+                    r#""future_field": "tolerated""#,
+                    r#""allow_maintainer_edit": true, "future_field": "tolerated""#,
+                ),
         );
         let options = PrEditOptions {
             body: Some("PR: pool/vim#3".to_string()),
@@ -13327,10 +13803,15 @@ mod tests {
 
     #[test]
     fn pr_review_cancel_request_deletes_with_the_lists() {
-        let http = FakeHttp::new().with_delete(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                "[]",
+            );
         let cancelled = client(&http)
             .pr_review_cancel_request(
                 "openSUSE",
@@ -13400,6 +13881,14 @@ mod tests {
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
                 "[]",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                &format!(
+                    "[{}, {}]",
+                    review_json("bob", "REQUEST_REVIEW", ""),
+                    r#"{"id": 2, "user": null, "team": {"id": 3, "name": "probe-team", "description": "", "permission": "none", "units": [], "units_map": {}, "includes_all_repositories": false, "can_create_org_repo": false}, "state": "REQUEST_REVIEW", "body": "", "dismissed": false}"#
+                ),
             );
         let requested = client(&http)
             .pr_review_request(
@@ -13455,11 +13944,16 @@ mod tests {
 
     #[test]
     fn pr_review_request_asks_a_user_who_is_not_a_collaborator() {
-        // The server records the request for any user, collaborator or not: no collaborator read runs, so a 404 there cannot fail it.
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
-            "[]",
-        );
+        // The server records the request for any user, collaborator or not: no collaborator read runs, so a 404 there cannot fail it. The one read is the pending-set verification after the POST.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "[]",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                &format!("[{}]", review_json("bob", "REQUEST_REVIEW", "")),
+            );
         let requested = client(&http)
             .pr_review_request(
                 "openSUSE",
@@ -13472,7 +13966,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(requested, vec!["bob"]);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50".to_string(), true)],
+            "the only read is the pending-set verification"
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13530,10 +14028,15 @@ mod tests {
 
     #[test]
     fn pr_review_request_dedupes_names() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
-            "[]",
-        );
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "[]",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                &format!("[{}]", review_json("bob", "REQUEST_REVIEW", "")),
+            );
         let requested = client(&http)
             .pr_review_request(
                 "openSUSE",
@@ -13546,7 +14049,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(requested, vec!["bob"]);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50".to_string(), true)],
+            "the only read is the pending-set verification"
+        );
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(
             http.post_calls()[0].1,
@@ -13755,6 +14262,13 @@ mod tests {
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/labels/2",
                 "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false).replace(
+                    r#""labels": [{"id": 1, "name": "bug", "future_field": true}]"#,
+                    r#""labels": []"#,
+                ),
             );
         let removed = client(&http)
             .pr_labels_remove(
@@ -13866,6 +14380,13 @@ mod tests {
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/labels/1",
                 "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false).replace(
+                    r#""labels": [{"id": 1, "name": "bug", "future_field": true}]"#,
+                    r#""labels": []"#,
+                ),
             );
         let removed = client(&http)
             .pr_labels_remove(
@@ -13879,6 +14400,360 @@ mod tests {
             .expect("a non-dry-run remove returns the names");
         assert_eq!(removed, vec!["bug".to_string()]);
         assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_create_response_that_does_not_match_the_request_is_a_server_error() {
+        // The create is verified against what was asked for, like
+        // `repo_create`: a server that opened the pull request
+        // with another title, head, base, body, state, draft
+        // flag, maintainer-edit flag, or head repo did not do
+        // what was asked for and must not report success.
+        let created = created_pr_json();
+        let variants = [
+            created.replace("Add feature", "Another title"),
+            created.replace(r#""ref": "feature""#, r#""ref": "other""#),
+            created.replace(r#""ref": "main""#, r#""ref": "factory""#),
+            created.replace("The feature body.", "Another body."),
+            created.replace(r#""state": "open""#, r#""state": "closed""#),
+            created.replace(r#""draft": false"#, r#""draft": true"#),
+            created.replace(
+                r#""allow_maintainer_edit": false"#,
+                r#""allow_maintainer_edit": true"#,
+            ),
+            created.replacen("openSUSE/geectl", "someone/geectl", 1),
+            created.replace(r#""number": 123"#, r#""number": 0"#),
+        ];
+        for response in variants {
+            let http = FakeHttp::new().with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &response,
+            );
+            let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
+            options.body = Some("The feature body.".to_string());
+            let err = client(&http)
+                .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+                .expect_err("a create response that does not match the request must fail");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{response}");
+            assert!(
+                err.context
+                    .contains("unexpected Gitea pull-request response"),
+                "{}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn pr_create_wip_title_reads_as_a_draft() {
+        // Gitea marks a WIP-titled pull request as a draft
+        // server-side even when the create did not ask for one:
+        // that answer matches the title, so it is not a
+        // mismatch.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+            &created_pr_json()
+                .replace("Add feature", "WIP: Add feature")
+                .replace("The feature body.", "")
+                .replace(r#""draft": false"#, r#""draft": true"#),
+        );
+        let options = PrCreateOptions::new("feature", "main", "WIP: Add feature").unwrap();
+        let created = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(created.draft);
+    }
+
+    #[test]
+    fn pr_create_response_missing_a_requested_label_is_a_server_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/labels?page=1&limit=50",
+                r#"[{"id":12,"name":"bug"}]"#,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &created_pr_json().replace("The feature body.", ""),
+            );
+        let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
+        options.labels = vec!["bug".to_string()];
+        let err = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .expect_err("a created pull request without the requested label must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("bug"), "{}", err.context);
+    }
+
+    #[test]
+    fn pr_create_response_without_maintainer_edit_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+            &created_pr_json().replace("The feature body.", ""),
+        );
+        let mut options = PrCreateOptions::new("feature", "main", "Add feature").unwrap();
+        options.allow_maintainer_edit = true;
+        let err = client(&http)
+            .pr_create("openSUSE", "geectl", &options, &DryRun::new(false))
+            .expect_err("a created pull request without maintainer edit must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("allow_maintainer_edit"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn pr_edit_options_response_that_does_not_match_the_edit_is_a_server_error() {
+        // The edit is verified against what was asked for, like
+        // `repo_edit`: another number, the old title or body, or
+        // a maintainer-edit flag that did not move must not
+        // report success.
+        let edited = pr_json(123, "open", false)
+            .replace("change_review_state", "New title")
+            .replace("A test PR body.", "New body.")
+            .replace(
+                r#""future_field": "tolerated""#,
+                r#""allow_maintainer_edit": true, "future_field": "tolerated""#,
+            );
+        let variants = [
+            edited.replace(r#""number": 123"#, r#""number": 124"#),
+            edited.replace("New title", "Old title"),
+            edited.replace("New body.", "Old body."),
+            edited.replace(
+                r#""allow_maintainer_edit": true"#,
+                r#""allow_maintainer_edit": false"#,
+            ),
+        ];
+        for response in variants {
+            let http = FakeHttp::new().with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/123",
+                &response,
+            );
+            let options = PrEditOptions {
+                title: Some("New title".to_string()),
+                body: Some("New body.".to_string()),
+                allow_maintainer_edit: Some(true),
+            };
+            let err = client(&http)
+                .pr_edit_options("openSUSE", "geectl", 123, &options, &DryRun::new(false))
+                .expect_err("an edit response that does not match the edit must fail");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{response}");
+        }
+    }
+
+    #[test]
+    fn pr_close_response_that_does_not_match_is_a_server_error() {
+        // The state edit is verified: another number, a state
+        // that did not move, or another repository must not
+        // report a close that did not happen.
+        let closed = issue_json(122, "closed", false);
+        let variants = [
+            closed.replace(r#""number": 122"#, r#""number": 123"#),
+            issue_json(122, "open", false),
+            closed.replace("openSUSE/geectl", "someone/geectl"),
+        ];
+        for response in variants {
+            let http = FakeHttp::new().with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &response,
+            );
+            let err = client(&http)
+                .pr_close("openSUSE", "geectl", 122, &DryRun::new(false))
+                .expect_err("a close response that does not match must fail");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{response}");
+        }
+    }
+
+    #[test]
+    fn pr_close_and_reopen_of_a_merged_pull_request_refuse() {
+        // A merged pull request is already closed: closing it
+        // again PATCHes `state: closed` as a no-op, and the
+        // answer's merged flag is the only thing telling the
+        // close apart from a merge reported as a close.
+        // Reopening one is decided by whatever the server does
+        // with `state: open` on a merged issue. Both refuse on
+        // the merged flag in the answer, like the pre-reads in
+        // `close_gitea` and `reopen_gitea` refuse before the
+        // PATCH: the race between a pre-read and the PATCH
+        // lands on the same refusal.
+        for (state, close) in [("closed", true), ("open", false)] {
+            let http = FakeHttp::new().with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, state, true),
+            );
+            let client = client(&http);
+            let err = if close {
+                client.pr_close("openSUSE", "geectl", 122, &DryRun::new(false))
+            } else {
+                client.pr_reopen("openSUSE", "geectl", 122, &DryRun::new(false))
+            }
+            .expect_err("a merged pull request must refuse the state edit");
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{state}");
+            assert!(err.to_string().contains("already merged"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pr_labels_add_response_missing_the_added_label_is_a_server_error() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/labels?page=1&limit=50",
+                r#"[{"id":1,"name":"bug"}]"#,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/labels",
+                "[]",
+            );
+        let err = client(&http)
+            .pr_labels_add(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bug".to_string()],
+                &DryRun::new(false),
+            )
+            .expect_err("an add the server did not record must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("bug"), "{}", err.context);
+    }
+
+    #[test]
+    fn pr_labels_remove_label_still_present_after_the_delete_is_a_server_error() {
+        // The DELETE answers 204 even for a label the pull
+        // request does not carry, so the removal is verified by
+        // re-reading the pull request: a label still on it means
+        // the remove did not happen.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/labels?page=1&limit=50",
+                r#"[{"id":1,"name":"bug"}]"#,
+            )
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/labels/1",
+                "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            );
+        let err = client(&http)
+            .pr_labels_remove(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bug".to_string()],
+                &DryRun::new(false),
+            )
+            .expect_err("a label still on the pull request must fail the remove");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("bug"), "{}", err.context);
+    }
+
+    #[test]
+    fn pr_review_response_that_does_not_match_the_event_is_a_server_error() {
+        // The submitted review is verified: another state, another
+        // body, a missing commit pin, or a zero or negative id
+        // must not report the review that was asked for: the id
+        // is the evidence handle a consumer records, like the
+        // comment id `pr_comment_add` requires to be non-zero.
+        let variants = [
+            review_json("plusky", "COMMENT", "Looks good."),
+            review_json("plusky", "APPROVED", "Another body."),
+            review_json("plusky", "APPROVED", "Looks good."),
+            review_json("plusky", "APPROVED", "Looks good.").replace(r#""id": 1"#, r#""id": 0"#),
+            review_json("plusky", "APPROVED", "Looks good.").replace(r#""id": 1"#, r#""id": -1"#),
+        ];
+        for (index, response) in variants.iter().enumerate() {
+            let http = FakeHttp::new().with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews",
+                response,
+            );
+            let commit = (index == 2).then_some("e490820bfabf010f5f267335067a52757aca72af");
+            let err = client(&http)
+                .pr_review(
+                    "openSUSE",
+                    "geectl",
+                    122,
+                    GiteaReviewEvent::Approve,
+                    Some("Looks good."),
+                    commit,
+                    &DryRun::new(false),
+                )
+                .expect_err("a review response that does not match the event must fail");
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{response}");
+        }
+    }
+
+    #[test]
+    fn pr_comment_add_response_with_another_body_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+            r#"{"id": 7, "user": {"login": "plusky"}, "body": "Another comment.", "created_at": "2026-11-22T19:52:58Z"}"#,
+        );
+        let err = client(&http)
+            .pr_comment_add("openSUSE", "geectl", 122, "One nit.", &DryRun::new(false))
+            .expect_err("a comment response with another body must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pr_review_request_without_a_pending_entry_after_the_post_is_a_server_error() {
+        // The POST response is not the verification: the pending
+        // set is re-read, like `collaborator_add` re-reads the
+        // permission, and a reviewer with no pending request
+        // after the POST means the ask did not land.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "[]",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                "[]",
+            );
+        let err = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &[],
+                &DryRun::new(false),
+            )
+            .expect_err("a request with no pending entry after the POST must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("bob"), "{}", err.context);
+    }
+
+    #[test]
+    fn pr_review_cancel_request_still_pending_after_the_delete_is_a_server_error() {
+        // The DELETE answers 204 even for a reviewer with no
+        // pending request, so the cancel is verified by
+        // re-reading the pending set: a request still pending
+        // means the cancel did not happen.
+        let http = FakeHttp::new()
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                &format!("[{}]", review_json("bob", "REQUEST_REVIEW", "")),
+            );
+        let err = client(&http)
+            .pr_review_cancel_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &[],
+                &DryRun::new(false),
+            )
+            .expect_err("a request still pending after the DELETE must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("bob"), "{}", err.context);
     }
 
     #[test]
@@ -14571,7 +15446,9 @@ mod tests {
     fn pr_edit_patches_title_and_body() {
         let http = FakeHttp::new().with_patch(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            &pr_json(122, "open", false),
+            &pr_json(122, "open", false)
+                .replace("change_review_state", "New title")
+                .replace("A test PR body.", "New body."),
         );
         let pr = client(&http)
             .pr_edit(
@@ -14585,8 +15462,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pr.number, 122);
-        assert_eq!(pr.title, "change_review_state");
-        assert_eq!(pr.body.as_deref(), Some("A test PR body."));
+        assert_eq!(pr.title, "New title");
+        assert_eq!(pr.body.as_deref(), Some("New body."));
         let calls = http.patch_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, r#"{"title":"New title","body":"New body."}"#);
@@ -14597,7 +15474,7 @@ mod tests {
     fn pr_edit_patches_title_only_and_omits_the_body() {
         let http = FakeHttp::new().with_patch(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            &pr_json(122, "open", false),
+            &pr_json(122, "open", false).replace("change_review_state", "New title"),
         );
         let pr = client(&http)
             .pr_edit(
@@ -14620,7 +15497,7 @@ mod tests {
     fn pr_edit_patches_body_only() {
         let http = FakeHttp::new().with_patch(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            &pr_json(122, "open", false),
+            &pr_json(122, "open", false).replace("A test PR body.", "New body."),
         );
         let pr = client(&http)
             .pr_edit(
@@ -14643,7 +15520,7 @@ mod tests {
     fn pr_edit_empty_body_is_sent_not_omitted() {
         let http = FakeHttp::new().with_patch(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            &pr_json(122, "open", false),
+            &pr_json(122, "open", false).replace("A test PR body.", ""),
         );
         let pr = client(&http)
             .pr_edit(

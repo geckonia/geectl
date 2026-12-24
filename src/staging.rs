@@ -1511,6 +1511,43 @@ impl GiteaClient<'_> {
                     }
                     continue;
                 }
+                // Re-read the removed pull request before
+                // closing it, like the grouping close re-reads
+                // its sources: one that already merged or
+                // closed is not closed by the removal, and
+                // closing it again would report a merge or an
+                // earlier close as a removal-close. A merge
+                // landing between this read and the close is
+                // refused by `edit_issue_state` on the merged
+                // flag in its answer.
+                let fresh = match self.pr_get(&reference.owner, &reference.repo, reference.number) {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        warnings.push(format!(
+                            "unable to re-read pull request {reference} before closing it: {err}"
+                        ));
+                        continue;
+                    }
+                };
+                if fresh.merged {
+                    warnings.push(format!(
+                        "pull request {reference} is already merged; not closing it"
+                    ));
+                    continue;
+                }
+                if fresh.state == "closed" {
+                    warnings.push(format!(
+                        "pull request {reference} is already closed; not closing it"
+                    ));
+                    continue;
+                }
+                if fresh.state != "open" {
+                    warnings.push(format!(
+                        "pull request {reference} is not open (state {:?}); leaving it as it stands",
+                        fresh.state
+                    ));
+                    continue;
+                }
                 match self.pr_close(&reference.owner, &reference.repo, reference.number, &live) {
                     Ok(_) => closed.push(reference.clone()),
                     Err(err) => {
@@ -2262,7 +2299,7 @@ mod tests {
             .replace('"', "\\\"")
             .replace('\n', "\\n");
         format!(
-            r#"{{"number": {number}, "user": {{"login": "alice"}}, "title": "staging {number}", "body": "{body}", "labels": [{labels}], "state": "open", "draft": false, "merged": false, "mergeable": true, "html_url": "{BASE}/openSUSE/Factory/pulls/{number}", "updated_at": "2026-12-19T00:00:00Z", "head": {{"label": "{head_owner}:for/factory/group-1", "ref": "for/factory/group-1", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "repo": {{"full_name": "{head_owner}/Factory"}}}}, "base": {{"label": "factory", "ref": "factory", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo": {{"full_name": "openSUSE/Factory"}}}}}}"#
+            r#"{{"number": {number}, "user": {{"login": "alice"}}, "title": "staging {number}", "body": "{body}", "labels": [{labels}], "state": "open", "draft": false, "merged": false, "mergeable": true, "allow_maintainer_edit": true, "html_url": "{BASE}/openSUSE/Factory/pulls/{number}", "updated_at": "2026-12-19T00:00:00Z", "head": {{"label": "{head_owner}:for/factory/group-1", "ref": "for/factory/group-1", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "repo": {{"full_name": "{head_owner}/Factory"}}}}, "base": {{"label": "factory", "ref": "factory", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo": {{"full_name": "openSUSE/Factory"}}}}}}"#
         )
     }
 
@@ -2508,6 +2545,19 @@ mod tests {
             &["staging/Backlog", "staging/In Progress"],
             "alice",
         );
+        // After the Backlog label removal the target carries
+        // only In Progress: the removal verification, the
+        // final re-read, and the discoverability re-read all
+        // answer that state. The edit and the label add use
+        // their mutation responses, so no GET answers the
+        // pre-removal state.
+        let grouped = pr_json(
+            9,
+            "PR: pool/vim#3
+PR: pool/systemd#12",
+            &["staging/In Progress"],
+            "alice",
+        );
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/1",
@@ -2515,7 +2565,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &target, &edited, &edited],
+                &[&target, &target, &grouped, &grouped, &grouped],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2660,6 +2710,12 @@ mod tests {
             "warnings: {:?}",
             result.warnings
         );
+        assert_eq!(
+            result.warnings.len(),
+            1,
+            "only the failed In Progress add warns: {:?}",
+            result.warnings
+        );
         assert!(
             http.delete_calls().is_empty(),
             "Backlog stays when In Progress could not be added"
@@ -2713,6 +2769,12 @@ mod tests {
             "warnings: {:?}",
             result.warnings
         );
+        assert_eq!(
+            result.warnings.len(),
+            2,
+            "the failed In Progress add and the undiscoverable target warn, nothing else: {:?}",
+            result.warnings
+        );
     }
 
     #[test]
@@ -2734,6 +2796,19 @@ mod tests {
             &["staging/Backlog", "staging/In Progress"],
             "alice",
         );
+        // After the Backlog label removal the target carries
+        // only In Progress: the removal verification, the
+        // final re-read, and the discoverability re-read all
+        // answer that state. The edit and the label add use
+        // their mutation responses, so no GET answers the
+        // pre-removal state.
+        let grouped = pr_json(
+            9,
+            "PR: pool/vim#3
+PR: pool/systemd#12",
+            &["staging/In Progress"],
+            "alice",
+        );
         let http = FakeHttp::new()
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/1",
@@ -2741,7 +2816,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &target, &edited, &edited],
+                &[&target, &target, &grouped, &grouped, &grouped],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -2776,6 +2851,12 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("pool/emacs#7")),
             "warnings: {:?}",
+            result.warnings
+        );
+        assert_eq!(
+            result.warnings.len(),
+            1,
+            "only the concurrent-reference warning; the Backlog removal verification must not add its own: {:?}",
             result.warnings
         );
         assert!(
@@ -2864,7 +2945,7 @@ mod tests {
             .replace('"', "\\\"")
             .replace('\n', "\\n");
         format!(
-            r#"{{"number": 9, "user": {{"login": "alice"}}, "title": "staging 9", "body": "{body}", "labels": [{{"id": 12, "name": "staging/In Progress"}}], "state": "open", "draft": false, "merged": false, "mergeable": true, "html_url": "{BASE}/openSUSE/Factory/pulls/9", "updated_at": "2026-12-19T00:00:00Z", "head": {{"label": "alice:for/factory/group-1", "ref": "for/factory/group-1", "sha": "{head_sha}", "repo": {{"full_name": "alice/Factory"}}}}, "base": {{"label": "factory", "ref": "factory", "sha": "{base_sha}", "repo": {{"full_name": "openSUSE/Factory"}}}}}}"#
+            r#"{{"number": 9, "user": {{"login": "alice"}}, "title": "staging 9", "body": "{body}", "labels": [{{"id": 12, "name": "staging/In Progress"}}], "state": "open", "draft": false, "merged": false, "mergeable": true, "allow_maintainer_edit": true, "html_url": "{BASE}/openSUSE/Factory/pulls/9", "updated_at": "2026-12-19T00:00:00Z", "head": {{"label": "alice:for/factory/group-1", "ref": "for/factory/group-1", "sha": "{head_sha}", "repo": {{"full_name": "alice/Factory"}}}}, "base": {{"label": "factory", "ref": "factory", "sha": "{base_sha}", "repo": {{"full_name": "openSUSE/Factory"}}}}}}"#
         )
     }
 
@@ -3363,6 +3444,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["pool/systemd#12"]
         );
+    }
+
+    #[test]
+    fn staging_remove_close_removed_skips_merged_and_closed() {
+        // A removed pull request that already merged (or was
+        // closed) must not be reported as closed by the
+        // removal: closing it again PATCHes `state: closed`
+        // as a no-op. Each removed pull request is re-read
+        // before closing, like the grouping close re-reads
+        // its sources, and a merged or already-closed one
+        // stays out of `closed` with a warning naming it.
+        for (merged, warning) in [(true, "already merged"), (false, "already closed")] {
+            let fixture = staging_remove_fixture(&["systemd"], &[]);
+            let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+            let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+            let package = pr_json(12, "", &[], "alice")
+                .replace(r#""state": "open""#, r#""state": "closed""#)
+                .replace(r#""merged": false"#, &format!(r#""merged": {merged}"#));
+            let http = FakeHttp::new()
+                .with_get(&fixture.target_url(), &target)
+                .with_get(&fixture.package_url("systemd", 12), &package)
+                .with_patch_error(&fixture.target_url(), ErrorKind::ServerError);
+            let options = remove_options(&["pool/systemd#12"], false);
+            client_at(&http, &fixture.base_url)
+                .staging_remove(&options, &DryRun::new(false))
+                .unwrap_err();
+            let pushed = fixture.head_branch_sha();
+            fixture.reject_pushes();
+            let target = target_pr_json("PR: pool/vim#3", &pushed, &fixture.base_sha);
+            let close_url = format!("{}/api/v1/repos/pool/systemd/issues/12", fixture.base_url);
+            let close_answer = format!(
+                r#"{{"number": 12, "title": "systemd", "body": "", "state": "closed", "user": {{"login": "alice"}}, "labels": [], "pull_request": {{"merged": {merged}}}, "repository": {{"full_name": "pool/systemd"}}}}"#
+            );
+            let http = FakeHttp::new()
+                .with_get(&fixture.target_url(), &target)
+                .with_get(&fixture.package_url("systemd", 12), &package)
+                .with_patch(&fixture.target_url(), &target)
+                .with_patch(&close_url, &close_answer);
+            let options = remove_options(&["pool/systemd#12"], true);
+            let result = client_at(&http, &fixture.base_url)
+                .staging_remove(&options, &DryRun::new(false))
+                .unwrap()
+                .unwrap();
+            assert!(
+                result.closed.is_empty(),
+                "merged={merged}: a merge or an earlier close is not a removal-close: {:?}",
+                result.closed
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|line| line.contains("pool/systemd#12") && line.contains(warning)),
+                "merged={merged}: the warning names the pull request: {:?}",
+                result.warnings
+            );
+            assert_eq!(
+                result.warnings.len(),
+                1,
+                "merged={merged}: only the skip warns: {:?}",
+                result.warnings
+            );
+            assert_eq!(
+                http.patch_calls().len(),
+                1,
+                "merged={merged}: only the body edit PATCHes, never the close"
+            );
+        }
     }
 
     #[test]
@@ -4256,6 +4405,12 @@ mod tests {
             "warnings: {:?}",
             result.warnings
         );
+        assert_eq!(
+            result.warnings.len(),
+            1,
+            "only the re-staged reference warns: {:?}",
+            result.warnings
+        );
     }
 
     #[test]
@@ -4277,6 +4432,20 @@ mod tests {
             &["staging/Backlog", "staging/In Progress"],
             "alice",
         );
+        // After the Backlog label removal the target carries
+        // only In Progress: the removal verification, the
+        // final re-read, and the discoverability re-read all
+        // answer that state. The edit and the label add use
+        // their mutation responses, so no GET answers the
+        // pre-removal state.
+        let grouped = pr_json(
+            9,
+            "PR: pool/vim#3
+PR: pool/emacs#7
+PR: pool/systemd#12",
+            &["staging/In Progress"],
+            "alice",
+        );
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/1",
@@ -4284,7 +4453,7 @@ mod tests {
             )
             .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
-                &[&target, &concurrent, &edited, &edited],
+                &[&target, &concurrent, &grouped, &grouped, &grouped],
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls/9",
@@ -4316,6 +4485,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.closed.len(), 1);
+        assert!(
+            result.warnings.is_empty(),
+            "the Backlog removal verification must not warn: {:?}",
+            result.warnings
+        );
         let patches = http.patch_calls();
         assert!(
             patches[0].1.contains("pool/emacs#7") && patches[0].1.contains("pool/systemd#12"),
@@ -4363,7 +4537,14 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls",
-                &target,
+                &target
+                    .replace("staging 9", "Update packages: systemd")
+                    .replace(
+                        r#""id": 1, "name": "staging/In Progress""#,
+                        r#""id": 12, "name": "staging/In Progress""#,
+                    )
+                    .replace("alice:for/factory/group-1", "for/factory/group-1")
+                    .replace("alice/Factory", "openSUSE/Factory"),
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/issues/1",
@@ -4390,6 +4571,11 @@ mod tests {
         assert!(result.created);
         assert_eq!(result.target.number, 9);
         assert_eq!(result.closed.len(), 1);
+        assert!(
+            result.warnings.is_empty(),
+            "warnings: {:?}",
+            result.warnings
+        );
         let posts = http.post_calls();
         assert_eq!(
             posts.len(),

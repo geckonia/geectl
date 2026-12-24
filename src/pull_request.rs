@@ -3958,8 +3958,11 @@ impl<'a> PullRequestClient<'a> {
 
     /// Reopen a pull request. On OBS this changes a declined
     /// request back to `new`; on Gitea it reopens the closed pull
-    /// request. The live test pins the creator path: the creator
-    /// declines, then reopens. Returns the act outcome: the
+    /// request, refusing a merged or already-open one before
+    /// any mutation, like `decline` refuses a merged or
+    /// already-closed one. The live test pins the creator path:
+    /// the creator declines, then reopens. Returns the act
+    /// outcome: the
     /// unified status after the reopen, or the re-read failure
     /// folded in — the reopen already landed, so a failed re-read
     /// never fails the reopen.
@@ -3979,8 +3982,7 @@ impl<'a> PullRequestClient<'a> {
                 repo,
                 number,
             } => {
-                let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-                gitea.pr_reopen(owner, repo, *number, dry_run)?;
+                self.reopen_gitea(owner, repo, *number, dry_run)?;
                 Ok(self.status_after_act(reference, dry_run))
             }
         }
@@ -4417,17 +4419,75 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// Reopen a Gitea pull request. The state is read first,
+    /// like `close_gitea` reads it: a merged or already-open
+    /// pull request refuses before any mutation, so no reopen
+    /// is reported that did not happen and a merged pull
+    /// request is never left to whatever the server does with
+    /// `state: open` on a merged issue. A merge landing
+    /// between the read and the PATCH is refused by
+    /// `edit_issue_state` on the merged flag in its answer.
+    /// Dry-run reads nothing: the plan is the reopen,
+    /// unverified.
+    fn reopen_gitea(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaIssue>, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        if !dry_run.enabled() {
+            let pr = gitea.pr_get(owner, repo, number)?;
+            if pr.merged {
+                return Err(GeectlError::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "pull request {owner}/{repo}#{number} is already merged; refusing to reopen it"
+                    ),
+                )
+                .with_remediation(
+                    "the pull request is already merged; nothing further to do",
+                ));
+            }
+            if pr.state == "open" {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "pull request {owner}/{repo}#{number} is already open; refusing to reopen it"
+                    ),
+                )
+                .with_remediation("the pull request is already open; nothing further to do"));
+            }
+            if pr.state != "closed" {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered with state {}, not open or closed",
+                        pr.state
+                    ),
+                ));
+            }
+        }
+        gitea.pr_reopen(owner, repo, number, dry_run)
+    }
+
     /// Close a Gitea pull request, recording which close it is
     /// in the posted comment: the close carries no reason of its
     /// own, and Gitea has no declined/withdrawn state, so the
     /// outcome is written in parseable form — `{outcome}:
     /// <reason>`, the outcome alone when no reason was given —
     /// and stays recoverable from the issue comments after the
-    /// fact. The close runs first and the comment after it: a
-    /// failed close posts no comment, so no false outcome ever
-    /// lands on an open pull request and a retry posts the
-    /// comment once. A comment that fails after the close landed
-    /// is an error naming the landed close.
+    /// fact. The state is read first, like `pr_merge` reads it: a
+    /// merged or already-closed pull request refuses before any
+    /// mutation, so no false outcome comment lands on a merge or
+    /// on a pull request that already carries its outcome. The
+    /// close runs next and the comment after it: a failed close
+    /// posts no comment, so no false outcome ever lands on an
+    /// open pull request and a retry posts the comment once. A
+    /// comment that fails after the close landed is an error
+    /// naming the landed close. Dry-run reads nothing: the plan
+    /// is the close and the comment, unverified.
     fn close_gitea(
         &self,
         owner: &str,
@@ -4438,6 +4498,40 @@ impl<'a> PullRequestClient<'a> {
         dry_run: &DryRun,
     ) -> Result<Option<GiteaIssue>, GeectlError> {
         let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        if !dry_run.enabled() {
+            let pr = gitea.pr_get(owner, repo, number)?;
+            if pr.merged {
+                return Err(GeectlError::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "pull request {owner}/{repo}#{number} is already merged; refusing to record it as {}",
+                        outcome.to_lowercase()
+                    ),
+                )
+                .with_remediation(
+                    "the pull request is already merged; nothing further to do",
+                ));
+            }
+            if pr.state == "closed" {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "pull request {owner}/{repo}#{number} is already closed without being merged; refusing to record it as {}",
+                        outcome.to_lowercase()
+                    ),
+                )
+                .with_remediation("reopen it before closing it again"));
+            }
+            if pr.state != "open" {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea pull-request response for pull request {owner}/{repo}#{number}: the server answered with state {}, not open or closed",
+                        pr.state
+                    ),
+                ));
+            }
+        }
         let body = match comment.map(str::trim).filter(|comment| !comment.is_empty()) {
             Some(reason) => format!("{outcome}: {reason}"),
             None => format!("{outcome}."),
@@ -8338,8 +8432,28 @@ mod tests {
     /// A reviews list with a pending user (bob), a pending team
     /// (probe-team), and a decided review (plusky, APPROVED).
     fn pending_reviews_json() -> String {
-        r#"[{"id": 1, "user": {"login": "bob"}, "state": "REQUEST_REVIEW", "body": "", "dismissed": false}, {"id": 2, "user": null, "team": {"id": 3, "name": "probe-team", "description": "", "permission": "none", "units": [], "units_map": {}, "includes_all_repositories": false, "can_create_org_repo": false}, "state": "REQUEST_REVIEW", "body": "", "dismissed": false}, {"id": 3, "user": {"login": "plusky"}, "state": "APPROVED", "body": "", "dismissed": false}]"#
-            .to_string()
+        pending_reviews_json_keeping(true, true)
+    }
+
+    /// The pending-reviews list after a cancel: the kept pending
+    /// entries plus the decided review, so the verification
+    /// re-read answers the state the cancel left behind.
+    fn pending_reviews_json_keeping(user: bool, team: bool) -> String {
+        let mut entries = Vec::new();
+        if user {
+            entries.push(
+                r#"{"id": 1, "user": {"login": "bob"}, "state": "REQUEST_REVIEW", "body": "", "dismissed": false}"#,
+            );
+        }
+        if team {
+            entries.push(
+                r#"{"id": 2, "user": null, "team": {"id": 3, "name": "probe-team", "description": "", "permission": "none", "units": [], "units_map": {}, "includes_all_repositories": false, "can_create_org_repo": false}, "state": "REQUEST_REVIEW", "body": "", "dismissed": false}"#,
+            );
+        }
+        entries.push(
+            r#"{"id": 3, "user": {"login": "plusky"}, "state": "APPROVED", "body": "", "dismissed": false}"#,
+        );
+        format!("[{}]", entries.join(", "))
     }
 
     fn comments_xml() -> String {
@@ -8456,7 +8570,7 @@ mod tests {
     fn approve_gitea_posts_the_event() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews",
-            &review_json("plusky", "APPROVED"),
+            &review_json("plusky", "APPROVED").replace(r#""body": """#, r#""body": "Looks good.""#),
         );
         let gitea = gitea_client(&http);
         let opinion = act_client(None, Some(&gitea))
@@ -8625,7 +8739,10 @@ mod tests {
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews",
-                &review_json("plusky", "APPROVED"),
+                &review_json("plusky", "APPROVED").replace(
+                    r#""body": """#,
+                    &format!(r#""body": "Looks good.", "commit_id": "{HEAD_SHA}""#),
+                ),
             );
         let gitea = gitea_client(&http);
         let opinion = act_client(None, Some(&gitea))
@@ -9143,7 +9260,9 @@ mod tests {
         let http = FakeHttp::new()
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                PR_JSON,
+                &PR_JSON
+                    .replace("change_review_state", "New title")
+                    .replace("A test PR body.", "New body."),
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -9159,8 +9278,8 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(pr.title, "change_review_state");
-        assert_eq!(pr.description, "A test PR body.");
+        assert_eq!(pr.title, "New title");
+        assert_eq!(pr.description, "New body.");
         assert_eq!(pr.author, "scarabeusiv");
         assert!(pr.reviews.is_empty());
         let patches = http.patch_calls();
@@ -9173,7 +9292,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                PR_JSON,
+                &PR_JSON.replace("A test PR body.", ""),
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -9198,7 +9317,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                PR_JSON,
+                &PR_JSON.replace("change_review_state", "New title"),
             )
             .with_get_error(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -9219,7 +9338,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                PR_JSON,
+                &PR_JSON.replace("change_review_state", "New title"),
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -9427,7 +9546,13 @@ mod tests {
         let body = build_comment_body("home:test", "foo", link, &outcomes);
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
-            r#"{"id": 7, "user": {"login": "plusky"}, "body": "One nit.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            &serde_json::json!({
+                "id": 7,
+                "user": {"login": "plusky"},
+                "body": body.clone(),
+                "created_at": "2026-11-22T19:52:58Z",
+            })
+            .to_string(),
         );
         let gitea = gitea_client(&http);
         let comment = act_client(None, Some(&gitea))
@@ -11511,9 +11636,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn cancel_gitea_named_cancels_one() {
         let http = FakeHttp::new()
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
-                &pending_reviews_json(),
+                &[
+                    &pending_reviews_json(),
+                    &pending_reviews_json_keeping(false, true),
+                ],
             )
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -11539,9 +11667,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn cancel_gitea_all_cancels_users_and_teams_minus_excludes() {
         let http = FakeHttp::new()
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
-                &pending_reviews_json(),
+                &[
+                    &pending_reviews_json(),
+                    &pending_reviews_json_keeping(false, true),
+                ],
             )
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -11668,9 +11799,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn cancel_gitea_named_twice_dedupes() {
         let http = FakeHttp::new()
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
-                &pending_reviews_json(),
+                &[
+                    &pending_reviews_json(),
+                    &pending_reviews_json_keeping(false, true),
+                ],
             )
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -11696,9 +11830,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn cancel_gitea_all_exclude_is_case_insensitive_and_ignores_unknown() {
         let http = FakeHttp::new()
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
-                &pending_reviews_json(),
+                &[
+                    &pending_reviews_json(),
+                    &pending_reviews_json_keeping(true, false),
+                ],
             )
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -11725,9 +11862,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn cancel_gitea_all_exclude_bare_team_name_excludes_the_team() {
         let http = FakeHttp::new()
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
-                &pending_reviews_json(),
+                &[
+                    &pending_reviews_json(),
+                    &pending_reviews_json_keeping(false, true),
+                ],
             )
             .with_delete(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -11762,6 +11902,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
                 "[]",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                &pending_reviews_json(),
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -12387,9 +12531,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12429,6 +12573,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .collect::<Vec<_>>(),
             vec![
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
             ]
         );
@@ -12448,9 +12593,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12480,9 +12625,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12504,7 +12649,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // close fails, the decline fails, and no outcome comment
         // is posted — a failed close leaves no false outcome on
         // the open pull request, and a retry posts it once.
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
             r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
         );
@@ -12516,8 +12666,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             err.to_string().contains("no canned PATCH response"),
             "{err}"
         );
-        // No outcome comment is posted, and nothing is re-read:
-        // the close PATCH was attempted once and failed.
+        // No outcome comment is posted: the state pre-read ran,
+        // the close PATCH was attempted once and failed, and
+        // nothing is re-read after it.
         assert!(http.post_calls().is_empty());
         assert_eq!(http.patch_calls().len(), 1);
         assert_eq!(
@@ -12525,7 +12676,13 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122"
         );
         assert_eq!(http.patch_calls()[0].1, r#"{"state":"closed"}"#);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .map(|(url, _)| url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122"]
+        );
     }
 
     #[test]
@@ -12539,9 +12696,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12585,6 +12742,64 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+    fn decline_gitea_merged_pull_request_refuses_before_any_mutation() {
+        // A merged pull request is already closed: declining it
+        // would post a false `Declined.` outcome on a merge. The
+        // state is read first, like `pr_merge` reads it, and the
+        // decline refuses before the PATCH and the comment.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", true),
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "closed", true, "scarabeusiv"),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .decline(&gitea_ref(), None, &DryRun::new(false))
+            .expect_err("declining a merged pull request must refuse");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("already merged"), "{err}");
+        assert!(http.patch_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn withdraw_gitea_closed_pull_request_refuses_before_any_mutation() {
+        // A closed, unmerged pull request already carries its
+        // outcome: withdrawing it would post a second, false
+        // `Withdrawn.` outcome. The state is read first and the
+        // withdrawal refuses before the PATCH and the comment.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", false),
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "closed", false, "scarabeusiv"),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Withdrawn.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .withdraw(&gitea_ref(), None, &DryRun::new(false))
+            .expect_err("withdrawing a closed pull request must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("already closed"), "{err}");
+        assert!(http.patch_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn withdraw_obs_revokes_and_re_reads_withdrawn() {
         let http = FakeHttp::new()
             .with_post(
@@ -12622,9 +12837,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12646,6 +12861,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .map(|(url, _)| url.as_str())
                 .collect::<Vec<_>>(),
             vec![
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
             ]
@@ -12686,9 +12902,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "open", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                PR_JSON,
+                &[&pr_json_with_state("closed", false), PR_JSON],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -12710,9 +12926,80 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .collect::<Vec<_>>(),
             vec![
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
             ]
         );
+    }
+
+    #[test]
+    fn reopen_gitea_merged_pull_request_refuses_before_any_mutation() {
+        // A merged pull request cannot reopen: the state is
+        // read first, like `close_gitea` reads it, and the
+        // reopen refuses before the PATCH instead of leaving
+        // the outcome to whatever the server does with
+        // `state: open` on a merged issue.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", true),
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "open", true, "scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .reopen(&gitea_ref(), &DryRun::new(false))
+            .expect_err("reopening a merged pull request must refuse");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("already merged"), "{err}");
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn reopen_gitea_open_pull_request_refuses_before_any_mutation() {
+        // An already-open pull request PATCHes `state: open`
+        // as a no-op and would report a reopen that did not
+        // happen: the state is read first and the reopen
+        // refuses before the PATCH.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "open", false, "scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .reopen(&gitea_ref(), &DryRun::new(false))
+            .expect_err("reopening an open pull request must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("already open"), "{err}");
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn reopen_gitea_dry_run_reads_and_patches_nothing() {
+        // Dry-run reads nothing, like `close_gitea`: the plan
+        // is the reopen, unverified.
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+            &issue_json(122, "open", false, "scarabeusiv"),
+        );
+        let gitea = gitea_client(&http);
+        let dry = DryRun::new(true);
+        let outcome = act_client(None, Some(&gitea))
+            .reopen(&gitea_ref(), &dry)
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_none());
+        assert!(http.get_calls().is_empty());
+        assert!(http.patch_calls().is_empty());
+        assert_eq!(dry.plan().len(), 1);
+        assert!(dry.plan()[0].contains("reopen pull request openSUSE/geectl#122"));
     }
 
     #[test]
@@ -12725,6 +13012,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .with_post_error(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
                 ErrorKind::ServerError,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
@@ -12754,6 +13045,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
                 r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
             )
             .with_patch_error(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
@@ -12805,6 +13100,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             &[],
         )
         .unwrap()
+    }
+
+    /// A created pull-request JSON body answering `pr_options`
+    /// (`feature` into `main`, title `Add feature`).
+    fn created_pr_json(number: u64) -> String {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        format!(
+            r#"{{"number": {number}, "user": {{"login": "scarabeusiv"}}, "title": "Add feature", "body": "", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "allow_maintainer_edit": false, "head": {{"label": "feature", "ref": "feature", "sha": "{sha}", "repo": {{"full_name": "openSUSE/geectl"}}}}, "base": {{"label": "main", "ref": "main", "sha": "{sha}", "repo": {{"full_name": "openSUSE/geectl"}}}}}}"#
+        )
     }
 
     fn pr_options() -> PrCreateOptions {
@@ -13064,7 +13368,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     fn submit_gitea_live_returns_the_handle() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-            PR_JSON,
+            &created_pr_json(122),
         );
         let gitea = gitea_client(&http);
         let (submitted, _, _) = act_client(None, Some(&gitea))
@@ -13944,7 +14248,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-                PR_JSON,
+                &created_pr_json(122),
             );
         let gitea = gitea_client(&http);
         let submitted = act_client(None, Some(&gitea))
@@ -13971,8 +14275,8 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert_eq!(
             submitted.provenance,
             Some(SubmittedProvenance {
-                source_repo: "scarabeusiv/geectl".to_string(),
-                source_branch: "change-review-state".to_string(),
+                source_repo: "openSUSE/geectl".to_string(),
+                source_branch: "feature".to_string(),
                 base_repo: "openSUSE/geectl".to_string(),
                 base_branch: "main".to_string(),
                 instance: "https://src.opensuse.org".to_string(),
@@ -15526,9 +15830,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", false),
+                &[PR_JSON, &pr_json_with_state("closed", false)],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -16183,6 +16487,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         );
         let created = PR_JSON
             .replace("\"number\": 122", "\"number\": 123")
+            .replace("change_review_state", "Update foo")
             .replace("\"ref\": \"change-review-state\"", "\"ref\": \"main\"")
             .replace(
                 "\"label\": \"scarabeusiv:change-review-state\"",
@@ -16366,6 +16671,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     fn submit_git_from_flags_live_files() {
         let created = PR_JSON
             .replace("\"number\": 122", "\"number\": 123")
+            .replace("change_review_state", "Update foo")
             .replace("\"ref\": \"change-review-state\"", "\"ref\": \"main\"")
             .replace(
                 "\"label\": \"scarabeusiv:change-review-state\"",
