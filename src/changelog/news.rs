@@ -558,8 +558,11 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
 /// dressing are removed: terminal escapes (stripped first, as
 /// the generator strips them), a date in any spelling
 /// (`2.0 (2026-01-01)`, `Version 2.0 - January 2026`,
-/// `2.0, released 1st January 2026`), a prerelease suffix
-/// (`2.0-rc1`), or the version repeated (`2.0 (version 2.0)`).
+/// `2.0, released on the 1st of January 2026`,
+/// `2.0 (release date: January 1, 2026 CET)`,
+/// `2.0 (2026-01-01T12:00:00Z)`), a prerelease or LTS suffix
+/// (`2.0-rc1`, `2.0 LTS`), or the version repeated
+/// (`2.0 (version 2.0)`).
 /// Only date and version words are discounted, so a summary
 /// riding on the heading (`2.0 (Jan 2026): Fix a crash`,
 /// `2.0: January fixes`) still counts as body.
@@ -606,11 +609,17 @@ fn is_heading_dressing_word(word: &str) -> bool {
             | "monday" | "mon" | "tuesday" | "tue" | "tues" | "wednesday" | "wed"
             | "thursday" | "thu" | "thur" | "thurs" | "friday" | "fri" | "saturday"
             | "sat" | "sunday" | "sun"
-            // Date dressing.
-            | "st" | "nd" | "rd" | "th" | "of" | "am" | "pm" | "utc" | "gmt"
+            // Date dressing: ordinals, the function words a date
+            // phrase rides on, clock marks, timezone names, and
+            // the ISO 8601 `T` separator / `Z` designator a
+            // timestamp token splits into (`2026-01-01T12:00:00Z`).
+            | "st" | "nd" | "rd" | "th" | "of" | "on" | "at" | "the" | "date" | "am" | "pm"
+            | "t" | "z" | "utc" | "gmt" | "bst" | "cet" | "cest" | "eet" | "eest" | "msk"
+            | "ast" | "adt" | "est" | "edt" | "cst" | "cdt" | "mst" | "mdt" | "pst" | "pdt"
+            | "akst" | "akdt" | "hst"
             // Version dressing.
             | "version" | "release" | "released" | "v" | "alpha" | "beta" | "rc" | "pre"
-            | "preview" | "dev" | "snapshot" | "final" | "stable" | "build"
+            | "preview" | "dev" | "snapshot" | "final" | "stable" | "build" | "lts"
     )
 }
 
@@ -762,6 +771,13 @@ mod tests {
             "2.0 (Jan 1, 2026)",
             "Version 2.0 - January 2026",
             "2.0, released 1st January 2026",
+            "2.0 released on January 1, 2026",
+            "2.0 (release date: January 1, 2026)",
+            "2.0 LTS",
+            "2.0 (January 1, 2026 CET)",
+            "2.0 (January 1, 2026 PST)",
+            "2.0 (2026-01-01T12:00:00Z)",
+            "2.0, released on the 1st of January 2026 at 12:00 CET",
             "2.0-rc1",
             "2.0 (version 2.0)",
             "2.0 \u{1b}[31m(2026-01-01)\u{1b}[0m",

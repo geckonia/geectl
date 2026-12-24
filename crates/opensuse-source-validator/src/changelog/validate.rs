@@ -3167,37 +3167,46 @@ fn check_patch_claims(
     }
 }
 
+/// The content after a bullet marker (`-`, `*`, or `+`) and the
+/// whitespace run following it, or `None` when the line carries
+/// no marker. The run is any whitespace, not the single space
+/// `generate` emits: a hand edit that leaves `-  Add ...` or a
+/// tab after the marker still heads the same bullet, and the
+/// slot/mechanical predicates below must not lose it over the
+/// spacing. A marker glued to its word (`-foo`) is no marker.
+fn bullet_marker_content(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix(['-', '*', '+'])?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
 /// A bullet that only names a mechanical file, dependency, or
 /// license operation — it says nothing about what the new version
-/// brings upstream, so it never counts as substantive detail for entry-needs-detail.
-/// Mirrors the lines `generate` emits: patch add/drop (G2), source
-/// add/drop (G4), dependency add/drop (G3), license change (G5).
-/// A file add/drop is a single filename token (it carries an
-/// extension); a multi-word addition is a real statement.
+/// brings upstream, so it never counts as substantive detail for
+/// entry-needs-detail. Mirrors the lines `generate` emits: patch
+/// add/drop (G2), source add/drop (G4), dependency add/drop (G3),
+/// license change (G5).
 #[doc(hidden)]
 pub fn is_mechanical_bullet(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    // The marker is `- ` or `* `: mechanical lines nest under the
-    // version header now, so both read the same.
-    let rest = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .unwrap_or(trimmed);
+    // Mechanical lines nest under the version header now, so
+    // every marker reads the same. Judged on whitespace-split
+    // words, so spacing a hand edit leaves after the marker or
+    // the verb (`-  Add fix.patch`, `- Add\tfix.patch`) does not
+    // turn the line substantive — or hide the `reason: TODO`
+    // slot hanging under it.
+    let rest = bullet_marker_content(text).unwrap_or_else(|| text.trim_start());
     let lower = rest.to_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("add ")
-        .or_else(|| lower.strip_prefix("drop "))
-    {
-        let rest = rest.trim();
-        if !rest.contains(char::is_whitespace) && rest.contains('.') {
-            return true;
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    match words.as_slice() {
+        // A file add/drop is a single filename token (it carries
+        // an extension); a multi-word addition is a real statement.
+        ["add" | "drop", file] => file.contains('.'),
+        ["add" | "drop", label, ..] => {
+            label.starts_with("requires:") || label.starts_with("buildrequires:")
         }
+        ["change", label, ..] => label.starts_with("license:"),
+        _ => false,
     }
-    lower.starts_with("add requires:")
-        || lower.starts_with("drop requires:")
-        || lower.starts_with("add buildrequires:")
-        || lower.starts_with("drop buildrequires:")
-        || lower.starts_with("change license:")
 }
 
 /// Whether a line's content is a TODO marker, in one of the
@@ -3213,8 +3222,16 @@ pub fn is_todo_marker(content: &str) -> bool {
     let content = content.trim();
     content == "TODO"
         || content.starts_with("TODO:")
-        || content == "reason: TODO"
+        || is_reason_todo(content)
         || content.starts_with("Upstream highlights (TODO:")
+}
+
+/// The `reason: TODO` slot shape, whitespace runs aside: spacing
+/// a hand edit leaves in it (`reason:  TODO`) is still the slot
+/// `generate` emitted. Whole-content only, so prose carrying the
+/// words (`Explain the reason: TODO slot shape`) is no marker.
+fn is_reason_todo(content: &str) -> bool {
+    content.split_whitespace().collect::<Vec<_>>() == ["reason:", "TODO"]
 }
 
 /// Whether a rendered bullet carries an unfilled generation
@@ -3226,11 +3243,7 @@ pub fn is_todo_marker(content: &str) -> bool {
 /// still a marker.
 pub fn is_todo_marker_line(line: &str) -> bool {
     let trimmed = line.trim();
-    let content = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-        .unwrap_or(trimmed);
+    let content = bullet_marker_content(trimmed).unwrap_or(trimmed);
     is_todo_marker(content)
 }
 
@@ -3254,16 +3267,12 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
     for (_, line) in entry.body_nonblank() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if indent == 0
-            || trimmed.starts_with("- ")
-            || trimmed.starts_with("* ")
-            || trimmed.starts_with("+ ")
-        {
+        if indent == 0 || bullet_marker_content(trimmed).is_some() {
             // A new bullet (or an unbulleted top-level line, which
             // `bullets()` reads as a bullet of its own): it is the
             // parent any following continuation hangs under.
             parent_mechanical = is_mechanical_bullet(trimmed);
-        } else if trimmed.trim() == "reason: TODO" && parent_mechanical {
+        } else if is_reason_todo(trimmed) && parent_mechanical {
             return true;
         }
     }
@@ -9881,6 +9890,9 @@ mod tests {
             "- Update to 2.0\n  * Document the marker syntax used by the generator in full detail\n    TODO: is how a slot starts",
             "- Update to 2.0\n  * Document the marker syntax used by the generator in full detail\n    TODO",
             "- Update to 2.0\n  * Explain the slot shape used by the generator\n    reason: TODO",
+            // A spaced marker on a prose parent does not turn its
+            // wrapped `reason: TODO` into a slot either.
+            "- Update to 2.0\n  *  Explain the slot shape used by the generator\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -9918,6 +9930,15 @@ mod tests {
             "- Fix the crash on startup\n  * TODO: summarize the upstream changes in full detail\n    for the user-facing items",
             "- Update to 2.0\n  * Upstream highlights (TODO: distill to the user-facing items;\n    drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
             "- Update to 2.0\n  * Add fix-crash.patch\n    reason: TODO",
+            // Spacing a hand edit leaves in the mechanical parent
+            // (after the marker, after the verb, or a tab for
+            // either) does not hide the slot under it.
+            "-  Add fix-crash.patch\n    reason: TODO",
+            "- Update to 2.0\n  *  Add fix-crash.patch\n    reason: TODO",
+            "-\tAdd fix-crash.patch\n    reason: TODO",
+            "- Add\tfix-crash.patch\n    reason: TODO",
+            "-  Add Requires: libfoo\n    reason: TODO",
+            "- Add fix-crash.patch\n    reason:  TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
