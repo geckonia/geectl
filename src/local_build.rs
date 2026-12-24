@@ -1525,12 +1525,7 @@ fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
             })
         })
         .unwrap_or(true);
-    if nonempty
-        && !matches!(
-            LocalBuild::read_root_marker(&canonical),
-            Ok(Some(_))
-        )
-    {
+    if nonempty && !matches!(LocalBuild::read_root_marker(&canonical), Ok(Some(_))) {
         return Err(GeectlError::new(
             ErrorKind::NotAGeectlBuildRoot,
             format!(
@@ -3354,6 +3349,13 @@ impl<'a> LocalBuild<'a> {
     #[cfg(unix)]
     fn make_tree_writable_bounded(path: &Path, depth: usize) {
         use std::os::unix::fs::PermissionsExt;
+        // Never chmod through a symlink: a planted link at a
+        // predictable staging/backup name must not make its
+        // target tree writable on the way to unlinking the link.
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return,
+        }
         // A crafted deep tree must not overflow the stack on the
         // way to deletion; past the bound the removal reports its
         // own error.
@@ -3858,10 +3860,7 @@ impl<'a> LocalBuild<'a> {
                             root.display()
                         ));
                     }
-                    match self.wipe_cache_root_contents(
-                        &root,
-                        CacheRootWipe::Expected(&expected),
-                    ) {
+                    match self.wipe_cache_root_contents(&root, CacheRootWipe::Expected(&expected)) {
                         Ok(_) => {}
                         Err(e) => {
                             drop(lock);
@@ -7174,6 +7173,32 @@ impl BuildContainer {
             return Ok(0);
         }
         let out_dir = host_root.join(".mount").join(".build.packages");
+        // Never write the synced RPMs through a `.build.packages`
+        // link escaping the host root's `.mount`: the engine's own
+        // link points at its topdir inside `.mount`, anything else
+        // is a mixed-shape root whose outputs would land outside
+        // the root (and `collect_rpms` would refuse them there).
+        if fs::symlink_metadata(&out_dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let mount = host_root.join(".mount");
+            let contained = match (fs::canonicalize(&out_dir), fs::canonicalize(&mount)) {
+                (Ok(target), Ok(mount_canonical)) => {
+                    target != mount_canonical && target.starts_with(&mount_canonical)
+                }
+                _ => false,
+            };
+            if !contained {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        ".build.packages is a symlink escaping the build root's .mount directory ({}); refusing to sync RPMs through it",
+                        out_dir.display()
+                    ),
+                ));
+            }
+        }
         fs::create_dir_all(&out_dir).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -8596,13 +8621,33 @@ fn rpmlist_names_dep(rpmlist: &str, name: &str) -> bool {
 /// is sorted for a stable record.
 fn collect_rpms(root: &Path) -> Vec<PathBuf> {
     let mut rpms: Vec<PathBuf> = Vec::new();
-    collect_rpms_under(&root.join(".mount").join(".build.packages"), &mut rpms);
+    let mount = root.join(".mount");
+    let packages = mount.join(".build.packages");
+    // The engine links `.build.packages` to its topdir inside
+    // `.mount`: that one top link is followed, but only when its
+    // canonical target stays inside `.mount` — a link escaping
+    // the root collects nothing. Links below it are never
+    // followed (see `collect_rpms_under`).
+    if fs::symlink_metadata(&packages)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let (Ok(target), Ok(mount_canonical)) =
+            (fs::canonicalize(&packages), fs::canonicalize(&mount))
+        else {
+            return rpms;
+        };
+        if target == mount_canonical || !target.starts_with(&mount_canonical) {
+            return rpms;
+        }
+    }
+    collect_rpms_under(&packages, &mut rpms);
     rpms.sort();
     rpms
 }
 
 /// Recurse `dir` for `*.rpm` files, deduplicating by path.
-/// Symlinks are never followed — a link inside the output tree
+/// Symlinks below `dir` are never followed — a link inside the output tree
 /// (planted, or left by the engine) must not pull RPMs from
 /// outside the root into the record, and a link cycle must not
 /// recurse until the path length gives out. Depth is bounded:
@@ -8615,9 +8660,18 @@ fn collect_rpms_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 8 {
         return;
     }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        _ => return,
+    // Depth 0 is the `.build.packages` entry `collect_rpms`
+    // already containment-checked, symlink or not; every deeper
+    // directory must be real.
+    let is_dir = if depth == 0 {
+        dir.is_dir()
+    } else {
+        fs::symlink_metadata(dir)
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    if !is_dir {
+        return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -9855,172 +9909,172 @@ impl<'a> LocalBuild<'a> {
         for item in planned {
             let result = match item.kind {
                 EvictedKind::Image => {
-                // Re-validate the plan-time image protections: the
-                // plan is stale by now, and a build that started
-                // after the plan may have recorded this digest as
-                // the most recent build's digest, or pulled it as
-                // the current digest. A digest now protected is
-                // skipped, not deleted — the skip is recorded the
-                // way the other arms record a guarded skip.
-                if self.most_recent_build_digest().as_deref() == Some(item.path.as_str()) {
-                    report.failures.push(format!(
-                        "cannot delete {}: it is the digest the most recent build recorded",
-                        item.path
-                    ));
-                    continue;
-                }
-                let current = match self.current_image_digest() {
-                    Ok(current) => current,
-                    Err(e) => {
-                        // A query failure is not "no current
-                        // digest": the digest may be this item,
-                        // and deleting it would remove an image
-                        // in use. Record the failure and skip.
+                    // Re-validate the plan-time image protections: the
+                    // plan is stale by now, and a build that started
+                    // after the plan may have recorded this digest as
+                    // the most recent build's digest, or pulled it as
+                    // the current digest. A digest now protected is
+                    // skipped, not deleted — the skip is recorded the
+                    // way the other arms record a guarded skip.
+                    if self.most_recent_build_digest().as_deref() == Some(item.path.as_str()) {
                         report.failures.push(format!(
-                            "cannot delete {}: the current digest could not be read: {e}",
+                            "cannot delete {}: it is the digest the most recent build recorded",
                             item.path
                         ));
                         continue;
                     }
-                };
-                if current.as_deref() == Some(item.path.as_str()) {
-                    report.failures.push(format!(
-                        "cannot delete {}: it is the current digest",
-                        item.path
-                    ));
-                    continue;
-                }
-                self.remove_image(Path::new(&item.path))
-                }
-                EvictedKind::Root => {
-                let path = Path::new(&item.path);
-                // Hold the root's flock across the delete: the
-                // plan-time probe is stale by now, and a build that
-                // locks between probe and delete would have its root
-                // removed under it. The lock file itself goes last
-                // (see `remove_root_dir`): unlinking it first would
-                // let a concurrent build create a fresh lock file
-                // and run inside the root being deleted.
-                let held = match try_hold_root_lock(path) {
-                    Ok(held) => held,
-                    Err(()) => {
-                        report.failures.push(format!(
-                            "cannot delete {}: the root was locked after the plan was made",
-                            item.path
-                        ));
-                        continue;
-                    }
-                };
-                let _held = held;
-                self.remove_root_dir(path)
-                }
-                EvictedKind::Sccache => {
-                // Hold the store's root lock across the delete: the
-                // plan-time locked-root snapshot is stale by now, and
-                // a store whose package started a build after the
-                // plan must not be deleted under it. The store is
-                // per root, so the root's flock is the guard — a
-                // build of that root holds it from before the store
-                // is created until the build ends. An unrecognised
-                // store path is never deleted: it cannot be
-                // attributed to a root, so no lock could guard it.
-                // A store whose root is already gone has no build
-                // in it (a build creates the root before the store),
-                // so it deletes unguarded.
-                let store_path = Path::new(&item.path);
-                let Some(root) = self.store_root_path(store_path) else {
-                    report.failures.push(format!(
-                        "cannot delete {}: its store path has an unrecognised shape",
-                        item.path
-                    ));
-                    continue;
-                };
-                let held = if root.exists() {
-                    match try_hold_root_lock(&root) {
-                        Ok(held) => held,
-                        Err(()) => {
+                    let current = match self.current_image_digest() {
+                        Ok(current) => current,
+                        Err(e) => {
+                            // A query failure is not "no current
+                            // digest": the digest may be this item,
+                            // and deleting it would remove an image
+                            // in use. Record the failure and skip.
                             report.failures.push(format!(
-                                "cannot delete {}: its package has a locked build root",
+                                "cannot delete {}: the current digest could not be read: {e}",
                                 item.path
                             ));
                             continue;
                         }
+                    };
+                    if current.as_deref() == Some(item.path.as_str()) {
+                        report.failures.push(format!(
+                            "cannot delete {}: it is the current digest",
+                            item.path
+                        ));
+                        continue;
                     }
-                } else {
-                    None
-                };
-                let _held = held;
-                // Revalidate containment at delete time: the plan
-                // spelling may have been swapped for a symlink out
-                // of the cache since planning.
-                match self.verified_cache_path("sccache", store_path, 3, true) {
-                    Some(canonical) => fs::remove_dir_all(&canonical),
-                    None => Err(std::io::Error::other(
-                        "its store path failed containment revalidation",
-                    )),
+                    self.remove_image(Path::new(&item.path))
                 }
+                EvictedKind::Root => {
+                    let path = Path::new(&item.path);
+                    // Hold the root's flock across the delete: the
+                    // plan-time probe is stale by now, and a build that
+                    // locks between probe and delete would have its root
+                    // removed under it. The lock file itself goes last
+                    // (see `remove_root_dir`): unlinking it first would
+                    // let a concurrent build create a fresh lock file
+                    // and run inside the root being deleted.
+                    let held = match try_hold_root_lock(path) {
+                        Ok(held) => held,
+                        Err(()) => {
+                            report.failures.push(format!(
+                                "cannot delete {}: the root was locked after the plan was made",
+                                item.path
+                            ));
+                            continue;
+                        }
+                    };
+                    let _held = held;
+                    self.remove_root_dir(path)
+                }
+                EvictedKind::Sccache => {
+                    // Hold the store's root lock across the delete: the
+                    // plan-time locked-root snapshot is stale by now, and
+                    // a store whose package started a build after the
+                    // plan must not be deleted under it. The store is
+                    // per root, so the root's flock is the guard — a
+                    // build of that root holds it from before the store
+                    // is created until the build ends. An unrecognised
+                    // store path is never deleted: it cannot be
+                    // attributed to a root, so no lock could guard it.
+                    // A store whose root is already gone has no build
+                    // in it (a build creates the root before the store),
+                    // so it deletes unguarded.
+                    let store_path = Path::new(&item.path);
+                    let Some(root) = self.store_root_path(store_path) else {
+                        report.failures.push(format!(
+                            "cannot delete {}: its store path has an unrecognised shape",
+                            item.path
+                        ));
+                        continue;
+                    };
+                    let held = if root.exists() {
+                        match try_hold_root_lock(&root) {
+                            Ok(held) => held,
+                            Err(()) => {
+                                report.failures.push(format!(
+                                    "cannot delete {}: its package has a locked build root",
+                                    item.path
+                                ));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let _held = held;
+                    // Revalidate containment at delete time: the plan
+                    // spelling may have been swapped for a symlink out
+                    // of the cache since planning.
+                    match self.verified_cache_path("sccache", store_path, 3, true) {
+                        Some(canonical) => fs::remove_dir_all(&canonical),
+                        None => Err(std::io::Error::other(
+                            "its store path failed containment revalidation",
+                        )),
+                    }
                 }
                 EvictedKind::Pkg => {
-                let path = Path::new(&item.path);
-                // No group to lock: the path has an unrecognised
-                // shape — a legacy file the collector recursed
-                // over, which no lock could ever guard. Report it
-                // apart: the shape case is not a concurrent
-                // download.
-                let Some(group) = self.pkg_group_for_path(path) else {
-                    report.failures.push(format!(
-                        "cannot delete {}: its path has an unrecognised shape",
-                        item.path
-                    ));
-                    continue;
-                };
-                // A group that already proved held skips the probe:
-                // the retry budget is paid once per group, not once
-                // per file.
-                if held_pkg_groups.contains(&group) {
-                    report.failures.push(format!(
-                        "cannot delete {}: its project-repo-arch lock is held by a download",
-                        item.path
-                    ));
-                    continue;
-                }
-                match self.pkg_lock_probe_for_path(path) {
-                    PkgLockProbe::Acquired(_lock) => {
-                        match self.verified_cache_path("pkg", path, 4, false) {
-                            Some(canonical) => fs::remove_file(&canonical),
-                            None => Err(std::io::Error::other(
-                                "its path failed containment revalidation",
-                            )),
-                        }
-                    }
-                    PkgLockProbe::Held => {
-                        held_pkg_groups.insert(group);
+                    let path = Path::new(&item.path);
+                    // No group to lock: the path has an unrecognised
+                    // shape — a legacy file the collector recursed
+                    // over, which no lock could ever guard. Report it
+                    // apart: the shape case is not a concurrent
+                    // download.
+                    let Some(group) = self.pkg_group_for_path(path) else {
+                        report.failures.push(format!(
+                            "cannot delete {}: its path has an unrecognised shape",
+                            item.path
+                        ));
+                        continue;
+                    };
+                    // A group that already proved held skips the probe:
+                    // the retry budget is paid once per group, not once
+                    // per file.
+                    if held_pkg_groups.contains(&group) {
                         report.failures.push(format!(
                             "cannot delete {}: its project-repo-arch lock is held by a download",
                             item.path
                         ));
                         continue;
                     }
-                    PkgLockProbe::Failed(reason) => {
-                        // The probe failed before the budget could
-                        // be paid (the lock file could not be
-                        // opened, or flock failed with an error
-                        // other than contention): not a held lock,
-                        // so the group is not memoized — the next
-                        // file re-probes. Reported apart from a
-                        // held lock, since nothing about the lock
-                        // was proved; the reason, when the probe
-                        // produced one, says why.
-                        let detail = reason
-                            .map(|reason| format!(": {reason}"))
-                            .unwrap_or_default();
-                        report.failures.push(format!(
+                    match self.pkg_lock_probe_for_path(path) {
+                        PkgLockProbe::Acquired(_lock) => {
+                            match self.verified_cache_path("pkg", path, 4, false) {
+                                Some(canonical) => fs::remove_file(&canonical),
+                                None => Err(std::io::Error::other(
+                                    "its path failed containment revalidation",
+                                )),
+                            }
+                        }
+                        PkgLockProbe::Held => {
+                            held_pkg_groups.insert(group);
+                            report.failures.push(format!(
+                            "cannot delete {}: its project-repo-arch lock is held by a download",
+                            item.path
+                        ));
+                            continue;
+                        }
+                        PkgLockProbe::Failed(reason) => {
+                            // The probe failed before the budget could
+                            // be paid (the lock file could not be
+                            // opened, or flock failed with an error
+                            // other than contention): not a held lock,
+                            // so the group is not memoized — the next
+                            // file re-probes. Reported apart from a
+                            // held lock, since nothing about the lock
+                            // was proved; the reason, when the probe
+                            // produced one, says why.
+                            let detail = reason
+                                .map(|reason| format!(": {reason}"))
+                                .unwrap_or_default();
+                            report.failures.push(format!(
                             "cannot delete {}: its project-repo-arch lock could not be probed{detail}",
                             item.path
                         ));
-                        continue;
+                            continue;
+                        }
                     }
-                }
                 }
                 EvictedKind::Unknown => {
                     // An unrecognised kind is never a generic path
@@ -14192,7 +14246,15 @@ fn collect_pkg_files(
     out: &mut Vec<(PathBuf, u64, u64)>,
     skipped: &mut u64,
 ) {
-    collect_pkg_files_bounded(dir, current_dep_files, current_dep_names, now, out, skipped, 0);
+    collect_pkg_files_bounded(
+        dir,
+        current_dep_files,
+        current_dep_names,
+        now,
+        out,
+        skipped,
+        0,
+    );
 }
 
 /// `depth` is `dir`'s depth under `pkg/`: package files sit at
@@ -23005,37 +23067,32 @@ exit 0
         #[test]
         fn preserve_refuses_a_packages_link_escaping_the_root() {
             // A `.build.packages` symlink whose target escapes the
-            // root is a mixed-shape root the swap must refuse, not
-            // relocate: the build still lands green with no
-            // preserved bytes, and the debug channel names the
-            // refusal.
+            // root is a mixed-shape root: the sync must refuse to
+            // write RPMs through it (and the preserve swap would
+            // refuse to relocate it), never land a green verdict
+            // on files outside the root.
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
             let client = setup.client();
-            let (debug, lines) = Debug::captured(true, false);
-            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
-            let root_path = record.root_path.clone();
-            let mount = root_path.join(".mount");
+            let mount = record.root_path.join(".mount");
             let packages = mount.join(".build.packages");
             let outside = dir.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
             fs::remove_dir_all(&packages).unwrap();
             std::os::unix::fs::symlink(&outside, &packages).unwrap();
-            let record = vertical.build(&req).unwrap();
-            assert_eq!(record.verdict, "green");
-            assert_eq!(record.root_path, root_path);
-            assert!(record.preserved_root_bytes.is_none());
-            let lines = lines.lock().expect("debug lines readable");
+            let err = vertical.build(&req).unwrap_err();
             assert!(
-                lines.iter().any(|line| line.contains("refusing the swap")),
-                "no refuse-the-swap debug line:\n{}",
-                lines.join("\n")
+                err.to_string().contains("refusing to sync RPMs through it"),
+                "got: {err}"
             );
+            // Nothing was written through the link.
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
 
         #[test]
@@ -34920,7 +34977,6 @@ exit 0
             );
         }
 
-
         #[test]
         fn cache_safety_wipe_refuses_outside_and_markerless_roots() {
             let dir = TempDir::new();
@@ -35005,10 +35061,7 @@ exit 0
                 .unwrap();
             assert!(outside.join("kept").exists());
             assert!(
-                fs::symlink_metadata(&root)
-                    .unwrap()
-                    .file_type()
-                    .is_dir(),
+                fs::symlink_metadata(&root).unwrap().file_type().is_dir(),
                 "allocated root is a real directory, not a planted symlink"
             );
         }
@@ -35034,6 +35087,19 @@ exit 0
             let mut rpms = Vec::new();
             collect_rpms_under(&packages, &mut rpms);
             assert_eq!(rpms.len(), 1, "rpms: {rpms:?}");
+            // The engine's `.build.packages -> topdir` link inside
+            // `.mount` is followed; a link escaping `.mount` is not.
+            let root = dir.path().join("root");
+            let topdir = root.join(".mount").join("topdir").join("RPMS");
+            fs::create_dir_all(&topdir).unwrap();
+            fs::write(topdir.join("foo-1-1.x86_64.rpm"), b"x").unwrap();
+            std::os::unix::fs::symlink("topdir", root.join(".mount").join(".build.packages"))
+                .unwrap();
+            assert_eq!(collect_rpms(&root).len(), 1);
+            fs::remove_file(root.join(".mount").join(".build.packages")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(".mount").join(".build.packages"))
+                .unwrap();
+            assert!(collect_rpms(&root).is_empty());
             // collect_pkg_files: symlinked dir and file are skipped.
             let pkg = dir.path().join("pkg");
             let arch_dir = pkg.join("testproject").join("standard").join(host_arch());
@@ -35161,11 +35227,7 @@ exit 0
             assert!(check_clean_custom_root(&root).is_err());
             fs::remove_dir(root.join(ROOT_MARKER)).unwrap();
             let elsewhere = dir.path().join("elsewhere-marker");
-            fs::write(
-                &elsewhere,
-                serde_json::to_string(&valid_marker()).unwrap(),
-            )
-            .unwrap();
+            fs::write(&elsewhere, serde_json::to_string(&valid_marker()).unwrap()).unwrap();
             std::os::unix::fs::symlink(&elsewhere, root.join(ROOT_MARKER)).unwrap();
             assert!(check_clean_custom_root(&root).is_err());
             fs::remove_file(root.join(ROOT_MARKER)).unwrap();
@@ -35175,6 +35237,20 @@ exit 0
             )
             .unwrap();
             check_clean_custom_root(&root).unwrap();
+        }
+
+        #[test]
+        fn cache_safety_make_tree_writable_never_chmods_through_a_symlink() {
+            let dir = TempDir::new();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            LocalBuild::make_tree_writable(&link);
+            let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(mode, 0o555);
         }
 
         #[test]
