@@ -1113,7 +1113,7 @@ impl<'a> Checker<'a> {
     fn factory_devel(&self) -> Result<Option<String>, GeectlError> {
         let meta = match self.obs.package_meta(FACTORY_PROJECT, self.package) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 // Not in Factory by this name: check the other
                 // spellings before calling it new.
                 let packages = self.obs.list_packages(FACTORY_PROJECT)?;
@@ -1209,7 +1209,7 @@ impl<'a> Checker<'a> {
             Ok(_) => Ok(Some(format!(
                 "openSUSE:Factory develops it in {devel_project}"
             ))),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(format!(
+            Err(err) if err.status() == Some(404) => Ok(Some(format!(
                 "openSUSE:Factory develops it in {devel_project}"
             ))),
             Err(err) => Err(err),
@@ -1243,7 +1243,7 @@ impl<'a> Checker<'a> {
     ) -> Result<Option<ExpandedTree>, GeectlError> {
         let listing = match self.obs.list_files(project, package, rev, false) {
             Ok(listing) => listing,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 // A listing read at a revision 404s when that
                 // revision has no listing — the package may well
                 // exist now. Only the new decline-carried API
@@ -1273,7 +1273,7 @@ impl<'a> Checker<'a> {
                                 ),
                             ));
                         }
-                        Err(meta_err) if meta_err.kind() == ErrorKind::NotFound => {
+                        Err(meta_err) if meta_err.status() == Some(404) => {
                             return Ok(None);
                         }
                         Err(meta_err) => return Err(meta_err),
@@ -1443,14 +1443,17 @@ impl<'a> Checker<'a> {
     fn factory_held(&self) -> Result<FactoryHeld, GeectlError> {
         match self.obs.package_meta(FACTORY_PROJECT, self.package) {
             Ok(_) => Ok(FactoryHeld::Held),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 match self
                     .obs
                     .list_files(FACTORY_PROJECT, self.package, None, true)
                 {
                     Ok(listing) if !listing.entries.is_empty() => Ok(FactoryHeld::Deleted),
                     Ok(_) => Ok(FactoryHeld::NeverHeld),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(FactoryHeld::NeverHeld),
+                    // Only a 404 listing proves Factory never
+                    // held it: a 410 is gone for good, not
+                    // never-held evidence.
+                    Err(err) if err.status() == Some(404) => Ok(FactoryHeld::NeverHeld),
                     Err(err) => Err(err),
                 }
             }
@@ -1636,7 +1639,7 @@ impl<'a> Checker<'a> {
                     "{owner}/{repo}'s _maintainership.json{at}: {err}"
                 )));
             }
-            Err(MaintainershipReadError::Read(err)) if err.kind() == ErrorKind::NotFound => {
+            Err(MaintainershipReadError::Read(err)) if err.status() == Some(404) => {
                 return Ok(unreadable(format!(
                     "{owner}/{repo} has no _maintainership.json{at}"
                 )));
@@ -1871,10 +1874,18 @@ mod tests {
                 Ok(body) => {
                     parse_maintainership(body, owner, repo).map_err(MaintainershipReadError::Parse)
                 }
-                Err(kind) => Err(MaintainershipReadError::Read(GeectlError::new(
-                    *kind,
-                    "fake maintainership read failed",
-                ))),
+                // A canned NotFound carries 404, as the real
+                // reader's HTTP read does.
+                Err(kind) => {
+                    let err = GeectlError::new(*kind, "fake maintainership read failed");
+                    Err(MaintainershipReadError::Read(
+                        if *kind == ErrorKind::NotFound {
+                            err.with_status(404)
+                        } else {
+                            err
+                        },
+                    ))
+                }
             }
         }
 
@@ -2183,9 +2194,10 @@ mod tests {
     /// Factory never held the package: the include-deleted
     /// listing 404s.
     fn factory_deleted_absent(http: FakeHttp) -> FakeHttp {
-        http.with_get_error(
+        http.with_get_error_status(
             &deleted_listing_url(FACTORY_PROJECT, PACKAGE),
             ErrorKind::NotFound,
+            404,
         )
     }
 
@@ -3582,6 +3594,93 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("server_error: unreadable"), "{rendered}");
+    }
+
+    #[test]
+    fn factory_held_gone_deleted_listing_is_an_error_not_never_held() {
+        // The include-deleted listing answering 410 is gone for
+        // good, not proof Factory never held the package: the
+        // held verdict must fail closed, never read NeverHeld.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+                404,
+            )
+            .with_get_error_status(
+                &deleted_listing_url(FACTORY_PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+                410,
+            );
+        let client = obs_client(&http);
+        let checker = Checker {
+            obs: &client,
+            reader: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
+        };
+        let err = checker.factory_held().unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
+    fn factory_held_gone_meta_is_an_error_not_never_held() {
+        // A 410 Factory meta is gone for good — Factory held it —
+        // so it must not fall through to the include-deleted
+        // listing and read NeverHeld on a 404/empty listing.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_get_error_status(
+                &deleted_listing_url(FACTORY_PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+                404,
+            );
+        let client = obs_client(&http);
+        let checker = Checker {
+            obs: &client,
+            reader: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
+        };
+        let err = checker.factory_held().unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
+    fn factory_devel_gone_meta_is_an_error_not_new() {
+        // A 410 Factory meta is a gone Factory package, not
+        // not-in-Factory: the spelling check must not turn it
+        // into Ok(None) (new package).
+        let http = FakeHttp::new().with_get_error_status(
+            &package_meta_url(FACTORY_PROJECT, PACKAGE),
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = obs_client(&http);
+        let checker = Checker {
+            obs: &client,
+            reader: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
+        };
+        let err = checker.factory_devel().unwrap_err();
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]

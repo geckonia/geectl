@@ -11,6 +11,7 @@ use crate::http::is_loopback_url;
 use crate::obs_name::valid_obs_name;
 use crate::url::UrlBuilder;
 use crate::url::is_bare_authority;
+use crate::url::lowercase_scheme;
 use crate::url::normalize_authority;
 use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
@@ -281,7 +282,9 @@ pub(crate) fn validate_base(base: &str) -> Result<(), GeectlError> {
     // `build_url`), so a base such as `https://api.opensuse.org/evil`
     // would rewrite them all. The live harness enforces the same
     // bare shape for its base URL.
-    let base = base.trim_end_matches('/');
+    // Schemes are case-insensitive: validate the lowercased
+    // spelling, the one `normalize_base` stores.
+    let base = lowercase_scheme(base.trim_end_matches('/'));
     if let Some(authority) = base.strip_prefix("https://") {
         if !is_bare_authority(authority) {
             return Err(GeectlError::new(
@@ -290,7 +293,7 @@ pub(crate) fn validate_base(base: &str) -> Result<(), GeectlError> {
             ));
         }
         // Reuse the production builder's validation (https + host).
-        UrlBuilder::new(base).map(|_| ())
+        UrlBuilder::new(&base).map(|_| ())
     } else if let Some(authority) = base.strip_prefix("http://") {
         if !is_bare_authority(authority) {
             return Err(GeectlError::new(
@@ -298,7 +301,7 @@ pub(crate) fn validate_base(base: &str) -> Result<(), GeectlError> {
                 "OBS base URL must be a bare http:// URL (scheme + host, no path, query, fragment, or userinfo)",
             ));
         }
-        if is_loopback_url(base) {
+        if is_loopback_url(&base) {
             Ok(())
         } else {
             Err(GeectlError::new(

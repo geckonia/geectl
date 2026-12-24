@@ -4606,7 +4606,7 @@ pub fn format_prjconf_report(findings: &[PrjconfFinding], skipped: &[PrjconfSkip
 /// longer than the cap is cut with a note. JSON output keeps the raw
 /// strings (JSON escaping already covers it); this is only for the
 /// human-readable rendering.
-pub fn sanitize_text_output(text: &str) -> String {
+pub(crate) fn sanitize_text_output(text: &str) -> String {
     const MAX_TEXT_LINE: usize = 500;
     let mut out = String::with_capacity(text.len());
     let mut count = 0;

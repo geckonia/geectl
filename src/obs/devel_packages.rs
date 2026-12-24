@@ -248,10 +248,11 @@ impl<'a> ObsClient<'a> {
     /// Whether `project`/`package` is git-backed, or None when
     /// the status cannot be determined: the meta read is
     /// authenticated and fails closed without credentials, so a
-    /// NotFound here means the authenticated caller cannot see
-    /// the package — which reads as not git-backed. Any other
-    /// failed read is an error, never None. Callers that refuse on
-    /// git-backed must treat None as unknown and fail closed.
+    /// 404 here means the package is absent or hidden from the
+    /// authenticated caller — its git-backed status is unknown,
+    /// never a proven not-git-backed. Any other failed read is
+    /// an error, never None. Callers that refuse on git-backed
+    /// must treat None as unknown and fail closed.
     pub fn package_git_backed_or_unknown(
         &self,
         project: &str,
@@ -266,11 +267,13 @@ impl<'a> ObsClient<'a> {
             }
         }
         // The meta read is authenticated and fails closed without
-        // credentials, so a NotFound here always means the
-        // authenticated caller cannot see the package.
+        // credentials, so a 404 here always means the package is
+        // absent or hidden from the authenticated caller: unknown,
+        // and the refusing caller decides on None. A 410 is gone
+        // for good and stays an error.
         let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some(false)),
+            Err(err) if err.status() == Some(404) => return Ok(None),
             Err(err) => return Err(err),
         };
         Ok(Some(
@@ -565,20 +568,42 @@ mod tests {
         );
     }
     #[test]
-    fn package_git_backed_or_unknown_is_false_with_credentials_on_not_found() {
+    fn package_git_backed_or_unknown_is_unknown_on_not_found() {
         // With credentials the authenticated read answers for
-        // this caller: a NotFound there reads as not git-backed.
-        let http = FakeHttp::new().with_get_error(
+        // this caller: a 404 there means the package is absent
+        // or hidden from this caller, so its git-backed status
+        // is unknown — None, never a proven not-git-backed. The
+        // caller that refuses on git-backed decides on None and
+        // fails closed.
+        let http = FakeHttp::new().with_get_error_status(
             "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
             ErrorKind::NotFound,
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
                 .unwrap(),
-            Some(false)
+            None
         );
+    }
+
+    #[test]
+    fn package_git_backed_or_unknown_gone_meta_is_an_error() {
+        // A 410 meta is gone for good, not an absent package the
+        // caller cannot see: it stays an error, never unknown
+        // and never not-git-backed.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]

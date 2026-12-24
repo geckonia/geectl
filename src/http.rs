@@ -1327,17 +1327,29 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
     None
 }
 
-/// Source mirrors follow redirects but never share OBS credentials or cookies.
+/// Source mirrors follow redirects but never share OBS
+/// credentials or cookies. The config is the shared
+/// [`agent_config`] with redirects on: every other default —
+/// error statuses as responses, no credential forwarding, the
+/// resolve bound — is the one every agent gets.
 pub(crate) fn source_agent(total: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(proxy_from_env())
-        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
-        .timeout_per_read(Some(DEFAULT_READ_TIMEOUT))
-        .timeout_global(Some(total))
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-        .build()
-        .into()
+    agent_config(
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_READ_TIMEOUT,
+        Some(total),
+        proxy_from_env(),
+        Some(DEFAULT_CONNECT_TIMEOUT),
+        None,
+        false,
+        SOURCE_MAX_REDIRECTS,
+    )
+    .into()
 }
+
+/// Redirects a source mirror download follows: ureq's default,
+/// named so the shared config's redirect parameter reads as a
+/// decision at the call site.
+const SOURCE_MAX_REDIRECTS: u32 = 10;
 
 /// Attach the `NO_PROXY` list to a parsed proxy. `Proxy::new`
 /// carries no list, so the proxy is rebuilt through the
@@ -1374,8 +1386,9 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
     builder.build().expect("proxy rebuilt from parsed parts")
 }
 
-/// The shared agent config, from explicit timeouts: no redirects,
-/// error statuses as responses, no credential forwarding, proxy
+/// The shared agent config, from explicit timeouts: redirects
+/// only as the redirect bound allows, error statuses as
+/// responses, no credential forwarding, proxy
 /// from the environment. The event stream passes no global
 /// deadline and a 90 s per-read timeout: a server-sent event feed
 /// idles between events, so the 30 s read / 60 s total defaults
@@ -1389,6 +1402,7 @@ fn with_no_proxy(proxy: ureq::Proxy, no_proxy: Option<&str>) -> ureq::Proxy {
 /// the capped read's recording agent builds one transport per
 /// response, so a pooled connection must never be reused — a
 /// reused transport would record another response's coding.
+#[allow(clippy::too_many_arguments)]
 fn agent_config(
     connect: Duration,
     read: Duration,
@@ -1397,6 +1411,7 @@ fn agent_config(
     resolve: Option<Duration>,
     recv_response: Option<Duration>,
     no_pooling: bool,
+    max_redirects: u32,
 ) -> ureq::config::Config {
     let builder = ureq::Agent::config_builder()
         .timeout_connect(Some(connect))
@@ -1404,15 +1419,19 @@ fn agent_config(
         .timeout_global(total)
         .timeout_resolve(resolve)
         .timeout_recv_response(recv_response)
-        // Never follow a redirect automatically: a redirect
-        // would send the request (path, query) to a host geectl
-        // never validated. A 3xx is an error instead (see
-        // redirect_error); the caller retries or reports it.
-        // With max_redirects(0) ureq returns the 3xx as
-        // Ok(response), so get()/post_json() must refuse it
-        // explicitly — reading the body would return the
-        // redirect body as a success.
-        .max_redirects(0)
+        // Redirects follow only where the caller asks for them
+        // (`max_redirects`): the OBS/Gitea agents pass 0 — a
+        // redirect would send the request (path, query) to a
+        // host geectl never validated, so a 3xx is an error
+        // instead (see redirect_error) and the caller retries
+        // or reports it. With max_redirects(0) ureq returns the
+        // 3xx as Ok(response), so get()/post_json() must refuse
+        // it explicitly — reading the body would return the
+        // redirect body as a success. The source-mirror agent
+        // passes a nonzero bound: a mirror's redirect is the
+        // download route, and it carries no credentials (see
+        // `redirect_auth_headers` below).
+        .max_redirects(max_redirects)
         // No `Accept-Encoding` is declared here, so ureq's default
         // applies: the `gzip` feature is enabled for this crate
         // (see `Cargo.toml`), so ureq negotiates gzip and decodes
@@ -1464,7 +1483,16 @@ fn build_agent(
     recv_response: Option<Duration>,
 ) -> ureq::Agent {
     ureq::Agent::with_parts(
-        agent_config(connect, read, total, proxy, resolve, recv_response, false),
+        agent_config(
+            connect,
+            read,
+            total,
+            proxy,
+            resolve,
+            recv_response,
+            false,
+            0,
+        ),
         PhaseConnector {
             inner: connector_chain(),
         },
@@ -1494,7 +1522,7 @@ fn build_recording_agent(
     recv_response: Option<Duration>,
     slot: Arc<Mutex<Option<OriginalCoding>>>,
 ) -> ureq::Agent {
-    let config = agent_config(connect, read, total, proxy, resolve, recv_response, true);
+    let config = agent_config(connect, read, total, proxy, resolve, recv_response, true, 0);
     let input_size = config.input_buffer_size();
     let output_size = config.output_buffer_size();
     ureq::Agent::with_parts(
@@ -7753,6 +7781,26 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(body, data);
+    }
+
+    #[test]
+    fn source_agent_shares_the_agent_config_defaults() {
+        // Source mirrors follow redirects, but every other agent
+        // default is the shared config's: error statuses arrive
+        // as responses, credentials never ride a redirect, and
+        // hostname lookup is bounded like every other agent.
+        let agent = source_agent(Duration::from_secs(60));
+        let config = agent.config();
+        assert_eq!(config.max_redirects(), 10);
+        assert!(!config.http_status_as_error());
+        assert_eq!(
+            config.redirect_auth_headers(),
+            ureq::config::RedirectAuthHeaders::Never
+        );
+        assert_eq!(config.timeouts().resolve, Some(DEFAULT_CONNECT_TIMEOUT));
+        assert_eq!(config.timeouts().connect, Some(DEFAULT_CONNECT_TIMEOUT));
+        assert_eq!(config.timeout_per_read(), Some(DEFAULT_READ_TIMEOUT));
+        assert_eq!(config.timeouts().global, Some(Duration::from_secs(60)));
     }
 
     #[test]

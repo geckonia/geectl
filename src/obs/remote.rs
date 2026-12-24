@@ -464,37 +464,6 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
     Ok(tokens)
 }
 
-/// A package's spec Version, as read from the server: the package
-/// is absent for this caller, or present with a Version (or none,
-/// when its spec carries no readable `Version:`). The two cases
-/// stay apart so a caller can tell a first submission (absent
-/// target) from a present package whose version cannot be verified.
-///
-/// Kept as the shared server-side version reader: its only
-/// non-test caller was the old server-read downgrade guard, and
-/// the registry validator reads versions from the effective
-/// package file set instead, so the guard is gone and this
-/// currently has no non-test caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum SpecVersion {
-    /// No such package: the read 404'd, and the package is not
-    /// merely hidden — with credentials the authenticated read
-    /// 404s only on a genuinely absent package, and without them
-    /// a hidden package reads as absent, the same fail-open the
-    /// forward check's tree read uses. The downgrade guard treats
-    /// that absence the same way: no version to compare against,
-    /// so filing proceeds.
-    Absent,
-    /// The package exists but carries no spec file at all, so
-    /// there is no `Version:` to read — distinct from a spec
-    /// that exists without one.
-    NoSpec,
-    /// The package exists; its spec's `Version:`, or `None` when
-    /// the spec carries none.
-    Present(Option<String>),
-}
-
 /// A package's `<linkinfo>` from an OBS directory listing: the link
 /// target, the revisions the link was expanded at, and the expansion
 /// error when the link is broken. All fields are optional: a
@@ -4200,7 +4169,7 @@ impl<'a> ObsClient<'a> {
             // A 404 means the package (or the project itself) is not
             // there, so it has no devel mapping — that is None, not
             // a failed lookup. Any other failure stays an error.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.status() == Some(404) => return Ok(None),
             Err(e) => return Err(e),
         };
         let Some((devel_project, devel_package)) = meta.devel else {
@@ -4294,84 +4263,6 @@ impl<'a> ObsClient<'a> {
         Ok(extract_spec_version(&spec))
     }
 
-    /// Return the `Version:` of package `package` in project
-    /// `project`. The spec is named `{package}.spec` — the OBS
-    /// convention — read through the authenticated route, so a
-    /// hidden package reads when credentials are held. When that
-    /// name 404s, the
-    /// expanded listing is read instead: a package whose spec kept
-    /// another name after a rename still yields its one spec,
-    /// while a listing that 404s is a package that is not there.
-    /// A present package with no spec at all is `NoSpec`, and a
-    /// spec with no `Version:` is `Present(None)` — present but
-    /// unreadable either way, not absent. Several spec files with
-    /// none named after the package refuse, naming them, instead
-    /// of guessing a file and comparing the wrong version.
-    #[allow(dead_code)]
-    pub(crate) fn package_spec_version(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<SpecVersion, GeectlError> {
-        validate_project_package(project, package)?;
-        let spec_name = format!("{package}.spec");
-        match self.cat(project, package, &spec_name, None) {
-            Ok(spec) => Ok(SpecVersion::Present(extract_spec_version(&spec))),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                self.spec_version_from_listing(project, package)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// The `{package}.spec` fallback of
-    /// [`ObsClient::package_spec_version`]: read the expanded
-    /// listing — links resolved, so a linked package shows the
-    /// spec it builds from — and take the one `.spec` file it
-    /// carries. A listing that 404s is a package that is not there
-    /// for this caller. No spec at all is `NoSpec` — present but
-    /// unreadable; several specs with none named after the
-    /// package refuse,
-    /// naming them, instead of guessing.
-    #[allow(dead_code)]
-    fn spec_version_from_listing(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<SpecVersion, GeectlError> {
-        let listing = match self.list_files_expanded(project, package, None) {
-            Ok(listing) => listing,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(SpecVersion::Absent);
-            }
-            Err(err) => return Err(err),
-        };
-        let specs: Vec<&str> = listing
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec"))
-            .collect();
-        match specs.as_slice() {
-            [] => Ok(SpecVersion::NoSpec),
-            [spec_name] => {
-                let spec = self.cat(project, package, spec_name, None)?;
-                Ok(SpecVersion::Present(extract_spec_version(&spec)))
-            }
-            _ => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot read the Version of {project}/{package}: several spec files and none is named {package}.spec ({})",
-                    specs
-                        .iter()
-                        .map(|name| format!("{name:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )),
-        }
-    }
-
     /// Return the package's Version in every still-supported
     /// product ([`SUPPORTED_PRODUCTS`]), in list order: the version
     /// matrix a CVE triage or an update decision reads before
@@ -4392,9 +4283,7 @@ impl<'a> ObsClient<'a> {
         for product in SUPPORTED_PRODUCTS {
             let version = match self.cat_expanded(product, package, &spec_file, None) {
                 Ok(spec) => extract_spec_version(&spec),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.renamed_spec_version(product, package)?
-                }
+                Err(e) if e.status() == Some(404) => self.renamed_spec_version(product, package)?,
                 Err(e) => return Err(e),
             };
             versions.push(ProductVersion {
@@ -4424,7 +4313,7 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Option<String>, GeectlError> {
         let listing = match self.list_files_expanded(product, package, None) {
             Ok(listing) => listing,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e) if e.status() == Some(404) => {
                 self.ensure_product_visible(product)?;
                 return Ok(None);
             }
@@ -4440,7 +4329,7 @@ impl<'a> ObsClient<'a> {
             [] => Ok(None),
             [spec_name] => match self.cat_expanded(product, package, spec_name, None) {
                 Ok(spec) => Ok(extract_spec_version(&spec)),
-                Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                Err(e) if e.status() == Some(404) => Err(GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
                         "stale listing in {product}/{package}: listed spec {:?} vanished before it could be read",
@@ -4475,7 +4364,7 @@ impl<'a> ObsClient<'a> {
     fn ensure_product_visible(&self, product: &str) -> Result<(), GeectlError> {
         match self.project_meta(product) {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+            Err(e) if e.status() == Some(404) => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "product {product} in SUPPORTED_PRODUCTS has no project visible to this caller: deleted, renamed, or hidden"
@@ -4700,11 +4589,12 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// PUT `url` with `body`, retrying a not-found while `budget`
+    /// PUT `url` with `body`, retrying a 404 while `budget`
     /// lasts: the server's API answers before its backend has
     /// registered a just-created parent, so a PUT that follows a
     /// creation can 404 on a parent that is about to exist. Only a
-    /// not-found retries — a 410 maps to the same kind — and the
+    /// 404 retries — a 410 is gone for good and will not register —
+    /// and the
     /// retry sleeps 500 ms between attempts (floored by any named
     /// `Retry-After` wait; an unusable or past-cap header refuses
     /// the retry), so a genuinely missing
@@ -4732,7 +4622,7 @@ impl<'a> ObsClient<'a> {
         loop {
             match self.http.put(url, body, &self.credentials) {
                 Ok(body) => return Ok(body),
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     // The shared cadence admission: an
                     // unusable `Retry-After` or a past-cap
                     // wait returns the error instead of
@@ -6367,7 +6257,8 @@ impl<'a> ObsClient<'a> {
 
     /// The obsinfo read behind the scmsync fallback: the
     /// authenticated read, through `cat`. A
-    /// missing file is `Absent`; a present file without a usable
+    /// missing file (a 404) is `Absent` — a 410 is gone for good,
+    /// not absent, and propagates; a present file without a usable
     /// `url`/`revision` is `Unusable`, never an error here — the
     /// caller decides whether that fails closed. Any other read
     /// error propagates.
@@ -6381,7 +6272,7 @@ impl<'a> ObsClient<'a> {
                 Some(url) => Ok(ObsinfoRead::Found { url, body }),
                 None => Ok(ObsinfoRead::Unusable),
             },
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(ObsinfoRead::Absent),
+            Err(err) if err.status() == Some(404) => Ok(ObsinfoRead::Absent),
             Err(err) => Err(err),
         }
     }
@@ -7562,6 +7453,20 @@ impl<'a> ObsClient<'a> {
         params: &[(&str, &str)],
         label: &str,
     ) -> Result<Vec<Owner>, GeectlError> {
+        let owners = self.owner_search_request(params, label)?;
+        self.enrich_owners(owners)
+    }
+
+    /// The `/search/owner` request itself, without the `whois`
+    /// enrichment: the split lets `owners_for_package` map the
+    /// search request's own 400/404 to an empty list while an
+    /// enrichment failure after a successful search stays an
+    /// error.
+    fn owner_search_request(
+        &self,
+        params: &[(&str, &str)],
+        label: &str,
+    ) -> Result<Vec<Owner>, GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -7571,12 +7476,17 @@ impl<'a> ObsClient<'a> {
         let url = build_url(&self.base, &["search", "owner"], params);
         let body = self.http.get_with(&url, &self.credentials)?;
         let complete = !params.iter().any(|(key, _)| *key == "binary");
-        let mut owners = parse_owners(&body, complete).ok_or_else(|| {
+        parse_owners(&body, complete).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS owner search response for {label}"),
             )
-        })?;
+        })
+    }
+
+    /// Fill in each owner's persons' email and realname (see
+    /// [`ObsClient::owner_search`]).
+    fn enrich_owners(&self, mut owners: Vec<Owner>) -> Result<Vec<Owner>, GeectlError> {
         // Persons carry their email and realname: the search
         // itself returns name and role only, so each distinct login
         // costs one `whois` (`GET /person/<login>`), deduplicated
@@ -7594,7 +7504,7 @@ impl<'a> ObsClient<'a> {
                     None => {
                         let enriched_person = match self.whois(&person.name) {
                             Ok(found) => (found.email, found.realname),
-                            Err(err) if err.kind() == ErrorKind::NotFound => (None, None),
+                            Err(err) if err.status() == Some(404) => (None, None),
                             Err(err) => return Err(err),
                         };
                         enriched.insert(person.name.clone(), enriched_person.clone());
@@ -7848,18 +7758,20 @@ impl<'a> ObsClient<'a> {
     /// [`ObsClient::owners`].
     pub fn owners_for_package(&self, package: &str) -> Result<Vec<Owner>, GeectlError> {
         validate_obs_names(&[("package", package)])?;
-        match self.owner_search(&[("package", package)], &format!("package {package:?}")) {
-            Ok(owners) => Ok(owners),
-            // A 400/404 here is the server saying the package lives
-            // in no owner root project — 400 `no_binary` when no root
-            // project holds it, 404 when the attribute type itself is
-            // absent — so it has no owners: an empty list, not a
-            // failed lookup. Any other failure stays an error.
-            Err(e) if e.kind() == ErrorKind::InvalidInput || e.kind() == ErrorKind::NotFound => {
-                Ok(Vec::new())
-            }
-            Err(e) => Err(e),
-        }
+        // Only the search request's own 400/404 is the empty
+        // answer, matched on the typed status: the kind alone
+        // also covers a 422 (InvalidInput) and a 410 (NotFound),
+        // and the composite search's whois enrichment can fail
+        // with either kind after a successful search — none of
+        // those is "no owner root project holds the package".
+        let owners = match self
+            .owner_search_request(&[("package", package)], &format!("package {package:?}"))
+        {
+            Ok(owners) => owners,
+            Err(e) if matches!(e.status(), Some(400) | Some(404)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        self.enrich_owners(owners)
     }
 
     /// The maintainers of package `package` in project `project`:
@@ -8050,7 +7962,7 @@ impl<'a> ObsClient<'a> {
         };
         let link_text = match self.cat(project, package, "_link", rev.cloned()) {
             Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.status() == Some(404) => {
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
@@ -9086,9 +8998,12 @@ impl<'a> ObsClient<'a> {
             &["source", target_project, target_package, "_meta"],
             &[],
         );
+        // Only a 404 means no target package yet: a 410 is gone
+        // for good, and PUTting a meta built from the source over
+        // it would overwrite the gone target.
         let target_meta = match self.http.get_with(&target_url, &self.credentials) {
             Ok(meta) => Some(meta),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) if err.status() == Some(404) => None,
             Err(err) => return Err(err),
         };
         // The target meta is built from the source meta when the
@@ -9131,7 +9046,7 @@ impl<'a> ObsClient<'a> {
                     ),
                 ));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.status() == Some(404) => {}
             Err(err) => return Err(err),
         }
         let rendered = doc.render();
@@ -9880,7 +9795,7 @@ impl<'a> ObsClient<'a> {
                         format!("package {project}/{package} already exists"),
                     ));
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) if err.status() == Some(404) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -10148,6 +10063,19 @@ mod tests {
     }
 
     #[test]
+    fn devel_project_gone_package_is_an_error_not_none() {
+        // A 410 meta is gone for good, not "no devel mapping".
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
     fn devel_project_attribute_order_does_not_matter() {
         // The package attribute first: the pair must still be found.
         let http = FakeHttp::new().with_get(
@@ -10407,143 +10335,6 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_version("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-    }
-
-    #[test]
-    fn package_spec_version_reads_the_spec_authenticated() {
-        // With credentials the spec reads through the authenticated
-        // route, so a hidden package reads too.
-        let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-            b"Name: foo\nVersion: 2.0\nRelease: 1\n",
-        );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("2.0".to_string()))
-        );
-        assert_eq!(
-            http.get_bytes_calls(),
-            vec![(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec".to_string(),
-                true
-            )]
-        );
-    }
-
-    #[test]
-    fn package_spec_version_reads_the_spec() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-            "Name: foo\nVersion: 2.0\nRelease: 1\n",
-        );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("2.0".to_string()))
-        );
-    }
-
-    #[test]
-    fn package_spec_version_absent_when_the_package_is_not_there() {
-        // The spec read 404s and the expanded listing 404s too:
-        // the package does not exist for this caller.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                ErrorKind::NotFound,
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Absent
-        );
-    }
-
-    #[test]
-    fn package_spec_version_falls_back_to_the_one_spec_in_the_listing() {
-        // The spec kept another name after a rename: the direct
-        // read 404s, and the expanded listing names the one spec
-        // the package carries.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
-                "Name: bar\nVersion: 3.0\nRelease: 1\n",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("3.0".to_string()))
-        );
-    }
-
-    #[test]
-    fn package_spec_version_no_spec_when_the_package_carries_none() {
-        // The package exists but carries no spec at all: present
-        // but unreadable, not absent — and distinct from a spec
-        // that exists without a `Version:`.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::NoSpec
-        );
-    }
-
-    #[test]
-    fn package_spec_version_refuses_several_specs_with_no_name_match() {
-        // Several spec files, none named after the package: the
-        // Version is ambiguous, so the read refuses instead of
-        // guessing a file.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
-            .package_spec_version("devel:languages:python", "foo")
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("\"bar.spec\", \"baz.spec\""),
-            "{}",
-            err.context
-        );
     }
 
     #[test]
@@ -12349,6 +12140,45 @@ mod tests {
             puts[1].1,
             "<aggregatelist><aggregate project=\"srcprj\"><package>srcpkg</package></aggregate></aggregatelist>"
         );
+    }
+
+    #[test]
+    fn aggregate_package_gone_target_meta_is_an_error_not_a_create() {
+        // A 410 target meta is gone for good: building a meta from
+        // the source and PUTting it would overwrite the gone target,
+        // the link_package sibling in this file.
+        let source_meta = "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                source_meta,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_meta",
+                "<status code=\"ok\"/>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_aggregate",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .aggregate_package(
+                "srcprj",
+                "srcpkg",
+                "dstprj",
+                "srcpkg",
+                &AggregateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -14312,6 +14142,79 @@ mod tests {
             puts[0].1,
             "<package name=\"test-GitPkgA\" project=\"home:Admin\"><title></title><description></description><scmsync>https://mygitea1.com#main</scmsync></package>"
         );
+    }
+
+    #[test]
+    fn create_package_with_options_gone_package_is_an_error_without_force() {
+        // A 410 package meta is gone for good, not "does not exist
+        // yet": creating over it would bypass the force guard.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:Admin/_meta",
+                project_meta,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                "<status code=\"ok\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "test-GitPkgA",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn aggregate_package_gone_existing_aggregate_is_an_error() {
+        // The target exists but its _aggregate read answers 410:
+        // gone is not "no _aggregate", so nothing is written.
+        let source_meta = "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description></package>";
+        let target_meta = "<package name=\"srcpkg\" project=\"dstprj\"><title>Target</title><description>Target package</description></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
+                source_meta,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_meta",
+                target_meta,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_aggregate",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/dstprj/srcpkg/_aggregate",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .aggregate_package(
+                "srcprj",
+                "srcpkg",
+                "dstprj",
+                "srcpkg",
+                &AggregateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -22032,6 +21935,23 @@ mod tests {
     }
 
     #[test]
+    fn scmsync_from_obsinfo_gone_is_an_error_not_absent() {
+        // A 410 _scmsync.obsinfo is gone for good, not absent:
+        // reading it as absent would call a git-backed package
+        // plain and pass the branch/git-backed guards.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
     fn scmsync_from_obsinfo_malformed_fails_closed() {
         // A present file without a usable url/revision is a
         // server error, never "not git-backed": callers must not
@@ -24880,9 +24800,10 @@ mod tests {
         // The server 400s a package-only search when no owner root
         // project contains the package: that is no owners, not
         // invalid input.
-        let http = FakeHttp::new().with_get_error(
+        let http = FakeHttp::new().with_get_error_status(
             "https://api.opensuse.org/search/owner?package=foo",
             ErrorKind::InvalidInput,
+            400,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.owners_for_package("foo").unwrap().is_empty());
@@ -24893,12 +24814,61 @@ mod tests {
         // The server 404s when the OBS:OwnerRootProject attribute
         // type itself is absent: again no owners, not a failed
         // lookup.
-        let http = FakeHttp::new().with_get_error(
+        let http = FakeHttp::new().with_get_error_status(
             "https://api.opensuse.org/search/owner?package=foo",
             ErrorKind::NotFound,
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.owners_for_package("foo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn owners_for_package_other_4xx_stays_an_error() {
+        // Only the search's own 400/404 mean "no owner root
+        // project holds the package". A 422 (InvalidInput, like
+        // the 400) and a 410 (NotFound, like the 404) are failed
+        // lookups, never an empty owner list.
+        for (kind, status) in [(ErrorKind::InvalidInput, 422), (ErrorKind::NotFound, 410)] {
+            let http = FakeHttp::new().with_get_error_status(
+                "https://api.opensuse.org/search/owner?package=foo",
+                kind,
+                status,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client.owners_for_package("foo").unwrap_err();
+            assert_eq!(err.status(), Some(status));
+        }
+    }
+
+    #[test]
+    fn owners_for_package_enrichment_failure_stays_an_error() {
+        // The 400/404-to-empty mapping covers the search request
+        // only: a whois enrichment failure after a successful
+        // search — a 422 from /person, or a person name that is
+        // not a valid login — is a failed lookup, never "the
+        // package has no owners".
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/owner?package=foo",
+                OWNER_SEARCH_FIXTURE,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/person/Admin",
+                ErrorKind::InvalidInput,
+                422,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.owners_for_package("foo").unwrap_err();
+        assert_eq!(err.status(), Some(422));
+
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/owner?package=foo",
+            "<collection matches=\"1\"><owner rootproject=\"openSUSE:Factory\" project=\"devel:languages:python\" package=\"foo\"><person name=\"a/b\" role=\"maintainer\"/></owner></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.owners_for_package("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -1206,8 +1206,9 @@ pub fn open_obs_submissions(
 /// the project's; `None` when neither names one. The meta reads
 /// are the authenticated ones: the public endpoint answers 404
 /// for a hidden package, and trusting that 404 as "no scmsync"
-/// would skip the pull requests on its repo. Any other meta
-/// failure fails the answer.
+/// would skip the pull requests on its repo. Only a 404 reads
+/// as no scmsync — a 410 meta is gone for good, not
+/// not-git-backed. Any other meta failure fails the answer.
 pub fn package_repo_scmsync(
     obs: &ObsClient,
     project: &str,
@@ -1215,14 +1216,14 @@ pub fn package_repo_scmsync(
 ) -> Result<Option<ScmsyncUrl>, GeectlError> {
     let package_scmsync = match obs.package_meta(project, package) {
         Ok(meta) => meta.scmsync,
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) if err.status() == Some(404) => None,
         Err(err) => return Err(err),
     };
     let scmsync = match package_scmsync {
         Some(url) => Some(url),
         None => match obs.project_meta(project) {
             Ok(meta) => meta.scmsync,
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) if err.status() == Some(404) => None,
             Err(err) => return Err(err),
         },
     };
@@ -6210,6 +6211,39 @@ mod tests {
             branch: None,
             commit: None,
         }
+    }
+
+    #[test]
+    fn package_repo_scmsync_gone_meta_is_an_error_not_no_scmsync() {
+        // A 410 package or project meta is gone for good, not "no
+        // scmsync": reading it as not-git-backed would silently
+        // skip the pull requests on its repo.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+            ErrorKind::NotFound,
+            410,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = package_repo_scmsync(&obs, "devel:languages:python", "foo")
+            .err()
+            .expect("gone meta must error");
+        assert_eq!(err.status(), Some(410));
+
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>t</title><description>d</description></package>",
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/devel:languages:python/_meta",
+                ErrorKind::NotFound,
+                410,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = package_repo_scmsync(&obs, "devel:languages:python", "foo")
+            .err()
+            .expect("gone meta must error");
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]

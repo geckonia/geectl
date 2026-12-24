@@ -608,11 +608,11 @@ pub(crate) const NO_MAINTAINED_INSTANCES_DIAGNOSIS: &str = "no packages found by
 fn is_no_maintained_instances(err: &GeectlError) -> bool {
     // The transport maps both 404 and 410 to NotFound, so the
     // kind alone cannot tell them apart: only a 404 carrying the
-    // no-match diagnosis is the empty answer. A 410 (gone for
-    // good) carrying the same words is a failed lookup.
-    err.kind() == ErrorKind::NotFound
-        && err.context.contains("returned 404")
-        && err.context.contains(NO_MAINTAINED_INSTANCES_DIAGNOSIS)
+    // no-match diagnosis is the empty answer, matched on the
+    // typed status the transport recorded — never on the
+    // message wording. A 410 (gone for good) carrying the same
+    // words is a failed lookup.
+    err.status() == Some(404) && err.context.contains(NO_MAINTAINED_INSTANCES_DIAGNOSIS)
 }
 
 impl<'a> ObsClient<'a> {
@@ -1162,10 +1162,11 @@ mod tests {
         // the server never returns an empty collection — so that
         // 404, and only that 404, is the empty list, not a failed
         // lookup.
-        let http = FakeHttp::new().with_post_error_text(
+        let http = FakeHttp::new().with_post_error_text_status(
             DRY_RUN_URL,
             ErrorKind::NotFound,
             &dry_run_not_found(NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -1278,16 +1279,50 @@ mod tests {
     }
 
     #[test]
+    fn maintained_instances_typed_status_decides_not_the_message() {
+        // The status rides on the error as a typed datum: a 404
+        // carrying the no-match diagnosis is the empty answer
+        // even when the message does not spell "returned 404",
+        // and a 410 is a failed lookup even when its message
+        // does. The message wording never decides.
+        let http = FakeHttp::new().with_post_error_text_status(
+            DRY_RUN_URL,
+            ErrorKind::NotFound,
+            NO_MAINTAINED_INSTANCES_DIAGNOSIS,
+            404,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .maintained_instances("foo", &MaintenanceBranchOptions::new())
+                .unwrap(),
+            Vec::<MaintainedInstance>::new()
+        );
+        let http = FakeHttp::new().with_post_error_text_status(
+            DRY_RUN_URL,
+            ErrorKind::NotFound,
+            &dry_run_not_found(NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .maintained_instances("foo", &MaintenanceBranchOptions::new())
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
+    }
+
+    #[test]
     fn maintained_instances_mid_list_not_found_is_error() {
         // A 404 raised after instances were found — a link target
         // deleted mid-list — carries the target's diagnosis, not
         // the no-match one: a failed lookup, never an empty list,
         // so the delete guards fail closed instead of passing a
         // package that is still shipped.
-        let http = FakeHttp::new().with_post_error_text(
+        let http = FakeHttp::new().with_post_error_text_status(
             DRY_RUN_URL,
             ErrorKind::NotFound,
             &dry_run_not_found("Package not found: openSUSE:Leap:15.6:Update/foo"),
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
@@ -1303,10 +1338,11 @@ mod tests {
         // bogus attribute is an error, never "no maintained
         // instances".
         let url = "https://api.opensuse.org/source?cmd=branch&attribute=NOPE%3AX&update_project_attribute=OBS%3AUpdateProject&package=foo&dryrun=1";
-        let http = FakeHttp::new().with_post_error_text(
+        let http = FakeHttp::new().with_post_error_text_status(
             url,
             ErrorKind::NotFound,
             &format!("{url} returned 404: Attribute Type NOPE:X does not exist"),
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let options = MaintenanceBranchOptions::new()
@@ -1322,10 +1358,11 @@ mod tests {
         // diagnosis alone cannot tell them apart: a gone-for-good
         // answer carrying the no-match words is a failed lookup,
         // never "no maintained instances".
-        let http = FakeHttp::new().with_post_error_text(
+        let http = FakeHttp::new().with_post_error_text_status(
             DRY_RUN_URL,
             ErrorKind::NotFound,
             &format!("{DRY_RUN_URL} returned 410: {NO_MAINTAINED_INSTANCES_DIAGNOSIS}"),
+            410,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
@@ -1338,10 +1375,11 @@ mod tests {
     fn maintained_instances_bare_not_found_is_error() {
         // A 404 with no diagnosis at all is a failed lookup too:
         // only the no-match diagnosis reads as empty.
-        let http = FakeHttp::new().with_post_error_text(
+        let http = FakeHttp::new().with_post_error_text_status(
             DRY_RUN_URL,
             ErrorKind::NotFound,
             &format!("{DRY_RUN_URL} returned 404"),
+            404,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client

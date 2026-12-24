@@ -327,7 +327,7 @@ fn ensure_project(
     let current = match client.project_meta(project) {
         Ok(meta) if meta.scmsync.is_none() => meta.repositories,
         Ok(_) => return Err(invalid("existing PTF project is managed in git")),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if err.status() == Some(404) => {
             client.create_project(project, project, "Program Temporary Fix", mode)?;
             Vec::new()
         }
@@ -354,7 +354,7 @@ fn ensure_link(
     let package = source.package;
     match client.authed_cat(project, package, "_link") {
         Ok(xml) => check_link(&xml, source, pin),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if err.status() == Some(404) => {
             match client.authed_directory_listing(project, package, &[]) {
                 Ok(listing) if listing.entries.is_empty() => {}
                 Ok(_) => {
@@ -362,7 +362,7 @@ fn ensure_link(
                         "existing PTF package contains files without the requested link",
                     ));
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) if err.status() == Some(404) => {}
                 Err(err) => return Err(err),
             }
             client.link_package(
@@ -807,6 +807,62 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ServerError, "{}", err.context);
             assert!(http.mutation_calls().is_empty());
         }
+    }
+
+    #[test]
+    fn gone_project_meta_is_an_error_not_a_create() {
+        // A 410 PTF project meta is gone for good, not "no project
+        // yet": creating over it would PUT a fresh bare meta over
+        // the gone target.
+        let http = FakeHttp::new()
+            .with_get_error_status(
+                "https://api.opensuse.org/source/PTF:100/_meta",
+                ErrorKind::NotFound,
+                410,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/PTF:100/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let repository = Repository {
+            name: "standard".into(),
+            arch: vec!["x86_64".into()],
+            paths: vec![("Updates".into(), "product".into())],
+            rebuild: None,
+            block: None,
+            linkedbuild: None,
+            downloads: Vec::new(),
+            release_targets: Vec::new(),
+            hostsystem: Vec::new(),
+        };
+        let mode = crate::plan::dry_run_for(false, &Debug::disabled());
+        let err = ensure_project(&client, "PTF:100", &repository, &mode).unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.mutation_calls().is_empty());
+    }
+
+    #[test]
+    fn gone_link_is_an_error_not_a_create() {
+        // A 410 _link is gone for good, not "no link yet": linking
+        // over it would write over the gone package.
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let source = ReleasedBuild {
+            project: "Updates",
+            package: "example",
+            repository: "product",
+            arch: "x86_64",
+        };
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/PTF:100/example/_link",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mode = crate::plan::dry_run_for(false, &Debug::disabled());
+        let err = ensure_link(&client, "PTF:100", &source, pin, &mode).unwrap_err();
+        assert_eq!(err.status(), Some(410));
+        assert!(http.mutation_calls().is_empty());
     }
 
     #[test]

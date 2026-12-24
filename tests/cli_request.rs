@@ -969,6 +969,10 @@ fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
         ),
         (
+            "/source/devel:languages:python/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"devel:languages:python\"></package>".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -1049,6 +1053,10 @@ fn request_file_multi_action_dry_run_names_no_devel_remediation_in_text_and_plan
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"devel:languages:python\"></package>".to_string(),
         ),
         (
             "/search/request".to_string(),
@@ -4022,6 +4030,10 @@ fn request_file_dry_run_factory_target_without_recorded_devel_names_the_command_
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
         ),
         (
+            "/source/devel:tools/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"devel:tools\"></package>".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -4085,6 +4097,10 @@ fn request_refile_dry_run_factory_target_without_recorded_devel_names_the_comman
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
         ),
         (
+            "/source/devel:tools/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"devel:tools\"></package>".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -4116,6 +4132,72 @@ fn request_refile_dry_run_factory_target_without_recorded_devel_names_the_comman
         plan.iter().any(|line| line.as_str()
             == Some("[dry-run] remediation: record the devel project first: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live")),
         "plan: {plan:?}"
+    );
+}
+
+/// A dry-run `request file` to a Factory target that records no
+/// devel project, whose source package meta 404s (absent or hidden
+/// from this caller): the git-backed status is unknown, so the
+/// plan and the text name neither the change-devel command — it is
+/// declined for a git-backed source — nor the Factory git file.
+#[test]
+fn request_file_dry_run_factory_target_unknown_git_backed_names_no_command_in_the_plan() {
+    let (obs_addr, _) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "file"])
+        .args(factory_file_flags("devel:tools"))
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["no_recorded_devel_remediation"],
+        serde_json::Value::Null
+    );
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert!(
+        plan.iter().any(|line| line.as_str()
+            == Some("[dry-run] remediation: the git-backed status of devel:tools/foo could not be determined; check whether the source is git-backed before recording its devel project")),
+        "plan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .all(|line| !line.as_str().unwrap_or("").contains("file-change-devel")),
+        "plan: {plan:?}"
+    );
+    // Text mode carries the same unknown remediation as its own line.
+    let out = geectl_isolated(&dir)
+        .args(["--format", "text", "request", "file"])
+        .args(factory_file_flags("devel:tools"))
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "dry-run: would file request for devel:tools/foo to openSUSE:Factory/foo\nremediation: the git-backed status of devel:tools/foo could not be determined; check whether the source is git-backed before recording its devel project"
     );
 }
 

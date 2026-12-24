@@ -12343,7 +12343,7 @@ impl<'a> LocalBuild<'a> {
     ) -> Result<Option<EffectivePackage>, GeectlError> {
         let listing = match self.obs_listing(obs, project, package) {
             Ok(listing) => listing,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.status() == Some(404) => return Ok(None),
             Err(err) => return Err(err),
         };
         // A link that does not resolve keeps the plain listing:
@@ -12357,7 +12357,7 @@ impl<'a> LocalBuild<'a> {
         let (listing, expanded) = if listing.entries.iter().any(|entry| entry.name == "_link") {
             match self.obs_listing_expanded(obs, project, package) {
                 Ok(expanded) => (expanded, true),
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if err.status() == Some(404) => {
                     self.debug.emit(&format!(
                         "decision: link in {project}/{package} does not resolve; validating the link delta"
                     ));
@@ -15187,6 +15187,25 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError, "{body}: {err}");
         }
+    }
+
+    #[test]
+    fn base_package_gone_listing_is_an_error_not_no_base() {
+        // A 410 base listing is gone for good, not "no base
+        // package yet": validating against no base would skip
+        // the source-vs-base comparison.
+        let http = FakeHttp::new().with_get_error_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
+            ErrorKind::NotFound,
+            410,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDir::new();
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
+        let err = vertical
+            .base_package_files(&client, "openSUSE:Factory", "foo")
+            .unwrap_err();
+        assert_eq!(err.status(), Some(410));
     }
 
     #[test]

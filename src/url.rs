@@ -233,6 +233,19 @@ pub(crate) fn is_bare_authority(authority: &str) -> bool {
         })
 }
 
+/// The base with its scheme lowercased: URL schemes are
+/// case-insensitive, so `HTTPS://host` names the same instance
+/// as `https://host` and normalizes to the lowercase spelling
+/// every comparison and URL build expects. A string with no
+/// `://` scheme delimiter passes through unchanged, for the
+/// caller's validation to refuse.
+pub(crate) fn lowercase_scheme(base: &str) -> String {
+    match base.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => base.to_string(),
+    }
+}
+
 /// Validate a bare base URL — scheme plus authority only, no path,
 /// query, fragment, or userinfo — and return it with trailing
 /// slashes stripped. `what` names the base in the refusal
@@ -245,7 +258,7 @@ pub(crate) fn is_bare_authority(authority: &str) -> bool {
 /// The base carries no credentials, so no loopback restriction
 /// applies.
 pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, GeectlError> {
-    let base = base.trim_end_matches('/');
+    let base = lowercase_scheme(base.trim_end_matches('/'));
     let authority = base
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))
@@ -263,7 +276,7 @@ pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, Geect
             ),
         ));
     }
-    Ok(base.to_string())
+    Ok(base)
 }
 
 /// Strip what does not change which instance an authority names:
