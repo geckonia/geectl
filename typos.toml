@@ -44,6 +44,6 @@ extend-words = { teh = "teh" }
 # timezone abbreviation in the same dressing list, not typos.
 # Scoped to that file so the allow-list does not silence a real
 # "nd" or "ist" typo repo-wide.
-[type.changelog-news-ordinal]
+[type.changelog-news-dressing]
 extend-glob = ["**/news.rs"]
 extend-words = { nd = "nd", ist = "ist" }

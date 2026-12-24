@@ -3196,6 +3196,7 @@ pub fn is_mechanical_bullet(text: &str) -> bool {
     // words, so spacing does not turn the line substantive — or
     // hide the `reason: TODO` slot hanging under it.
     let rest = bullet_marker_content(text).unwrap_or_else(|| text.trim_start());
+    let rest = strip_numbered_marker(rest).unwrap_or(rest);
     let lower = rest.to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
     match words.as_slice() {
@@ -3329,20 +3330,31 @@ fn is_filename_words(words: &[&str]) -> bool {
         return false;
     };
     let last = last.trim_end_matches(['.', ',', ':', ';']);
-    if words.len() == 1 {
-        return last.contains('.') || last.contains('/') || is_extensionless_filename(last);
-    }
     if is_extensionless_filename(last) {
         return is_filename_token(last)
             && words[..words.len() - 1]
                 .iter()
                 .all(|word| is_filename_token(word));
     }
+    // A path is a filename whatever its last component's
+    // extension: `src/Makefile`, `src/fix.patch`. The token
+    // check still applies, and the component must name
+    // something (`Add 1.3` is a version, not a path).
+    if words.len() == 1 && last.contains('/') {
+        return is_filename_token(last)
+            && last
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.chars().any(|c| c.is_alphabetic()));
+    }
     let Some((stem, extension)) = last.rsplit_once('.') else {
         return false;
     };
-    !stem.is_empty()
-        && stem.chars().any(|c| c.is_alphabetic())
+    // A dotfile (`.gitignore`) has no stem; every other name
+    // needs a stem naming something, so a version-shaped
+    // token (`1.3`, `v1.3`) is prose, not a filename. The
+    // token check rejects parenthesised prose (`(foo.bar)`).
+    (stem.chars().any(|c| c.is_alphabetic()) || stem.is_empty())
         && !extension.is_empty()
         && extension.len() <= 10
         && extension.chars().all(|c| c.is_ascii_alphanumeric())
@@ -3426,6 +3438,11 @@ fn is_filename_token(word: &str) -> bool {
 /// shapes it writes and the shapes validation flags cannot drift.
 pub fn is_todo_marker(content: &str) -> bool {
     let content = content.trim();
+    // A numbered marker heads the same slot a bullet marker
+    // does (`- 1. TODO: ...`, `1. reason: TODO`): strip it
+    // here, in the one predicate both sides judge by, as
+    // `is_degenerate_bullet` strips it after the bullet.
+    let content = strip_numbered_marker(content).unwrap_or(content);
     is_reason_todo(content) || is_todo_word_marker(content) || is_highlights_marker(content)
 }
 
@@ -3538,7 +3555,9 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
             // `bullets()` reads as a bullet of its own): it is the
             // parent any following continuation hangs under.
             parent_text = trimmed.to_string();
-        } else if is_reason_todo(trimmed) && is_mechanical_bullet(&parent_text) {
+        } else if is_reason_todo(strip_numbered_marker(trimmed).unwrap_or(trimmed))
+            && is_mechanical_bullet(&parent_text)
+        {
             return true;
         } else {
             parent_text.push(' ');
@@ -10242,6 +10261,10 @@ mod tests {
             "- Update to 2.0\n  * Add BuildRequires: pkgconfig(libfoo) >= 1.0 for the new parser\n    reason: TODO",
             "- Update to 2.0\n  * Change License: MIT -> Apache-2.0 to match upstream relicensing\n    reason: TODO",
             "- Update to 2.0\n  * Document the todo : marker syntax\n    reason: TODO",
+            // A dot alone is no filename: version-shaped and
+            // parenthesised tokens are prose parents.
+            "- Update to 2.0\n  * Add 1.3\n    reason: TODO",
+            "- Update to 2.0\n  * Add (foo.bar)\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -10340,6 +10363,16 @@ mod tests {
             "- Add Requires: libfoo >= 1.0\n    reason: TODO",
             "- Add Requires: (libfoo or libbar) >= 1.0\n    reason: TODO",
             "- Change License: Apache-2.0 AND MIT -> GPL-3.0-only WITH Classpath-exception-2.0\n    reason: TODO",
+            // A numbered marker after the bullet marker is the
+            // same slot/mechanical parent, and a slot in a
+            // middle continuation is not hidden by detail after it.
+            "- 1. TODO: summarize the upstream changes",
+            "- Update to 2.0\n  * Add fix.patch\n    reason: TODO\n    Fix a crash",
+            "- 1. Add fix.patch\n    reason: TODO",
+            "- Add fix.patch\n    1. reason: TODO",
+            // Legitimate path parents stay mechanical.
+            "- Add src/fix.patch\n    reason: TODO",
+            "- Add src/Makefile\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),

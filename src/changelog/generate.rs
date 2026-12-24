@@ -336,7 +336,9 @@ enum MessageKind {
 /// would not count must not clear needs-detail here either.
 /// The one slot joining hides — a `reason: TODO` continuation
 /// under a mechanical parent — reads as a slot here too, the
-/// same shape the validator flags on its physical line.
+/// same shape the validator flags on its physical line: each
+/// continuation is checked against the accumulated parent
+/// before it, so detail after the slot does not hide it.
 fn message_kinds(messages: &[String]) -> Vec<MessageKind> {
     messages
         .iter()
@@ -361,9 +363,9 @@ fn message_kinds(messages: &[String]) -> Vec<MessageKind> {
             }
             let joined = parts.join(" ");
             if is_todo_marker(&joined)
-                || (parts.len() > 1
-                    && is_todo_marker(parts[parts.len() - 1])
-                    && is_mechanical_bullet(&parts[..parts.len() - 1].join(" ")))
+                || (1..parts.len()).any(|i| {
+                    is_todo_marker(parts[i]) && is_mechanical_bullet(&parts[..i].join(" "))
+                })
             {
                 MessageKind::Slot
             } else if is_substantive_bullet(&joined) {
@@ -2210,7 +2212,12 @@ mod tests {
             source_file: "NEWS".to_string(),
             text: "## 2.0\n\n- Fix a crash\n".to_string(),
         };
-        for message in ["TODO", "TODO: summarize the upstream changes"] {
+        for message in [
+            "TODO",
+            "TODO: summarize the upstream changes",
+            "- 1. TODO: summarize the upstream changes",
+            "1. TODO: summarize the upstream changes",
+        ] {
             let generated = generate(
                 &local,
                 Some(&target),
@@ -2474,6 +2481,11 @@ mod tests {
             "-\ttodo: fill in",
             "todo : fill in",
             "Add fix.patch\nreason: TODO",
+            // The slot is a middle continuation: detail after it
+            // does not hide it, on either side.
+            "Add fix.patch\nreason: TODO\nFix a crash",
+            "1. Add fix.patch\nreason: TODO",
+            "Add fix.patch\n1. reason: TODO",
         ] {
             let generated = generate(
                 &local,
@@ -2497,6 +2509,10 @@ mod tests {
         for message in [
             "No user-visible changes",
             "Add Requires: libfoo for the new parser backend",
+            // A dot alone is no filename: a version-shaped or
+            // parenthesised token is prose, not a mechanical line.
+            "Add 1.3",
+            "Add (foo.bar)",
             "Fix a crash",
         ] {
             let generated = generate(
