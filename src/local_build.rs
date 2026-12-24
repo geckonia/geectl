@@ -221,7 +221,7 @@ pub struct BuildRequest {
     /// Wipe the root before building (a failed root is dirty and
     /// reusing it masks the fix). A rerun after a failed build in
     /// the same root forces this even when the caller does not pass
-    /// it — see `previous_build_failed` — except under `--no-init`,
+    /// it — see `previous_build` — except under `--no-init`,
     /// which builds in the existing root by definition.
     pub clean: bool,
     /// The release number, passed through to the engine (sets
@@ -432,11 +432,37 @@ pub struct CacheUsage {
     pub total_bytes: u64,
 }
 
+/// What an evicted item is. Serialized as the lowercase name the
+/// report has always carried; a name this build does not know
+/// deserializes as `Unknown` and is never deleted — an unrecognised
+/// kind is a failure to report, not a generic path to remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvictedKind {
+    Pkg,
+    Sccache,
+    Root,
+    Image,
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for EvictedKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EvictedKind::Pkg => "pkg",
+            EvictedKind::Sccache => "sccache",
+            EvictedKind::Root => "root",
+            EvictedKind::Image => "image",
+            EvictedKind::Unknown => "unknown",
+        })
+    }
+}
+
 /// One evicted item: what was deleted, how big it was, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EvictedItem {
-    /// `pkg`, `sccache`, `root`, or `image`.
-    pub kind: String,
+    pub kind: EvictedKind,
     /// The path that was deleted (an image digest for `image`).
     pub path: String,
     /// The bytes freed.
@@ -1099,6 +1125,20 @@ pub struct RootMarker {
 /// The coordinates a source-derived wipe expects the root's marker
 /// to carry. A named-root wipe has none: any marker that parses
 /// proves the root.
+/// The identity check a cache-root wipe applies on top of
+/// containment and the marker (see `verified_cache_root`).
+enum CacheRootWipe<'a> {
+    /// Any regular parseable marker (build-wipe checks its own
+    /// expected coordinates before calling).
+    AnyMarker,
+    /// The marker must carry these coordinates (a build cleaning
+    /// the root it derived, allocation wiping a dead build's root).
+    Expected(&'a ExpectedMarker<'a>),
+    /// The marker must belong to the directory it sits in
+    /// (eviction revalidating a stale plan).
+    Eviction,
+}
+
 struct ExpectedMarker<'a> {
     project: &'a str,
     package: &'a str,
@@ -1427,7 +1467,7 @@ pub fn default_cache_dir() -> Result<PathBuf, GeectlError> {
 }
 
 /// The custom-root `--clean` gate: a user directory is wiped only
-/// when it is empty or carries the geectl marker. The lock file is
+/// when it is empty or carries a regular parseable geectl marker. The lock file is
 /// geectl's own and never counts: under the root lock it is normally
 /// present (this build just created it) — an external unlink in
 /// between is possible but harmless, the file is ours either way —
@@ -1435,24 +1475,69 @@ pub fn default_cache_dir() -> Result<PathBuf, GeectlError> {
 /// skips it too, so the gate and the wipe agree on what "empty"
 /// means. A read failure counts as nonempty (fail closed).
 fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
-    if root.is_dir() {
-        let nonempty = fs::read_dir(root)
-            .map(|mut entries| {
-                entries.any(|entry| match entry {
-                    Ok(entry) => entry.file_name().as_os_str() != ROOT_LOCK,
-                    Err(_) => true,
-                })
-            })
-            .unwrap_or(true);
-        if nonempty && !root.join(ROOT_MARKER).exists() {
+    // A root that does not exist yet is created by the build: the
+    // wipe has nothing to destroy. Any other stat failure is
+    // unverified and refuses.
+    match fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
             return Err(GeectlError::new(
                 ErrorKind::NotAGeectlBuildRoot,
                 format!(
-                    "--clean refuses a custom root without the geectl marker: {} is not a geectl build root; drop --clean or build there first",
+                    "--clean refuses a custom root it cannot verify: {}: {e}",
                     root.display()
                 ),
             ));
         }
+    }
+    // The user named this root explicitly, so a symlink to a
+    // directory is judged by its target — but the target must be a
+    // named directory, never the filesystem root, and its marker
+    // must be a regular parseable file (see `read_root_marker`): an
+    // empty, garbage, directory or symlinked marker proves nothing.
+    let canonical = fs::canonicalize(root).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::NotAGeectlBuildRoot,
+            format!(
+                "--clean refuses a custom root it cannot verify: {}: {e}",
+                root.display()
+            ),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Ok(());
+    }
+    if canonical.file_name().is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::NotAGeectlBuildRoot,
+            format!(
+                "--clean refuses a custom root without the geectl marker: {} is not a geectl build root; drop --clean or build there first",
+                root.display()
+            ),
+        ));
+    }
+    let nonempty = fs::read_dir(&canonical)
+        .map(|mut entries| {
+            entries.any(|entry| match entry {
+                Ok(entry) => entry.file_name().as_os_str() != ROOT_LOCK,
+                Err(_) => true,
+            })
+        })
+        .unwrap_or(true);
+    if nonempty
+        && !matches!(
+            LocalBuild::read_root_marker(&canonical),
+            Ok(Some(_))
+        )
+    {
+        return Err(GeectlError::new(
+            ErrorKind::NotAGeectlBuildRoot,
+            format!(
+                "--clean refuses a custom root without the geectl marker: {} is not a geectl build root; drop --clean or build there first",
+                root.display()
+            ),
+        ));
     }
     Ok(())
 }
@@ -1776,16 +1861,51 @@ fn buildcrab_request(
     }
 }
 
-/// True when the build record in `root` names a failed previous
-/// build: a rerun after it rebuilds from a clean state, because a
-/// failed root is dirty and reusing it masks the fix. A missing
-/// record, an unreadable one, or any other verdict reads as no
-/// failure — the forcing never fires on state it cannot prove.
-fn previous_build_failed(root: &Path) -> bool {
-    fs::read_to_string(root.join(BUILD_RECORD))
-        .ok()
-        .and_then(|text| serde_json::from_str::<BuildRecord>(&text).ok())
-        .is_some_and(|record| record.verdict == "failed")
+/// The previous build's verdict as the root's record states it.
+/// Absent is the only state that proves nothing happened: a record
+/// that exists but cannot be trusted (unreadable, not a regular
+/// file, or unparsable) is `Corrupt`, and a corrupt record forces
+/// the same clean a failed build does — the root's state is
+/// unknown, so reusing it as-is could mask exactly what the forced
+/// clean exists to clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousBuild {
+    Absent,
+    Failed,
+    NotFailed,
+    Corrupt,
+}
+
+fn previous_build(root: &Path) -> PreviousBuild {
+    let path = root.join(BUILD_RECORD);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return PreviousBuild::Corrupt,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PreviousBuild::Absent,
+        Err(_) => return PreviousBuild::Corrupt,
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PreviousBuild::Absent,
+        Err(_) => return PreviousBuild::Corrupt,
+    };
+    match serde_json::from_str::<BuildRecord>(&text) {
+        Ok(record) if record.verdict == "failed" => PreviousBuild::Failed,
+        Ok(_) => PreviousBuild::NotFailed,
+        Err(_) => PreviousBuild::Corrupt,
+    }
+}
+
+/// Why a forced clean fires, for the debug line: a failed previous
+/// build and a corrupt record are different facts and say so.
+fn previous_build_clean_reason(previous: PreviousBuild, root: &Path) -> String {
+    match previous {
+        PreviousBuild::Corrupt => format!(
+            "build record in {} is corrupt; the root state is unknown",
+            root.display()
+        ),
+        _ => format!("previous build in {} failed", root.display()),
+    }
 }
 
 /// The build flow: validate, fetch buildinfo + buildconfig, check
@@ -1906,7 +2026,10 @@ impl<'a> LocalBuild<'a> {
         // The caller's clean flag, before any forcing: a fresh
         // per-invocation root resets to it below.
         let caller_clean = req.clean;
-        let mut clean_forced = !req.clean && !req.noinit && previous_build_failed(&root);
+        let previous = previous_build(&root);
+        let mut clean_forced = !req.clean
+            && !req.noinit
+            && matches!(previous, PreviousBuild::Failed | PreviousBuild::Corrupt);
         let mut req = req.clone();
         if clean_forced {
             req.clean = true;
@@ -1953,8 +2076,8 @@ impl<'a> LocalBuild<'a> {
             };
             if clean_forced {
                 self.debug.emit(&format!(
-                    "local-build: previous build in {} failed; forcing --clean",
-                    root.display()
+                    "local-build: {}; forcing --clean",
+                    previous_build_clean_reason(previous, &root)
                 ));
             }
             self.debug.emit(&format!(
@@ -2143,22 +2266,32 @@ impl<'a> LocalBuild<'a> {
         // is actually forced.
         if clean_forced {
             self.debug.emit(&format!(
-                "local-build: previous build in {} failed; forcing --clean",
-                root.display()
+                "local-build: {}; forcing --clean",
+                previous_build_clean_reason(previous, &root)
             ));
         }
         if req.clean && !allocated_invocation {
-            // Re-check under the lock: the validation-time gate
-            // raced the wipe — a marker removed, or files added to
-            // an empty root, in between would be wiped unchecked.
-            // Cache-dir roots are geectl-managed and need no gate.
-            // A fresh per-invocation root skips the wipe: allocation
+            // The wipe re-verifies under the lock: the
+            // validation-time gate raced it — a marker removed, or
+            // files added to an empty root, in between would be
+            // wiped unchecked. A custom root takes the explicit
+            // user-root entry; a derived root must prove cache
+            // containment and its marker coordinates. A fresh
+            // per-invocation root skips the wipe: allocation
             // already wiped the dead build's files, so there is
             // nothing left to clean.
             if req.root.is_some() {
-                check_clean_custom_root(&root)?;
+                self.wipe_custom_root_contents(&root)?;
+            } else {
+                let expected = ExpectedMarker {
+                    project: &req.project,
+                    package: &package,
+                    repo: &req.repo,
+                    arch: &req.arch,
+                    flavor: &req.flavor,
+                };
+                self.wipe_cache_root_contents(&root, CacheRootWipe::Expected(&expected))?;
             }
-            self.wipe_root_contents(&root)?;
         }
         // The build container carries the engine: it starts here,
         // installs the `build` package and `git`, and reports its version
@@ -2659,17 +2792,23 @@ impl<'a> LocalBuild<'a> {
     /// the delete is reported as failed and the root survives with
     /// the build in it, instead of being deleted under the build.
     fn remove_root_dir(&self, root: &Path) -> std::io::Result<()> {
-        self.wipe_root_contents(root)
+        // The plan is stale by apply time: revalidate canonical
+        // containment, depth and the marker (it must still belong
+        // to this root) before deleting anything, and delete the
+        // canonical path the guard verified, never the planned
+        // spelling.
+        let canonical = self
+            .wipe_cache_root_contents(root, CacheRootWipe::Eviction)
             .map_err(|e| std::io::Error::other(format!("{e}")))?;
         // The lock file may already be gone (a root that never had
         // one, or one whose lock was never created): its absence is
         // not a delete failure.
-        match fs::remove_file(root.join(ROOT_LOCK)) {
+        match fs::remove_file(canonical.join(ROOT_LOCK)) {
             Ok(()) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        fs::remove_dir(root)
+        fs::remove_dir(&canonical)
     }
 
     /// The engine argv for a build, in the shape the engine takes
@@ -3209,11 +3348,22 @@ impl<'a> LocalBuild<'a> {
     /// was, and the removal reports its own error.
     #[cfg(unix)]
     fn make_tree_writable(path: &Path) {
+        Self::make_tree_writable_bounded(path, 0);
+    }
+
+    #[cfg(unix)]
+    fn make_tree_writable_bounded(path: &Path, depth: usize) {
         use std::os::unix::fs::PermissionsExt;
+        // A crafted deep tree must not overflow the stack on the
+        // way to deletion; past the bound the removal reports its
+        // own error.
+        if depth >= 128 {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    Self::make_tree_writable(&entry.path());
+                    Self::make_tree_writable_bounded(&entry.path(), depth + 1);
                 }
             }
         }
@@ -3227,7 +3377,138 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// Wipe a cache build root's contents: the shared deletion
+    /// entry every cache path (clean, allocation, eviction,
+    /// build-wipe) goes through. The root must be a real directory
+    /// (never a symlinked leaf) at exactly
+    /// `build-roots/<project>/<package>/<root>` under the cache,
+    /// judged on canonical paths, and must carry a regular
+    /// parseable marker — or be empty besides the lock file, the
+    /// fresh-root shape. `mode` adds the caller's identity check:
+    /// the coordinates a build derived the root from, or, for
+    /// eviction, that the marker still belongs to the directory it
+    /// sits in. Returns the canonical root that was wiped.
+    fn wipe_cache_root_contents(
+        &self,
+        root: &Path,
+        mode: CacheRootWipe<'_>,
+    ) -> Result<PathBuf, GeectlError> {
+        let canonical = self.verified_cache_root(root, mode)?;
+        Self::wipe_dir_contents(&canonical)?;
+        Ok(canonical)
+    }
+
+    /// Wipe a cache root with no caller identity beyond the
+    /// containment and marker checks (build-wipe, which checks its
+    /// own expected coordinates before calling).
     fn wipe_root_contents(&self, root: &Path) -> Result<(), GeectlError> {
+        self.wipe_cache_root_contents(root, CacheRootWipe::AnyMarker)
+            .map(|_| ())
+    }
+
+    /// Wipe an explicit user-named custom root: the separate entry
+    /// for a directory outside the cache. The user named it, so a
+    /// symlink is judged by its target; the target must be empty
+    /// besides the lock file or carry a regular parseable marker
+    /// (`check_clean_custom_root`, re-checked here under the
+    /// caller's lock).
+    fn wipe_custom_root_contents(&self, root: &Path) -> Result<(), GeectlError> {
+        check_clean_custom_root(root)?;
+        let canonical = fs::canonicalize(root).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!("cannot verify custom build root {}: {e}", root.display()),
+            )
+        })?;
+        if !canonical.is_dir() || canonical.file_name().is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!(
+                    "{} is not a geectl build root; refusing to wipe",
+                    root.display()
+                ),
+            ));
+        }
+        Self::wipe_dir_contents(&canonical)
+    }
+
+    /// Verify a cache root for deletion and return its canonical
+    /// path: real directory leaf, canonical containment at root
+    /// depth under `build-roots`, and a regular parseable marker
+    /// (or empty besides the lock file), with the mode's identity
+    /// check on top. Anything unverified refuses — deletion never
+    /// proceeds on a path spelling alone.
+    fn verified_cache_root(
+        &self,
+        root: &Path,
+        mode: CacheRootWipe<'_>,
+    ) -> Result<PathBuf, GeectlError> {
+        let refuse = |why: String| {
+            GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!("refusing to wipe {}: {why}", root.display()),
+            )
+        };
+        match fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(refuse("not a real directory".to_string())),
+            Err(e) => return Err(refuse(format!("cannot stat it: {e}"))),
+        }
+        let canonical =
+            fs::canonicalize(root).map_err(|e| refuse(format!("cannot resolve it: {e}")))?;
+        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        let depth = canonical
+            .strip_prefix(&base)
+            .map(|rest| rest.components().count())
+            .unwrap_or(0);
+        if depth != 3 {
+            return Err(refuse(format!(
+                "not a single build root under {}",
+                base.display()
+            )));
+        }
+        let nonempty = fs::read_dir(&canonical)
+            .map(|mut entries| {
+                entries.any(|entry| match entry {
+                    Ok(entry) => entry.file_name().as_os_str() != ROOT_LOCK,
+                    Err(_) => true,
+                })
+            })
+            .unwrap_or(true);
+        match Self::read_root_marker(&canonical)? {
+            Some(marker) => match mode {
+                CacheRootWipe::AnyMarker => {}
+                CacheRootWipe::Expected(expected) => {
+                    if !Self::marker_matches(&marker, expected) {
+                        return Err(refuse(
+                            "its marker does not match the build coordinates".to_string(),
+                        ));
+                    }
+                }
+                CacheRootWipe::Eviction => {
+                    if marker_belongs_to_root(&base, &canonical.join(ROOT_MARKER), &marker)
+                        .is_none()
+                    {
+                        return Err(refuse(
+                            "its marker does not belong to this root".to_string(),
+                        ));
+                    }
+                }
+            },
+            None => {
+                if nonempty {
+                    return Err(refuse(
+                        "no geectl marker and the directory is not empty".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(canonical)
+    }
+
+    /// The raw contents deletion, reached only through the guarded
+    /// entries above: `root` is a verified canonical directory.
+    fn wipe_dir_contents(root: &Path) -> Result<(), GeectlError> {
         let entries = fs::read_dir(root).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -3446,10 +3727,14 @@ impl<'a> LocalBuild<'a> {
     /// cannot collide with a live holder: pids are unique among
     /// live processes and the counter is monotonic in this process,
     /// so a collision is only a stale directory from a dead pid —
-    /// and a stale lock is free, so the acquire succeeds. The
-    /// directory may still hold the dead build's files, so anything
-    /// besides the lock file is wiped under the held lock before
-    /// the root is returned. The marker is written before the root
+    /// and a stale lock is free, so the acquire succeeds. The name
+    /// is predictable, though: a pre-planted symlink or file at the
+    /// minted name is skipped, never followed, and a stale
+    /// directory is wiped only through the guarded cache entry
+    /// (containment plus a marker carrying this build's
+    /// coordinates, or empty besides the lock) — an unverified
+    /// stale directory is skipped for the next name, not wiped.
+    /// The marker is written before the root
     /// is returned: a build dying right after allocation still
     /// leaves a root the cleanup paths see. The engine version is
     /// not known yet; the marker refresh after the engine starts
@@ -3483,33 +3768,106 @@ impl<'a> LocalBuild<'a> {
                     ),
                 )
             })?;
+        // The parent is the package directory under build-roots:
+        // minting beside a derived root whose parent resolves
+        // elsewhere would plant roots outside the cache.
+        fs::create_dir_all(parent).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create build root {}: {e}", parent.display()),
+            )
+        })?;
+        let base = Self::canonicalize_or_absolute(&self.cache_dir.join("build-roots"));
+        let parent_canonical = fs::canonicalize(parent).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot resolve build root {}: {e}", parent.display()),
+            )
+        })?;
+        if parent_canonical
+            .strip_prefix(&base)
+            .map(|rest| rest.components().count())
+            .unwrap_or(0)
+            != 2
+        {
+            return Err(GeectlError::new(
+                ErrorKind::NotAGeectlBuildRoot,
+                format!(
+                    "refusing to allocate a per-invocation root under {}: not a package directory under {}",
+                    parent.display(),
+                    base.display()
+                ),
+            ));
+        }
+        let expected = ExpectedMarker {
+            project: &req.project,
+            package,
+            repo: &req.repo,
+            arch: &req.arch,
+            flavor: &req.flavor,
+        };
         let mut last_err = None;
-        for _ in 0..16 {
+        for _ in 0..64 {
             let n = INVOCATION_ROOT_COUNTER.fetch_add(1, Ordering::SeqCst);
             let root = parent.join(format!("{name}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&root).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot create build root {}: {e}", root.display()),
-                )
-            })?;
+            // Exclusive create: a name that already exists is a
+            // dead build's stale directory (reused below, guarded)
+            // or something planted at the predictable name. A
+            // symlink or file there is skipped, never followed —
+            // `create_dir_all` would have succeeded through it and
+            // the wipe would have deleted its target's contents.
+            match fs::create_dir(&root) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(&root) {
+                        Ok(meta) if meta.file_type().is_dir() => {}
+                        _ => {
+                            last_err = Some(GeectlError::new(
+                                ErrorKind::NotAGeectlBuildRoot,
+                                format!(
+                                    "per-invocation root name {} is taken by a non-directory; skipping it",
+                                    root.display()
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("cannot create build root {}: {e}", root.display()),
+                    ));
+                }
+            }
             match self.acquire_root_lock(&root, package) {
                 Ok(lock) => {
-                    // A name minted in this process is fresh by
-                    // construction, but a dead pid's directory can
-                    // carry the same name: pid reuse — including
-                    // across pid namespaces sharing one cache dir —
-                    // makes `create_dir_all` succeed on the stale
-                    // dir, and its free lock acquires, so the new
-                    // build would inherit a dead build's files.
-                    // Anything besides the lock file created above
-                    // is stale: wipe it under the held lock.
+                    // A dead pid's directory can carry this name
+                    // (pid reuse, including across pid namespaces
+                    // sharing one cache dir) and hold the dead
+                    // build's files. The guarded wipe verifies
+                    // containment and the marker coordinates
+                    // before deleting anything; a fresh root is
+                    // empty besides the lock and passes the same
+                    // check. An unverified stale directory is
+                    // skipped for the next name, never wiped and
+                    // never inherited.
                     if root_holds_stale_files(&root) {
                         self.debug.emit(&format!(
                             "local-build: per-invocation root {} holds a dead build's files; wiping",
                             root.display()
                         ));
-                        self.wipe_root_contents(&root)?;
+                    }
+                    match self.wipe_cache_root_contents(
+                        &root,
+                        CacheRootWipe::Expected(&expected),
+                    ) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            drop(lock);
+                            last_err = Some(e);
+                            continue;
+                        }
                     }
                     self.ensure_marker(&root, req, package, image, &None, true)?;
                     return Ok((root, lock));
@@ -8244,15 +8602,34 @@ fn collect_rpms(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Recurse `dir` for `*.rpm` files, deduplicating by path.
+/// Symlinks are never followed — a link inside the output tree
+/// (planted, or left by the engine) must not pull RPMs from
+/// outside the root into the record, and a link cycle must not
+/// recurse until the path length gives out. Depth is bounded:
+/// the engine's output layout is a few levels deep.
 fn collect_rpms_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_rpms_bounded(dir, out, 0);
+}
+
+fn collect_rpms_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return,
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_rpms_under(&path, out);
-        } else if path.is_file()
+        if file_type.is_dir() {
+            collect_rpms_bounded(&path, out, depth + 1);
+        } else if file_type.is_file()
             && path.extension().is_some_and(|e| e == "rpm")
             && !out.contains(&path)
         {
@@ -9078,15 +9455,22 @@ impl<'a> LocalBuild<'a> {
     fn root_markers(&self) -> Vec<RootMarker> {
         let roots = self.cache_dir.join("build-roots");
         let mut markers: Vec<RootMarker> = Vec::new();
-        let mut stack: Vec<PathBuf> = vec![roots];
-        while let Some(dir) = stack.pop() {
+        // Bounded at root depth and never through a symlinked
+        // directory: a marker only belongs at
+        // `build-roots/<project>/<package>/<root>/`, so walking a
+        // root's own contents (or a link cycle) can only find
+        // planted markers.
+        let mut stack: Vec<(PathBuf, usize)> = vec![(roots, 0)];
+        while let Some((dir, depth)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if depth < 3 {
+                        stack.push((path, depth + 1));
+                    }
                     continue;
                 }
                 if path.file_name().is_some_and(|n| n == ROOT_MARKER)
@@ -9120,15 +9504,19 @@ impl<'a> LocalBuild<'a> {
     fn locked_root_keys(&self) -> std::collections::HashSet<(String, String)> {
         let mut locked = std::collections::HashSet::new();
         let roots = self.cache_dir.join("build-roots");
-        let mut stack: Vec<PathBuf> = vec![roots];
-        while let Some(dir) = stack.pop() {
+        // Bounded at root depth, never through a symlinked
+        // directory, like `root_markers`.
+        let mut stack: Vec<(PathBuf, usize)> = vec![(roots, 0)];
+        while let Some((dir, depth)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if depth < 3 {
+                        stack.push((path, depth + 1));
+                    }
                     continue;
                 }
                 if path.file_name().is_some_and(|n| n == ROOT_MARKER) {
@@ -9227,7 +9615,7 @@ impl<'a> LocalBuild<'a> {
             report.evicted.push(EvictedItem {
                 path: path.display().to_string(),
                 bytes: size,
-                kind: "pkg".to_string(),
+                kind: EvictedKind::Pkg,
                 reason: "lru".to_string(),
             });
         }
@@ -9278,7 +9666,7 @@ impl<'a> LocalBuild<'a> {
                 report.evicted.push(EvictedItem {
                     path: path.display().to_string(),
                     bytes: size,
-                    kind: "sccache".to_string(),
+                    kind: EvictedKind::Sccache,
                     reason: "lru".to_string(),
                 });
             }
@@ -9357,7 +9745,7 @@ impl<'a> LocalBuild<'a> {
                 report.evicted.push(EvictedItem {
                     path: entry.path.display().to_string(),
                     bytes: size,
-                    kind: "root".to_string(),
+                    kind: EvictedKind::Root,
                     reason: "lru".to_string(),
                 });
             }
@@ -9465,7 +9853,8 @@ impl<'a> LocalBuild<'a> {
         // case is under-eviction for one run.
         let mut held_pkg_groups: BTreeSet<(String, String, String)> = BTreeSet::new();
         for item in planned {
-            let result = if item.kind == "image" {
+            let result = match item.kind {
+                EvictedKind::Image => {
                 // Re-validate the plan-time image protections: the
                 // plan is stale by now, and a build that started
                 // after the plan may have recorded this digest as
@@ -9502,7 +9891,8 @@ impl<'a> LocalBuild<'a> {
                     continue;
                 }
                 self.remove_image(Path::new(&item.path))
-            } else if item.kind == "root" {
+                }
+                EvictedKind::Root => {
                 let path = Path::new(&item.path);
                 // Hold the root's flock across the delete: the
                 // plan-time probe is stale by now, and a build that
@@ -9523,7 +9913,8 @@ impl<'a> LocalBuild<'a> {
                 };
                 let _held = held;
                 self.remove_root_dir(path)
-            } else if item.kind == "sccache" {
+                }
+                EvictedKind::Sccache => {
                 // Hold the store's root lock across the delete: the
                 // plan-time locked-root snapshot is stale by now, and
                 // a store whose package started a build after the
@@ -9559,8 +9950,17 @@ impl<'a> LocalBuild<'a> {
                     None
                 };
                 let _held = held;
-                fs::remove_dir_all(&item.path)
-            } else if item.kind == "pkg" {
+                // Revalidate containment at delete time: the plan
+                // spelling may have been swapped for a symlink out
+                // of the cache since planning.
+                match self.verified_cache_path("sccache", store_path, 3, true) {
+                    Some(canonical) => fs::remove_dir_all(&canonical),
+                    None => Err(std::io::Error::other(
+                        "its store path failed containment revalidation",
+                    )),
+                }
+                }
+                EvictedKind::Pkg => {
                 let path = Path::new(&item.path);
                 // No group to lock: the path has an unrecognised
                 // shape — a legacy file the collector recursed
@@ -9585,7 +9985,14 @@ impl<'a> LocalBuild<'a> {
                     continue;
                 }
                 match self.pkg_lock_probe_for_path(path) {
-                    PkgLockProbe::Acquired(_lock) => fs::remove_file(&item.path),
+                    PkgLockProbe::Acquired(_lock) => {
+                        match self.verified_cache_path("pkg", path, 4, false) {
+                            Some(canonical) => fs::remove_file(&canonical),
+                            None => Err(std::io::Error::other(
+                                "its path failed containment revalidation",
+                            )),
+                        }
+                    }
                     PkgLockProbe::Held => {
                         held_pkg_groups.insert(group);
                         report.failures.push(format!(
@@ -9614,10 +10021,16 @@ impl<'a> LocalBuild<'a> {
                         continue;
                     }
                 }
-            } else if Path::new(&item.path).is_dir() {
-                fs::remove_dir_all(&item.path)
-            } else {
-                fs::remove_file(&item.path)
+                }
+                EvictedKind::Unknown => {
+                    // An unrecognised kind is never a generic path
+                    // to remove: report it and delete nothing.
+                    report.failures.push(format!(
+                        "cannot delete {}: unknown evicted item kind",
+                        item.path
+                    ));
+                    continue;
+                }
             };
             match result {
                 Ok(()) => {
@@ -9638,6 +10051,34 @@ impl<'a> LocalBuild<'a> {
             report.bytes_after = report.bytes_before.saturating_sub(freed);
         }
         report.shortfall_bytes = report.bytes_after.saturating_sub(report.low_water_bytes);
+    }
+
+    /// Revalidate a planned cache path at delete time: a real
+    /// directory (or regular file) leaf, never a symlink, whose
+    /// canonical path sits at exactly `depth` under the cache
+    /// area. Returns the canonical path to delete.
+    fn verified_cache_path(
+        &self,
+        area: &str,
+        path: &Path,
+        depth: usize,
+        want_dir: bool,
+    ) -> Option<PathBuf> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if want_dir != meta.file_type().is_dir() || (!want_dir && !meta.file_type().is_file()) {
+            return None;
+        }
+        let canonical = fs::canonicalize(path).ok()?;
+        let base = Self::canonicalize_or_absolute(&self.cache_dir.join(area));
+        if canonical
+            .strip_prefix(&base)
+            .map(|rest| rest.components().count())
+            .unwrap_or(0)
+            != depth
+        {
+            return None;
+        }
+        Some(canonical)
     }
 
     /// The project-repo-arch group of a pkg file path
@@ -9727,7 +10168,7 @@ impl<'a> LocalBuild<'a> {
             report.evicted.push(EvictedItem {
                 path: digest.clone(),
                 bytes: *size,
-                kind: "image".to_string(),
+                kind: EvictedKind::Image,
                 reason: "superseded-image".to_string(),
             });
         }
@@ -10279,7 +10720,7 @@ impl<'a> LocalBuild<'a> {
         let mut roots = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
             let Some(marker) =
@@ -13554,6 +13995,16 @@ fn place_output_impl(
 /// The size of a directory tree in bytes, best-effort: unreadable
 /// entries count as 0 rather than failing the whole usage read.
 fn dir_size(dir: &Path) -> u64 {
+    // A symlinked starting point is not traversed: its target's
+    // bytes are not the cache's. Inside, symlinks count their own
+    // length, never their target's, and are never followed — a
+    // link cycle cannot loop the walk (the stack is iterative and
+    // only real directories are pushed).
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(meta) => return meta.len(),
+        Err(_) => return 0,
+    }
     let mut total = 0u64;
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -13565,7 +14016,7 @@ fn dir_size(dir: &Path) -> u64 {
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => stack.push(path),
                 Ok(_) => {
-                    if let Ok(meta) = fs::metadata(&path) {
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
                         total += meta.len();
                     }
                 }
@@ -13587,19 +14038,43 @@ fn collect_sccache_stores(
     now: u64,
     skipped: &mut u64,
 ) {
+    collect_sccache_stores_bounded(dir, out, now, skipped, 1);
+}
+
+/// `depth` is `dir`'s depth under `sccache/` (the caller passes a
+/// project directory): a store sits at depth 3
+/// (`<project>/<package>/<root-name>/`). Symlinked directories
+/// are never traversed and the walk never goes deeper than a
+/// store, so a link cycle or a planted tree cannot loop it.
+fn collect_sccache_stores_bounded(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, u64)>,
+    now: u64,
+    skipped: &mut u64,
+    depth: usize,
+) {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return,
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
+        let path = entry.path();
         // A store is a project dir (packages inside), a package
         // dir (root names inside), or a root-name dir (the
         // sccache.tar inside): walk one level deeper when the dir
-        // carries no tar.
-        if path.join("sccache.tar").exists() {
+        // carries no tar, never past store depth. The tar must be
+        // a regular file: a symlinked tar vouches for nothing.
+        let tar = path.join("sccache.tar");
+        let has_tar = fs::symlink_metadata(&tar)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false);
+        if has_tar {
             let size = dir_size(&path);
             let mtime = fs::metadata(&path)
                 .ok()
@@ -13612,8 +14087,8 @@ fn collect_sccache_stores(
             } else {
                 *skipped += size;
             }
-        } else {
-            collect_sccache_stores(&path, out, now, skipped);
+        } else if depth < 3 {
+            collect_sccache_stores_bounded(&path, out, now, skipped, depth + 1);
         }
     }
 }
@@ -13638,12 +14113,20 @@ struct RootEntry {
 /// non-blocking `flock` probe. A missing lock file reads as
 /// unlocked — the root has no build in it.
 fn root_lock_held(root: &Path) -> bool {
+    // A non-regular lock path (a planted symlink) is never opened:
+    // it reads as held, so the root is protected, not probed
+    // through the link.
+    match fs::symlink_metadata(root.join(ROOT_LOCK)) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return true,
+        Err(_) => return false,
+    }
     let Ok(lock_file) = File::options()
         .read(true)
         .write(true)
         .open(root.join(ROOT_LOCK))
     else {
-        return false;
+        return true;
     };
     // The probe lock releases on drop; the probe itself is the check.
     lock_file.try_lock_exclusive().is_err()
@@ -13660,19 +14143,34 @@ fn root_lock_held(root: &Path) -> bool {
 /// is the guard — the lock is the thing a build takes before it
 /// touches either.
 fn try_hold_root_lock(root: &Path) -> Result<Option<BuildLock>, ()> {
+    // A root that is gone has no build in it and nothing to guard.
+    // Anything else that prevents holding the lock — a root that
+    // is not a directory, a non-regular lock path (never opened
+    // through a planted symlink), an open failure — refuses the
+    // delete instead of proceeding unguarded.
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    }
+    match fs::symlink_metadata(root.join(ROOT_LOCK)) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(()),
+    }
     // Create the lock file when it is missing: a root without one
     // has no build in it, but creating it here (and holding the
     // flock across the delete) keeps a build that starts between
     // the probe and the delete from entering the root.
-    let Ok(file) = File::options()
+    let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(root.join(ROOT_LOCK))
-    else {
-        return Ok(None);
-    };
+        .map_err(|_| ())?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(BuildLock { _file: file })),
         Err(_) => Err(()),
@@ -13694,23 +14192,51 @@ fn collect_pkg_files(
     out: &mut Vec<(PathBuf, u64, u64)>,
     skipped: &mut u64,
 ) {
+    collect_pkg_files_bounded(dir, current_dep_files, current_dep_names, now, out, skipped, 0);
+}
+
+/// `depth` is `dir`'s depth under `pkg/`: package files sit at
+/// depth 4 (`<project>/<repo>/<arch>/<file>`), the only shape the
+/// apply arm can lock and delete. Symlinked directories and files
+/// are never followed or collected, and the walk never goes
+/// deeper than the layout, so a link cycle cannot loop it.
+#[allow(clippy::too_many_arguments)]
+fn collect_pkg_files_bounded(
+    dir: &Path,
+    current_dep_files: &[String],
+    current_dep_names: &[String],
+    now: u64,
+    out: &mut Vec<(PathBuf, u64, u64)>,
+    skipped: &mut u64,
+    depth: usize,
+) {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return,
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_pkg_files(
-                &path,
-                current_dep_files,
-                current_dep_names,
-                now,
-                out,
-                skipped,
-            );
+        if file_type.is_dir() {
+            if depth < 3 {
+                collect_pkg_files_bounded(
+                    &path,
+                    current_dep_files,
+                    current_dep_names,
+                    now,
+                    out,
+                    skipped,
+                    depth + 1,
+                );
+            }
             continue;
         }
-        if !path.is_file() {
+        if !file_type.is_file() || depth != 3 {
             continue;
         }
         let name = path
@@ -13721,7 +14247,7 @@ fn collect_pkg_files(
         if name.ends_with(".lock") {
             continue;
         }
-        if let Ok(meta) = fs::metadata(&path) {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
             let size = meta.len();
             // Exact file match (deps that carry a `binary`), or a
             // dep-name prefix (deps resolved from the binary list
@@ -13865,6 +14391,12 @@ fn is_per_invocation_name(base: &str, name: &str) -> bool {
 /// it sits in (see `marker_belongs_to_root`). Missing, unreadable,
 /// unparsable or planted markers read as `None`.
 fn trusted_marker_at(roots_base: &Path, marker_path: &Path) -> Option<RootMarker> {
+    // Regular file first: a symlinked marker is never read through,
+    // let alone trusted.
+    match fs::symlink_metadata(marker_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return None,
+    }
     let text = fs::read_to_string(marker_path).ok()?;
     let mut marker = serde_json::from_str::<RootMarker>(&text).ok()?;
     // The invocation flag is the directory name's, not the JSON's
@@ -13891,41 +14423,63 @@ fn collect_root_entries(
     skipped: &mut u64,
 ) -> Vec<RootEntry> {
     let mut out: Vec<RootEntry> = Vec::new();
+    // Depth is lexical, from the base: roots sit at exactly depth
+    // 3. Symlinked directories are never traversed, and nothing
+    // below root depth is walked — a marker there can never
+    // belong to its directory, and a link cycle cannot loop.
+    let depth = dir
+        .strip_prefix(roots_base)
+        .map(|rest| rest.components().count())
+        .unwrap_or(usize::MAX);
+    if depth >= 3 {
+        return out;
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => {
+            // The base itself may be a symlink to the cache layout
+            // (a user-configured cache dir); only entry-level
+            // links are refused. A missing base lists as empty.
+            if depth != 0 || !dir.is_dir() {
+                return out;
+            }
+        }
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
-        let marker_path = path.join(ROOT_MARKER);
-        if marker_path.exists() {
-            let Some(marker) = trusted_marker_at(roots_base, &marker_path) else {
-                // Unparsable or planted marker: not a candidate —
-                // walk on as if the directory carried no marker.
-                out.extend(collect_root_entries(roots_base, &path, now, skipped));
-                continue;
-            };
-            // A locked root is in use: never evict it.
-            if root_lock_held(&path) {
-                *skipped += dir_size(&path);
-                continue;
-            }
-            if now.saturating_sub(marker.last_build_unix) < GRACE_PERIOD_SECS {
-                *skipped += dir_size(&path);
-                continue;
-            }
-            out.push(RootEntry {
-                path,
-                last_build_unix: marker.last_build_unix,
-                project: marker.project,
-                package: marker.package,
-                invocation: marker.invocation,
-            });
-        } else {
+        let path = entry.path();
+        if depth < 2 {
             out.extend(collect_root_entries(roots_base, &path, now, skipped));
+            continue;
         }
+        // Depth 3: a root candidate, judged by its marker alone.
+        let marker_path = path.join(ROOT_MARKER);
+        let Some(marker) = trusted_marker_at(roots_base, &marker_path) else {
+            // Missing, unparsable or planted marker: not a
+            // candidate, and its contents are never walked.
+            continue;
+        };
+        // A locked root is in use: never evict it.
+        if root_lock_held(&path) {
+            *skipped += dir_size(&path);
+            continue;
+        }
+        if now.saturating_sub(marker.last_build_unix) < GRACE_PERIOD_SECS {
+            *skipped += dir_size(&path);
+            continue;
+        }
+        out.push(RootEntry {
+            path,
+            last_build_unix: marker.last_build_unix,
+            project: marker.project,
+            package: marker.package,
+            invocation: marker.invocation,
+        });
     }
     out
 }
@@ -17246,7 +17800,11 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
             assert!(err.to_string().contains("--clean refuses a custom root"));
             // The marker makes it a geectl root: clean is allowed.
-            fs::write(root.join(ROOT_MARKER), "").unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             validate_build_request(&req).unwrap();
             // An empty root without a marker is allowed too: the
             // wipe has nothing to destroy.
@@ -17272,7 +17830,11 @@ exit 0
             let err = check_clean_custom_root(&root).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
             assert!(err.to_string().contains("--clean refuses a custom root"));
-            fs::write(root.join(ROOT_MARKER), "").unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             check_clean_custom_root(&root).unwrap();
             fs::remove_file(root.join(ROOT_MARKER)).unwrap();
             fs::remove_file(root.join("some-file")).unwrap();
@@ -17911,7 +18473,11 @@ exit 0
             let source = write_source(dir.path(), "foo.spec");
             let root = dir.path().join("custom-root");
             fs::create_dir_all(&root).unwrap();
-            fs::write(root.join(ROOT_MARKER), "").unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             fs::write(root.join("stale-output"), b"stale").unwrap();
             let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
             req.root = Some(root.clone());
@@ -18118,13 +18684,23 @@ exit 0
         }
 
         #[test]
-        fn previous_build_failed_ignores_an_unreadable_record() {
+        fn previous_build_distinguishes_absent_from_corrupt() {
             let dir = TempDir::new();
             let root = dir.path().join("root");
             fs::create_dir_all(&root).unwrap();
+            assert_eq!(previous_build(&root), PreviousBuild::Absent);
+            assert_eq!(
+                previous_build(&dir.path().join("missing")),
+                PreviousBuild::Absent
+            );
             fs::write(root.join(BUILD_RECORD), b"{not json").unwrap();
-            assert!(!previous_build_failed(&root));
-            assert!(!previous_build_failed(&dir.path().join("missing")));
+            assert_eq!(previous_build(&root), PreviousBuild::Corrupt);
+            // A symlinked record is corrupt, never read through.
+            fs::remove_file(root.join(BUILD_RECORD)).unwrap();
+            let elsewhere = dir.path().join("elsewhere-record");
+            fs::write(&elsewhere, b"{not json").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(BUILD_RECORD)).unwrap();
+            assert_eq!(previous_build(&root), PreviousBuild::Corrupt);
         }
 
         #[test]
@@ -19559,6 +20135,11 @@ exit 0
                 .join("foo")
                 .join(format!("standard-{}", host_arch()));
             fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             fs::write(root.join("stale-output"), b"stale").unwrap();
             // `BuildLock` carries no Debug, so the acquires go
             // through matches rather than unwrap/unwrap_err.
@@ -19705,10 +20286,15 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
-            let root = dir.path().join("root");
+            let root = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             let mount = root.join(".mount");
             let sysdir = mount.join("usr").join("bin");
             fs::create_dir_all(&sysdir).unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             fs::write(sysdir.join("sh"), b"shell").unwrap();
             let mut perms = fs::metadata(&sysdir).unwrap().permissions();
             perms.set_mode(0o555);
@@ -23083,7 +23669,7 @@ exit 0
 
             let plan = vertical.prune_plan().unwrap();
             assert_eq!(plan.evicted.len(), 1);
-            assert_eq!(plan.evicted[0].kind, "pkg");
+            assert_eq!(plan.evicted[0].kind, EvictedKind::Pkg);
             assert!(plan.evicted[0].path.ends_with("old-1.0-1.x86_64.rpm"));
             assert!(plan.failures.is_empty());
 
@@ -27887,7 +28473,7 @@ exit 0
             assert!(plan.ran);
             let evicted_paths: Vec<&str> = plan.evicted.iter().map(|i| i.path.as_str()).collect();
             assert_eq!(plan.evicted.len(), 1, "plan: {plan:?}");
-            assert_eq!(plan.evicted[0].kind, "root");
+            assert_eq!(plan.evicted[0].kind, EvictedKind::Root);
             assert!(
                 evicted_paths.iter().any(|p| Path::new(p) == old_foo),
                 "plan: {plan:?}"
@@ -27957,7 +28543,7 @@ exit 0
             assert!(plan.ran);
             let evicted_paths: Vec<&str> = plan.evicted.iter().map(|i| i.path.as_str()).collect();
             assert_eq!(plan.evicted.len(), 1, "plan: {plan:?}");
-            assert_eq!(plan.evicted[0].kind, "root");
+            assert_eq!(plan.evicted[0].kind, EvictedKind::Root);
             assert!(
                 evicted_paths.iter().any(|p| Path::new(p) == invocation),
                 "plan: {plan:?}"
@@ -28675,13 +29261,13 @@ exit 0
             let mut report = EvictionReport {
                 evicted: vec![
                     EvictedItem {
-                        kind: "pkg".to_string(),
+                        kind: EvictedKind::Pkg,
                         path: legacy.display().to_string(),
                         bytes: 1,
                         reason: "lru".to_string(),
                     },
                     EvictedItem {
-                        kind: "pkg".to_string(),
+                        kind: EvictedKind::Pkg,
                         path: current.display().to_string(),
                         bytes: 1,
                         reason: "lru".to_string(),
@@ -28723,7 +29309,7 @@ exit 0
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, b"x").unwrap();
                 items.push(EvictedItem {
-                    kind: "pkg".to_string(),
+                    kind: EvictedKind::Pkg,
                     path: path.display().to_string(),
                     bytes: 1,
                     reason: "lru".to_string(),
@@ -28786,7 +29372,7 @@ exit 0
             fs::create_dir_all(cache.join("pkg")).unwrap();
             fs::write(cache.join("pkg").join("testproject"), b"x").unwrap();
             let item = EvictedItem {
-                kind: "pkg".to_string(),
+                kind: EvictedKind::Pkg,
                 path: cache
                     .join("pkg")
                     .join("testproject")
@@ -28847,7 +29433,7 @@ exit 0
                 .unwrap();
             lock_file.try_lock_exclusive().unwrap();
             let item = || EvictedItem {
-                kind: "sccache".to_string(),
+                kind: EvictedKind::Sccache,
                 path: store.display().to_string(),
                 bytes: 1,
                 reason: "lru".to_string(),
@@ -28888,6 +29474,11 @@ exit 0
                 .join("foo")
                 .join(format!("standard-{}", host_arch()));
             fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
             fs::write(root.join("blob"), b"x").unwrap();
             let lock_file = File::options()
                 .read(true)
@@ -28898,7 +29489,7 @@ exit 0
                 .unwrap();
             lock_file.try_lock_exclusive().unwrap();
             let item = || EvictedItem {
-                kind: "root".to_string(),
+                kind: EvictedKind::Root,
                 path: root.display().to_string(),
                 bytes: 1,
                 reason: "lru".to_string(),
@@ -28952,7 +29543,7 @@ exit 0
             )
             .unwrap();
             let item = || EvictedItem {
-                kind: "image".to_string(),
+                kind: EvictedKind::Image,
                 path: digest.to_string(),
                 bytes: 1,
                 reason: "superseded-image".to_string(),
@@ -28991,7 +29582,7 @@ exit 0
             let digest = "sha256:fake-digest-1234";
             let mut report = EvictionReport {
                 evicted: vec![EvictedItem {
-                    kind: "image".to_string(),
+                    kind: EvictedKind::Image,
                     path: digest.to_string(),
                     bytes: 1,
                     reason: "superseded-image".to_string(),
@@ -29026,7 +29617,7 @@ exit 0
             let digest = "sha256:fake-digest-1234";
             let mut report = EvictionReport {
                 evicted: vec![EvictedItem {
-                    kind: "image".to_string(),
+                    kind: EvictedKind::Image,
                     path: digest.to_string(),
                     bytes: 1,
                     reason: "superseded-image".to_string(),
@@ -29168,7 +29759,7 @@ exit 0
             let digest = "sha256:fake-digest-1234";
             let mut report = EvictionReport {
                 evicted: vec![EvictedItem {
-                    kind: "image".to_string(),
+                    kind: EvictedKind::Image,
                     path: digest.to_string(),
                     bytes: 1,
                     reason: "superseded-image".to_string(),

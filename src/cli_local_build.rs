@@ -1199,7 +1199,7 @@ fn render_build(record: &BuildRecord) -> String {
             lines.push(format!("root: {}", record.root_path.display()));
         }
         if record.clean_forced {
-            lines.push("clean: forced (previous build in this root failed)".to_string());
+            lines.push("clean: forced (previous build in this root failed, or its record is corrupt)".to_string());
         }
         lines.push(format!(
             "container: {}",
@@ -1518,7 +1518,8 @@ mod tests {
     use crate::auth::Credentials;
     use crate::cli::{Cli, Command};
     use crate::local_build::{
-        BuildLog, BuildRecord, CacheStats, CheckSummary, EnginePlan, EvictedItem, EvictionReport,
+        BuildLog, BuildRecord, CacheStats, CheckSummary, EnginePlan, EvictedItem, EvictedKind,
+        EvictionReport,
         PlannedService, PrecheckinOutcome, RpmlintSummary, ServiceRunOutcome, ServiceRunPlan,
         ShellResult,
     };
@@ -2271,13 +2272,13 @@ mod tests {
             4096,
             vec![
                 EvictedItem {
-                    kind: "pkg".to_string(),
+                    kind: EvictedKind::Pkg,
                     path: "/cache/pkg/foo.rpm".to_string(),
                     bytes: 1024,
                     reason: "lru".to_string(),
                 },
                 EvictedItem {
-                    kind: "sccache".to_string(),
+                    kind: EvictedKind::Sccache,
                     path: "/cache/sccache/bar".to_string(),
                     bytes: 3072,
                     reason: "lru".to_string(),
@@ -2308,7 +2309,7 @@ mod tests {
             true,
             4096,
             vec![EvictedItem {
-                kind: "pkg".to_string(),
+                kind: EvictedKind::Pkg,
                 path: "/cache/pkg/foo.rpm".to_string(),
                 bytes: 1024,
                 reason: "lru".to_string(),
@@ -2816,13 +2817,13 @@ mod tests {
             freed_bytes: 4096,
             evicted: vec![
                 EvictedItem {
-                    kind: "root".to_string(),
+                    kind: EvictedKind::Root,
                     path: "/tmp/old-root".to_string(),
                     bytes: 3072,
                     reason: "lru".to_string(),
                 },
                 EvictedItem {
-                    kind: "pkg".to_string(),
+                    kind: EvictedKind::Pkg,
                     path: "/tmp/old.rpm".to_string(),
                     bytes: 1024,
                     reason: "lru".to_string(),
@@ -2868,7 +2869,7 @@ mod tests {
             ran: true,
             freed_bytes: 4096,
             evicted: vec![EvictedItem {
-                kind: "root".to_string(),
+                kind: EvictedKind::Root,
                 path: "/tmp/old-root".to_string(),
                 bytes: 4096,
                 reason: "lru".to_string(),
