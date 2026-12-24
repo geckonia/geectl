@@ -1475,6 +1475,25 @@ struct SecretSource {
     file_path: Option<PathBuf>,
 }
 
+impl SecretSource {
+    /// The variable that supplied the secret: a name, never
+    /// the value. Error messages name it; the CodeQL model
+    /// pack under .github/codeql/extensions records this
+    /// accessor as a cleartext-logging barrier so naming the
+    /// source in a message is not reported as logging the
+    /// secret the struct also carries.
+    fn source_var(&self) -> &str {
+        &self.source_var
+    }
+
+    /// The secret file path, when the source is a `_FILE`
+    /// variable: a path, never the value. Modeled as a
+    /// cleartext-logging barrier alongside `source_var`.
+    fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+}
+
 /// Select and read one secret from its value variable or
 /// its file variable: exactly one may be set, both set is a
 /// `ConfigError` (the source must be unambiguous), neither
@@ -1699,14 +1718,14 @@ fn resolve_obs_basic_with(
             let descriptor = ResolvedCredential::new(
                 scope.clone(),
                 CredentialForm::ObsBasic,
-                password.source_var.clone(),
+                password.source_var().to_string(),
                 Some(login_var.to_string()),
-                password.file_path.clone(),
+                password.file_path().map(Path::to_path_buf),
                 None,
                 None,
             );
             let password = validate_basic_password(password.value.expose())
-                .map_err(|e| config_error(&password.source_var, e))?;
+                .map_err(|e| config_error(password.source_var(), e))?;
             Ok((Credentials::Basic { username, password }, Some(descriptor)))
         }
         (Some(_), None) => Err(GeectlError::new(
@@ -1815,14 +1834,14 @@ fn resolve_obs_bearer_with(
             let descriptor = ResolvedCredential::new(
                 scope.clone(),
                 CredentialForm::ObsBearer,
-                token.source_var.clone(),
+                token.source_var().to_string(),
                 None,
-                token.file_path.clone(),
+                token.file_path().map(Path::to_path_buf),
                 None,
                 None,
             );
             let token = validate_bearer_token(token.value.expose())
-                .map_err(|e| config_error(&token.source_var, e))?;
+                .map_err(|e| config_error(token.source_var(), e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
     }
@@ -3588,14 +3607,14 @@ fn resolve_gitea_bearer_with(
             let descriptor = ResolvedCredential::new(
                 scope.clone(),
                 CredentialForm::GiteaBearer,
-                token.source_var.clone(),
+                token.source_var().to_string(),
                 None,
-                token.file_path.clone(),
+                token.file_path().map(Path::to_path_buf),
                 None,
                 None,
             );
             let token = validate_bearer_token(token.value.expose())
-                .map_err(|e| config_error(&token.source_var, e))?;
+                .map_err(|e| config_error(token.source_var(), e))?;
             Ok((Credentials::Bearer { token }, Some(descriptor)))
         }
     }
@@ -3644,14 +3663,14 @@ pub fn resolve_scm_token_with_descriptor(
             let descriptor = ResolvedCredential::new(
                 CredentialScope::Plain,
                 CredentialForm::ScmToken,
-                token.source_var.clone(),
+                token.source_var().to_string(),
                 None,
-                token.file_path.clone(),
+                token.file_path().map(Path::to_path_buf),
                 None,
                 None,
             );
             let token = validate_scm_token(token.value.expose())
-                .map_err(|e| config_error(&token.source_var, e))?;
+                .map_err(|e| config_error(token.source_var(), e))?;
             Ok((Some(token), Some(descriptor)))
         }
     }
@@ -6427,6 +6446,36 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
+    }
+
+    #[test]
+    fn secret_source_error_names_the_variable_never_the_value() {
+        // The assert message prints the error context: the
+        // shape CodeQL reported as cleartext logging before
+        // the model pack recorded source_var() as a barrier.
+        let map = vars(&[("GEECTL_EXAMPLE_TOKEN", "s3cret-value")]);
+        let source = resolve_secret_source(
+            "GEECTL_EXAMPLE_TOKEN",
+            "GEECTL_EXAMPLE_TOKEN_FILE",
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap()
+        .unwrap();
+        let err = config_error(
+            source.source_var(),
+            GeectlError::new(ErrorKind::ConfigError, "invalid token".to_string()),
+        );
+        assert!(
+            err.context.contains("GEECTL_EXAMPLE_TOKEN"),
+            "source variable missing from: {}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("s3cret-value"),
+            "secret value leaked into: {}",
+            err.context
+        );
     }
 
     #[test]

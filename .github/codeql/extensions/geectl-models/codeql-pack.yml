@@ -1,0 +1,10 @@
+# CodeQL model pack for geectl's own credential types.
+# Default setup and advanced setup both read model packs in
+# .github/codeql/extensions, so no workflow change is needed.
+name: geckonia/geectl-models
+version: 0.0.1
+library: true
+extensionTargets:
+  codeql/rust-all: "*"
+dataExtensions:
+  - models/*.yml
