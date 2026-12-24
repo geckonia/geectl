@@ -296,6 +296,68 @@ impl ErrorKind {
         }
     }
 
+    /// The kind a stable code names, the inverse of `code`:
+    /// the validator-crate seam carries the code across and maps
+    /// it back here, so no second kind table exists.
+    pub fn from_code(code: &str) -> Option<ErrorKind> {
+        match code {
+            "not_found" => Some(ErrorKind::NotFound),
+            "auth_failed" => Some(ErrorKind::AuthFailed),
+            "server_error" => Some(ErrorKind::ServerError),
+            "redirect" => Some(ErrorKind::Redirect),
+            "result_limit_exceeded" => Some(ErrorKind::ResultLimitExceeded),
+            "search_too_broad" => Some(ErrorKind::SearchTooBroad),
+            "content_too_large" => Some(ErrorKind::ContentTooLarge),
+            "undecodable_content" => Some(ErrorKind::UndecodableContent),
+            "unsupported_content_encoding" => Some(ErrorKind::UnsupportedContentEncoding),
+            "invalid_input" => Some(ErrorKind::InvalidInput),
+            "unsupported_flag_for_backend" => Some(ErrorKind::UnsupportedFlagForBackend),
+            "already_exists" => Some(ErrorKind::AlreadyExists),
+            "filed_foreign_duplicate" => Some(ErrorKind::FiledForeignDuplicate),
+            "filed_unchecked_head" => Some(ErrorKind::FiledUncheckedHead),
+            "timeout" => Some(ErrorKind::Timeout),
+            "network_error" => Some(ErrorKind::NetworkError),
+            "tls_error" => Some(ErrorKind::TlsError),
+            "config_error" => Some(ErrorKind::ConfigError),
+            "missing_credentials" => Some(ErrorKind::MissingCredentials),
+            "rate_limited" => Some(ErrorKind::RateLimited),
+            "credentials_not_forwarded" => Some(ErrorKind::CredentialsNotForwarded),
+            "internal_error" => Some(ErrorKind::InternalError),
+            "build_failed" => Some(ErrorKind::BuildFailed),
+            "build_timeout" => Some(ErrorKind::BuildTimeout),
+            "build_in_progress" => Some(ErrorKind::BuildInProgress),
+            "untrusted_project" => Some(ErrorKind::UntrustedProject),
+            "multibuild_flavor_required" => Some(ErrorKind::MultibuildFlavorRequired),
+            "unsupported_arch" => Some(ErrorKind::UnsupportedArch),
+            "unsupported_os" => Some(ErrorKind::UnsupportedOs),
+            "image_unavailable" => Some(ErrorKind::ImageUnavailable),
+            "cgroup_unavailable" => Some(ErrorKind::CgroupUnavailable),
+            "procfs_unavailable" => Some(ErrorKind::ProcfsUnavailable),
+            "cache_corrupt" => Some(ErrorKind::CacheCorrupt),
+            "build_root_in_use" => Some(ErrorKind::BuildRootInUse),
+            "not_a_geectl_build_root" => Some(ErrorKind::NotAGeectlBuildRoot),
+            "service_failed" => Some(ErrorKind::ServiceFailed),
+            "spec_cleaner_failed" => Some(ErrorKind::SpecCleanerFailed),
+            "precheckin_failed" => Some(ErrorKind::PrecheckinFailed),
+            "precheckin_not_idempotent" => Some(ErrorKind::PrecheckinNotIdempotent),
+            "validation_failed" => Some(ErrorKind::ValidationFailed),
+            "working_copy_not_found" => Some(ErrorKind::WorkingCopyNotFound),
+            "working_copy_outdated" => Some(ErrorKind::WorkingCopyOutdated),
+            "working_copy_inconsistent" => Some(ErrorKind::WorkingCopyInconsistent),
+            "project_meta_changed" => Some(ErrorKind::ProjectMetaChanged),
+            "pre_push_check_failed" => Some(ErrorKind::PrePushCheckFailed),
+            "file_conflict" => Some(ErrorKind::FileConflict),
+            "nothing_to_commit" => Some(ErrorKind::NothingToCommit),
+            "commit_inputs_changed" => Some(ErrorKind::CommitInputsChanged),
+            "no_git" => Some(ErrorKind::NoGit),
+            "too_many_repositories" => Some(ErrorKind::TooManyRepositories),
+            "maintained_product_write" => Some(ErrorKind::MaintainedProductWrite),
+            "scmsync_fed_target" => Some(ErrorKind::ScmsyncFedTarget),
+            "devel_project_write" => Some(ErrorKind::DevelProjectWrite),
+            _ => None,
+        }
+    }
+
     /// What happened, in one sentence.
     pub fn message(self) -> &'static str {
         match self {
@@ -1060,6 +1122,66 @@ impl fmt::Display for GeectlError {
 
 impl std::error::Error for GeectlError {}
 
+/// The validator-crate seam: geectl errors handed to the crate
+/// (downloader / committed-files impls) keep their kind code,
+/// rendered form, and remediation; crate errors coming back
+/// restore the original kind when the code names one.
+impl From<GeectlError> for opensuse_source_validator::error::Error {
+    fn from(err: GeectlError) -> Self {
+        use opensuse_source_validator::error::ErrorKind as CrateKind;
+        let kind = match err.kind {
+            ErrorKind::NotFound => CrateKind::NotFound,
+            ErrorKind::UndecodableContent => CrateKind::UndecodableContent,
+            ErrorKind::UnsupportedContentEncoding => CrateKind::UnsupportedContentEncoding,
+            ErrorKind::InvalidInput => CrateKind::InvalidInput,
+            _ => CrateKind::InternalError,
+        };
+        let rendered = err.to_string();
+        use opensuse_source_validator::error::AdapterRetryAfter;
+        opensuse_source_validator::error::Error::from_adapter(
+            kind,
+            err.context.clone(),
+            err.kind.code(),
+            rendered,
+            err.remediation.clone(),
+            err.status,
+            match err.retry_after {
+                RetryAfterSignal::Absent => AdapterRetryAfter::Absent,
+                RetryAfterSignal::Wait(wait) => AdapterRetryAfter::Wait(wait),
+                RetryAfterSignal::Unusable => AdapterRetryAfter::Unusable,
+            },
+        )
+    }
+}
+
+impl From<opensuse_source_validator::error::Error> for GeectlError {
+    fn from(err: opensuse_source_validator::error::Error) -> Self {
+        use opensuse_source_validator::error::ErrorKind as CrateKind;
+        let kind = err
+            .adapter_code()
+            .and_then(ErrorKind::from_code)
+            .unwrap_or(match err.kind() {
+                CrateKind::NotFound => ErrorKind::NotFound,
+                CrateKind::UndecodableContent => ErrorKind::UndecodableContent,
+                CrateKind::UnsupportedContentEncoding => ErrorKind::UnsupportedContentEncoding,
+                CrateKind::InvalidInput => ErrorKind::InvalidInput,
+                CrateKind::InternalError => ErrorKind::InternalError,
+            });
+        let mut out = GeectlError::new(kind, err.context().to_string());
+        if let Some(remediation) = err.adapter_remediation() {
+            out.remediation = Some(remediation.to_string());
+        }
+        out.status = err.adapter_status();
+        use opensuse_source_validator::error::AdapterRetryAfter;
+        out.retry_after = match err.adapter_retry_after() {
+            Some(AdapterRetryAfter::Wait(wait)) => RetryAfterSignal::Wait(wait),
+            Some(AdapterRetryAfter::Unusable) => RetryAfterSignal::Unusable,
+            _ => RetryAfterSignal::Absent,
+        };
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,5 +1476,26 @@ mod tests {
             let round_tripped: ErrorKind = serde_json::from_str(&serialized).unwrap();
             assert_eq!(round_tripped, *kind);
         }
+    }
+
+    #[test]
+    fn validator_seam_roundtrip_preserves_status_and_retry_after() {
+        // An adapter error crossing into the validator crate and
+        // back keeps its HTTP status and Retry-After signal: a
+        // future HTTP-backed downloader error returning through
+        // the seam must not lose the JSON status/retry fields.
+        let err = GeectlError::new(ErrorKind::RateLimited, "slow down")
+            .with_status(429)
+            .with_retry_after_signal(RetryAfterSignal::Wait(Duration::from_secs(30)));
+        let rendered = err.to_string();
+        let crate_err = opensuse_source_validator::error::Error::from(err);
+        assert_eq!(crate_err.to_string(), rendered);
+        let back = GeectlError::from(crate_err);
+        assert_eq!(back.kind, ErrorKind::RateLimited);
+        assert_eq!(back.status, Some(429));
+        assert_eq!(
+            back.retry_after,
+            RetryAfterSignal::Wait(Duration::from_secs(30))
+        );
     }
 }

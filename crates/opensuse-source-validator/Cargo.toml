@@ -13,6 +13,9 @@ name = "opensuse_source_validator"
 path = "src/lib.rs"
 
 [dependencies]
+chardetng = "1"
+encoding_rs = "0.8"
+sandogasa-rpmvercmp = "0.29.1"
 
 [lints.rust]
 unsafe_code = "forbid"

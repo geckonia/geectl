@@ -10180,7 +10180,7 @@ fn record_commit_plan(
                 }
             }
             note_worktree_state(dry_run, &plan_state);
-            Ok(())
+            Ok::<(), GeectlError>(())
         }
         Backend::Git => {
             // The pinned refusal live commit_git runs first: the

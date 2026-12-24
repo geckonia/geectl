@@ -5584,7 +5584,7 @@ impl<'a> ObsClient<'a> {
         let bytes = self.http.get_bytes(url, credentials)?;
         decode_package_text(file, &bytes).map_err(|error| {
             GeectlError::new(
-                error.error_kind(),
+                crate::text::decode_error_kind(error),
                 format!("file {project}/{package}/{file} {error}"),
             )
         })
@@ -5730,7 +5730,7 @@ impl<'a> ObsClient<'a> {
         let bytes = self.cat_bytes_capped(project, package, file, rev, max_bytes)?;
         decode_package_text_checked(file, &bytes).map_err(|error| {
             GeectlError::new(
-                error.error_kind(),
+                crate::text::decode_error_kind(error),
                 format!("file {project}/{package}/{file} {error}"),
             )
         })

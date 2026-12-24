@@ -27,6 +27,9 @@ name = "hot_paths"
 harness = false
 
 [dependencies]
+# The validator crate, versioned in lockstep; the path is the
+# workspace form, stripped from the published manifest.
+opensuse-source-validator = { version = "0.5.0", path = "crates/opensuse-source-validator" }
 # Argon2id for the auth-breaker persisted fingerprint (see
 # `src/auth_breaker.rs`): the fingerprint names a file in a
 # state directory that also holds its salt, so it must be a
@@ -40,7 +43,6 @@ base64 = "0.23"
 # spellings lowercase keeps apart), and a case-insensitive
 # checkout aliases those names.
 caseless = "0.2"
-chardetng = "1"
 clap = { version = "4", features = ["derive", "string"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
@@ -74,7 +76,6 @@ rpm = { version = "0.30.2", default-features = false, features = [
     "zstd-compression",
     "bzip2-compression",
 ] }
-sandogasa-rpmvercmp = "0.29.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

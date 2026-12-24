@@ -639,7 +639,6 @@ dependencies = [
  "argon2",
  "base64",
  "caseless",
- "chardetng",
  "clap",
  "clap_complete",
  "clap_mangen",
@@ -653,13 +652,13 @@ dependencies = [
  "libc",
  "log",
  "md5",
+ "opensuse-source-validator",
  "percent-encoding",
  "proc-macro2",
  "pulldown-cmark",
  "quick-xml",
  "regex",
  "rpm",
- "sandogasa-rpmvercmp",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1250,6 +1249,11 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "opensuse-source-validator"
 version = "0.5.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+ "sandogasa-rpmvercmp",
+]
 
 [[package]]
 name = "page_size"
