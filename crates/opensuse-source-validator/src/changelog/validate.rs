@@ -3192,7 +3192,8 @@ fn bullet_marker_content(text: &str) -> Option<&str> {
 /// the filename itself: flattening a tab in a patch name leaves
 /// `Add my fix.patch`, still the generated line. A multi-word
 /// addition with words after the filename (`Add fix.patch
-/// handling for empty archives`) is a real statement.
+/// handling for empty archives`), or a longer phrase ending in
+/// one (`Add support for foo.patch`), is a real statement.
 #[doc(hidden)]
 pub fn is_mechanical_bullet(text: &str) -> bool {
     // Mechanical lines nest under the version header now, so
@@ -3233,10 +3234,12 @@ fn is_labelled_value(words: &[&str], labels: &[&str]) -> bool {
 
 /// The filename tail of a generated file add/drop line: one
 /// token carrying an extension (or a known extensionless source
-/// name), or several filename-like tokens ending in an
-/// extension — a filename with a space in it. A version-shaped
-/// tail (`Add support for TLS 1.3`) is prose, not a filename:
-/// the extension must not be all digits.
+/// name), or two filename-like tokens ending in an extension —
+/// a filename carrying one space. A longer tail is a phrase
+/// that names the file (`Add support for foo.patch`), prose
+/// however filename-like its words are. A version-shaped tail
+/// (`Add support for TLS 1.3`) is prose too: the extension
+/// must not be all digits.
 fn is_filename_words(words: &[&str]) -> bool {
     const EXTENSIONLESS: &[&str] = &[
         "license",
@@ -3249,6 +3252,9 @@ fn is_filename_words(words: &[&str]) -> bool {
         "install",
         "makefile",
     ];
+    if words.len() > 2 {
+        return false;
+    }
     let Some(last) = words.last() else {
         return false;
     };
@@ -9996,6 +10002,15 @@ mod tests {
             // is the mechanical parent.
             "- Update to 2.0\n  * Add support for the new parser\n    reason: TODO",
             "- Update to 2.0\n  * Add fix.patch handling for empty archives\n    reason: TODO",
+            // Prose ending in a filename is still prose: only a
+            // filename carrying one space (`Add my fix.patch`)
+            // is the generated shape, a longer tail is a phrase
+            // that names the file.
+            "- Update to 2.0\n  * Add support for foo.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Add handling for config.yaml\n    reason: TODO",
+            "- Update to 2.0\n  * Drop support for old-format.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Add the new parser.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Add support for README\n    reason: TODO",
             "- Update to 2.0\n  * Explain the slot shape used by the generator\n    Reason: TODO is the marker",
         ] {
             let local = snapshot(&[

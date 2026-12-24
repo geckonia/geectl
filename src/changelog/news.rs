@@ -563,11 +563,13 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
 /// `2.0 (January 1, 2026 IST)`, `2.0 (2026-01-01T12:00:00Z)`),
 /// a prerelease or LTS suffix (`2.0-rc1`, `2.0 LTS`), a
 /// release-kind phrase (`2.0 maintenance release`,
-/// `2.0 security release`), or the version repeated
-/// (`2.0 (version 2.0)`).
-/// Only date and version words are discounted, so a summary
+/// `2.0 security release`, `2.0 bug fix release`), or the
+/// version repeated (`2.0 (version 2.0)`).
+/// Only date and version words are discounted, and the
+/// release-kind words only inside that phrase, so a summary
 /// riding on the heading (`2.0 (Jan 2026): Fix a crash`,
-/// `2.0: January fixes`) still counts as body.
+/// `2.0: January fixes`, `2.0: Security fix`) still counts
+/// as body.
 fn heading_carries_body(line: &str, version: &str) -> bool {
     let line = strip_terminal_controls(line);
     if line.trim_start().starts_with('#') {
@@ -586,14 +588,49 @@ fn heading_carries_body(line: &str, version: &str) -> bool {
     // The remainder's words, digits and punctuation aside: a word
     // that is only date or version dressing (`Jan`, `2026`,
     // `1st`, `rc1`, `released`) is not body; any other word is.
-    rest.split(|c: char| !c.is_alphanumeric())
+    // Release-kind words (`security`, `bug fix`, `maintenance`)
+    // dress the heading only inside the release phrase, so the
+    // scan is phrase-aware: `2.0 security release` is pure,
+    // `2.0: Security fix` is a summary and counts as body.
+    let cores: Vec<String> = rest
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .any(|token| {
-            let core = token
+        .map(|token| {
+            token
                 .trim_matches(|c: char| c.is_ascii_digit())
-                .to_lowercase();
-            !core.is_empty() && !is_heading_dressing_word(&core)
+                .to_lowercase()
         })
+        .filter(|core| !core.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < cores.len() {
+        let word = cores[index].as_str();
+        if is_heading_dressing_word(word) {
+            index += 1;
+        } else if let Some(len) = release_kind_phrase_len(&cores[index..]) {
+            index += len;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// The length of a release-kind phrase at the head of
+/// `cores`: kind words (`maintenance`, `bugfix`, `bug fix`,
+/// `security fix`, `point`, `hotfix`, `minor`, `major`,
+/// `feature`, `patch`) closed by `release`. The kind words
+/// alone are a summary (`2.0: Security fix`), never dressing.
+fn release_kind_phrase_len(cores: &[String]) -> Option<usize> {
+    let kind_len = match cores.first().map(String::as_str) {
+        Some("bug" | "security") if cores.get(1).map(String::as_str) == Some("fix") => 2,
+        Some(
+            "maintenance" | "bugfix" | "bug" | "fix" | "point" | "security" | "hotfix" | "minor"
+            | "major" | "feature" | "patch",
+        ) => 1,
+        _ => return None,
+    };
+    (cores.get(kind_len).map(String::as_str) == Some("release")).then_some(kind_len + 1)
 }
 
 /// A word that dresses a pure version heading without carrying
@@ -630,13 +667,11 @@ fn is_heading_dressing_word(word: &str) -> bool {
             | "magt" | "pett"
             | "awst" | "acst" | "acdt" | "aest" | "aedt" | "nzst" | "nzdt" | "chast" | "chadt"
             | "fjt"
-            // Version dressing, release kinds included
-            // (`maintenance` / `bugfix` / `bug-fix` / `point` /
-            // `security` / `hotfix` / `minor` / `major` release).
+            // Version dressing. Release-kind words are not
+            // here: they dress only inside the release phrase
+            // (`release_kind_phrase_len`).
             | "version" | "release" | "released" | "v" | "alpha" | "beta" | "rc" | "pre"
             | "preview" | "dev" | "snapshot" | "final" | "stable" | "build" | "lts"
-            | "maintenance" | "bugfix" | "bug" | "fix" | "hotfix" | "point" | "security"
-            | "minor" | "major" | "feature" | "patch"
     )
 }
 
@@ -813,6 +848,8 @@ mod tests {
             "2.0 bug-fix release",
             "2.0 point release",
             "2.0 security release",
+            "2.0 bug fix release",
+            "2.0 security fix release",
             "2.0 hotfix release",
             "2.0 minor release",
             "2.0 feature release",
@@ -841,6 +878,17 @@ mod tests {
             "2.0 security release: Fix a crash",
             "2.0 maintenance release: Fix a crash",
             "2.0: Security fix for a crash",
+            // Release-kind words are dressing only inside the
+            // release phrase: a summary that is just the fix
+            // itself still counts as body.
+            "2.0: Security fix",
+            "2.0: Bug fix",
+            "2.0 security fix",
+            "2.0 bug fix",
+            "2.0: Fix",
+            "2.0: Security",
+            "2.0 maintenance",
+            "2.0 patch",
             "2.0 (Jan 2026 IST): Fix a crash",
         ] {
             assert!(
