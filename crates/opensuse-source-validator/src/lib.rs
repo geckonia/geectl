@@ -2,4 +2,17 @@
 //!
 //! Pure checks over typed inputs, with fetching behind injected
 //! traits; see the crate README. Versioned in lockstep with
-//! geectl, which re-exports this crate.
+//! geectl, which re-exports this crate as `geectl::validators`
+//! and `geectl::changelog` so existing consumers compile
+//! unchanged.
+//!
+//! - [`error`]: the crate error type the seams return.
+//! - [`text`]: mixed-encoding text decoding shared with the
+//!   checks; only the two helpers geectl also uses are public
+//!   API, the rest is crate-internal.
+//! - [`version`]: the one RPM version ordering and the typed
+//!   EVR parsed fail-closed over it.
+
+pub mod error;
+pub mod text;
+pub mod version;

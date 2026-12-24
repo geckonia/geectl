@@ -366,7 +366,10 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
     // One snapshot for the URLs and the format: the resolutions see
     // the same environment.
     let env = snapshot_env(&[OBS_URL_VAR, GITEA_URL_VAR, FORMAT_VAR])?;
-    let resolve = |var: &str, from_file: &Option<String>, default: &str| {
+    let resolve = |var: &str,
+                   from_file: &Option<String>,
+                   default: &str|
+     -> Result<(String, &str), GeectlError> {
         if let Some(value) = env_url(&env, var) {
             let value = validate_endpoint_url(&value, var)?;
             return Ok((value, "environment"));

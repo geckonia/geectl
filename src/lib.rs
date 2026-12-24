@@ -173,7 +173,7 @@ pub mod spec;
 pub mod staging;
 pub mod url;
 pub mod validators;
-pub mod version;
+pub use opensuse_source_validator::version;
 pub mod working_copy;
 
 pub(crate) mod git_ops;

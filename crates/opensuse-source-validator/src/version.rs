@@ -27,7 +27,8 @@ use sandogasa_rpmvercmp::rpmvercmp;
 /// itself uses. Neither side is normalized here — a `v` prefix is
 /// stripped by the caller when the version came from prose (see
 /// [`normalize_version_token`]), not by the comparison.
-pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
+#[doc(hidden)]
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
     rpmvercmp(a, b)
 }
 
@@ -37,7 +38,8 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
 /// `:` inside a component is a separator spelled in the wrong
 /// place, a macro or other character names no component, and
 /// a leading `.`/`~`/`^` starts no version.
-pub(crate) fn is_evr_part(part: &str) -> bool {
+#[doc(hidden)]
+pub fn is_evr_part(part: &str) -> bool {
     let mut chars = part.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
@@ -171,7 +173,8 @@ pub(crate) fn strip_prose_v(version: &str) -> &str {
 /// one RPM ordering through [`VersionKey`], so a leading `v` is
 /// not a difference (`Version: v2.0` is `2.0`) while a trailing
 /// `.0` is. `None` names no version, so it equals only `None`.
-pub(crate) fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
+#[doc(hidden)]
+pub fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => VersionKey::new(a) == VersionKey::new(b),
         (None, None) => true,
@@ -186,10 +189,12 @@ pub(crate) fn same_version(a: Option<&str>, b: Option<&str>) -> bool {
 /// as rpmvercmp orders them, not the same key as the script's
 /// trailing-zero-dropping ordering did.
 #[derive(Debug, Clone)]
-pub(crate) struct VersionKey(String);
+#[doc(hidden)]
+pub struct VersionKey(String);
 
 impl VersionKey {
-    pub(crate) fn new(version: &str) -> Self {
+    #[doc(hidden)]
+    pub fn new(version: &str) -> Self {
         // A leading `v` is prose, not version: specs and changelog
         // text write `Version: v2.0` and `- Update to v2.0` for
         // the version `2.0` — the key strips it, when a digit
@@ -203,7 +208,8 @@ impl VersionKey {
     /// a version with no digit in it (`"abc"`) has none, so it
     /// cannot be ordered against numeric releases and is skipped
     /// when releases are grouped by version.
-    pub(crate) fn has_numeric_release(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_numeric_release(&self) -> bool {
         self.0.bytes().any(|b| b.is_ascii_digit())
     }
 }
@@ -233,7 +239,8 @@ impl Ord for VersionKey {
 /// digit, then version characters only. The same predicate the
 /// generator's bullet reader and the validator's update-line reader
 /// use, so a bullet one accepts the other reads too.
-pub(crate) fn is_version_token(token: &str) -> bool {
+#[doc(hidden)]
+pub fn is_version_token(token: &str) -> bool {
     let token = strip_prose_v(token);
     let mut chars = token.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
@@ -247,7 +254,8 @@ pub(crate) fn is_version_token(token: &str) -> bool {
 /// names `2.0`, the version the spec carries. Sentence punctuation
 /// (`!`, `?`) trims like a comma: `- Update 2.0!` names `2.0`
 /// too, as the old loose first-token rule read it.
-pub(crate) fn normalize_version_token(token: &str) -> String {
+#[doc(hidden)]
+pub fn normalize_version_token(token: &str) -> String {
     let token = token.trim_end_matches(['.', ',', ':', ';', ')', ']', '!', '?']);
     strip_prose_v(token).to_string()
 }
@@ -268,7 +276,8 @@ pub(crate) fn normalize_version_token(token: &str) -> String {
 /// boundary rule never named: a bare `b` or a `c` starting a word
 /// (`1.0-codename`) is not a pre-release. (`preview` at a boundary
 /// is already read by the `pre` prefix.)
-pub(crate) fn is_prerelease(version: &str) -> bool {
+#[doc(hidden)]
+pub fn is_prerelease(version: &str) -> bool {
     let lower = version.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     const BOUNDARY_MARKERS: [&str; 5] = ["rc", "alpha", "beta", "pre", "dev"];
