@@ -418,7 +418,7 @@ fn live_payload(
         package,
         &format!("Update {package} to {version}: live test submission"),
         &format!(
-            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version {version}.\n"
+            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version {version}.\n  * Test submission for the live run.\n"
         ),
         &[],
     )
@@ -9964,7 +9964,7 @@ fn live_working_copy_submit_files_a_request() {
     let changes = format!("{package}.changes");
     std::fs::write(
         wc.root.join(&changes),
-        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n",
+        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n  * Test submission for the live run.\n",
     )
     .expect("write the changes file");
     working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
@@ -10060,7 +10060,7 @@ fn live_pull_request_submit_cli_files_a_request() {
     let changes = format!("{package}.changes");
     std::fs::write(
         wc.root.join(&changes),
-        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n",
+        "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n  * Test submission for the live run.\n",
     )
     .expect("write the changes file");
     working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
