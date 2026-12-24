@@ -30,6 +30,8 @@ use opensuse_source_validator::validators::{
 const USAGE: &str = "\
 usage: opensuse-source-check [--base DIR] [--entries N] [--force]
                              [--target tumbleweed|release] DIR
+       opensuse-source-check -h|--help
+       opensuse-source-check -V|--version
 
 Run the openSUSE source validators over the package directory DIR
 before submission. Findings print one per line as
@@ -43,6 +45,7 @@ before submission. Findings print one per line as
   --target KIND  submission target kind for the version-downgrade
                  guard: tumbleweed or release (default: none)
   -h, --help     this text
+  -V, --version  print version
 
 Exit status: 0 no error findings, 1 error findings, 2 usage or
 read failure. No network, no auth: URL sources are not
@@ -225,6 +228,17 @@ fn main() -> ExitCode {
     let argv: Vec<OsString> = env::args_os().skip(1).collect();
     if argv.len() == 1 && (argv[0] == "-h" || argv[0] == "--help") {
         let _ = io::stdout().write_all(USAGE.as_bytes());
+        return ExitCode::SUCCESS;
+    }
+    // Solo like --help: combined with anything else, -V/--version
+    // falls through to the parser and fails as an unknown option,
+    // so it never masks an invalid argument beside it.
+    if argv.len() == 1 && (argv[0] == "-V" || argv[0] == "--version") {
+        let _ = writeln!(
+            io::stdout(),
+            "opensuse-source-check {}",
+            env!("CARGO_PKG_VERSION")
+        );
         return ExitCode::SUCCESS;
     }
     let args = match parse_args(argv.into_iter()) {

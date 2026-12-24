@@ -15,9 +15,13 @@
 # tag in the tar_scm revision and the release tarball in the
 # cargo_vendor/cargo_audit srcdirs (README.md and docs/ carry no
 # version string — verified by grepping for the current version before
-# writing this script). The script rewrites the manifest surfaces, the
-# `_service` names, and regenerates the pages, then verifies the
-# result, so a half-applied bump fails here rather than riding along
+# writing this script; the standalone check's man page under
+# crates/opensuse-source-validator/man/ likewise carries no version
+# string, so it needs no rewrite here and the stale-version check
+# below fails if one is ever added). The script rewrites the
+# manifest surfaces, the `_service` names, and regenerates the
+# pages, then verifies the result, so a half-applied bump fails
+# here rather than riding along
 # in a version-bump PR.
 set -euo pipefail
 
