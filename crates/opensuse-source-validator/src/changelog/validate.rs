@@ -3233,25 +3233,15 @@ fn is_labelled_value(words: &[&str], labels: &[&str]) -> bool {
 }
 
 /// The filename tail of a generated file add/drop line: one
-/// token carrying an extension (or a known extensionless source
-/// name), or two filename-like tokens ending in an extension —
-/// a filename carrying one space. A longer tail is a phrase
-/// that names the file (`Add support for foo.patch`), prose
-/// however filename-like its words are. A version-shaped tail
-/// (`Add support for TLS 1.3`) is prose too: the extension
-/// must not be all digits.
+/// token carrying an extension (or an extensionless filename
+/// shape), or two filename-like tokens ending in an extension
+/// or an extensionless shape — a filename carrying one space.
+/// A longer tail is a phrase that names the file (`Add support
+/// for foo.patch`, `Add support for _service`), prose however
+/// filename-like its words are. A version-shaped tail (`Add
+/// support for TLS 1.3`) is prose too: the extension must not
+/// be all digits.
 fn is_filename_words(words: &[&str]) -> bool {
-    const EXTENSIONLESS: &[&str] = &[
-        "license",
-        "licence",
-        "copying",
-        "readme",
-        "news",
-        "changelog",
-        "authors",
-        "install",
-        "makefile",
-    ];
     if words.len() > 2 {
         return false;
     }
@@ -3260,9 +3250,9 @@ fn is_filename_words(words: &[&str]) -> bool {
     };
     let last = last.trim_end_matches(['.', ',', ':', ';']);
     if words.len() == 1 {
-        return last.contains('.') || last.contains('/') || EXTENSIONLESS.contains(&last);
+        return last.contains('.') || last.contains('/') || is_extensionless_filename(last);
     }
-    if EXTENSIONLESS.contains(&last) {
+    if is_extensionless_filename(last) {
         return is_filename_token(last)
             && words[..words.len() - 1]
                 .iter()
@@ -3281,6 +3271,45 @@ fn is_filename_words(words: &[&str]) -> bool {
         && words[..words.len() - 1]
             .iter()
             .all(|word| is_filename_token(word))
+}
+
+/// An extensionless filename shape: a known source name
+/// (`Makefile`, `Dockerfile`, `LICENSE`), or an identifier-shaped
+/// token carrying `_` or `-` — the OBS special files (`_service`,
+/// `_link`, `_multibuild`, `_constraints`), a `foo-rpmlintrc`, a
+/// `check-version` script. G4 lists every package file, so these
+/// are generated lines, not summaries. A plain word (`Add
+/// parser`) carries neither mark and stays prose.
+fn is_extensionless_filename(word: &str) -> bool {
+    const EXTENSIONLESS: &[&str] = &[
+        "license",
+        "licence",
+        "copying",
+        "readme",
+        "news",
+        "changelog",
+        "authors",
+        "install",
+        "makefile",
+        "dockerfile",
+        "containerfile",
+        "gemfile",
+        "rakefile",
+        "vagrantfile",
+        "justfile",
+        "notice",
+        "version",
+        "hacking",
+        "maintainers",
+        "manifest",
+        "todo",
+        "rpmlintrc",
+    ];
+    EXTENSIONLESS.contains(&word)
+        || (is_filename_token(word)
+            && word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && word.chars().any(|c| c.is_alphabetic())
+            && word.contains(['_', '-']))
 }
 
 /// A token that can ride in a filename: no sentence punctuation.
@@ -9952,6 +9981,39 @@ mod tests {
     }
 
     #[test]
+    fn entry_needs_detail_flags_a_bare_update_with_only_extensionless_file_lines() {
+        // G4 lists every added/removed package file, extensionless
+        // ones included (OBS special files, a rpmlintrc, a script):
+        // those lines are the mechanical record, not a summary of
+        // what the new version brings.
+        for body in [
+            "- Update to 2.0\n- Add _service",
+            "- Update to 2.0\n  * Drop _constraints",
+            "- Update to 2.0\n  * Add foo-rpmlintrc",
+            "- Update to 2.0\n  * Add check-version",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let options = ValidateOptions {
+                entries: 1,
+                news_section: Some("## 2.0\n\n- Fix a crash\n"),
+                ..Default::default()
+            };
+            let report = validate(&local, None, &options);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
     fn entry_needs_detail_todo_slot_is_a_finding_but_quoted_todo_text_is_not() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -10011,6 +10073,8 @@ mod tests {
             "- Update to 2.0\n  * Drop support for old-format.patch\n    reason: TODO",
             "- Update to 2.0\n  * Add the new parser.patch\n    reason: TODO",
             "- Update to 2.0\n  * Add support for README\n    reason: TODO",
+            "- Update to 2.0\n  * Add support for _service\n    reason: TODO",
+            "- Update to 2.0\n  * Add parser\n    reason: TODO",
             "- Update to 2.0\n  * Explain the slot shape used by the generator\n    Reason: TODO is the marker",
         ] {
             let local = snapshot(&[
@@ -10077,6 +10141,15 @@ mod tests {
             "- Add fix-crash.patch\n    Reason: TODO",
             "- Add fix-crash.patch\n    reason: TODO.",
             "- Update to 2.0\n  * Add my fix.patch:\n    reason: TODO",
+            // Extensionless package files are the same mechanical
+            // parent: OBS special files, a rpmlintrc, a Dockerfile,
+            // and an extensionless filename carrying one space.
+            "- Add _service\n    reason: TODO",
+            "- Drop _link\n    reason: TODO",
+            "- Update to 2.0\n  * Add _multibuild\n    reason: TODO",
+            "- Add foo-rpmlintrc\n    reason: TODO",
+            "- Add Dockerfile\n    reason: TODO",
+            "- Add my _service\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
