@@ -4761,17 +4761,6 @@ impl<'a> SrFiling<'a> {
     /// This is the Forward row of the dedup policy table
     /// ([`dedup_policy_for`]): foreign Refuse, and the post-create
     /// sweep runs.
-    /// Run a server-side dedup check: the client always
-    /// carries validated credentials, so the check runs on
-    /// the dry-run path too — a plan must refuse a filing
-    /// the live guard would refuse.
-    fn dedup_check<T>(
-        &self,
-        check: impl FnOnce() -> Result<T, GeectlError>,
-    ) -> Result<T, GeectlError> {
-        check()
-    }
-
     fn refuse_foreign_open_forward(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let search = RequestSearch::new()
             .source_projects(vec![payload.source_project.clone()])
@@ -4844,7 +4833,7 @@ impl<'a> SrFiling<'a> {
         // post-create sweep reports one that lands between the check
         // and the create.
         if dedup_policy_for(DedupAction::Forward).foreign == ForeignDedup::Refuse {
-            self.dedup_check(|| self.refuse_foreign_open_forward(payload))?;
+            self.refuse_foreign_open_forward(payload)?;
         }
         let supersede_note = format!(
             "would: supersede the open forward from {}/{} to {}/{} with the new request",
@@ -7166,8 +7155,7 @@ impl<'a> SrFiling<'a> {
         // The pre-create check runs before the dry-run branch, like the
         // submit path's checks: a dry-run plan must refuse a filing the
         // live check would refuse.
-        let mut to_supersede =
-            self.dedup_check(|| self.check_no_open_maintenance_incident(payload, except))?;
+        let mut to_supersede = self.check_no_open_maintenance_incident(payload, except)?;
         let allow_action = format!(
             "file maintenance incident request for {sources} to {}",
             payload.target_project
@@ -7372,63 +7360,58 @@ impl<'a> SrFiling<'a> {
         // The open-release check runs before the dry-run branch, like
         // the submit path's checks: a dry-run plan must refuse a filing
         // the live check would refuse.
-        self.dedup_check(|| {
-            // The patchinfo listing below reads authenticated, before
-            // the search. An open maintenance release for the same
-            // identity refuses the filing, like a change-devel or
-            // add-role filing. The server refuses the create too (400
-            // on an open release for the same target or prefix family),
-            // so the client-side refusal is the clearer error, and the
-            // remedy names the next step: decline the open release,
-            // then file again. One search for the whole filing — every
-            // action shares the target project, and the search leaves
-            // the target package out (the family cannot be expressed in
-            // the match), so the body is identical per action and only
-            // the shape narrowing differs. The match mirrors the
-            // server's release identity (`uniq_key`: target project and
-            // package) plus, for a non-patchinfo source, the target's
-            // prefix family (the target minus a trailing numeric
-            // incident suffix, plus `.<anything>`): the source is not
-            // part of it, so a release of another source package to the
-            // same target blocks too, and the same source package under
-            // another target package does not. A patchinfo source
-            // refuses on the exact target only, so the source listing
-            // names the branch per action. The payload validates one
-            // target per source, so a first target package always
-            // exists; its package is unused by the search, only the
-            // project matters.
-            let first_target_package = payload.target_packages.first().ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    "a validated maintenance release payload names no target package",
-                )
-            })?;
-            let search_target =
-                Self::maintenance_release_target(payload, first_target_package, true);
-            let search_body = self.obs.open_action_request_body(&search_target)?;
-            for (source_package, target_package) in payload
-                .source_packages
-                .iter()
-                .zip(payload.target_packages.iter())
-            {
-                let prefix_family =
-                    !self.source_is_patchinfo(&payload.source_project, source_package)?;
-                let target =
-                    Self::maintenance_release_target(payload, target_package, prefix_family);
-                let what = format!("{}/{}", payload.target_project, target_package);
-                self.check_no_open_action_request_in_body(&search_body, &target, &what, None)
-                    .map_err(|err| {
-                        GeectlError::new(
-                            err.kind(),
-                            format!(
-                                "{}; decline the open request first, then file again",
-                                err.context
-                            ),
-                        )
-                    })?;
-            }
-            Ok(())
+        // The patchinfo listing below reads authenticated, before
+        // the search. An open maintenance release for the same
+        // identity refuses the filing, like a change-devel or
+        // add-role filing. The server refuses the create too (400
+        // on an open release for the same target or prefix family),
+        // so the client-side refusal is the clearer error, and the
+        // remedy names the next step: decline the open release,
+        // then file again. One search for the whole filing — every
+        // action shares the target project, and the search leaves
+        // the target package out (the family cannot be expressed in
+        // the match), so the body is identical per action and only
+        // the shape narrowing differs. The match mirrors the
+        // server's release identity (`uniq_key`: target project and
+        // package) plus, for a non-patchinfo source, the target's
+        // prefix family (the target minus a trailing numeric
+        // incident suffix, plus `.<anything>`): the source is not
+        // part of it, so a release of another source package to the
+        // same target blocks too, and the same source package under
+        // another target package does not. A patchinfo source
+        // refuses on the exact target only, so the source listing
+        // names the branch per action. The payload validates one
+        // target per source, so a first target package always
+        // exists; its package is unused by the search, only the
+        // project matters.
+        let first_target_package = payload.target_packages.first().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "a validated maintenance release payload names no target package",
+            )
         })?;
+        let search_target = Self::maintenance_release_target(payload, first_target_package, true);
+        let search_body = self.obs.open_action_request_body(&search_target)?;
+        for (source_package, target_package) in payload
+            .source_packages
+            .iter()
+            .zip(payload.target_packages.iter())
+        {
+            let prefix_family =
+                !self.source_is_patchinfo(&payload.source_project, source_package)?;
+            let target = Self::maintenance_release_target(payload, target_package, prefix_family);
+            let what = format!("{}/{}", payload.target_project, target_package);
+            self.check_no_open_action_request_in_body(&search_body, &target, &what, None)
+                .map_err(|err| {
+                    GeectlError::new(
+                        err.kind(),
+                        format!(
+                            "{}; decline the open request first, then file again",
+                            err.context
+                        ),
+                    )
+                })?;
+        }
         let allow_action = format!(
             "file maintenance release request for {sources} to {}",
             payload.target_project
@@ -7509,16 +7492,13 @@ impl<'a> SrFiling<'a> {
         // The open-release check runs before the dry-run branch, like
         // the submit path's checks: a dry-run plan must refuse a filing
         // the live check would refuse.
-        self.dedup_check(|| {
-            if payload.source_packages.is_empty() {
-                self.check_no_open_release(None, &payload.source_project)
-            } else {
-                for package in &payload.source_packages {
-                    self.check_no_open_release(Some(package), &payload.source_project)?;
-                }
-                Ok(())
+        if payload.source_packages.is_empty() {
+            self.check_no_open_release(None, &payload.source_project)?;
+        } else {
+            for package in &payload.source_packages {
+                self.check_no_open_release(Some(package), &payload.source_project)?;
             }
-        })?;
+        }
         let allow_action = format!("file release request for {sources}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -7606,7 +7586,7 @@ impl<'a> SrFiling<'a> {
         // The open change-devel check runs before the dry-run branch,
         // like the submit path's checks: a dry-run plan must refuse a
         // filing the live check would refuse.
-        self.dedup_check(|| self.check_no_open_change_devel(payload))?;
+        self.check_no_open_change_devel(payload)?;
         let allow_action = format!(
             "file change devel request for {}/{} to {}/{}",
             payload.source_project,
@@ -7661,7 +7641,7 @@ impl<'a> SrFiling<'a> {
         // The open add-role check runs before the dry-run branch, like
         // the submit path's checks: a dry-run plan must refuse a filing
         // the live check would refuse.
-        self.dedup_check(|| self.check_no_open_add_role(payload))?;
+        self.check_no_open_add_role(payload)?;
         let allow_action = format!("file add-role request for {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -7718,7 +7698,7 @@ impl<'a> SrFiling<'a> {
         // The open-delete check and the devel guard run before the
         // dry-run branch, like the submit path's checks: a dry-run plan
         // must refuse a filing the live checks would refuse.
-        self.dedup_check(|| self.check_no_open_delete(payload))?;
+        self.check_no_open_delete(payload)?;
         let allow_action = format!("file delete request for {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -7760,7 +7740,7 @@ impl<'a> SrFiling<'a> {
         let grantees = grantees.join(" and ");
         // The open set-bugowner check runs before the dry-run
         // branch, like the add-role check.
-        self.dedup_check(|| self.check_no_open_set_bugowner(payload))?;
+        self.check_no_open_set_bugowner(payload)?;
         let allow_action = format!("file set-bugowner request for {grantees} on {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
@@ -7903,17 +7883,17 @@ impl<'a> SrFiling<'a> {
                     }
                 }
                 CreateRequestAction::Delete(delete) => {
-                    self.dedup_check(|| self.check_no_open_delete(delete))?;
+                    self.check_no_open_delete(delete)?;
                 }
                 CreateRequestAction::AddRole(add_role) => {
-                    self.dedup_check(|| self.check_no_open_add_role(add_role))?;
+                    self.check_no_open_add_role(add_role)?;
                 }
                 CreateRequestAction::SetBugowner(set_bugowner) => {
-                    self.dedup_check(|| self.check_no_open_set_bugowner(set_bugowner))?;
+                    self.check_no_open_set_bugowner(set_bugowner)?;
                 }
                 CreateRequestAction::ChangeDevel(change_devel) => {
                     self.check_change_devel_git_backed(change_devel)?;
-                    self.dedup_check(|| self.check_no_open_change_devel(change_devel))?;
+                    self.check_no_open_change_devel(change_devel)?;
                 }
             }
         }
