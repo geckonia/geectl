@@ -169,11 +169,62 @@ pub(crate) mod remote_url;
 pub mod rpm;
 pub(crate) mod session_cookie;
 pub(crate) mod signature_auth;
-pub use opensuse_source_validator::spec;
+/// The spec model lives in `opensuse-source-validator`;
+/// re-exported so `geectl::spec` paths compile unchanged. The
+/// doc-hidden seam helpers stay crate-internal.
+pub mod spec {
+    pub use opensuse_source_validator::spec::{SpecInfo, parse_spec};
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::spec::{
+        TARBALL_SUFFIXES, extract_spec_version, glob_match, is_spec_section_directive,
+        resolves_via_obscpio, source_value_matches_expanded, spec_tag,
+    };
+}
 pub mod staging;
 pub mod url;
-pub mod validators;
-pub use opensuse_source_validator::version;
+/// The validator registry lives in `opensuse-source-validator`;
+/// re-exported so `geectl::validators` paths compile unchanged,
+/// with the geectl-error form of the mechanism finding kept here.
+/// The doc-hidden seam items stay crate-internal.
+pub mod validators {
+    pub use opensuse_source_validator::validators::{
+        ChangelogInputs, ChangelogValidator, CommittedFiles, CopyrightHolderValidator,
+        EffectivePackage, Finding, PatchesAppliedValidator, Severity, SourceFilesValidator,
+        SourceUrlValidator, SourceValidator, SpecIdentity, SpecShapeValidator, TargetKind,
+        ValidationCtx, ValidatorRegistry, ValidatorReport, VersionDowngradeValidator,
+        partition_findings, target_kind_for,
+    };
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::validators::{
+        DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport, UrlSourceStatus,
+        check_url_sources, has_pending_url_downloads,
+    };
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::validators::{
+        resolves_via_obscpio_for_name, split_url_rename,
+    };
+
+    /// The source-url mechanism finding for a geectl error: one
+    /// constructor so the validator and the filing
+    /// construction-failure path keep the rule ID and message
+    /// consistent.
+    pub fn source_url_mechanism_finding(err: &crate::error::GeectlError) -> Finding {
+        opensuse_source_validator::validators::source_url_mechanism_finding(
+            &opensuse_source_validator::error::Error::from(err.clone()),
+        )
+    }
+}
+/// The version ordering lives in `opensuse-source-validator`;
+/// re-exported so `geectl::version` paths compile unchanged. The
+/// doc-hidden seam helpers stay crate-internal.
+pub mod version {
+    pub use opensuse_source_validator::version::{Evr, compare_evr};
+    #[doc(hidden)]
+    pub(crate) use opensuse_source_validator::version::{
+        VersionKey, is_prerelease, is_version_token, normalize_version_token,
+    };
+}
 pub mod working_copy;
 
 pub(crate) mod git_ops;

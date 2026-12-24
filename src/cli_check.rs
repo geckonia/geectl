@@ -1574,7 +1574,7 @@ mod tests {
             &self,
             _workdir: &Path,
             urls: &[String],
-        ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        ) -> Result<Vec<ServiceUrlOutcome>, opensuse_source_validator::error::Error> {
             self.seen.borrow_mut().extend(urls.iter().cloned());
             Ok(self.outcomes.clone())
         }
@@ -1636,7 +1636,10 @@ mod tests {
         let names: std::collections::HashSet<String> = committed.keys().cloned().collect();
         let listing = ListingCommitted::new(&committed, &names);
         let err = check_url_sources(&downloader, &entries, &listing).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InternalError);
+        assert_eq!(
+            err.kind(),
+            opensuse_source_validator::error::ErrorKind::InternalError
+        );
         assert!(
             err.to_string().contains("1 outcome(s) for 2 URL(s)"),
             "error names both counts: {err}"

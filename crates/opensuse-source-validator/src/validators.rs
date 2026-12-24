@@ -32,20 +32,43 @@ use crate::changelog::validate::{
     ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
     validate_prepared,
 };
-use crate::error::{ErrorKind, GeectlError};
-use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
+use crate::error::{Error, ErrorKind};
 use crate::spec::{
     MacroClosers, ScanStep, ScannerState, ShellKind, TagNumber, colon_value, extract_spec_version,
     is_conditional_directive, is_parser_directive, numbered_tag_definition,
 };
+use crate::support::md5_of_file;
 use crate::text::has_suffix_ci;
 use crate::version::{Evr, compare_versions, is_evr_part};
-use crate::working_copy::md5_of_file;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+
+/// One URL source download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceUrlOutcome {
+    /// The download completed: the bytes' md5 hex digest and byte
+    /// count.
+    Downloaded { md5: String, size: u64 },
+    /// The download failed: DNS, connect, HTTP error, or timeout.
+    Unreachable,
+    /// The download passed the size cap.
+    TooLarge,
+}
+
+/// Downloads URL sources for comparison with committed files.
+pub trait UrlDownloader {
+    /// Download each URL, in order, into the scratch `workdir`
+    /// (a caller-owned temp dir the container mounts, never the
+    /// package directory): one outcome per URL, in the same order.
+    fn download_urls(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, crate::error::Error>;
+}
 
 /// The severity of one validator finding: a warning is reported
 /// and the run proceeds; an error refuses the run.
@@ -154,7 +177,7 @@ pub trait CommittedFiles {
     /// committed. Only a file a `Source:` actually references is
     /// ever hashed: an unreadable referenced file is a real
     /// failure, an unreadable irrelevant one is not.
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError>;
+    fn md5(&self, name: &str) -> Result<Option<String>, Error>;
     /// Whether the name is committed, without reading any file:
     /// the `_service` / `*.obscpio` presence gate needs names
     /// only, never bytes.
@@ -762,12 +785,18 @@ pub struct SourceFilesValidator;
 /// tags for macro pinning. One type for the validators and the
 /// `check` leaf alike, so the entry a check reads is the entry a
 /// validator reads.
-pub(crate) struct SourceEntry {
-    pub(crate) spec: String,
-    pub(crate) kind: &'static str,
-    pub(crate) value: String,
-    pub(crate) name: Option<String>,
-    pub(crate) version: Option<String>,
+#[doc(hidden)]
+pub struct SourceEntry {
+    #[doc(hidden)]
+    pub spec: String,
+    #[doc(hidden)]
+    pub kind: &'static str,
+    #[doc(hidden)]
+    pub value: String,
+    #[doc(hidden)]
+    pub name: Option<String>,
+    #[doc(hidden)]
+    pub version: Option<String>,
 }
 
 /// The `Source:`/`Patch:` entries of the view's `.spec` files, in
@@ -811,7 +840,7 @@ fn source_entries(new_files: &EffectivePackage) -> Vec<SourceEntry> {
 /// or escape character in a Release token must not reach the
 /// terminal through the diagnostic.
 fn echo_spec_token(value: &str) -> String {
-    let stripped = crate::debug::strip_terminal_controls(value);
+    let stripped = crate::support::strip_terminal_controls(value);
     stripped.chars().take(64).collect()
 }
 
@@ -863,8 +892,8 @@ fn invalid_filename(name: &str) -> bool {
 /// a diagnostic: URL-shaped values redact, plain file names render
 /// verbatim.
 fn sanitize_source_value(value: &str) -> String {
-    if crate::url::value_may_carry_credentials(value) {
-        crate::url::sanitize_url_for_error(value)
+    if crate::support::value_may_carry_credentials(value) {
+        crate::support::sanitize_url_for_error(value)
     } else {
         value.to_string()
     }
@@ -4486,20 +4515,27 @@ fn specs_share_any(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> b
 
 /// One URL `Source:` and its check outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UrlSourceReport {
+#[doc(hidden)]
+pub struct UrlSourceReport {
     /// The `Source:` value as the spec wrote it.
-    pub(crate) source: String,
+    #[doc(hidden)]
+    pub source: String,
     /// The expanded download URL (macros pinned, `#/` rename split
     /// off).
-    pub(crate) url: String,
+    #[doc(hidden)]
+    pub url: String,
     /// The committed file the download is compared with.
-    pub(crate) file: String,
+    #[doc(hidden)]
+    pub file: String,
     /// The outcome for this source.
-    pub(crate) status: UrlSourceStatus,
+    #[doc(hidden)]
+    pub status: UrlSourceStatus,
     /// Why a source is `skipped`, when it is.
-    pub(crate) reason: Option<String>,
+    #[doc(hidden)]
+    pub reason: Option<String>,
     /// The mismatch detail for a `differs` source (both md5s).
-    pub(crate) detail: Option<String>,
+    #[doc(hidden)]
+    pub detail: Option<String>,
 }
 
 impl UrlSourceReport {
@@ -4512,10 +4548,11 @@ impl UrlSourceReport {
     /// Only the display derives from the sanitized URL — the
     /// comparison keeps the true derived name, which is the file
     /// the download actually produces.
-    pub(crate) fn display_file(&self) -> String {
+    #[doc(hidden)]
+    pub fn display_file(&self) -> String {
         let (_, derived) = split_url_rename(&self.url);
         if self.file == derived {
-            let sanitized = crate::url::sanitize_url_for_error(&self.url);
+            let sanitized = crate::support::sanitize_url_for_error(&self.url);
             let (_, fallback) = split_url_rename(&sanitized);
             fallback.to_string()
         } else {
@@ -4526,7 +4563,8 @@ impl UrlSourceReport {
 
 /// The outcome for one URL `Source:`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UrlSourceStatus {
+#[doc(hidden)]
+pub enum UrlSourceStatus {
     /// The download's md5 matches the committed file.
     Match,
     /// The download's md5 differs from the committed file.
@@ -4541,7 +4579,8 @@ pub(crate) enum UrlSourceStatus {
 impl UrlSourceStatus {
     /// The outcome spelling: `match`, `differs`, `unreachable`,
     /// `skipped`.
-    pub(crate) fn as_str(self) -> &'static str {
+    #[doc(hidden)]
+    pub fn as_str(self) -> &'static str {
         match self {
             UrlSourceStatus::Match => "match",
             UrlSourceStatus::Differs => "differs",
@@ -4557,7 +4596,8 @@ impl UrlSourceStatus {
 /// string or `#fragment` — a fragment is metadata, not part of the
 /// file name, and keeping it makes the name never match the
 /// committed file.
-pub(crate) fn split_url_rename(value: &str) -> (&str, &str) {
+#[doc(hidden)]
+pub fn split_url_rename(value: &str) -> (&str, &str) {
     if let Some((url, local)) = value.split_once("#/") {
         return (url, local);
     }
@@ -4575,20 +4615,22 @@ pub(crate) fn split_url_rename(value: &str) -> (&str, &str) {
 /// file names, tracked separately from the md5s — a file without
 /// an md5 is still committed, so the `_service` / `*.obscpio`
 /// presence gate sees it.
-pub(crate) struct ListingCommitted<'a> {
+#[doc(hidden)]
+pub struct ListingCommitted<'a> {
     md5s: &'a HashMap<String, String>,
     names: &'a HashSet<String>,
 }
 
 impl<'a> ListingCommitted<'a> {
     /// The committed side over a listing's md5 map and file names.
-    pub(crate) fn new(md5s: &'a HashMap<String, String>, names: &'a HashSet<String>) -> Self {
+    #[doc(hidden)]
+    pub fn new(md5s: &'a HashMap<String, String>, names: &'a HashSet<String>) -> Self {
         ListingCommitted { md5s, names }
     }
 }
 
 impl CommittedFiles for ListingCommitted<'_> {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+    fn md5(&self, name: &str) -> Result<Option<String>, Error> {
         Ok(self.md5s.get(name).cloned())
     }
 
@@ -4599,7 +4641,8 @@ impl CommittedFiles for ListingCommitted<'_> {
 
 /// Committed files on disk: the md5 is hashed on first use, and
 /// presence is the directory listing.
-pub(crate) struct DirCommitted<'a> {
+#[doc(hidden)]
+pub struct DirCommitted<'a> {
     dir: &'a Path,
     names: &'a HashSet<String>,
 }
@@ -4607,13 +4650,14 @@ pub(crate) struct DirCommitted<'a> {
 impl<'a> DirCommitted<'a> {
     /// The committed side over a source directory and its file
     /// names.
-    pub(crate) fn new(dir: &'a Path, names: &'a HashSet<String>) -> Self {
+    #[doc(hidden)]
+    pub fn new(dir: &'a Path, names: &'a HashSet<String>) -> Self {
         DirCommitted { dir, names }
     }
 }
 
 impl CommittedFiles for DirCommitted<'_> {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+    fn md5(&self, name: &str) -> Result<Option<String>, Error> {
         if !self.names.contains(name) {
             return Ok(None);
         }
@@ -4625,7 +4669,8 @@ impl CommittedFiles for DirCommitted<'_> {
     }
 }
 
-pub(crate) fn resolves_via_obscpio_for_name(local: &str, committed: &dyn CommittedFiles) -> bool {
+#[doc(hidden)]
+pub fn resolves_via_obscpio_for_name(local: &str, committed: &dyn CommittedFiles) -> bool {
     if !committed.contains("_service") {
         return false;
     }
@@ -4654,7 +4699,7 @@ struct UrlScan {
 fn scan_url_sources(
     entries: &[SourceEntry],
     committed: &dyn CommittedFiles,
-) -> Result<UrlScan, GeectlError> {
+) -> Result<UrlScan, Error> {
     let mut reports: Vec<UrlSourceReport> = Vec::new();
     let mut pending: Vec<(usize, String, String)> = Vec::new();
     for entry in entries {
@@ -4730,11 +4775,12 @@ fn scan_url_sources(
 /// a URL source; a value with a scheme that is not http(s) is
 /// one, and is reported as skipped with the reason instead of
 /// silently dropped. Returns the per-source report, in spec order.
-pub(crate) fn check_url_sources(
+#[doc(hidden)]
+pub fn check_url_sources(
     downloader: &dyn UrlDownloader,
     entries: &[SourceEntry],
     committed: &dyn CommittedFiles,
-) -> Result<Vec<UrlSourceReport>, GeectlError> {
+) -> Result<Vec<UrlSourceReport>, Error> {
     let mut scan = scan_url_sources(entries, committed)?;
     if !scan.pending.is_empty() {
         // One download per distinct URL: two specs naming the same
@@ -4747,15 +4793,15 @@ pub(crate) fn check_url_sources(
                 urls.push(url.clone());
             }
         }
-        let temp = crate::env::scratch_dir().map_err(|e| {
-            GeectlError::new(
+        let temp = tempfile::tempdir().map_err(|e| {
+            Error::new(
                 ErrorKind::InternalError,
                 format!("cannot create the source-urls download directory: {e}"),
             )
         })?;
         let outcomes = downloader.download_urls(temp.path(), &urls)?;
         if outcomes.len() != urls.len() {
-            return Err(GeectlError::new(
+            return Err(Error::new(
                 ErrorKind::InternalError,
                 format!(
                     "the downloader returned {} outcome(s) for {} URL(s)",
@@ -4803,7 +4849,8 @@ pub(crate) fn check_url_sources(
 /// unresolved macro, no committed file, non-http(s)) never needs
 /// podman at all. A scan failure counts as pending: the validator
 /// must run to report the mechanism error.
-pub(crate) fn has_pending_url_downloads(
+#[doc(hidden)]
+pub fn has_pending_url_downloads(
     new_files: &EffectivePackage,
     committed: &dyn CommittedFiles,
 ) -> bool {
@@ -4851,7 +4898,7 @@ pub struct SourceUrlValidator;
 /// The source-url mechanism finding: one constructor so the
 /// validator and the filing construction-failure path keep the
 /// rule ID and message consistent.
-pub fn source_url_mechanism_finding(err: &crate::error::GeectlError) -> Finding {
+pub fn source_url_mechanism_finding(err: &Error) -> Finding {
     Finding::error(
         "source-url-mechanism",
         format!("source-url check failed: {err}"),
@@ -4948,7 +4995,7 @@ impl SourceValidator for SourceUrlValidator {
                     "source-url-mismatch",
                     format!(
                         "{}: differs — {}",
-                        crate::url::sanitize_url_for_error(&report.source),
+                        crate::support::sanitize_url_for_error(&report.source),
                         report.detail.as_deref().unwrap_or("")
                     ),
                 )),
@@ -4956,7 +5003,7 @@ impl SourceValidator for SourceUrlValidator {
                     "source-url-unreachable",
                     format!(
                         "{}: unreachable",
-                        crate::url::sanitize_url_for_error(&report.source)
+                        crate::support::sanitize_url_for_error(&report.source)
                     ),
                 )),
                 UrlSourceStatus::Skipped
@@ -4966,7 +5013,7 @@ impl SourceValidator for SourceUrlValidator {
                         "source-url-skipped",
                         format!(
                             "{}: skipped — exceeds size cap",
-                            crate::url::sanitize_url_for_error(&report.source)
+                            crate::support::sanitize_url_for_error(&report.source)
                         ),
                     ))
                 }
@@ -5096,7 +5143,7 @@ mod tests {
             &self,
             _workdir: &Path,
             urls: &[String],
-        ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        ) -> Result<Vec<ServiceUrlOutcome>, Error> {
             self.seen.lock().unwrap().extend(urls.iter().cloned());
             Ok(self.outcomes.clone())
         }
@@ -5122,7 +5169,7 @@ mod tests {
     }
 
     impl CommittedFiles for MapCommitted {
-        fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+        fn md5(&self, name: &str) -> Result<Option<String>, Error> {
             Ok(self.md5s.get(name).cloned())
         }
 
@@ -5135,8 +5182,8 @@ mod tests {
     struct FailingCommitted;
 
     impl CommittedFiles for FailingCommitted {
-        fn md5(&self, _name: &str) -> Result<Option<String>, GeectlError> {
-            Err(GeectlError::new(
+        fn md5(&self, _name: &str) -> Result<Option<String>, Error> {
+            Err(Error::new(
                 ErrorKind::InternalError,
                 "cannot read the committed file",
             ))

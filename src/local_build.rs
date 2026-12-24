@@ -12208,17 +12208,7 @@ const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
 /// metadata refresh) gets this long before the run fails.
 const SOURCE_URL_INSTALL_BUDGET_SECS: u64 = 600;
 
-/// One URL source download.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServiceUrlOutcome {
-    /// The download completed: the bytes' md5 hex digest and byte
-    /// count.
-    Downloaded { md5: String, size: u64 },
-    /// The download failed: DNS, connect, HTTP error, or timeout.
-    Unreachable,
-    /// The download passed the size cap.
-    TooLarge,
-}
+pub use opensuse_source_validator::validators::{ServiceUrlOutcome, UrlDownloader};
 
 /// The local-build vertical for `check source-urls` and the
 /// submission-path URL check, built the way the `local-build`
@@ -12235,25 +12225,14 @@ pub(crate) fn local_build_for_check<'a>(
         .map(|vertical| vertical.with_debug(debug.clone()))
 }
 
-/// Downloads URL sources for comparison with committed files.
-pub trait UrlDownloader {
-    /// Download each URL, in order, into the scratch `workdir`
-    /// (a caller-owned temp dir the container mounts, never the
-    /// package directory): one outcome per URL, in the same order.
-    fn download_urls(
-        &self,
-        workdir: &Path,
-        urls: &[String],
-    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError>;
-}
-
 impl UrlDownloader for LocalBuild<'_> {
     fn download_urls(
         &self,
         workdir: &Path,
         urls: &[String],
-    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+    ) -> Result<Vec<ServiceUrlOutcome>, opensuse_source_validator::error::Error> {
         self.download_urls_in_service_container(workdir, urls)
+            .map_err(Into::into)
     }
 }
 
@@ -12264,7 +12243,7 @@ impl UrlDownloader for InProcessDownloader {
         &self,
         _workdir: &Path,
         urls: &[String],
-    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+    ) -> Result<Vec<ServiceUrlOutcome>, opensuse_source_validator::error::Error> {
         let agent =
             crate::http::source_agent(Duration::from_secs(SOURCE_URL_DOWNLOAD_TIMEOUT_SECS));
         Ok(urls

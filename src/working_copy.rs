@@ -2399,32 +2399,8 @@ fn git_literal(
     }
 }
 
-/// The md5 of a file, streamed in 64 KiB chunks: a large file
-/// never sits in memory whole.
-pub(crate) fn md5_of_file(path: &Path) -> Result<String, GeectlError> {
-    let file = std::fs::File::open(path).map_err(|e| {
-        GeectlError::new(
-            ErrorKind::InternalError,
-            format!("failed to read {}: {e}", path.display()),
-        )
-    })?;
-    let mut reader = BufReader::new(file);
-    let mut context = md5::Context::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("failed to read {}: {e}", path.display()),
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        context.consume(&buf[..n]);
-    }
-    Ok(format!("{:x}", context.finalize()))
-}
+#[doc(hidden)]
+pub(crate) use opensuse_source_validator::support::md5_of_file;
 
 /// Hex-encode `bytes`: sha2 0.11 returns its digest as a
 /// `hybrid_array::Array`, which does not implement `LowerHex`,
