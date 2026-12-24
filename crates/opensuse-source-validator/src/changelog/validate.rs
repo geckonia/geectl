@@ -25,7 +25,7 @@
 use super::files::needs_no_source_line;
 use super::version::{VersionKey, is_version_token, normalize_version_token, same_version};
 use crate::changelog::changes::{
-    ARCHIVE_SUFFIXES, Entry, ParsedChanges, SEPARATOR_LEN, added_parsed_spans,
+    ARCHIVE_SUFFIXES, Entry, ParsedChanges, SEPARATOR_LEN, added_parsed_spans, bullet_marker,
     normalize_changes_content, parse_borrowed, same_entry, trim_trailing_ascii_whitespace,
 };
 use crate::changelog::spec::{SpecInfo, parse_spec, source_value_matches};
@@ -1290,7 +1290,7 @@ fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut Val
         let header = entry.header.as_ref();
         for (line_no, line) in entry.body_nonblank() {
             let trimmed = line.trim_start();
-            if let Some(after) = trimmed.strip_prefix("* ") {
+            if let Some(('*', after)) = bullet_marker(trimmed) {
                 let mut tokens = after.split_whitespace();
                 let weekday = tokens.next().unwrap_or("");
                 let month = tokens.next().unwrap_or("");
@@ -1662,7 +1662,8 @@ fn check_entry_format(
             }
             let trimmed = line.trim_start();
             let indent = line.len() - trimmed.len();
-            if trimmed.starts_with("+ ") {
+            let marker = bullet_marker(trimmed).map(|(marker, _)| marker);
+            if marker == Some('+') {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
@@ -1671,7 +1672,7 @@ fn check_entry_format(
                     message: "third-level '+' bullet — use '-' for the first level and '*' for the second only"
                         .to_string(),
                 });
-            } else if trimmed.starts_with("- ") {
+            } else if marker == Some('-') {
                 if indent == 0 {
                     last_bullet = Some((0, 0));
                 } else {
@@ -1685,7 +1686,7 @@ fn check_entry_format(
                         ),
                     });
                 }
-            } else if trimmed.starts_with("* ") {
+            } else if marker == Some('*') {
                 match last_bullet {
                     Some((0, 0)) | Some((1, 2)) if indent == 2 => {
                         last_bullet = Some((1, 2));
@@ -2045,10 +2046,10 @@ fn archive_names_version(archive: &str, claimed: &str) -> bool {
 /// the add needs to count as noise.
 fn archive_bookkeeping_line(text: &str) -> Vec<(&'static str, String)> {
     let trimmed = text.trim_start();
-    let rest = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .unwrap_or(trimmed);
+    let rest = match bullet_marker(trimmed) {
+        Some(('-' | '*', content)) => content,
+        _ => trimmed,
+    };
     let mut words = rest.split_whitespace();
     let Some(first) = words.next() else {
         return Vec::new();
@@ -2235,7 +2236,7 @@ fn unnested_detail_lines(entry: &Entry) -> Vec<(usize, String)> {
             group_started = true;
             continue;
         }
-        if !text.starts_with("- ") {
+        if bullet_marker(text).map(|(marker, _)| marker) != Some('-') {
             continue;
         }
         if update_line(text).is_some() || component_update_version(text).is_some() {
@@ -2921,8 +2922,8 @@ fn claimed_update_version(text: &str) -> Option<String> {
         .is_some_and(|word| word.eq_ignore_ascii_case("version"))
     {
         let after = &rest["version".len()..];
-        if after.starts_with([' ', ':']) {
-            after.trim_start_matches([' ', ':'])
+        if after.starts_with([' ', '\t', ':']) {
+            after.trim_start_matches([' ', '\t', ':'])
         } else {
             rest
         }
@@ -2956,11 +2957,7 @@ fn claimed_update_version(text: &str) -> Option<String> {
 /// 2.0` is the main update line, already read above.
 fn component_update_version(text: &str) -> Option<String> {
     let stripped = text.trim_start();
-    let stripped = stripped
-        .strip_prefix("- ")
-        .or_else(|| stripped.strip_prefix("* "))
-        .or_else(|| stripped.strip_prefix("+ "))
-        .unwrap_or(stripped);
+    let stripped = bullet_marker(stripped).map_or(stripped, |(_, content)| content);
     let tokens: Vec<&str> = stripped.split_whitespace().collect();
     if tokens.len() < 4 || !tokens[0].eq_ignore_ascii_case("update") {
         return None;
@@ -3175,9 +3172,7 @@ fn check_patch_claims(
 /// slot/mechanical predicates below must not lose it over the
 /// spacing. A marker glued to its word (`-foo`) is no marker.
 fn bullet_marker_content(text: &str) -> Option<&str> {
-    let rest = text.trim_start().strip_prefix(['-', '*', '+'])?;
-    rest.starts_with(char::is_whitespace)
-        .then(|| rest.trim_start())
+    bullet_marker(text).map(|(_, content)| content)
 }
 
 /// A bullet that only names a mechanical file, dependency, or
@@ -3215,21 +3210,99 @@ pub fn is_mechanical_bullet(text: &str) -> bool {
 /// The `label: value` tail of a generated dependency or license
 /// line, colon spacing aside: `Requires: libfoo`, `Requires :
 /// libfoo`, and `Requires:libfoo` are the same shape. A value
-/// must follow the label — the bare label names nothing.
+/// must follow the label — the bare label names nothing. The
+/// tail is bounded to the value shape `generate` emits: a
+/// dependency name with its constraint or rich-dependency
+/// operators (`libfoo >= 1.0`, `(libfoo or libbar) >= 1.0`), or
+/// an SPDX expression either side of the license arrow
+/// (`Apache-2.0 AND MIT -> GPL-3.0-only WITH
+/// Classpath-exception-2.0`). A prose tail after the value
+/// (`Add Requires: libfoo for the new parser backend`, `Change
+/// License: MIT -> Apache-2.0 to match upstream`) is a
+/// statement, not the generated line, however it starts.
 fn is_labelled_value(words: &[&str], labels: &[&str]) -> bool {
     labels.iter().any(|label| {
         let Some(first) = words.first() else {
             return false;
         };
-        if let Some(value) = first.strip_prefix(label).and_then(|r| r.strip_prefix(':')) {
-            // `label:value` carries its value glued on;
-            // `label:` needs the value in the next word.
-            !value.is_empty() || words.len() > 1
-        } else {
-            // `label : value`: the colon is its own word.
-            *first == *label && words.get(1) == Some(&":") && words.len() > 2
-        }
+        let value: Vec<&str> =
+            if let Some(glued) = first.strip_prefix(label).and_then(|r| r.strip_prefix(':')) {
+                // `label:value` carries its value glued on;
+                // `label:` needs the value in the next word.
+                let mut value = Vec::new();
+                if !glued.is_empty() {
+                    value.push(glued);
+                }
+                value.extend_from_slice(&words[1..]);
+                value
+            } else if *first == *label && words.get(1) == Some(&":") {
+                // `label : value`: the colon is its own word.
+                words[2..].to_vec()
+            } else {
+                return false;
+            };
+        is_bounded_labelled_value(&value)
     })
+}
+
+/// The bound on a labelled value's tail: at most twelve words —
+/// two SPDX expressions with a `WITH` exception each, or a
+/// nested rich dependency, fit; a sentence does not — no prose
+/// function word (`for`, `to`, `the`, ...: a value expression
+/// carries only its boolean operators `and`/`or`/`with`/`if`),
+/// and no run of more than three plain words (a license name
+/// like `Apache License` is two; a clause is longer).
+fn is_bounded_labelled_value(value: &[&str]) -> bool {
+    if value.is_empty() || value.len() > 12 {
+        return false;
+    }
+    let mut plain_run = 0;
+    for word in value {
+        let core = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if matches!(
+            core,
+            "for"
+                | "to"
+                | "the"
+                | "a"
+                | "an"
+                | "by"
+                | "from"
+                | "into"
+                | "over"
+                | "under"
+                | "after"
+                | "before"
+                | "because"
+                | "so"
+                | "that"
+                | "this"
+                | "it"
+                | "its"
+                | "when"
+                | "where"
+                | "which"
+                | "while"
+                | "without"
+                | "within"
+                | "per"
+                | "via"
+        ) {
+            return false;
+        }
+        if !core.is_empty()
+            && core.chars().all(|c| c.is_alphabetic())
+            && !matches!(core, "and" | "or" | "with" | "if" | "else" | "not")
+        {
+            plain_run += 1;
+            if plain_run > 3 {
+                return false;
+            }
+        } else {
+            plain_run = 0;
+        }
+    }
+    true
 }
 
 /// The filename tail of a generated file add/drop line: one
@@ -3353,10 +3426,49 @@ fn is_filename_token(word: &str) -> bool {
 /// shapes it writes and the shapes validation flags cannot drift.
 pub fn is_todo_marker(content: &str) -> bool {
     let content = content.trim();
-    content == "TODO"
-        || content.starts_with("TODO:")
-        || is_reason_todo(content)
-        || content.starts_with("Upstream highlights (TODO:")
+    is_reason_todo(content) || is_todo_word_marker(content) || is_highlights_marker(content)
+}
+
+/// `content` after the word `word`, case aside, when the word
+/// stands alone — the next character is not alphanumeric, so
+/// `todos:` and `upstreamx` carry no marker word.
+fn strip_marker_word<'a>(content: &'a str, word: &str) -> Option<&'a str> {
+    let head = content.get(..word.len())?;
+    if !head.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = &content[word.len()..];
+    (!rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some(rest)
+}
+
+/// The bare/`TODO:` marker, case and spacing aside: `todo`,
+/// `ToDo.`, `Todo : summarize`, and `TODO: summarize` are the
+/// slot `generate` emitted, hand-edited. Prose that merely
+/// starts with the word (`TODO comments are documented`) is
+/// no marker: the colon or the end must follow the word.
+fn is_todo_word_marker(content: &str) -> bool {
+    let Some(rest) = strip_marker_word(content, "todo") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty() || rest == "." || rest.starts_with(':')
+}
+
+/// The upstream-highlights header, case and spacing aside:
+/// `upstream highlights (todo : ...)` is the same slot.
+fn is_highlights_marker(content: &str) -> bool {
+    let Some(rest) = strip_marker_word(content, "upstream") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = strip_marker_word(rest, "highlights") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('(') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    strip_marker_word(rest, "todo").is_some_and(|rest| rest.trim_start().starts_with(':'))
 }
 
 /// The `reason: TODO` slot shape, spacing and case aside:
@@ -3370,7 +3482,13 @@ fn is_reason_todo(content: &str) -> bool {
     let Some((label, value)) = content.split_once(':') else {
         return false;
     };
-    label.trim().eq_ignore_ascii_case("reason") && value.trim().eq_ignore_ascii_case("todo")
+    label.trim().eq_ignore_ascii_case("reason")
+        && value
+            .trim()
+            .strip_suffix('.')
+            .unwrap_or(value.trim())
+            .trim()
+            .eq_ignore_ascii_case("todo")
 }
 
 /// Whether a rendered bullet carries an unfilled generation
@@ -3535,12 +3653,7 @@ fn check_bare_update(
     // plus only release-note links is still a bare update.
     let other: Vec<&(usize, String, usize)> = bullets
         .iter()
-        .filter(|(_, text, _)| {
-            update_line(text).is_none()
-                && !is_mechanical_bullet(text)
-                && !is_url_only_line(text)
-                && !is_degenerate_bullet(text)
-        })
+        .filter(|(_, text, _)| is_substantive_bullet(text))
         .collect();
     let states_no_change = entry.body_nonblank().iter().any(|(_, line)| {
         contains_ci(line, "no user-visible change")
@@ -3588,7 +3701,8 @@ fn check_bare_update(
 /// after the update prefix. The prefix is one of `update to`,
 /// `updated to`, `upgrade to`, `upgraded to`, `bump to`,
 /// `bumped to`, or bare `update`, after an optional bullet marker
-/// (`- `, `* `, `+ `, or a numbered `N. ` / `N) `). A bare
+/// (a `-`/`*`/`+` marker plus any whitespace, or a numbered
+/// `N.` / `N)` marker likewise). A bare
 /// `Update 2.0` (no "to"), `Upgrade to 2.0`, `Bump to 2.0`, and an
 /// unbulleted `Update to 2.0` line are update lines too —
 /// `bullets()` already yields an unbulleted top-level line as a
@@ -3599,26 +3713,27 @@ fn check_bare_update(
 /// longer prefixes run first, so `update to 2.0` reports the
 /// remainder `2.0`, not `to 2.0`.
 fn update_line(text: &str) -> Option<&str> {
-    let mut rest = text.trim_start();
-    rest = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .or_else(|| rest.strip_prefix("+ "))
-        .unwrap_or(rest);
-    rest = strip_numbered_marker(rest).unwrap_or(rest);
-    let lower = rest.to_lowercase();
+    let rest = text.trim_start();
+    let rest = bullet_marker_content(rest).unwrap_or(rest);
+    let rest = strip_numbered_marker(rest).unwrap_or(rest);
+    // The prefix words, whitespace between them aside: a tab
+    // heads the same update line a space does, at every joint.
+    let words: Vec<&str> = rest.split_whitespace().collect();
     for prefix in [
-        "updated to",
-        "update to",
-        "upgraded to",
-        "upgrade to",
-        "bumped to",
-        "bump to",
+        ["updated", "to"],
+        ["update", "to"],
+        ["upgraded", "to"],
+        ["upgrade", "to"],
+        ["bumped", "to"],
+        ["bump", "to"],
     ] {
-        if let Some(after) = lower.strip_prefix(prefix)
-            && (after.is_empty() || after.starts_with(' '))
+        if words.len() >= 2
+            && words[0].eq_ignore_ascii_case(prefix[0])
+            && words[1].eq_ignore_ascii_case(prefix[1])
         {
-            return Some(rest[prefix.len()..].trim_start());
+            // The remainder after the second prefix word.
+            let after_first = rest[words[0].len()..].trim_start();
+            return Some(after_first[words[1].len()..].trim_start());
         }
     }
     // A bare `update` only names an update when the next token
@@ -3627,16 +3742,34 @@ fn update_line(text: &str) -> Option<&str> {
     // first, as `claimed_update_version` normalizes it: `- Update
     // 2.0,` names `2.0`, and the trailing punctuation must not
     // unmake the update line.
-    if let Some(after) = lower.strip_prefix("update")
-        && (after.is_empty() || after.starts_with(' '))
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("update"))
     {
-        let rest = rest["update".len()..].trim_start();
+        let rest = rest[words[0].len()..].trim_start();
         let first = rest.split_whitespace().next().unwrap_or("");
         if is_version_token(&normalize_version_token(first)) {
             return Some(rest);
         }
     }
     None
+}
+
+/// Whether a bullet is substantive detail for
+/// entry-needs-detail: text that is not an update line, a
+/// mechanical generated line, a bare URL, a degenerate empty
+/// bullet, or an unfilled TODO slot. The one detail predicate
+/// both sides judge by — `generate` imports it, so a `-m`
+/// message the validator would not count cannot clear
+/// needs-detail on the generate side either.
+#[doc(hidden)]
+pub fn is_substantive_bullet(text: &str) -> bool {
+    !text.trim().is_empty()
+        && update_line(text).is_none()
+        && !is_mechanical_bullet(text)
+        && !is_url_only_line(text)
+        && !is_degenerate_bullet(text)
+        && !is_todo_marker_line(text)
 }
 
 /// A bullet that carries no text: a bare marker (`- ` alone) or a
@@ -3648,10 +3781,7 @@ fn is_degenerate_bullet(text: &str) -> bool {
     // numbered marker (`1. `) is part of the marker, and trimming
     // it first would leave `1.` unstrippable.
     let rest = text.trim_start();
-    let rest = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .or_else(|| rest.strip_prefix("+ "))
+    let rest = bullet_marker_content(rest)
         .or_else(|| (rest.trim() == "-" || rest.trim() == "*" || rest.trim() == "+").then_some(""))
         .unwrap_or(rest);
     let rest = strip_numbered_marker(rest).unwrap_or(rest);
@@ -3700,11 +3830,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
 /// bare domain without a scheme is not a URL.
 fn is_url_only_line(line: &str) -> bool {
     let mut rest = line.trim();
-    rest = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .or_else(|| rest.strip_prefix("+ "))
-        .unwrap_or(rest);
+    rest = bullet_marker_content(rest).unwrap_or(rest);
     rest = strip_numbered_marker(rest).unwrap_or(rest);
     rest = rest.trim();
     // One wrapper layer around the links, re-trimmed: `< https://…
@@ -3718,19 +3844,20 @@ fn is_url_only_line(line: &str) -> bool {
     !rest.is_empty() && rest.split_whitespace().all(is_url_token)
 }
 
-/// A numbered-list marker: leading digits plus `. ` or `) ` — or
-/// a bare `.` / `)` at the end of the line. The load normalization
-/// trims trailing whitespace, so an empty numbered bullet arrives
-/// as `1.`, not `1. `, and the marker still has to strip.
+/// A numbered-list marker: leading digits plus `.` or `)`
+/// followed by any whitespace — or a bare `.` / `)` at the end
+/// of the line. The load normalization trims trailing
+/// whitespace, so an empty numbered bullet arrives as `1.`,
+/// not `1. `, and the marker still has to strip. A version
+/// token (`2.0`) is no marker: the digit after the dot is
+/// neither whitespace nor the end.
 fn strip_numbered_marker(line: &str) -> Option<&str> {
     let end = line.find(|c: char| !c.is_ascii_digit())?;
     if end == 0 {
         return None;
     }
-    let rest = &line[end..];
-    rest.strip_prefix(". ")
-        .or_else(|| rest.strip_prefix(") "))
-        .or_else(|| (rest == "." || rest == ")").then_some(""))
+    let rest = line[end..].strip_prefix(['.', ')'])?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
 }
 
 /// Strip one wrapper layer (`<…>` or `(…)`) when the inside holds
@@ -4154,7 +4281,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
             ]
             .iter()
             .any(|verb| contains_word(&plain, verb))
-                || ((text.starts_with("- CVE-") || text.starts_with("* CVE-"))
+                || (matches!(bullet_marker(&text), Some(('-' | '*', content)) if content.starts_with("CVE-"))
                     && !not_fixed
                     && !not_affected);
             if (not_fixed || not_affected) && !states_a_fix {
@@ -10108,6 +10235,13 @@ mod tests {
             "- Update to 2.0\n  * Add fix.patch\n    handling for empty archives\n    reason: TODO",
             "- Update to 2.0\n  * Drop _service\n    handling for offline builds\n    reason: TODO",
             "- Update to 2.0\n  * Explain the slot shape used by the generator\n    Reason: TODO is the marker",
+            // A labelled value with a prose tail is a statement,
+            // not the generated label-plus-value line: the tail
+            // is bounded to the value shape `generate` emits.
+            "- Update to 2.0\n  * Add Requires: libfoo for the new parser backend\n    reason: TODO",
+            "- Update to 2.0\n  * Add BuildRequires: pkgconfig(libfoo) >= 1.0 for the new parser\n    reason: TODO",
+            "- Update to 2.0\n  * Change License: MIT -> Apache-2.0 to match upstream relicensing\n    reason: TODO",
+            "- Update to 2.0\n  * Document the todo : marker syntax\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -10190,6 +10324,22 @@ mod tests {
             "- Update to 2.0\n  *\tTODO: summarize the upstream changes",
             "- Update to 2.0\n  *\treason: TODO",
             "- Fix the crash on startup\n  *\tTODO",
+            // TODO case and spacing aside, like `reason: TODO`
+            // already reads: a hand-edited marker is still a slot.
+            "- Fix the crash on startup\n  * todo: summarize the upstream changes",
+            "- Fix the crash on startup\n  * Todo : summarize the upstream changes",
+            "- Fix the crash on startup\n  * TODO : summarize the upstream changes",
+            "- Fix the crash on startup\n  * todo",
+            "- Fix the crash on startup\n  * ToDo.",
+            "- Fix the crash on startup\n  * upstream highlights (todo: distill the items):\n  * Fix a crash upstream",
+            "- Fix the crash on startup\n  * Upstream highlights (TODO : distill the items):\n  * Fix a crash upstream",
+            // Generated labelled values at their longest plausible
+            // shape stay mechanical parents: a versioned or rich
+            // dependency, and an SPDX expression either side of
+            // the license arrow.
+            "- Add Requires: libfoo >= 1.0\n    reason: TODO",
+            "- Add Requires: (libfoo or libbar) >= 1.0\n    reason: TODO",
+            "- Change License: Apache-2.0 AND MIT -> GPL-3.0-only WITH Classpath-exception-2.0\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -10206,6 +10356,71 @@ mod tests {
                 report.findings
             );
         }
+    }
+
+    #[test]
+    fn tab_bullets_read_the_same_in_every_predicate() {
+        // The shared bullet parser heads a bullet on marker plus
+        // any whitespace; every predicate that strips a marker
+        // must read the same bullet, not only `bullets()`.
+        assert_eq!(
+            claimed_update_version("-\tUpdate\tto\t9.9").as_deref(),
+            Some("9.9")
+        );
+        assert_eq!(
+            component_update_version("-\tUpdate bar to 3.0").as_deref(),
+            Some("3.0")
+        );
+        assert!(is_url_only_line("-\thttps://example.com/release-notes"));
+        assert!(is_url_only_line("1.\thttps://example.com/release-notes"));
+        assert!(is_degenerate_bullet("1.\t"));
+        assert_eq!(
+            archive_bookkeeping_line("*\tAdd foo-2.0.tar.gz"),
+            vec![("added", "foo-2.0.tar.gz".to_string())]
+        );
+        for (body, needle) in [
+            (
+                "- Update to 2.0\n  * Fix a crash\n  +\tNested too deep",
+                "third-level",
+            ),
+            ("- Update to 2.0\n-\tFix a crash", "not nested"),
+            (
+                "- Update to 2.0\n  *\tAdd foo-2.0.tar.gz\n  *\tDrop foo-1.0.tar.gz",
+                "tarball add/drop",
+            ),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report.findings.iter().any(|f| f.message.contains(needle)),
+                "body {body:?} needle {needle:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // The duplicated short header after a tab marker is
+        // the same pair a space marker heads.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n*\tWed May 27 2026 Jane Packager",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("duplicated-header")),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]

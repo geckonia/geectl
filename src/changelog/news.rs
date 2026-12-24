@@ -576,19 +576,9 @@ fn heading_carries_body(line: &str, version: &str) -> bool {
         return false;
     }
     let stripped = line.trim_start_matches(['#', ' ', '\t']);
-    let rest = ["Version", "version", "Release", "release"]
-        .iter()
-        .find_map(|word| {
-            stripped
-                .strip_prefix(word)
-                .filter(|rest| rest.starts_with([' ', '\t']))
-                .map(|rest| rest.trim_start_matches([' ', '\t']))
-        })
-        .unwrap_or(stripped);
-    let rest = rest
-        .strip_prefix('v')
-        .or_else(|| rest.strip_prefix('['))
-        .unwrap_or(rest);
+    let rest = strip_version_word(stripped).unwrap_or(stripped);
+    let rest = strip_heading_version_prefix(rest);
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     let rest = rest.strip_prefix(version).unwrap_or(rest);
     // The remainder's words, digits and punctuation aside: a word
     // that is only date or version dressing (`Jan`, `2026`,
@@ -680,6 +670,40 @@ fn is_heading_dressing_word(word: &str) -> bool {
     )
 }
 
+/// The version text after a heading's `v` / `[` prefix, in
+/// either combination a bare heading carries (`v2.0`, `[2.0]`,
+/// `[v2.0]`) — and after the Version/Release word too
+/// (`Version v2.0`, `Version [v2.0]`), where the prefix was
+/// previously read only on the bare form.
+/// The text after a heading's Version/Release word, case
+/// aside, with whitespace or a colon after the word
+/// (`Version 2.0`, `VERSION\t2.0`, `Version: 2.0`).
+fn strip_version_word(text: &str) -> Option<&str> {
+    for word in ["version", "release"] {
+        let Some(head) = text.get(..word.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(word) {
+            continue;
+        }
+        let rest = &text[word.len()..];
+        if rest.starts_with([' ', '\t', ':']) {
+            return Some(
+                rest.trim_start_matches([' ', '\t'])
+                    .strip_prefix(':')
+                    .unwrap_or(rest.trim_start_matches([' ', '\t']))
+                    .trim_start_matches([' ', '\t']),
+            );
+        }
+    }
+    None
+}
+
+fn strip_heading_version_prefix(text: &str) -> &str {
+    let text = text.strip_prefix('[').unwrap_or(text);
+    text.strip_prefix(['v', 'V']).unwrap_or(text)
+}
+
 /// True when `stripped` (a line with leading `#`s and whitespace removed)
 /// is a heading for `version`. With an empty `version`, any
 /// version-like heading matches.
@@ -687,26 +711,20 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
     if stripped.is_empty() {
         return false;
     }
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     // `Version 2.0`, `version 2.0`, `Release 2.0`, each with the
     // same dressing a bare heading carries (`Version 2.0: ...`,
-    // `Version 2.0, January 2026`).
-    for word in ["Version", "version", "Release", "release"] {
-        if let Some(rest) = stripped
-            .strip_prefix(word)
-            .filter(|rest| rest.starts_with([' ', '\t']))
-            .map(|rest| rest.trim_start_matches([' ', '\t']))
-        {
-            if version.is_empty() {
-                return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
-            }
-            return version_with_dressing(rest, version);
+    // `Version 2.0, January 2026`) and the same `v` / `[` prefix
+    // (`Version v2.0`, `Version [2.0]`).
+    if let Some(rest) = strip_version_word(stripped) {
+        let rest = strip_heading_version_prefix(rest);
+        if version.is_empty() {
+            return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
         }
+        return version_with_dressing(rest, version);
     }
-    // `2.0`, `v2.0`, `2.0 (2026-01-01)`, `[2.0]`.
-    let candidate = stripped
-        .strip_prefix('v')
-        .or_else(|| stripped.strip_prefix('['))
-        .unwrap_or(stripped);
+    // `2.0`, `v2.0`, `2.0 (2026-01-01)`, `[2.0]`, `[v2.0]`.
+    let candidate = strip_heading_version_prefix(stripped);
     if version.is_empty() {
         // Any dotted version, not just any line starting with a
         // digit (`2026-01-01: ...` is a date, not a heading).
@@ -949,6 +967,32 @@ mod tests {
         assert!(!is_version_heading("2.1", "2.0"));
         assert!(!is_version_heading("Fix a crash", "2.0"));
         assert!(is_version_heading("3.0", ""));
+        // The `v` / `[` prefix a bare heading carries rides after
+        // the Version/Release word too.
+        for heading in [
+            "Version v2.0",
+            "Version [2.0]",
+            "Version [v2.0]",
+            "Release v2.0",
+            "version [v2.0]",
+            "[v2.0]",
+            "VERSION v2.0",
+            "Version: [2.0]",
+        ] {
+            assert!(is_version_heading(heading, "2.0"), "heading {heading:?}");
+        }
+        assert!(is_version_heading("Version v3.0", ""));
+        assert!(is_version_heading("Version [3.0]", ""));
+        assert!(!is_version_heading("Version v2.1", "2.0"));
+        assert!(!heading_carries_body("Version [v2.0]", "2.0"));
+        assert!(heading_carries_body("Version v2.0: Fix a crash", "2.0"));
+        let section = extract_version_section(
+            "Version v2.0\n\n- Fix a crash\n\nVersion v3.0\n\n- Future news\n",
+            "2.0",
+        )
+        .expect("Version v heading is a section");
+        assert!(section.contains("Fix a crash"), "section: {section}");
+        assert!(!section.contains("Future news"), "section: {section}");
         // A tab is heading whitespace wherever a space is: after
         // the hashes, after the Version word, and after the
         // version itself.
