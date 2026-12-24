@@ -100,7 +100,7 @@ jobs:
           components: rustfmt, clippy
           cache: "true"
           checks: check
-          check-args: --all-targets --features gen --locked
+          check-args: --workspace --all-targets --features gen --locked
       # Live Gitea tests (tests/gitea.rs) run in this job, against a
       # disposable Gitea container provisioned here. They are fast
       # (~20s end to end: a single prebuilt image), so they gate like
@@ -133,7 +133,7 @@ jobs:
         with:
           cache: "false"
           checks: test
-          test-args: --locked
+          test-args: --workspace --locked
           gen-bin: geectl-gen
           extra-test-args: |
             --lib http --features ureq/gzip
@@ -147,7 +147,7 @@ jobs:
         with:
           cache: "false"
           checks: fmt,clippy
-          clippy-args: --all-targets --features gen --locked -- -D warnings
+          clippy-args: --workspace --all-targets --features gen --locked -- -D warnings
       # Dependency policy as a gate in this job: licenses,
       # advisories, sources. The shared rust-deny action installs
       # the pinned upstream prebuilt cargo-deny binary,
@@ -193,8 +193,8 @@ jobs:
           # restore it, never spend the pool saving it.
           cache-restore-only: "true"
           checks: clippy,test
-          clippy-args: --all-targets --locked -- -D warnings
-          test-args: --locked
+          clippy-args: --workspace --all-targets --locked -- -D warnings
+          test-args: --workspace --locked
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
   # and enforced here. Matches rpmcrab's rust-msrv job (minus its RPM
@@ -219,7 +219,7 @@ jobs:
           cache: "true"
           cache-restore-only: "true"
           checks: check
-          check-args: --all-targets --locked
+          check-args: --workspace --all-targets --locked
 
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # Lint runs here as well: clippy is not platform-independent for
@@ -253,8 +253,8 @@ jobs:
           components: rustfmt, clippy
           cache: "true"
           checks: clippy,test
-          clippy-args: --all-targets --features gen --locked -- -D warnings
-          test-args: --locked
+          clippy-args: --workspace --all-targets --features gen --locked -- -D warnings
+          test-args: --workspace --locked
       - id: outcome
         if: always()
         env:
@@ -300,6 +300,6 @@ jobs:
           components: rustfmt, clippy
           cache: "true"
           checks: clippy,test
-          clippy-args: --all-targets --features gen --locked -- -D warnings
-          test-args: --locked
+          clippy-args: --workspace --all-targets --features gen --locked -- -D warnings
+          test-args: --workspace --locked
 

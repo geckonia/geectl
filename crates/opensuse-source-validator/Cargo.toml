@@ -1,0 +1,22 @@
+[package]
+name = "opensuse-source-validator"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Typed source-package validation for openSUSE packaging: spec model, changelog rules, and the validator registry"
+license = "Apache-2.0"
+repository = "https://github.com/scarabeusiv/geectl"
+readme = "README.md"
+
+[lib]
+name = "opensuse_source_validator"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "allow", priority = -1 }
