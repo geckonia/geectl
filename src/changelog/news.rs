@@ -670,11 +670,6 @@ fn is_heading_dressing_word(word: &str) -> bool {
     )
 }
 
-/// The version text after a heading's `v` / `[` prefix, in
-/// either combination a bare heading carries (`v2.0`, `[2.0]`,
-/// `[v2.0]`) — and after the Version/Release word too
-/// (`Version v2.0`, `Version [v2.0]`), where the prefix was
-/// previously read only on the bare form.
 /// The text after a heading's Version/Release word, case
 /// aside, with whitespace or a colon after the word
 /// (`Version 2.0`, `VERSION\t2.0`, `Version: 2.0`).
@@ -699,6 +694,10 @@ fn strip_version_word(text: &str) -> Option<&str> {
     None
 }
 
+/// The version text after a heading's `v` / `[` prefix, in
+/// either combination (`v2.0`, `[2.0]`, `[v2.0]`), bare or
+/// after the Version/Release word (`Version v2.0`,
+/// `Version [v2.0]`).
 fn strip_heading_version_prefix(text: &str) -> &str {
     let text = text.strip_prefix('[').unwrap_or(text);
     text.strip_prefix(['v', 'V']).unwrap_or(text)
