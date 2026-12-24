@@ -222,14 +222,21 @@ fn tar_archive_arg(tarball: &Path) -> String {
 fn tar_list(tarball: &Path, deadline: std::time::Instant) -> Result<Vec<String>, NewsError> {
     let output = run_tar(&["-tf", &tar_archive_arg(tarball)], deadline)?;
     if !output.status.success() {
-        return Err(NewsError::Unreadable(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(NewsError::Unreadable(tar_stderr_detail(&output.stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_string)
         .collect())
+}
+
+/// A failed `tar` invocation's stderr as an error detail: one
+/// flattened line with terminal controls stripped. Stderr names
+/// archive members, so it is attacker-influenced, and it is
+/// multi-line by nature — raw, it injects lines and escapes
+/// into whatever single-line slot reports the error.
+fn tar_stderr_detail(stderr: &[u8]) -> String {
+    flatten_one_line(String::from_utf8_lossy(stderr).trim())
 }
 
 /// Extract one member of a tarball to a string, under the
@@ -244,9 +251,7 @@ fn tar_extract(
     // member starting with `-` would be parsed as a flag.
     let output = run_tar(&["-xOf", &tar_archive_arg(tarball), "--", member], deadline)?;
     if !output.status.success() {
-        return Err(NewsError::Unreadable(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(NewsError::Unreadable(tar_stderr_detail(&output.stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -454,22 +459,30 @@ fn extract_news_section_budgeted(
 /// headings has no attributable section.
 fn extract_version_section(text: &str, version: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
+    // Heading judgement reads control-stripped lines, like the
+    // generator renders them: an escape-wrapped heading is still
+    // the heading, and escape letters are never body text. The
+    // section text itself keeps the original lines.
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|line| strip_terminal_controls(line))
+        .collect();
     let is_heading = |line: &str| -> bool {
         let stripped = line.trim_start_matches(['#', ' ']);
         is_version_heading(stripped, version)
     };
-    let start = lines.iter().position(|line| is_heading(line))?;
+    let start = cleaned.iter().position(|line| is_heading(line))?;
     // The section heading's level: a section ends at a heading of
     // equal or higher level (fewer or equal `#`s). Deeper subheadings
     // (`### Added` under `## 2.0`) stay inside the section. An
     // underline-style heading counts as level 1.
-    let section_level = lines[start]
+    let section_level = cleaned[start]
         .chars()
         .take_while(|c| *c == '#')
         .count()
         .max(1);
     let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start + 1) {
+    for (i, line) in cleaned.iter().enumerate().skip(start + 1) {
         // A new section starts at a version heading for another
         // version (at any level), or at a markdown heading of equal
         // or higher level than the section heading.
@@ -540,15 +553,22 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
 /// True when a section heading line carries body text past the
 /// version itself (`2.0: Fix a crash`): the generator renders a
 /// non-`#` heading line as a bullet, so that text is the body.
-/// A `#` heading is skipped by the generator and never counts;
-/// a pure heading (`Version 2.0`, `2.0 (2026-01-01)`) has no
-/// alphabetic remainder once the version, date, and punctuation
-/// are removed.
+/// A `#` heading is skipped by the generator and never counts.
+/// A pure heading has no remainder once the version and its
+/// dressing are removed: terminal escapes (stripped first, as
+/// the generator strips them), a date in any spelling
+/// (`2.0 (2026-01-01)`, `Version 2.0 - January 2026`,
+/// `2.0, released 1st January 2026`), a prerelease suffix
+/// (`2.0-rc1`), or the version repeated (`2.0 (version 2.0)`).
+/// Only date and version words are discounted, so a summary
+/// riding on the heading (`2.0 (Jan 2026): Fix a crash`,
+/// `2.0: January fixes`) still counts as body.
 fn heading_carries_body(line: &str, version: &str) -> bool {
+    let line = strip_terminal_controls(line);
     if line.trim_start().starts_with('#') {
         return false;
     }
-    let stripped = line.trim_start_matches(['#', ' ']);
+    let stripped = line.trim_start_matches(['#', ' ', '\t']);
     let rest = ["Version ", "version ", "Release ", "release "]
         .iter()
         .find_map(|prefix| stripped.strip_prefix(prefix))
@@ -558,7 +578,40 @@ fn heading_carries_body(line: &str, version: &str) -> bool {
         .or_else(|| rest.strip_prefix('['))
         .unwrap_or(rest);
     let rest = rest.strip_prefix(version).unwrap_or(rest);
-    rest.chars().any(|c| c.is_alphabetic())
+    // The remainder's words, digits and punctuation aside: a word
+    // that is only date or version dressing (`Jan`, `2026`,
+    // `1st`, `rc1`, `released`) is not body; any other word is.
+    rest.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let core = token
+                .trim_matches(|c: char| c.is_ascii_digit())
+                .to_lowercase();
+            !core.is_empty() && !is_heading_dressing_word(&core)
+        })
+}
+
+/// A word that dresses a pure version heading without carrying
+/// body: a month or weekday name, a date ordinal or clock mark,
+/// or a version qualifier. Compared lowercased, digits already
+/// trimmed (`rc1` arrives as `rc`, `1st` as `st`).
+fn is_heading_dressing_word(word: &str) -> bool {
+    matches!(
+        word,
+        // Months, full and abbreviated.
+        "january" | "jan" | "february" | "feb" | "march" | "mar" | "april" | "apr"
+            | "may" | "june" | "jun" | "july" | "jul" | "august" | "aug" | "september"
+            | "sep" | "sept" | "october" | "oct" | "november" | "nov" | "december" | "dec"
+            // Weekdays, full and abbreviated.
+            | "monday" | "mon" | "tuesday" | "tue" | "tues" | "wednesday" | "wed"
+            | "thursday" | "thu" | "thur" | "thurs" | "friday" | "fri" | "saturday"
+            | "sat" | "sunday" | "sun"
+            // Date dressing.
+            | "st" | "nd" | "rd" | "th" | "of" | "am" | "pm" | "utc" | "gmt"
+            // Version dressing.
+            | "version" | "release" | "released" | "v" | "alpha" | "beta" | "rc" | "pre"
+            | "preview" | "dev" | "snapshot" | "final" | "stable" | "build"
+    )
 }
 
 /// True when `stripped` (a line with leading `#`s and space removed)
@@ -568,13 +621,15 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
     if stripped.is_empty() {
         return false;
     }
-    // `Version 2.0`, `version 2.0`, `Release 2.0`.
+    // `Version 2.0`, `version 2.0`, `Release 2.0`, each with the
+    // same dressing a bare heading carries (`Version 2.0: ...`,
+    // `Version 2.0, January 2026`).
     for prefix in ["Version ", "version ", "Release ", "release "] {
         if let Some(rest) = stripped.strip_prefix(prefix) {
             if version.is_empty() {
                 return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
             }
-            return rest == version || rest.starts_with(&format!("{version} "));
+            return version_with_dressing(rest, version);
         }
     }
     // `2.0`, `v2.0`, `2.0 (2026-01-01)`, `[2.0]`.
@@ -604,12 +659,20 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
         }
         return seen_dot && seen_digit_after_dot;
     }
-    candidate == version
-        || candidate.starts_with(&format!("{version} "))
-        || candidate.starts_with(&format!("{version}("))
-        || candidate.starts_with(&format!("{version}]"))
-        || candidate.starts_with(&format!("{version}:"))
-        || candidate.starts_with(&format!("{version}-"))
+    version_with_dressing(candidate, version)
+}
+
+/// `text` is `version` alone or `version` followed by heading
+/// dressing: a space, bracket, colon, dash, or comma (`2.0`,
+/// `2.0 (2026-01-01)`, `[2.0]`, `2.0: Fix`, `2.0-rc1`,
+/// `2.0, January 2026`). A digit or dot straight after the
+/// version is a longer version (`2.01`, `2.0.1`), never this one.
+fn version_with_dressing(text: &str, version: &str) -> bool {
+    match text.strip_prefix(version) {
+        Some("") => true,
+        Some(rest) => rest.starts_with([' ', '(', ']', ':', '-', ',']),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +747,80 @@ mod tests {
         assert!(section.contains("Add a feature"));
         assert!(!section.contains("Old news"));
         assert!(!section.contains("Future news"));
+    }
+
+    #[test]
+    fn pure_heading_with_date_version_suffix_or_escapes_has_no_body() {
+        // A heading alone is no section, whatever pure-heading
+        // dressing it carries: a month-name date, a prerelease
+        // version suffix, a repeated version, or terminal escapes
+        // around the date. The alphabetic remainder test read the
+        // month, the suffix, and the escape letters as body text,
+        // so the empty section blocked a later candidate.
+        for heading in [
+            "2.0 (2026-01-01)",
+            "2.0 (Jan 1, 2026)",
+            "Version 2.0 - January 2026",
+            "2.0, released 1st January 2026",
+            "2.0-rc1",
+            "2.0 (version 2.0)",
+            "2.0 \u{1b}[31m(2026-01-01)\u{1b}[0m",
+            "\u{1b}[31m2.0\u{1b}[0m (Jan 1, 2026)",
+        ] {
+            assert!(
+                extract_version_section(&format!("{heading}\n"), "2.0").is_none(),
+                "heading {heading:?} alone is no section"
+            );
+            // The same heading above real body is a section.
+            let section = extract_version_section(&format!("{heading}\n\n- Fix a crash\n"), "2.0")
+                .unwrap_or_else(|| panic!("heading {heading:?} with body is a section"));
+            assert!(section.contains("Fix a crash"), "section: {section}");
+        }
+        // A heading carrying its summary inline is body, date or
+        // not: only the date/version words are discounted.
+        for heading in [
+            "2.0: Fix a crash",
+            "2.0 (Jan 2026): Fix a crash",
+            "2.0: January fixes",
+        ] {
+            assert!(
+                extract_version_section(&format!("{heading}\n"), "2.0").is_some(),
+                "heading {heading:?} carries its body"
+            );
+        }
+    }
+
+    #[test]
+    fn tar_failure_detail_is_one_flattened_line() {
+        // `tar` stderr is attacker-influenced (member names ride
+        // in it) and multi-line: the error detail must flatten to
+        // one line with terminal controls stripped, like every
+        // other untrusted string in an error slot.
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-tar-stderr");
+        std::fs::write(dir.0.join("foo-2.0.tar.gz"), b"not a tarball at all").unwrap();
+        let err = tar_list(
+            &dir.0.join("foo-2.0.tar.gz"),
+            std::time::Instant::now() + TAR_TIMEOUT,
+        )
+        .expect_err("a garbage archive fails to list");
+        let NewsError::Unreadable(detail) = err else {
+            panic!("expected Unreadable, got {err:?}");
+        };
+        assert!(
+            !detail.contains('\n') && !detail.contains('\u{1b}'),
+            "detail is one flattened line: {detail:?}"
+        );
+        assert_eq!(
+            tar_stderr_detail(b"tar: bad\n\x1b[31msecond line\x1b[0m\n"),
+            "tar: bad \u{2026}second line\u{2026}"
+        );
     }
 
     #[test]
