@@ -119,7 +119,9 @@ fn specless_directory_refuses() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-#[cfg(unix)]
+// APFS rejects a non-UTF-8 name at creation (EILSEQ), so this
+// behaviour cannot be exercised on macOS at all.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_parent_directory_works_positional_and_base() {
     use std::ffi::OsString;
