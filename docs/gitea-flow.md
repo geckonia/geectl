@@ -1,6 +1,6 @@
 # Gitea flow: branch, build, merge, forward
 
-Issue: https://github.com/scarabeusiv/geectl/issues/23 — the git vs OBS workflow as one flow.
+Issue: https://github.com/geckonia/geectl/issues/23 — the git vs OBS workflow as one flow.
 
 ## Factory
 

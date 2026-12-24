@@ -1,6 +1,6 @@
 # Live chroot tests: the preserved-root chroot tests in
 # tests/local_build_live.rs, from
-# https://github.com/scarabeusiv/geectl/pull/620.
+# https://github.com/geckonia/geectl/pull/620.
 #
 # A minimal hello spec builds green against Leap 16.0, and build_chroot
 # enters the actual preserved root; a failing hello spec

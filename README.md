@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/scarabeusiv/geectl/main/docs/assets/logo.svg"
+<img src="https://raw.githubusercontent.com/geckonia/geectl/main/docs/assets/logo.svg"
      align="right" width="130" alt="geectl logo">
 
 # geectl
@@ -18,9 +18,9 @@ See [docs/cli.md](docs/cli.md) for the command reference with real
 See [docs/git-flow.md](docs/git-flow.md) for the flow diagrams and
 command sequences.
 
-[![test](https://github.com/scarabeusiv/geectl/actions/workflows/test.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/test.yml)
-[![freshness](https://github.com/scarabeusiv/geectl/actions/workflows/freshness.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/freshness.yml)
-[![CodeQL](https://github.com/scarabeusiv/geectl/actions/workflows/codeql.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/codeql.yml)
+[![test](https://github.com/geckonia/geectl/actions/workflows/test.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/test.yml)
+[![freshness](https://github.com/geckonia/geectl/actions/workflows/freshness.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/freshness.yml)
+[![CodeQL](https://github.com/geckonia/geectl/actions/workflows/codeql.yml/badge.svg)](https://github.com/geckonia/geectl/actions/workflows/codeql.yml)
 
 ## Scope gate
 

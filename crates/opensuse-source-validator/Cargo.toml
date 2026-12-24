@@ -5,7 +5,10 @@ edition = "2024"
 rust-version = "1.100.1"
 description = "Typed source-package validation for openSUSE packaging: changelog rules and the validator registry over the opensuse-spec-model spec model"
 license = "Apache-2.0"
-repository = "https://github.com/scarabeusiv/geectl"
+repository = "https://github.com/geckonia/geectl"
+documentation = "https://docs.rs/opensuse-source-validator"
+keywords = ["opensuse", "rpm", "packaging", "validator", "lint"]
+categories = ["parsing", "command-line-utilities"]
 readme = "README.md"
 
 [lib]

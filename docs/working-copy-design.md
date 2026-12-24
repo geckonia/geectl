@@ -1,8 +1,8 @@
 # geectl working-copy layer — design
 
-Issue: https://github.com/scarabeusiv/geectl/issues/17
+Issue: https://github.com/geckonia/geectl/issues/17
 Status: implemented.
-Depends on: https://github.com/scarabeusiv/geectl/issues/20 (Gitea ops surface), https://github.com/scarabeusiv/geectl/issues/112 (unified pull-request surface), https://github.com/scarabeusiv/geectl/issues/19 (services layer), https://github.com/scarabeusiv/geectl/issues/153 (changelog layer).
+Depends on: https://github.com/geckonia/geectl/issues/20 (Gitea ops surface), https://github.com/geckonia/geectl/issues/112 (unified pull-request surface), https://github.com/geckonia/geectl/issues/19 (services layer), https://github.com/geckonia/geectl/issues/153 (changelog layer).
 
 ## The layer, up front
 
