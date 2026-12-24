@@ -130,5 +130,5 @@ gen = ["dep:clap_complete", "dep:clap_mangen"]
 # Resolver 3: resolution prefers rust-version-compatible versions.
 [workspace]
 resolver = "3"
-members = [".", "crates/opensuse-source-validator"]
+members = [".", "crates/opensuse-source-validator", "crates/opensuse-spec-model"]
 default-members = ["."]
