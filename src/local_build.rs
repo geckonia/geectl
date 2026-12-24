@@ -35857,10 +35857,27 @@ exit 0
             assert!(vertical.shell_root_inputs(&record.root_path).is_err());
             // A privileged build refuses before the container
             // starts: the engine would build in the link target.
+            // On macOS the privileged shape itself is refused in
+            // validation, before `.mount` is ever judged, so the
+            // refusal names the platform instead — either way the
+            // build never runs through the link.
             let mut privileged_req = req.clone();
             privileged_req.privileged = true;
             let err = vertical.build(&privileged_req).unwrap_err();
+            #[cfg(not(target_os = "macos"))]
             assert!(err.to_string().contains(".mount"), "got: {err}");
+            #[cfg(target_os = "macos")]
+            assert!(
+                err.to_string().contains("--privileged is refused on macOS"),
+                "got: {err}"
+            );
+            assert_eq!(
+                fs::read_dir(victim.join(".build.packages"))
+                    .unwrap()
+                    .count(),
+                0,
+                "nothing synced through the .mount link"
+            );
         }
 
         #[test]
