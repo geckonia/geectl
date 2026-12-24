@@ -244,13 +244,12 @@ struct Checker<'a> {
     /// decision steps, so a signal during a lookup stops it at the
     /// next step instead of waiting for the whole decision.
     interrupted: &'a AtomicBool,
-    /// Whether a listing 404 at a revision fails closed: only the
-    /// new decline-carried API preserves a missing historical
-    /// listing as an error. Forward-check keeps the legacy
-    /// behavior — a missing historical listing falls back to the
-    /// package meta: the meta still naming the package fails
-    /// closed as hidden, a meta 404 (or no credentials) reads as
-    /// absent, so the revision did not carry.
+    /// Whether a listing 404 at a revision fails closed: only the new
+    /// decline-carried API preserves a missing historical listing as an
+    /// error. Forward-check keeps the legacy behavior — a missing
+    /// historical listing falls back to the package meta: the meta
+    /// still naming the package fails closed as hidden, a meta 404
+    /// reads as absent, so the revision did not carry.
     missing_historical_listing_fails_closed: bool,
 }
 
@@ -1217,24 +1216,22 @@ impl<'a> Checker<'a> {
     }
 
     /// (srcmd5, files) of a package, expanded, at a revision: the
-    /// listing's file set with `_link` resolved by hand — the
-    /// target's listing at the pin, local files overlaying it —
-    /// up to five links deep. A missing link attribute defaults
-    /// to the linking package's own project/package, hop by hop;
-    /// a `<branch/>` link with a `baserev` merges three ways
-    /// against the target at `baserev`, and an unreadable base
-    /// listing fails the expansion instead of guessing. `None`
-    /// when the package is absent: a 404 on the listing, with
-    /// the meta agreeing it is gone. A package the meta still
-    /// names is hidden, not gone, and fails closed instead of
-    /// reading as absent. A 404 on a listing read at a revision takes the same
-    /// metadata fallback in forward-check: the meta still naming
-    /// the package fails closed as hidden, a meta 404 (or no
-    /// credentials) reads as absent, so the revision did not
-    /// carry. Only the new decline-carried API preserves the
-    /// missing historical listing as an error instead, since the
-    /// revision has no listing, which says nothing about whether
-    /// the package exists now.
+    /// listing's file set with `_link` resolved by hand — the target's
+    /// listing at the pin, local files overlaying it — up to five links
+    /// deep. A missing link attribute defaults to the linking package's
+    /// own project/package, hop by hop; a `<branch/>` link with a
+    /// `baserev` merges three ways against the target at `baserev`, and
+    /// an unreadable base listing fails the expansion instead of
+    /// guessing. `None` when the package is absent: a 404 on the
+    /// listing, with the meta agreeing it is gone. A package the meta
+    /// still names is hidden, not gone, and fails closed instead of
+    /// reading as absent. A 404 on a listing read at a revision takes
+    /// the same metadata fallback in forward-check: the meta still
+    /// naming the package fails closed as hidden, a meta 404 reads as
+    /// absent, so the revision did not carry. Only the new
+    /// decline-carried API preserves the missing historical listing as
+    /// an error instead, since the revision has no listing, which says
+    /// nothing about whether the package exists now.
     fn expanded_tree(
         &self,
         project: &str,

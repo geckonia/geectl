@@ -4231,19 +4231,16 @@ impl<'a> ObsClient<'a> {
         Ok(extract_spec_version(&spec))
     }
 
-    /// Return the package's Version in every still-supported
-    /// product ([`SUPPORTED_PRODUCTS`]), in list order: the version
-    /// matrix a CVE triage or an update decision reads before
-    /// judging whether a fix has landed everywhere. The reads keep
-    /// the client's credentials, so a hidden package reads when
-    /// credentials are held; without them the call fails closed
-    /// with MissingCredentials before any read. A product that
-    /// does not carry the package, or a spec that carries no
-    /// Version, reads as absent. Any other failure fails the whole
-    /// call:
-    /// a partial matrix must never read as a complete one. A spec
-    /// that kept its old name after a rename is found by listing
-    /// the package (see [`Self::renamed_spec_version`]).
+    /// Return the package's Version in every still-supported product
+    /// ([`SUPPORTED_PRODUCTS`]), in list order: the version matrix a
+    /// CVE triage or an update decision reads before judging whether a
+    /// fix has landed everywhere. The reads carry the client's
+    /// validated credentials, so a hidden package reads. A product that
+    /// does not carry the package, or a spec that carries no Version,
+    /// reads as absent. Any other failure fails the whole call: a
+    /// partial matrix must never read as a complete one. A spec that
+    /// kept its old name after a rename is found by listing the package
+    /// (see [`Self::renamed_spec_version`]).
     pub fn package_versions(&self, package: &str) -> Result<Vec<ProductVersion>, GeectlError> {
         validate_obs_names(&[("package", package)])?;
         let spec_file = format!("{package}.spec");
@@ -4262,18 +4259,17 @@ impl<'a> ObsClient<'a> {
         Ok(versions)
     }
 
-    /// The Version of the single `.spec` a package carries under a
-    /// name other than `{package}.spec` — the spec kept its old name
-    /// after a rename — or None when the product does not carry the
-    /// package or the package carries no spec. The listing and the
-    /// read are link-expanded and keep the client's credentials, so
-    /// a renamed spec behind a link reads, and a hidden package
-    /// reads when credentials are held. Several `.spec` files name
-    /// no single version, so that fails the call instead of guessing
-    /// one; a listed spec that 404s on the read is a stale listing
-    /// and fails too. A 404 listing is a missing package — unless
-    /// the product itself is gone for this caller, which fails the
-    /// call instead of reading as an absent package.
+    /// The Version of the single `.spec` a package carries under a name
+    /// other than `{package}.spec` — the spec kept its old name after a
+    /// rename — or None when the product does not carry the package or
+    /// the package carries no spec. The listing and the read are
+    /// link-expanded and keep the client's credentials, so a renamed
+    /// spec behind a link reads, and a hidden package reads. Several
+    /// `.spec` files name no single version, so that fails the call
+    /// instead of guessing one; a listed spec that 404s on the read is
+    /// a stale listing and fails too. A 404 listing is a missing
+    /// package — unless the product itself is gone for this caller,
+    /// which fails the call instead of reading as an absent package.
     fn renamed_spec_version(
         &self,
         product: &str,
@@ -4349,10 +4345,10 @@ impl<'a> ObsClient<'a> {
     /// server-side cleanup never reaches: a superseded request's
     /// branch, a declined request's branch, and any branch whose
     /// request was filed without the cleanup attribute. Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. Takes the caller's [`DryRun`]: in dry-run the delete
-    /// is recorded in the plan and nothing is deleted, so a dry-run
-    /// caller cannot mutate the server by invoking this directly.
+    /// credentials (validated at client construction). Takes the
+    /// caller's [`DryRun`]: in dry-run the delete is recorded in the
+    /// plan and nothing is deleted, so a dry-run caller cannot mutate
+    /// the server by invoking this directly.
     ///
     /// The delete is refused while requests in `new`, `review`, or
     /// `declined` state involve the package as a submit source or
@@ -4492,11 +4488,10 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<bool, GeectlError> {
         validate_obs_names(&[("project", project)])?;
-        // The dry-run guard: in dry-run the creation is recorded in
-        // the plan and nothing is created. The CLI resolves
-        // credentials before calling this; the plan itself reads no
-        // server. Without this, a dry-run caller invoking create
-        // directly would mutate the server.
+        // The dry-run guard: in dry-run the creation is recorded in the
+        // plan and nothing is created. The plan itself reads no server.
+        // Without this, a dry-run caller invoking create directly would
+        // mutate the server.
         Ok(dry_run.allow(&format!(
             "create project {project}{}",
             create_title_description_suffix(title, description)
@@ -4504,11 +4499,10 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Create project `project` on OBS (`PUT /source/<project>/_meta`)
-    /// with the given title and description. Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the creation is recorded in the plan and nothing is
-    /// created — the CLI resolves credentials before calling this,
-    /// and the plan itself reads no server.
+    /// with the given title and description. Requires credentials
+    /// (validated at client construction). In dry-run the creation is
+    /// recorded in the plan and nothing is created — the plan itself
+    /// reads no server.
     ///
     /// An agent creates a branch project before filing a submit
     /// request — a fresh project per update, so the accepted branch
@@ -4627,11 +4621,10 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<bool, GeectlError> {
         validate_project_package(project, package)?;
-        // The dry-run guard: in dry-run the creation is recorded in
-        // the plan and nothing is created. The CLI resolves
-        // credentials before calling this; the plan itself reads no
-        // server. Without this, a dry-run caller invoking create
-        // directly would mutate the server.
+        // The dry-run guard: in dry-run the creation is recorded in the
+        // plan and nothing is created. The plan itself reads no server.
+        // Without this, a dry-run caller invoking create directly would
+        // mutate the server.
         Ok(dry_run.allow(&format!(
             "create package {project}/{package}{}",
             create_title_description_suffix(title, description)
@@ -4640,9 +4633,9 @@ impl<'a> ObsClient<'a> {
 
     /// Create package `package` in project `project` on OBS (`PUT
     /// /source/<project>/<package>/_meta`) with the given title and
-    /// description. Requires credentials; without them the call fails
-    /// loudly before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the guard answers before the method's internal credentials check, like `delete_package`.
+    /// description. Requires credentials (validated at client
+    /// construction). In dry-run the creation is recorded in the plan
+    /// and nothing is created.
     ///
     /// An agent creates the package it submits from — the branch
     /// package — so package creation belongs in the library next to
@@ -4690,12 +4683,12 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Upload file `filename` with `content` into package `package`
-    /// in project `project` on OBS (`PUT
-    /// /source/<project>/<package>/<filename>`). Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the upload is recorded in the plan and nothing is
-    /// uploaded — the guard refuses up front, before the plan (see
+    /// Upload file `filename` with `content` into package `package` in
+    /// project `project` on OBS (`PUT
+    /// /source/<project>/<package>/<filename>`). Requires credentials
+    /// (validated at client construction). In dry-run the upload is
+    /// recorded in the plan and nothing is uploaded — the guard refuses
+    /// up front, before the plan (see
     /// [`refuse_maintained_product_target`]) — and the result is
     /// `None`, like `SrFiling::file` in dry-run.
     ///
@@ -4737,9 +4730,8 @@ impl<'a> ObsClient<'a> {
         // `--force` bypasses it.
         refuse_devel_project_target(self, project, package, "upload-file", bypass)?;
         // The dry-run guard: in dry-run the upload is recorded in the
-        // plan and nothing is uploaded — not even the credentials
-        // check runs. Without this, a dry-run caller invoking upload
-        // directly would mutate the server.
+        // plan and nothing is uploaded — Without this, a dry-run caller
+        // invoking upload directly would mutate the server.
         if !dry_run.allow(&format!(
             "upload file {project}/{package}/{filename}{} (unverified: dry-run does not check the package exists)",
             plan_bypass_suffix(bypass)
@@ -4795,18 +4787,17 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Upload file `filename` with binary `content` into package
-    /// `package` in project `project`, without the guards: an
-    /// internal step — the cross-instance copy uploads each file
-    /// after its top-level guards already cleared the same
-    /// (project, package) with the same force — not a public
-    /// operation, so the caller owns the guards. Same dry-run
-    /// guard, credentials check, and revision-document success
-    /// as [`ObsClient::upload_file_bytes`], minus the two guard
-    /// reads: without this the copy would re-run both guards per
-    /// file, N+1 attribute lookups for one copy. The filename is
-    /// validated here — a listing entry such as `_meta` must never
-    /// reach the PUT — while the project and package names are the
-    /// caller's, already validated.
+    /// `package` in project `project`, without the guards: an internal
+    /// step — the cross-instance copy uploads each file after its
+    /// top-level guards already cleared the same (project, package)
+    /// with the same force — not a public operation, so the caller owns
+    /// the guards. Same dry-run guard and revision-document success as
+    /// [`ObsClient::upload_file_bytes`], minus the two guard reads:
+    /// without this the copy would re-run both guards per file, N+1
+    /// attribute lookups for one copy. The filename is validated here —
+    /// a listing entry such as `_meta` must never reach the PUT — while
+    /// the project and package names are the caller's, already
+    /// validated.
     pub(crate) fn upload_file_bytes_unchecked(
         &self,
         project: &str,
@@ -4822,9 +4813,8 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS filename: {filename:?}"),
             ));
         }
-        // plan and nothing is uploaded — not even the credentials
-        // check runs. Without this, a dry-run caller invoking upload
-        // directly would mutate the server.
+        // plan and nothing is uploaded — Without this, a dry-run caller
+        // invoking upload directly would mutate the server.
         if !dry_run.allow(&format!(
             "upload file {project}/{package}/{filename}{} (unverified: dry-run does not check the package exists)",
             plan_bypass_suffix(bypass)
@@ -4887,9 +4877,8 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The shared staged-PUT: validation, the dry-run guard, the
-    /// credentials check, the `?rev=repository` PUT, and the staged
-    /// answer check. The caller supplies only the PUT itself (text
-    /// or bytes).
+    /// `?rev=repository` PUT, and the staged answer check. The caller
+    /// supplies only the PUT itself (text or bytes).
     fn put_file_staged_inner(
         &self,
         project: &str,
@@ -4906,9 +4895,8 @@ impl<'a> ObsClient<'a> {
             ));
         }
         // The dry-run guard: in dry-run the stage is recorded in the
-        // plan and nothing is staged — not even the credentials
-        // check runs. Without this, a dry-run caller invoking the
-        // stage directly would mutate the server.
+        // plan and nothing is staged — Without this, a dry-run caller
+        // invoking the stage directly would mutate the server.
         if !dry_run.allow(&format!(
             "stage file {project}/{package}/{filename} (rev=repository)"
         )) {
@@ -4964,24 +4952,21 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The dry-run guard answers before the method's internal
-        // credentials check: in dry-run the call is recorded in the
+        // The dry-run guard: in dry-run the call is recorded in the
         // plan and nothing is sent.
         if !dry_run.allow(&format!("commit file list for {project}/{package}")) {
             return Ok(None);
         }
-        // Authentication is checked independently of the recorded
-        // username: an explicit file-list user names the commit, it
-        // does not authenticate it - without usable HTTP credentials
-        // the POST would go out unauthenticated.
-        // The credential username, before the file-list user
-        // override: the override only picks which username
-        // names the commit; authentication is the validated
-        // credentials the client was constructed with. A
-        // Bearer token authenticates but names no user, so it
-        // resolves to no username here and the ConfigError
-        // below fires only when no explicit file-list user
-        // names the commit either.
+        // The recorded username is independent of authentication: an
+        // explicit file-list user names the commit, it does not
+        // authenticate it — the client's validated credentials
+        // authenticate the POST. The credential username, before the
+        // file-list user override: the override only picks which
+        // username names the commit; authentication is the validated
+        // credentials the client was constructed with. A Bearer token
+        // authenticates but names no user, so it resolves to no
+        // username here and the ConfigError below fires only when no
+        // explicit file-list user names the commit either.
         let credential_username = self.credentials.username().map(str::to_string);
         // The explicit file-list user names the commit; otherwise
         // the credential username does. A Bearer token with no
@@ -5093,14 +5078,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the files of package `package` in project `project` at
-    /// revision `rev` (`GET /source/<project>/<package>?rev=…`):
-    /// the revision-carrying form of
-    /// [`ObsClient::directory_listing`], for reading a pinned base.
-    /// `None` reads the latest revision. Returns the listing plus
-    /// the revision triple (`rev`, `vrev`, `srcmd5`) from the same
-    /// body, so the caller pins the base without a second read.
-    /// Requires credentials; without them the read fails before
-    /// any request.
+    /// revision `rev` (`GET /source/<project>/<package>?rev=…`): the
+    /// revision-carrying form of [`ObsClient::directory_listing`], for
+    /// reading a pinned base. `None` reads the latest revision. Returns
+    /// the listing plus the revision triple (`rev`, `vrev`, `srcmd5`)
+    /// from the same body, so the caller pins the base without a second
+    /// read. Requires credentials (validated at client construction).
     pub(crate) fn directory_listing_rev(
         &self,
         project: &str,
@@ -5287,16 +5270,15 @@ impl<'a> ObsClient<'a> {
         parse_directory(&body)
     }
 
-    /// Read file `file` of package `package` in project `project`
-    /// (`GET /source/<project>/<package>/<file>`), optionally
-    /// at revision `rev` (`?rev=N` for a number, `?rev=<srcmd5>` for
-    /// the revision carrying that hash — the backend resolves the
-    /// hash). Requires credentials; without them the read fails
-    /// before any request. A missing file is an
-    /// error, never an empty string. A `.changes` file transcodes
-    /// instead of failing on legacy bytes, a `.spec` file reads
-    /// lossy; any other file stays strict and refuses invalid
-    /// UTF-8 with [`ErrorKind::UndecodableContent`] naming the file.
+    /// Read file `file` of package `package` in project `project` (`GET
+    /// /source/<project>/<package>/<file>`), optionally at revision
+    /// `rev` (`?rev=N` for a number, `?rev=<srcmd5>` for the revision
+    /// carrying that hash — the backend resolves the hash). Requires
+    /// credentials (validated at client construction). A missing file
+    /// is an error, never an empty string. A `.changes` file transcodes
+    /// instead of failing on legacy bytes, a `.spec` file reads lossy;
+    /// any other file stays strict and refuses invalid UTF-8 with
+    /// [`ErrorKind::UndecodableContent`] naming the file.
     pub fn cat(
         &self,
         project: &str,
@@ -5526,21 +5508,21 @@ impl<'a> ObsClient<'a> {
         self.cat_text(&url, project, package, file, &self.credentials)
     }
 
-    /// Read file `file` of package `package` in project `project`
-    /// with the link expanded (`GET
-    /// /source/<project>/<package>/<file>?expand=1[&rev=...]`): the text
-    /// counterpart of
+    /// Read file `file` of package `package` in project `project` with
+    /// the link expanded (`GET
+    /// /source/<project>/<package>/<file>?expand=1[&rev=...]`): the
+    /// text counterpart of
     /// [`ObsClient::download_source_expanded_to_file`], for reading a
     /// file of the effective file set — a linked package's spec lives
     /// in its link target, and the plain file routes 404 on the link
-    /// path. Requires credentials; without them the read fails
-    /// before any request. Same validation and `?rev=` forms as [`ObsClient::cat`]:
-    /// a revision number or a srcmd5 ([`RevisionSpec`]), passed
-    /// verbatim; a git SHA is refused, never sent as `?rev=`. A
-    /// missing file is an error, never an empty string. A `.changes`
-    /// file transcodes instead of failing on legacy bytes; a `.spec`
-    /// file lossy-decodes, like the plain read — the two reads agree
-    /// on the same bytes; any other file stays strict.
+    /// path. Requires credentials (validated at client construction).
+    /// Same validation and `?rev=` forms as [`ObsClient::cat`]: a
+    /// revision number or a srcmd5 ([`RevisionSpec`]), passed verbatim;
+    /// a git SHA is refused, never sent as `?rev=`. A missing file is
+    /// an error, never an empty string. A `.changes` file transcodes
+    /// instead of failing on legacy bytes; a `.spec` file
+    /// lossy-decodes, like the plain read — the two reads agree on the
+    /// same bytes; any other file stays strict.
     pub(crate) fn cat_expanded(
         &self,
         project: &str,
@@ -5992,15 +5974,14 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Read the meta of project `project` with the client's
-    /// credentials (`GET /source/<project>/_meta`). A 404 here
-    /// means the project really is missing for this caller: the
-    /// read answers 404 for a project that exists but is hidden
-    /// (access-disabled) only when the caller cannot see it, so a
-    /// create-if-missing caller never PUTs bare meta over it. The
-    /// response is the full meta, including the `<scmsync>`
-    /// element when the project is git-backed. Requires credentials;
-    /// without them the read fails before any request.
+    /// Read the meta of project `project` with the client's credentials
+    /// (`GET /source/<project>/_meta`). A 404 here means the project
+    /// really is missing for this caller: the read answers 404 for a
+    /// project that exists but is hidden (access-disabled) only when
+    /// the caller cannot see it, so a create-if-missing caller never
+    /// PUTs bare meta over it. The response is the full meta, including
+    /// the `<scmsync>` element when the project is git-backed. Requires
+    /// credentials (validated at client construction).
     pub fn project_meta(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
         validate_obs_names(&[("project", project)])?;
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
@@ -6008,17 +5989,15 @@ impl<'a> ObsClient<'a> {
         parse_project_meta(&body)
     }
 
-    /// Read the meta of package `package` in project `project`
-    /// with the client's credentials (`GET
-    /// /source/<project>/<package>/_meta`). The meta carries the
-    /// title, description, url, releasename, devel project and
-    /// package, persons, and groups — the same operation regardless
-    /// of whether the package is a plain package or a git-backed
-    /// one. A 404 here means the package really is missing for this
-    /// caller. The response is the full meta, including the
-    /// `<scmsync>` element when the package is git-backed.
-    /// Requires credentials; without them the read fails before
-    /// any request.
+    /// Read the meta of package `package` in project `project` with the
+    /// client's credentials (`GET /source/<project>/<package>/_meta`).
+    /// The meta carries the title, description, url, releasename, devel
+    /// project and package, persons, and groups — the same operation
+    /// regardless of whether the package is a plain package or a
+    /// git-backed one. A 404 here means the package really is missing
+    /// for this caller. The response is the full meta, including the
+    /// `<scmsync>` element when the package is git-backed. Requires
+    /// credentials (validated at client construction).
     pub fn package_meta(&self, project: &str, package: &str) -> Result<PackageMeta, GeectlError> {
         validate_project_package(project, package)?;
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -6131,14 +6110,12 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Search packages by substring (`GET
-    /// /search/package?match=...`): the match is
-    /// `contains(@name,'term') or contains(title,'term') or
-    /// contains(description,'term')` — a substring match, not the
-    /// exact match osc defaults to. Requires credentials; without
-    /// them the search fails loudly before any request. An unexpected
-    /// response (no `matches` count) is an error, never an empty
-    /// list.
+    /// Search packages by substring (`GET /search/package?match=...`):
+    /// the match is `contains(@name,'term') or contains(title,'term')
+    /// or contains(description,'term')` — a substring match, not the
+    /// exact match osc defaults to. Requires credentials (validated at
+    /// client construction). An unexpected response (no `matches`
+    /// count) is an error, never an empty list.
     pub fn search_packages(&self, term: &str) -> Result<Vec<PackageMatch>, GeectlError> {
         let term = validate_search_term(term)?;
         let match_expr = format!(
@@ -7074,31 +7051,26 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Search packages by their scmsync URL (`GET
-    /// /search/package?match=contains(scmsync,'...')`): the
-    /// packages whose git source contains `repo_url` (without a
-    /// branch fragment, so `.git` and `#branch` spellings of the
-    /// stored value still match), case-insensitively — Gitea
-    /// owner and repo names do not differ by case, and the
-    /// stored scmsync may spell them in another case than the
-    /// repo URL, so discovery folds
-    /// like the caller's verification does instead of missing
-    /// the package outright. OBS XPath has no `translate()`
-    /// (the server defines only contains/boolean/not/
-    /// starts-with/ends-with and rejects anything else);
-    /// `contains()` LOWERs both sides server-side, so the
-    /// lowercased repo URL matches the stored spelling in any
-    /// case. A substring search, not a prefix one: the repo
-    /// URL may sit inside a longer stored URL, and LIKE
-    /// wildcards (`_`, `%`) in it widen the match further —
-    /// both only add candidates, and the caller verifies
-    /// each hit against the package's own scmsync URL before
-    /// trusting it. The listing pages (`limit=1000`) to
-    /// completeness: pages that do not add up to the
-    /// advertised total are an error, never a silently
-    /// truncated candidate set. Requires credentials; without
-    /// them the search fails loudly before any request. An
-    /// unexpected response (no `matches` count) is an error,
-    /// never an empty list.
+    /// /search/package?match=contains(scmsync,'...')`): the packages
+    /// whose git source contains `repo_url` (without a branch fragment,
+    /// so `.git` and `#branch` spellings of the stored value still
+    /// match), case-insensitively — Gitea owner and repo names do not
+    /// differ by case, and the stored scmsync may spell them in another
+    /// case than the repo URL, so discovery folds like the caller's
+    /// verification does instead of missing the package outright. OBS
+    /// XPath has no `translate()` (the server defines only
+    /// contains/boolean/not/ starts-with/ends-with and rejects anything
+    /// else); `contains()` LOWERs both sides server-side, so the
+    /// lowercased repo URL matches the stored spelling in any case. A
+    /// substring search, not a prefix one: the repo URL may sit inside
+    /// a longer stored URL, and LIKE wildcards (`_`, `%`) in it widen
+    /// the match further — both only add candidates, and the caller
+    /// verifies each hit against the package's own scmsync URL before
+    /// trusting it. The listing pages (`limit=1000`) to completeness:
+    /// pages that do not add up to the advertised total are an error,
+    /// never a silently truncated candidate set. Requires credentials
+    /// (validated at client construction). An unexpected response (no
+    /// `matches` count) is an error, never an empty list.
     pub fn search_packages_by_scmsync(
         &self,
         repo_url: &str,
@@ -7116,31 +7088,25 @@ impl<'a> ObsClient<'a> {
 
     /// Search packages by exact name (`GET
     /// /search/package?match=contains(@name,'...')`, exact
-    /// case-insensitive matches kept client-side): the
-    /// packages whose name is exactly `name`,
-    /// case-insensitively — the package name is the repo
-    /// name by convention, but the repo may spell it with
-    /// case the package does not carry, so discovery folds
-    /// like the caller's verification does. OBS XPath has
-    /// no `translate()` (the server defines only
-    /// contains/boolean/not/starts-with/ends-with and
-    /// rejects anything else); `contains()` LOWERs both
-    /// sides server-side, so the lowercased name
-    /// substring-matches in any case, and the exact fold is
-    /// then judged here — substring-only hits (and LIKE
-    /// wildcard widenings) never reach the caller. The
-    /// listing pages (`limit=1000`) to completeness: pages
-    /// that do not add up to the advertised total are an
-    /// error, never a silently truncated candidate set.
-    /// The forward-resolution discovery arm for Factory
-    /// packages: their meta carries no `<scmsync>`, so the
-    /// scmsync search cannot see them, and the package name
-    /// is the repo name by convention — the caller verifies
-    /// each hit against its own `_scmsync.obsinfo` before
-    /// trusting it. Requires credentials; without them the
-    /// search fails loudly before any request. An unexpected
-    /// response (no `matches` count) is an error, never an
-    /// empty list.
+    /// case-insensitive matches kept client-side): the packages whose
+    /// name is exactly `name`, case-insensitively — the package name is
+    /// the repo name by convention, but the repo may spell it with case
+    /// the package does not carry, so discovery folds like the caller's
+    /// verification does. OBS XPath has no `translate()` (the server
+    /// defines only contains/boolean/not/starts-with/ends-with and
+    /// rejects anything else); `contains()` LOWERs both sides
+    /// server-side, so the lowercased name substring-matches in any
+    /// case, and the exact fold is then judged here — substring-only
+    /// hits (and LIKE wildcard widenings) never reach the caller. The
+    /// listing pages (`limit=1000`) to completeness: pages that do not
+    /// add up to the advertised total are an error, never a silently
+    /// truncated candidate set. The forward-resolution discovery arm
+    /// for Factory packages: their meta carries no `<scmsync>`, so the
+    /// scmsync search cannot see them, and the package name is the repo
+    /// name by convention — the caller verifies each hit against its
+    /// own `_scmsync.obsinfo` before trusting it. Requires credentials
+    /// (validated at client construction). An unexpected response (no
+    /// `matches` count) is an error, never an empty list.
     pub fn search_packages_by_name(&self, name: &str) -> Result<Vec<PackageMatch>, GeectlError> {
         let name = validate_search_term(name)?;
         let match_expr = format!("contains(@name,'{}')", name.to_ascii_lowercase());
@@ -7440,13 +7406,13 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The owners of package `package` in project `project` (`GET
-    /// /search/owner?project=...&package=...`). Requires credentials;
-    /// without them the search fails loudly before any request. An
-    /// unexpected response (not a collection) is an error, never an
-    /// empty list. Each person carries the email and realname from
-    /// `whois()`: the search returns name and role only, so the
-    /// lookup costs one `GET /person/<login>` per distinct login in
-    /// the result (see `owner_search`).
+    /// /search/owner?project=...&package=...`). Requires credentials
+    /// (validated at client construction). An unexpected response (not
+    /// a collection) is an error, never an empty list. Each person
+    /// carries the email and realname from `whois()`: the search
+    /// returns name and role only, so the lookup costs one `GET
+    /// /person/<login>` per distinct login in the result (see
+    /// `owner_search`).
     ///
     /// Whether `/search/owner` itself returns emails for git-backed
     /// packages settles only against the live API, not the tree.
@@ -7558,8 +7524,8 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read the person `login` (`GET /person/<login>`). Requires
-    /// credentials; without them the read fails loudly before any
-    /// request. An unknown login is an error, never an empty person.
+    /// credentials (validated at client construction). An unknown login
+    /// is an error, never an empty person.
     pub fn whois(&self, login: &str) -> Result<Person, GeectlError> {
         validate_login(login)?;
         let url = build_url(&self.base, &["person", login], &[]);
@@ -7572,13 +7538,12 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Read the members of the group `group` (`GET
-    /// /group/<group>`): the logins of its `<person userid/>`
-    /// members, in server order. The membership read a consumer
-    /// uses to prove the acting identity holds a group-asked
-    /// review. Requires credentials; without them the read fails
-    /// loudly before any request. An unknown group is an error,
-    /// never an empty list.
+    /// Read the members of the group `group` (`GET /group/<group>`):
+    /// the logins of its `<person userid/>` members, in server order.
+    /// The membership read a consumer uses to prove the acting identity
+    /// holds a group-asked review. Requires credentials (validated at
+    /// client construction). An unknown group is an error, never an
+    /// empty list.
     pub fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
         validate_obs_names(&[("group", group)])?;
         let url = build_url(&self.base, &["group", group], &[]);
@@ -8276,12 +8241,11 @@ impl<'a> ObsClient<'a> {
 
     /// Delete file `filename` from package `package` in project
     /// `project` on OBS (`DELETE
-    /// /source/<project>/<package>/<filename>`). Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the delete is recorded in the plan and nothing is
-    /// deleted — the guard answers before the method's internal credentials check, like
-    /// `delete_link` — and the result is `()`: the API discards the
-    /// backend's revision and reports only that the delete landed.
+    /// /source/<project>/<package>/<filename>`). Requires credentials
+    /// (validated at client construction). In dry-run the delete is
+    /// recorded in the plan and nothing is deleted — and the result is
+    /// `()`: the API discards the backend's revision and reports only
+    /// that the delete landed.
     ///
     /// An agent deletes a file to drop a stale or superseded file
     /// from a branch package — a replaced tarball, an obsolete
@@ -8321,9 +8285,8 @@ impl<'a> ObsClient<'a> {
         // the live path would refuse.
         refuse_devel_project_target(self, project, package, "delete-file", bypass)?;
         // The dry-run guard: in dry-run the delete is recorded in the
-        // plan and nothing is deleted — not even the credentials
-        // check runs. Without this, a dry-run caller invoking delete
-        // directly would mutate the server.
+        // plan and nothing is deleted — Without this, a dry-run caller
+        // invoking delete directly would mutate the server.
         if !dry_run.allow(&format!(
             "delete file {project}/{package}/{filename}{} (unverified: dry-run does not check the file exists)",
             plan_bypass_suffix(bypass)
@@ -8333,11 +8296,10 @@ impl<'a> ObsClient<'a> {
         self.delete_file_unchecked(project, package, filename)
     }
 
-    /// Delete the `_link` of package `package` in project `project`
-    /// on OBS (`DELETE /source/<project>/<package>/_link`).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the delete is recorded in the
-    /// plan and nothing is deleted — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Delete the `_link` of package `package` in project `project` on
+    /// OBS (`DELETE /source/<project>/<package>/_link`). Requires
+    /// credentials (validated at client construction). In dry-run the
+    /// delete is recorded in the plan and nothing is deleted.
     ///
     /// An agent deletes a link to unlink a package from its source:
     /// the package keeps its files and meta, but stops tracking the
@@ -8396,18 +8358,17 @@ impl<'a> ObsClient<'a> {
         if !options.recursive {
             plan.push_str(" (unverified: dry-run does not check the project is empty)");
         }
-        // The dry-run guard: in dry-run the delete is recorded in
-        // the plan and nothing is deleted — not even the credentials
-        // check runs, and the package list is not read. The plan
-        // names the set options, including the comment: a plan that
-        // hides it misstates the delete.
+        // The dry-run guard: in dry-run the delete is recorded in the
+        // plan and nothing is deleted —, and the package list is not
+        // read. The plan names the set options, including the comment:
+        // a plan that hides it misstates the delete.
         Ok(dry_run.allow(&plan))
     }
 
     /// Delete project `project` on OBS (`DELETE /source/<project>`).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the delete is recorded in the
-    /// plan and nothing is deleted — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the delete is recorded in the plan and nothing is
+    /// deleted.
     ///
     /// An agent deletes a project to remove a scratch or superseded
     /// project and everything in it. The server deletes a non-empty
@@ -8478,10 +8439,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Restore a deleted package on OBS (`POST
-    /// /source/<project>/<package>?cmd=undelete`). Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the restore is recorded in the plan and
-    /// nothing is restored — the guard answers before the method's internal credentials check, like `create_package`.
+    /// /source/<project>/<package>?cmd=undelete`). Requires credentials
+    /// (validated at client construction). In dry-run the restore is
+    /// recorded in the plan and nothing is restored.
     ///
     /// An agent restores a package it deleted by mistake (or that a
     /// cleanup deleted too eagerly): the server restores the package
@@ -8509,9 +8469,8 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a restore the live path would refuse.
         refuse_devel_project_target(self, project, package, "undelete-package", bypass)?;
-        // The dry-run guard: in dry-run the restore is recorded in
-        // the plan and nothing is restored — not even the credentials
-        // check runs.
+        // The dry-run guard: in dry-run the restore is recorded in the
+        // plan and nothing is restored —
         if !dry_run.allow(&format!(
             "restore deleted package {project}/{package}{}",
             plan_bypass_suffix(bypass)
@@ -8542,17 +8501,15 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<bool, GeectlError> {
         validate_obs_names(&[("project", project)])?;
-        // The dry-run guard: in dry-run the restore is recorded in
-        // the plan and nothing is restored — not even the credentials
-        // check runs.
+        // The dry-run guard: in dry-run the restore is recorded in the
+        // plan and nothing is restored —
         Ok(dry_run.allow(&format!("restore deleted project {project}")))
     }
 
     /// Restore a deleted project on OBS (`POST
-    /// /source/<project>?cmd=undelete`). Requires credentials; without
-    /// them the call fails loudly before any request. In dry-run the
-    /// restore is recorded in the plan and nothing is restored — the
-    /// guard answers before the method's internal credentials check, like `create_package`.
+    /// /source/<project>?cmd=undelete`). Requires credentials
+    /// (validated at client construction). In dry-run the restore is
+    /// recorded in the plan and nothing is restored.
     ///
     /// An agent restores a project it deleted by mistake: the server
     /// restores the project including its packages' sources and meta
@@ -8626,8 +8583,7 @@ impl<'a> ObsClient<'a> {
                 "cannot aggregate a package into itself",
             ));
         }
-        // The CLI resolves credentials before calling this; the
-        // plan itself reads no server.
+        // The plan itself reads no server.
         Ok(dry_run.allow(&format!(
             "aggregate package {source_project}/{source_package} into {target_project}/{target_package}{} (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)",
             aggregate_option_suffix(options),
@@ -8765,10 +8721,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Release a package's sources and binaries on OBS (`POST
-    /// /source/<project>/<package>?cmd=release`). Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the release is recorded in the plan and
-    /// nothing is released — the guard answers before the method's internal credentials check, like `create_package`.
+    /// /source/<project>/<package>?cmd=release`). Requires credentials
+    /// (validated at client construction). In dry-run the release is
+    /// recorded in the plan and nothing is released.
     ///
     /// An agent releases a package to transfer its sources and
     /// binaries to a release target without rebuilding them. The
@@ -8799,10 +8754,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Release a whole project's sources and binaries on OBS (`POST
-    /// /source/<project>?cmd=release`). Requires credentials; without
-    /// them the call fails loudly before any request. In dry-run the
-    /// release is recorded in the plan and nothing is released — the
-    /// guard answers before the method's internal credentials check, like `create_package`.
+    /// /source/<project>?cmd=release`). Requires credentials (validated
+    /// at client construction). In dry-run the release is recorded in
+    /// the plan and nothing is released.
     ///
     /// An agent releases a project to transfer all its packages'
     /// sources and binaries to a release target without rebuilding
@@ -8927,19 +8881,17 @@ impl<'a> ObsClient<'a> {
         )))
     }
 
-    /// Lock a project, or a package in it, on OBS. A project lock
-    /// posts `POST /source/<project>?cmd=lock`, with
-    /// `&comment=<message>` when a message is given: the server
-    /// records the comment on the lock (`Project#command_lock`).
-    /// A package lock posts `POST
+    /// Lock a project, or a package in it, on OBS. A project lock posts
+    /// `POST /source/<project>?cmd=lock`, with `&comment=<message>`
+    /// when a message is given: the server records the comment on the
+    /// lock (`Project#command_lock`). A package lock posts `POST
     /// /source/<project>/<package>?cmd=set_flag&flag=lock&status=enable`,
-    /// with `&comment=<message>` when a message is given — there
-    /// is no package-scope `lock` command, so the message is sent
-    /// but the server does not record it, exactly as osc does.
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the lock is recorded in the
-    /// plan and nothing is locked — the guard answers before the method's internal credentials check, like `create_package`. The plan names a
-    /// truncated message, like the delete message.
+    /// with `&comment=<message>` when a message is given — there is no
+    /// package-scope `lock` command, so the message is sent but the
+    /// server does not record it, exactly as osc does. Requires
+    /// credentials (validated at client construction). In dry-run the
+    /// lock is recorded in the plan and nothing is locked. The plan
+    /// names a truncated message, like the delete message.
     ///
     /// An agent locks a project or package to freeze it against
     /// changes while a release or a maintenance incident is in
@@ -9013,10 +8965,10 @@ impl<'a> ObsClient<'a> {
 
     /// Unlock a project, or a package in it, on OBS (`POST
     /// /source/<project>[<package>]?cmd=unlock&comment=<message>`).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the unlock is recorded in
-    /// the plan and nothing is unlocked — the guard answers before the method's internal credentials check, like `create_package`. The plan
-    /// names a truncated message, like the delete message.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the unlock is recorded in the plan and nothing is
+    /// unlocked. The plan names a truncated message, like the delete
+    /// message.
     ///
     /// An agent unlocks a project or package it locked, to let
     /// changes flow again. The comment is required: the server
@@ -9044,13 +8996,12 @@ impl<'a> ObsClient<'a> {
         self.source_command(&path, &query, "unlock", &what)
     }
 
-    /// Add the channels defined for a project, or for one package
-    /// in it, on OBS (`POST
-    /// /source/<project>[<package>]?cmd=addchannels`, with
-    /// `&mode=enable_all` or `&mode=skip_disabled` when set).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the addition is recorded in
-    /// the plan and nothing is added — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Add the channels defined for a project, or for one package in
+    /// it, on OBS (`POST /source/<project>[<package>]?cmd=addchannels`,
+    /// with `&mode=enable_all` or `&mode=skip_disabled` when set).
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the addition is recorded in the plan and nothing is
+    /// added.
     ///
     /// An agent adds channels to pull a linked project's channel
     /// packages into the project, with the repositories that build
@@ -9096,11 +9047,9 @@ impl<'a> ObsClient<'a> {
 
     /// Add the maintained containers for a package on OBS (`POST
     /// /source/<project>/<package>?cmd=addcontainers`, with
-    /// `&extend_package_names=1` when set). Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the addition is recorded in the plan and nothing is
-    /// added — the guard answers before the method's internal credentials check, like
-    /// `create_package`.
+    /// `&extend_package_names=1` when set). Requires credentials
+    /// (validated at client construction). In dry-run the addition is
+    /// recorded in the plan and nothing is added.
     ///
     /// An agent adds containers to register every maintained
     /// container image built from the package's sources. The
@@ -9192,15 +9141,14 @@ impl<'a> ObsClient<'a> {
         Ok(dry_run.allow(&create_token_plan(options)))
     }
 
-    /// Create an operation-scoped trigger token for the
-    /// authenticated user (`POST /person/<login>/token`), and return
-    /// the id and the secret it was created with. The secret is
-    /// returned once, at creation: the server never shows it again.
-    /// Requires username-carrying credentials: an API token carries no username,
+    /// Create an operation-scoped trigger token for the authenticated
+    /// user (`POST /person/<login>/token`), and return the id and the
+    /// secret it was created with. The secret is returned once, at
+    /// creation: the server never shows it again. Requires
+    /// username-carrying credentials: an API token carries no username,
     /// and the token belongs to a login, so a Bearer <redacted> fails
     /// closed before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the CLI resolves
-    /// credentials before calling this, and the plan itself reads no
+    /// in the plan and nothing is created — the plan itself reads no
     /// server.
     ///
     /// The project and the package go together: both scope the token
@@ -9287,13 +9235,12 @@ impl<'a> ObsClient<'a> {
         Ok(dry_run.allow(&format!("delete token {id}")))
     }
 
-    /// Delete one of the authenticated user's operation-scoped
-    /// tokens (`DELETE /person/<login>/token/<id>`). Requires a
-    /// username credential (Basic or Signature): an API token
-    /// carries no username, and the token
-    /// belongs to a login, so a Bearer <redacted> fails closed before
-    /// any request. In dry-run the deletion is recorded in the plan
-    /// and nothing is deleted — the guard answers before the method's internal credentials check, like `delete_package`.
+    /// Delete one of the authenticated user's operation-scoped tokens
+    /// (`DELETE /person/<login>/token/<id>`). Requires a username
+    /// credential (Basic or Signature): an API token carries no
+    /// username, and the token belongs to a login, so a Bearer
+    /// <redacted> fails closed before any request. In dry-run the
+    /// deletion is recorded in the plan and nothing is deleted.
     pub fn delete_token(&self, id: u64, dry_run: &DryRun) -> Result<(), GeectlError> {
         if !Self::delete_token_plan(id, dry_run)? {
             return Ok(());
@@ -9348,9 +9295,9 @@ impl<'a> ObsClient<'a> {
     /// Create package `package` in project `project` on OBS (`PUT
     /// /source/<project>/<package>/_meta`) with the given title and
     /// description, optionally wiring it to a git repository through
-    /// `<scmsync>`. Requires credentials; without them the call fails
-    /// loudly before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the guard answers before the method's internal credentials check, like `create_package`.
+    /// `<scmsync>`. Requires credentials (validated at client
+    /// construction). In dry-run the creation is recorded in the plan
+    /// and nothing is created.
     ///
     /// An agent creates the package it submits from — the branch
     /// package — and a git-backed package is created the same way, by
@@ -12768,9 +12715,7 @@ mod tests {
             operation: TokenOperation::Rebuild,
             ..CreateTokenOptions::default()
         };
-        // The client carries credentials: the dry-run guard
-        // answers before the method's internal credentials check,
-        // with no POST.
+        // The dry-run guard records the plan, with no POST.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -12778,8 +12723,8 @@ mod tests {
             None
         );
         assert!(http.post_calls().is_empty());
-        // A Bearer token carries no username, but the client
-        // carries the token: the dry-run guard answers before the
+        // A Bearer token carries no username, but the client carries
+        // the token: the dry-run guard records the plan before the
         // username check too.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(
@@ -14505,11 +14450,10 @@ mod tests {
 
     #[test]
     fn create_project_dry_run_records_plan_and_creates_nothing() {
-        // A dry-run caller invoking create directly must not mutate
-        // the server: the creation is recorded in the plan and no PUT
-        // runs (no canned response exists, so a PUT would fail). The
-        // client carries credentials: the guard answers before the
-        // method's internal credentials check, like delete_package.
+        // A dry-run caller invoking create directly must not mutate the
+        // server: the creation is recorded in the plan and no PUT runs
+        // (no canned response exists, so a PUT would fail). The guard
+        // records the plan, like delete_package.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -15154,10 +15098,8 @@ mod tests {
 
     #[test]
     fn commit_filelist_dry_run_with_explicit_user_plans_and_posts_nothing() {
-        // The client carries credentials: the dry-run guard answers
-        // before the method's internal credentials check, so an
-        // explicit file-list user still plans and posts nothing in
-        // dry-run.
+        // The dry-run guard records the plan, so an explicit file-list
+        // user still plans and posts nothing in dry-run.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut options = CommitFilelistOptions::new("");
@@ -15635,9 +15577,9 @@ mod tests {
 
     #[test]
     fn directory_listing_expanded_routed_reads_the_authed_route_with_credentials() {
-        // The routed expanded listing takes the authenticated route
-        // when credentials are held: the same read the authed twin
-        // serves, through the one route split.
+        // The routed expanded listing takes the authenticated route the
+        // same read the authed twin serves, through the one route
+        // split.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:alice/foo?expand=1",
             "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
@@ -21697,9 +21639,8 @@ mod tests {
 
     #[test]
     fn package_scmsync_with_obsinfo_reads_authenticated() {
-        // The entry point reads through the client's credentials:
-        // with them the obsinfo read goes out authenticated;
-        // without them the call fails closed before any read.
+        // The entry point reads through the client's validated
+        // credentials: the obsinfo read goes out authenticated.
         let body = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: main\n";
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",

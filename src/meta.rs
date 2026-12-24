@@ -248,29 +248,27 @@ impl<'a> MetaClient<'a> {
     }
 
     /// Write the meta of `target`: the description and/or URL in
-    /// `fields`. On the OBS arm the meta is read, the fields are
-    /// merged onto it, and the merged meta is written — the same
-    /// in-place terms as `set-project-meta` / `set-package-meta`,
-    /// so settings outside the typed meta survive untouched and
-    /// nothing is PUT when nothing changed. The read is the
-    /// authenticated read: the public endpoint 404s on a hidden
-    /// target and answers a reduced view where it answers at all,
-    /// so a merge base from the public read would refuse the write
-    /// or wipe the fields the public view omits. A live read without
-    /// OBS credentials fails closed with MissingCredentials
-    /// (exit 51) before any request, like `set-project-meta` /
-    /// `set-package-meta`.
-    /// In dry-run the merge
-    /// starts from the current meta, like the `remote` leaves, and
-    /// the write is recorded in the plan. On the Gitea arm the
-    /// fields go through the repo edit, which sends only the
-    /// fields that are set. The fields are validated before any
-    /// arm runs, so an empty write fails as InvalidInput once the
-    /// arm's client resolves; without credentials the call fails
-    /// closed with MissingCredentials before the write runs.
-    /// A credentialed --url refuses on the Gitea arm, and on the
-    /// OBS arms when it would change the stored URL — re-asserting
-    /// the stored URL is a no-op success, like the `remote` leaves.
+    /// `fields`. On the OBS arm the meta is read, the fields are merged
+    /// onto it, and the merged meta is written — the same in-place
+    /// terms as `set-project-meta` / `set-package-meta`, so settings
+    /// outside the typed meta survive untouched and nothing is PUT when
+    /// nothing changed. The read is the authenticated read: the public
+    /// endpoint 404s on a hidden target and answers a reduced view
+    /// where it answers at all, so a merge base from the public read
+    /// would refuse the write or wipe the fields the public view omits.
+    /// With no OBS arm configured the call fails closed with
+    /// MissingCredentials (exit 51) before any request, like
+    /// `set-project-meta` / `set-package-meta`. In dry-run the merge
+    /// starts from the current meta, like the `remote` leaves, and the
+    /// write is recorded in the plan. On the Gitea arm the fields go
+    /// through the repo edit, which sends only the fields that are set.
+    /// The fields are validated before any arm runs, so an empty write
+    /// fails as InvalidInput once the arm's client resolves; with no
+    /// arm configured the call fails closed with MissingCredentials
+    /// before the write runs. A credentialed --url refuses on the Gitea
+    /// arm, and on the OBS arms when it would change the stored URL —
+    /// re-asserting the stored URL is a no-op success, like the
+    /// `remote` leaves.
     ///
     /// `bypass` bypasses the opt-in devel-project write guard on
     /// the OBS package arm (`GEECTL_GUARD_DEVEL_WRITES=1`): the
@@ -288,13 +286,11 @@ impl<'a> MetaClient<'a> {
             MetaTarget::ObsProject { project } => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
                 // The merge starts from the current meta, in dry-run
-                // too: a dry run that merges from an empty meta
-                // plans the wrong write. The read needs credentials,
-                // like the live path's read — without them the plan
-                // fails closed with MissingCredentials (exit 51),
-                // like the live path.
-                // One shared snapshot for the merge and the write:
-                // the leaf re-reading would merge the first
+                // too: a dry run that merges from an empty meta plans
+                // the wrong write. The read is authenticated with the
+                // client's validated credentials, like the live path's
+                // read. One shared snapshot for the merge and the
+                // write: the leaf re-reading would merge the first
                 // snapshot's meta onto a second snapshot's body and
                 // revert a change landing between the reads.
                 let (snapshot, current) = obs.read_project_meta(project)?;
@@ -317,13 +313,11 @@ impl<'a> MetaClient<'a> {
             MetaTarget::ObsPackage { project, package } => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
                 // The merge starts from the current meta, in dry-run
-                // too: a dry run that merges from an empty meta
-                // plans the wrong write. The read needs credentials,
-                // like the live path's read — without them the plan
-                // fails closed with MissingCredentials (exit 51),
-                // like the live path.
-                // One shared snapshot for the merge and the write:
-                // the leaf re-reading would merge the first
+                // too: a dry run that merges from an empty meta plans
+                // the wrong write. The read is authenticated with the
+                // client's validated credentials, like the live path's
+                // read. One shared snapshot for the merge and the
+                // write: the leaf re-reading would merge the first
                 // snapshot's meta onto a second snapshot's body and
                 // revert a change landing between the reads.
                 let (snapshot, current) = obs.read_package_meta(project, package)?;

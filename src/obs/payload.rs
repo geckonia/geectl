@@ -4579,35 +4579,31 @@ impl<'a> SrFiling<'a> {
         self.validator_report.borrow().skipped.clone()
     }
 
-    /// The source link status of the last filing on this object,
-    /// in either mode: live the filing proceeds with it recorded,
-    /// dry-run only this record has it. `None` when the check
-    /// never read the source listing — no credentials, or no
-    /// source package.
+    /// The source link status of the last filing on this object, in
+    /// either mode: live the filing proceeds with it recorded, dry-run
+    /// only this record has it. `None` when the check never read the
+    /// source listing — no source package.
     pub fn source_link_status(&self) -> Option<SourceLinkStatus> {
         self.link_status.borrow().clone()
     }
 
-    /// The other open submissions on the target package, as
-    /// warnings for the filing: the open submit requests naming
-    /// the package as target or source — other than the payload's
-    /// own hop, whose open requests the filing supersedes — and
-    /// the open pull requests on the repo the target package's
-    /// scmsync names. Advisory throughout: an unreadable OBS
-    /// search, scmsync read, or Gitea read leaves the warnings
-    /// empty and the filing proceeds — the skip is recorded on
-    /// the filing, so the JSON and the text name it instead of
-    /// reading as "checked, none open", and on the debug channel,
-    /// and in dry-run on the plan. With no Gitea client wired in
-    /// the Gitea part is skipped without establishing whether the
-    /// package names a repo — the filing reads no target meta
-    /// for a part it has no client to read — and without OBS
-    /// credentials there is no search to run.
-    /// Record why a warnings read was skipped or failed, one
-    /// line: terminal controls stripped and newlines flattened,
-    /// so the reason renders whole in the JSON and the text alike.
-    /// Returns the recorded line, so the dry-run note carries the
-    /// same flattened text.
+    /// The other open submissions on the target package, as warnings
+    /// for the filing: the open submit requests naming the package as
+    /// target or source — other than the payload's own hop, whose open
+    /// requests the filing supersedes — and the open pull requests on
+    /// the repo the target package's scmsync names. Advisory
+    /// throughout: an unreadable OBS search, scmsync read, or Gitea
+    /// read leaves the warnings empty and the filing proceeds — the
+    /// skip is recorded on the filing, so the JSON and the text name it
+    /// instead of reading as "checked, none open", and on the debug
+    /// channel, and in dry-run on the plan. With no Gitea client wired
+    /// in the Gitea part is skipped without establishing whether the
+    /// package names a repo — the filing reads no target meta for a
+    /// part it has no client to read. Record why a warnings read was
+    /// skipped or failed, one line: terminal controls stripped and
+    /// newlines flattened, so the reason renders whole in the JSON and
+    /// the text alike. Returns the recorded line, so the dry-run note
+    /// carries the same flattened text.
     fn record_warnings_skipped(&self, reason: &str) -> String {
         let reason = strip_terminal_controls(reason).replace('\n', " ");
         self.open_submission_warnings_skipped
@@ -4836,19 +4832,17 @@ impl<'a> SrFiling<'a> {
         // The cleanup scope runs before the open-forward guard
         // search: a refused forward reads nothing.
         payload.check_cleanup_scope()?;
-        // A forward filed while an identical one is already open
-        // is refused by the server with a 403; refuse it here
-        // instead, naming the open request. The guard runs on the
-        // dry-run path too: a plan must refuse a filing the live
-        // guard would refuse, so the Gitea merge preflight — which
-        // runs the forward in dry-run — catches it before the
-        // irreversible merge. Without credentials a dry-run cannot
-        // run the search, so it records the skip in the plan.
-        // The Forward row of the dedup policy table
-        // ([`dedup_policy_for`]) reads foreign Refuse, so the
-        // pre-create check runs: a foreign open forward refuses
-        // before anything files, and the post-create sweep reports
-        // one that lands between the check and the create.
+        // A forward filed while an identical one is already open is
+        // refused by the server with a 403; refuse it here instead,
+        // naming the open request. The guard runs on the dry-run path
+        // too: a plan must refuse a filing the live guard would refuse,
+        // so the Gitea merge preflight — which runs the forward in
+        // dry-run — catches it before the irreversible merge. The
+        // Forward row of the dedup policy table ([`dedup_policy_for`])
+        // reads foreign Refuse, so the pre-create check runs: a foreign
+        // open forward refuses before anything files, and the
+        // post-create sweep reports one that lands between the check
+        // and the create.
         if dedup_policy_for(DedupAction::Forward).foreign == ForeignDedup::Refuse {
             self.dedup_check(|| self.refuse_foreign_open_forward(payload))?;
         }
@@ -5279,19 +5273,15 @@ impl<'a> SrFiling<'a> {
             None
         };
         *self.no_recorded_devel.borrow_mut() = no_recorded_devel.clone();
-        // The new-dependency check also runs on the dry-run path:
-        // a dry-run plan must refuse a filing the live check would
-        // refuse, so the Gitea merge preflight - which runs the
-        // forward in dry-run - catches the refusal before the
-        // irreversible merge. The live call below runs before the
-        // filing POST, after the earlier refusals, so the dependency
-        // check is skipped when an earlier check refuses. A dry-run
-        // without credentials never reaches this call for a
-        // Factory target: the target check above already fails
-        // closed without them, live and dry-run alike - and a
-        // non-Factory target skips the check before any read -
-        // so the spec reads here ride the authenticated route,
-        // never the public one.
+        // The new-dependency check also runs on the dry-run path: a
+        // dry-run plan must refuse a filing the live check would
+        // refuse, so the Gitea merge preflight - which runs the forward
+        // in dry-run - catches the refusal before the irreversible
+        // merge. The live call below runs before the filing POST, after
+        // the earlier refusals, so the dependency check is skipped when
+        // an earlier check refuses. A non-Factory target skips the
+        // dependency check before any read; the spec reads here ride
+        // the authenticated route, never the public one.
         if self.dry_run.enabled() {
             self.check_new_factory_dependencies(payload)?;
             self.check_source_validators(payload)?;
@@ -5711,28 +5701,24 @@ impl<'a> SrFiling<'a> {
     /// devel — the command names a placeholder and leaves the
     /// choice to the submitter.
     ///
-    /// The check is scoped: a Factory target is always verified,
-    /// and so is any other target filed from a devel project — but
-    /// a home/branch source filing to a non-Factory target is
-    /// never the recorded devel, so the check is skipped and the
-    /// filing proceeds, with the skip recorded in the dry-run
-    /// plan. The check runs on the filing path, live and dry-run
-    /// alike: a dry-run plan never prints "would file" for a
-    /// submission the check refuses, and the plan records the
-    /// check outcome. Without OBS credentials the check fails
-    /// closed with a MissingCredentials before any request — except a
-    /// non-Factory dry-run, which plans with a note instead: the
-    /// read is only meaningful authenticated, and an anonymous
-    /// 404 reads as "no record yet".
-    /// Read one package meta and compare its recorded devel against
-    /// the expected coordinates: the match / mismatch / no-record
-    /// arms both devel-record checks share. `missing_package` runs
-    /// when the meta read 404s: the target check probes the project
-    /// (a typo'd target project must fail fast), the Factory check
-    /// reads the missing package as a first submission. A missing
-    /// record falls back to the git index when the check consults
-    /// it: a git-backed devel package carries no `<devel>` in its
-    /// meta, only a line in the file.
+    /// The check is scoped: a Factory target is always verified, and so
+    /// is any other target filed from a devel project — but a
+    /// home/branch source filing to a non-Factory target is never the
+    /// recorded devel, so the check is skipped and the filing proceeds,
+    /// with the skip recorded in the dry-run plan. The check runs on
+    /// the filing path, live and dry-run alike: a dry-run plan never
+    /// prints "would file" for a submission the check refuses, and the
+    /// plan records the check outcome. The read is only meaningful
+    /// authenticated: an anonymous 404 would read as "no record yet"
+    /// for a target that exists but is hidden. Read one package meta
+    /// and compare its recorded devel against the expected coordinates:
+    /// the match / mismatch / no-record arms both devel-record checks
+    /// share. `missing_package` runs when the meta read 404s: the
+    /// target check probes the project (a typo'd target project must
+    /// fail fast), the Factory check reads the missing package as a
+    /// first submission. A missing record falls back to the git index
+    /// when the check consults it: a git-backed devel package carries
+    /// no `<devel>` in its meta, only a line in the file.
     fn verify_recorded_devel(
         &self,
         check: RecordedDevelCheck<'_>,
@@ -5860,32 +5846,27 @@ impl<'a> SrFiling<'a> {
         )
     }
 
-    /// Verify a non-Factory target against the Factory record:
-    /// the Factory package must record the target as its devel
-    /// project and package when it records one — the same
-    /// devel-record check the target-meta arm carries, with the
-    /// Factory record in place of the target's own. A recorded
-    /// devel naming another project or package refuses the filing
-    /// with the rule named, and the remediation names the
-    /// change-devel command that records the target as the devel.
-    /// No devel at all allows the filing instead: with nothing
-    /// recorded there is nothing to contradict the target, and
-    /// the change-devel coordinates are recorded for the caller.
-    /// The git index answers when the meta records no devel: a
-    /// git-backed devel package carries no `<devel>` in its meta,
-    /// only a line in the file.
-    /// The check runs only for targets that could be a devel
-    /// project: a home or branch project, a staging project, or
-    /// a release or maintenance project can never be a devel, so
-    /// the Factory record cannot name it — the check is skipped
-    /// and the filing proceeds without it. The read is the
-    /// authenticated package-meta read, for the same hidden-404
-    /// reason as the target-meta check. A 404 on the
-    /// authenticated read means the package really is missing
-    /// for this caller, so the first submission to the target
-    /// proceeds. Without credentials the check fails closed in
-    /// live mode and is skipped in dry-run, like the
-    /// target-meta check.
+    /// Verify a non-Factory target against the Factory record: the
+    /// Factory package must record the target as its devel project and
+    /// package when it records one — the same devel-record check the
+    /// target-meta arm carries, with the Factory record in place of the
+    /// target's own. A recorded devel naming another project or package
+    /// refuses the filing with the rule named, and the remediation
+    /// names the change-devel command that records the target as the
+    /// devel. No devel at all allows the filing instead: with nothing
+    /// recorded there is nothing to contradict the target, and the
+    /// change-devel coordinates are recorded for the caller. The git
+    /// index answers when the meta records no devel: a git-backed devel
+    /// package carries no `<devel>` in its meta, only a line in the
+    /// file. The check runs only for targets that could be a devel
+    /// project: a home or branch project, a staging project, or a
+    /// release or maintenance project can never be a devel, so the
+    /// Factory record cannot name it — the check is skipped and the
+    /// filing proceeds without it. The read is the authenticated
+    /// package-meta read, for the same hidden-404 reason as the
+    /// target-meta check. A 404 on the authenticated read means the
+    /// package really is missing for this caller, so the first
+    /// submission to the target proceeds.
     fn check_factory_record(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
         if !is_plausible_devel_target(&payload.target_project) {
             return Ok(TargetDevelCheck::SkippedNonDevelTarget);
@@ -6150,29 +6131,24 @@ impl<'a> SrFiling<'a> {
         ))
     }
 
-    /// Run the source-vs-base validators over the filing: the
-    /// source package's files against the target package's. The
-    /// registry is mandatory — the filing is built with one, so
-    /// no filing site can forget it and silently skip every
-    /// source-vs-base check, the version downgrade guard included.
-    /// A missing source skips the check — there is
-    /// nothing to compare — and a missing target is a first
-    /// submission, so the base is `None` and the validators see
-    /// only the source. An error finding refuses the filing; a
-    /// warning finding is recorded on the filing for the caller
-    /// to render. Any other read failure propagates: a failed
-    /// read must not silently skip the check. A non-Factory
-    /// dry-run without credentials plans without verifying, like
-    /// `check_target`: the check needs a read, and the skip is
-    /// recorded on the filing. Every skip is recorded on the
-    /// filing, never just logged — a clean pass never hides a
-    /// check that never ran. The report is cleared up front,
-    /// findings and skips together, so a reused filing never
-    /// reports a previous filing's outcome. A linked package reads its
-    /// expanded file set: the plain listing shows only the link
-    /// delta, so the spec and tarball the package builds from
-    /// live in the link target — the old guard read the expanded
-    /// listing for the same reason. A package without a link
+    /// Run the source-vs-base validators over the filing: the source
+    /// package's files against the target package's. The registry is
+    /// mandatory — the filing is built with one, so no filing site can
+    /// forget it and silently skip every source-vs-base check, the
+    /// version downgrade guard included. A missing source skips the
+    /// check — there is nothing to compare — and a missing target is a
+    /// first submission, so the base is `None` and the validators see
+    /// only the source. An error finding refuses the filing; a warning
+    /// finding is recorded on the filing for the caller to render. Any
+    /// other read failure propagates: a failed read must not silently
+    /// skip the check. Every skip is recorded on the filing, never just
+    /// logged — a clean pass never hides a check that never ran. The
+    /// report is cleared up front, findings and skips together, so a
+    /// reused filing never reports a previous filing's outcome. A
+    /// linked package reads its expanded file set: the plain listing
+    /// shows only the link delta, so the spec and tarball the package
+    /// builds from live in the link target — the old guard read the
+    /// expanded listing for the same reason. A package without a link
     /// reads the plain routes, which carry the same files.
     fn check_source_validators(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         // Clear first, the whole report at once: every early
@@ -6366,18 +6342,17 @@ impl<'a> SrFiling<'a> {
         Ok(())
     }
 
-    /// The effective package of a package: the resolved view over
-    /// every entry in the listing. Content rides only for `.spec`
-    /// and `.changes` files — matched case-insensitively, like the
-    /// reads that decode them, so a `FOO.SPEC`-only package is
-    /// read, not skipped — read on the route the credentials
-    /// allow, expanded when the listing is one and pinned to the
-    /// listing's revision; every other file
-    /// maps to `""` — present by name only, which is all the
-    /// file-reference checks need, and a source tarball is never
-    /// read over the API. A listed file that cannot be read fails
-    /// the check — a file that disappears between listing and read
-    /// must not silently skip it.
+    /// The effective package of a package: the resolved view over every
+    /// entry in the listing. Content rides only for `.spec` and
+    /// `.changes` files — matched case-insensitively, like the reads
+    /// that decode them, so a `FOO.SPEC`-only package is read, not
+    /// skipped — read on the authenticated route, expanded when the
+    /// listing is one and pinned to the listing's revision; every other
+    /// file maps to `""` — present by name only, which is all the
+    /// file-reference checks need, and a source tarball is never read
+    /// over the API. A listed file that cannot be read fails the check
+    /// — a file that disappears between listing and read must not
+    /// silently skip it.
     fn package_files(
         &self,
         project: &str,
@@ -7191,11 +7166,9 @@ impl<'a> SrFiling<'a> {
             .map(|package| format!("{}/{}", payload.source_project, package))
             .collect::<Vec<String>>()
             .join(", ");
-        // The pre-create check runs before the dry-run branch, like
-        // the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. Without credentials a
-        // dry-run cannot run the searches, so it records the skip in
-        // the plan instead.
+        // The pre-create check runs before the dry-run branch, like the
+        // submit path's checks: a dry-run plan must refuse a filing the
+        // live check would refuse.
         let mut to_supersede =
             self.dedup_check(|| self.check_no_open_maintenance_incident(payload, except))?;
         let allow_action = format!(
@@ -7399,40 +7372,34 @@ impl<'a> SrFiling<'a> {
             .map(|package| format!("{}/{}", payload.source_project, package))
             .collect::<Vec<String>>()
             .join(", ");
-        // The open-release check runs before the dry-run branch,
-        // like the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. The skip below only
-        // fires for a client without credentials; client
-        // construction refuses without them, so from the CLI the
-        // check always runs and the skip is dead defense.
+        // The open-release check runs before the dry-run branch, like
+        // the submit path's checks: a dry-run plan must refuse a filing
+        // the live check would refuse.
         self.dedup_check(|| {
-            // Live filing needs credentials before any read: the
-            // patchinfo listing below reads authenticated, so without
-            // them its 401 would mask the missing-credentials error.
-            // The search fails fast
-            // on its own, but it runs after the listing.
-            // An open maintenance release for the same identity
-            // refuses the filing, like a change-devel or add-role filing.
-            // The server refuses the create too (400 on an open release
-            // for the same target or prefix family), so the client-side
-            // refusal is the clearer error, and the remedy names the
-            // next step: decline the open release, then file again. One
-            // search for the whole filing — every action shares the
-            // target project, and the search leaves the target package
-            // out (the family cannot be expressed in the match), so the
-            // body is identical per action and only the shape narrowing
-            // differs. The match mirrors the server's release identity
-            // (`uniq_key`: target project and package) plus, for a
-            // non-patchinfo source, the target's prefix family (the
-            // target minus a trailing numeric incident suffix, plus
-            // `.<anything>`): the source is not part of it, so a release
-            // of another source package to the same target blocks too,
-            // and the same source package under another target package
-            // does not. A patchinfo source refuses on the exact target
-            // only, so the source listing names the branch per action.
-            // The payload validates one target per source, so a first
-            // target package always exists; its package is unused by
-            // the search, only the project matters.
+            // The patchinfo listing below reads authenticated, before
+            // the search. An open maintenance release for the same
+            // identity refuses the filing, like a change-devel or
+            // add-role filing. The server refuses the create too (400
+            // on an open release for the same target or prefix family),
+            // so the client-side refusal is the clearer error, and the
+            // remedy names the next step: decline the open release,
+            // then file again. One search for the whole filing — every
+            // action shares the target project, and the search leaves
+            // the target package out (the family cannot be expressed in
+            // the match), so the body is identical per action and only
+            // the shape narrowing differs. The match mirrors the
+            // server's release identity (`uniq_key`: target project and
+            // package) plus, for a non-patchinfo source, the target's
+            // prefix family (the target minus a trailing numeric
+            // incident suffix, plus `.<anything>`): the source is not
+            // part of it, so a release of another source package to the
+            // same target blocks too, and the same source package under
+            // another target package does not. A patchinfo source
+            // refuses on the exact target only, so the source listing
+            // names the branch per action. The payload validates one
+            // target per source, so a first target package always
+            // exists; its package is unused by the search, only the
+            // project matters.
             let first_target_package = payload.target_packages.first().ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::InternalError,
@@ -7542,12 +7509,9 @@ impl<'a> SrFiling<'a> {
                 .collect::<Vec<String>>()
                 .join(", ")
         };
-        // The open-release check runs before the dry-run branch,
-        // like the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. The skip below only
-        // fires for a client without credentials; client
-        // construction refuses without them, so from the CLI the
-        // check always runs and the skip is dead defense.
+        // The open-release check runs before the dry-run branch, like
+        // the submit path's checks: a dry-run plan must refuse a filing
+        // the live check would refuse.
         self.dedup_check(|| {
             if payload.source_packages.is_empty() {
                 self.check_no_open_release(None, &payload.source_project)
@@ -7642,11 +7606,9 @@ impl<'a> SrFiling<'a> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         self.check_change_devel_git_backed(payload)?;
-        // The open change-devel check runs before the dry-run
-        // branch, like the submit path's checks: a dry-run plan must
-        // refuse a filing the live check would refuse. Without
-        // credentials a dry-run cannot run the search, so it records
-        // the skip in the plan instead.
+        // The open change-devel check runs before the dry-run branch,
+        // like the submit path's checks: a dry-run plan must refuse a
+        // filing the live check would refuse.
         self.dedup_check(|| self.check_no_open_change_devel(payload))?;
         let allow_action = format!(
             "file change devel request for {}/{} to {}/{}",
@@ -7699,11 +7661,9 @@ impl<'a> SrFiling<'a> {
             Some(package) => format!("{}/{}", payload.target_project, package),
             None => payload.target_project.clone(),
         };
-        // The open add-role check runs before the dry-run branch,
-        // like the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. Without credentials a
-        // dry-run cannot run the search, so it records the skip in
-        // the plan instead.
+        // The open add-role check runs before the dry-run branch, like
+        // the submit path's checks: a dry-run plan must refuse a filing
+        // the live check would refuse.
         self.dedup_check(|| self.check_no_open_add_role(payload))?;
         let allow_action = format!("file add-role request for {target}");
         if !self.dry_run.allow(&allow_action) {
@@ -7759,10 +7719,8 @@ impl<'a> SrFiling<'a> {
             DeleteTarget::WholeProject => payload.target_project.clone(),
         };
         // The open-delete check and the devel guard run before the
-        // dry-run branch, like the submit path's checks: a dry-run
-        // plan must refuse a filing the live checks would refuse.
-        // Without credentials a dry-run cannot run the searches, so
-        // it records the skip in the plan instead.
+        // dry-run branch, like the submit path's checks: a dry-run plan
+        // must refuse a filing the live checks would refuse.
         self.dedup_check(|| self.check_no_open_delete(payload))?;
         let allow_action = format!("file delete request for {target}");
         if !self.dry_run.allow(&allow_action) {
@@ -8155,23 +8113,19 @@ impl<'a> SrFiling<'a> {
         })
     }
 
-    /// Refuse a pinned filing whose source has moved past the
-    /// pinned revision: the pin names the checked source, so
-    /// filing a moved source would file a tree nobody checked
-    /// and the source validators would judge the current source
-    /// instead of the pinned one. The expanded listing carries
-    /// both forms of the current revision — the revision number
-    /// and the expanded srcmd5 `addrevision` pins — and the pin
-    /// must match one of them. A revision-number pin on a
-    /// link/service source refuses outright: the number names
-    /// the unexpanded revision only, and a link retarget or a
-    /// service rerun moves the expanded tree while the number
-    /// stands, so the number does not pin the checked tree —
-    /// the expanded source md5 is the pin there. A dry-run
-    /// without credentials cannot read the source: the plan
-    /// records the skip, like the other dry-run credential
-    /// skips. `noun` names the filing in the refusal ("submit",
-    /// "maintenance incident").
+    /// Refuse a pinned filing whose source has moved past the pinned
+    /// revision: the pin names the checked source, so filing a moved
+    /// source would file a tree nobody checked and the source
+    /// validators would judge the current source instead of the pinned
+    /// one. The expanded listing carries both forms of the current
+    /// revision — the revision number and the expanded srcmd5
+    /// `addrevision` pins — and the pin must match one of them. A
+    /// revision-number pin on a link/service source refuses outright:
+    /// the number names the unexpanded revision only, and a link
+    /// retarget or a service rerun moves the expanded tree while the
+    /// number stands, so the number does not pin the checked tree — the
+    /// expanded source md5 is the pin there. `noun` names the filing in
+    /// the refusal ("submit", "maintenance incident").
     fn check_pinned_source_rev(
         &self,
         source_project: &str,
@@ -18540,10 +18494,10 @@ mod tests {
 
     #[test]
     fn file_live_factory_target_without_credentials_fails_closed() {
-        // The same guard covers the live path: no credentials, no
-        // request, a MissingCredentials naming the credential env
-        // vars — and no unauthenticated client exists at all, so
-        // the construction itself is the refusal.
+        // The construction refusal covers the live path too: no
+        // credentials, no request, a MissingCredentials naming the
+        // credential env vars — no unauthenticated client exists at
+        // all.
         let http = FakeHttp::new();
         let err = ObsClient::with_credentials(&http, Credentials::None)
             .err()
@@ -19446,11 +19400,10 @@ mod tests {
 
     #[test]
     fn file_live_devel_target_without_credentials_fails_closed() {
-        // The same guard covers the live path: a live filing could
-        // not file without credentials anyway, so it fails closed
-        // with a MissingCredentials naming the credential env
-        // vars — and no unauthenticated client exists at all, so
-        // the construction itself is the refusal.
+        // The construction refusal covers the live path too: a live
+        // filing could not file without credentials anyway, so it fails
+        // closed with a MissingCredentials naming the credential env
+        // vars — no unauthenticated client exists at all.
         let http = FakeHttp::new();
         let err = ObsClient::with_credentials(&http, Credentials::None)
             .err()

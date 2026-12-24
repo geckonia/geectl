@@ -172,15 +172,13 @@ fn parse_staged_request(element: &str) -> Result<StagedRequest, GeectlError> {
 }
 
 impl<'a> ObsClient<'a> {
-    /// List the staging projects of staging workflow
-    /// `workflow_project` (`GET
-    /// /staging/<workflow_project>/staging_projects`): one entry per
-    /// staging project, with its staged requests and overall state
-    /// when the options ask for them. Requires credentials; without
-    /// them the call fails loudly before any request. A workflow
-    /// project with no staging workflow is a NotFound error, never an
-    /// empty list. An unexpected response is an error, never an empty
-    /// list.
+    /// List the staging projects of staging workflow `workflow_project`
+    /// (`GET /staging/<workflow_project>/staging_projects`): one entry
+    /// per staging project, with its staged requests and overall state
+    /// when the options ask for them. Requires credentials (validated
+    /// at client construction). A workflow project with no staging
+    /// workflow is a NotFound error, never an empty list. An unexpected
+    /// response is an error, never an empty list.
     ///
     /// An agent lists staging projects to see where its submission
     /// sits in the Factory pipeline: which staging holds it, and

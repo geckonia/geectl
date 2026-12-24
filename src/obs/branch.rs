@@ -399,14 +399,13 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Branch package `package` in project `project` on OBS
-    /// (`POST /source/<project>/<package>?cmd=branch`) and return
-    /// where the branch landed. Requires credentials; without them the
-    /// call fails loudly before any request. In dry-run the branch is
-    /// recorded in the plan and nothing is branched — the guard
-    /// refuses up front, before the plan (see
-    /// [`refuse_maintained_product_target`]) — and the result is
-    /// `None`, like `upload_file` in dry-run.
+    /// Branch package `package` in project `project` on OBS (`POST
+    /// /source/<project>/<package>?cmd=branch`) and return where the
+    /// branch landed. Requires credentials (validated at client
+    /// construction). In dry-run the branch is recorded in the plan and
+    /// nothing is branched — the guard refuses up front, before the
+    /// plan (see [`refuse_maintained_product_target`]) — and the result
+    /// is `None`, like `upload_file` in dry-run.
     ///
     /// An agent branches the package it is about to change, so that
     /// the change is a package like any other: the branch is where the
@@ -534,14 +533,13 @@ impl<'a> ObsClient<'a> {
             )?;
         }
         // The dry-run guard: in dry-run the branch is recorded in the
-        // plan and nothing is branched — not even the credentials
-        // check runs. The target is named when it is known: the
-        // explicit target, or the server default when the username is
-        // available from the credentials.
-        // The dry-run plan names the target only when the caller
-        // gave one: otherwise it says the server default instead of
-        // guessing it, and the request omits the keys below so the
-        // server applies its own default.
+        // plan and nothing is branched — The target is named when it is
+        // known: the explicit target, or the server default when the
+        // username is available from the credentials. The dry-run plan
+        // names the target only when the caller gave one: otherwise it
+        // says the server default instead of guessing it, and the
+        // request omits the keys below so the server applies its own
+        // default.
         let target_project = options
             .target_project
             .as_deref()
@@ -715,19 +713,19 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Fork a git-backed package on OBS (`POST
-    /// /source/<project>/<package>?cmd=fork&scmsync=<url>`): the
-    /// server creates the target package (or project, for package
+    /// /source/<project>/<package>?cmd=fork&scmsync=<url>`): the server
+    /// creates the target package (or project, for package
     /// `"_project"`) wired to the fork's scmsync URL, with no source
-    /// copy — the sync backend clones the URL. Requires OBS
-    /// credentials; without them the call fails loudly before any
-    /// request. This is the OBS half of the `branch` composite
-    /// (`GiteaClient::branch`); it is not a standalone operation:
-    /// the composite calls this only live. The composite guards the target
-    /// once before calling this (see [`refuse_maintained_product_target`]), so this
-    /// function guards nothing itself.
-    /// `target_project` / `target_package` are omitted when `None`,
-    /// so the server applies its defaults (`home:<user>:branches:<project>`
-    /// and the package name); the answer names the actual targets.
+    /// copy — the sync backend clones the URL. Requires OBS credentials
+    /// (validated at client construction). This is the OBS half of the
+    /// `branch` composite (`GiteaClient::branch`); it is not a
+    /// standalone operation: the composite calls this only live. The
+    /// composite guards the target once before calling this (see
+    /// [`refuse_maintained_product_target`]), so this function guards
+    /// nothing itself. `target_project` / `target_package` are omitted
+    /// when `None`, so the server applies its defaults
+    /// (`home:<user>:branches:<project>` and the package name); the
+    /// answer names the actual targets.
     pub(crate) fn fork_package(
         &self,
         project: &str,
@@ -779,13 +777,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Copy package `source_package` in project `source_project` to
-    /// `target_package` in project `target_project` on OBS
-    /// (`POST /source/<target>/<target package>?cmd=copy`) and return
-    /// the new revision number. Requires credentials; without them the
-    /// call fails loudly before any request. In dry-run the copy is
-    /// recorded in the plan and nothing is copied — the guard
-    /// refuses up front, before the plan (see
-    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `target_package` in project `target_project` on OBS (`POST
+    /// /source/<target>/<target package>?cmd=copy`) and return the new
+    /// revision number. Requires credentials (validated at client
+    /// construction). In dry-run the copy is recorded in the plan and
+    /// nothing is copied — the guard refuses up front, before the plan
+    /// (see [`refuse_maintained_product_target`]) — and the result is
     /// `None`, like `upload_file` in dry-run.
     ///
     /// An agent copies a package to fork its content into another
@@ -1031,13 +1028,12 @@ impl<'a> ObsClient<'a> {
             "copy-package",
             options.force,
         )?;
-        // Dry-run plans before any server read of the copy itself:
-        // it needs no server. The maintained-product guard above
-        // already ran its attribute read when credentials exist,
-        // recording an unverified marker in the plan when it failed.
-        // The plan names the pinned revision and the devel-guard
-        // bypass, like the same-instance copy: both change what
-        // live copies and where it may write.
+        // Dry-run plans before any server read of the copy itself: it
+        // needs no server. The maintained-product guard above already
+        // ran its attribute read, recording an unverified marker in the
+        // plan when it failed. The plan names the pinned revision and
+        // the devel-guard bypass, like the same-instance copy: both
+        // change what live copies and where it may write.
         let mut suffix_parts: Vec<String> = Vec::new();
         if let Some(revision) = &options.revision {
             suffix_parts.push(format!("revision {revision}"));
@@ -1174,12 +1170,10 @@ impl<'a> ObsClient<'a> {
         self.http.get_bytes(&url, &self.credentials)
     }
 
-    /// Copy project `source_project` to project `target_project` on
-    /// OBS (`POST /source/<target>?cmd=copy`). Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the copy is recorded in the plan and nothing is
-    /// copied — the guard answers before the method's internal credentials check, like
-    /// `create_package`.
+    /// Copy project `source_project` to project `target_project` on OBS
+    /// (`POST /source/<target>?cmd=copy`). Requires credentials
+    /// (validated at client construction). In dry-run the copy is
+    /// recorded in the plan and nothing is copied.
     ///
     /// An agent copies a project to fork a whole project (its
     /// packages, flags, links, and repositories — the server copies
@@ -1205,8 +1199,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         // The dry-run guard: in dry-run the copy is recorded in the
-        // plan and nothing is copied — not even the credentials check
-        // runs.
+        // plan and nothing is copied —
         if !dry_run.allow(&format!(
             "copy project {source_project} to {target_project}{}",
             copy_project_option_suffix(options),
@@ -1252,10 +1245,10 @@ impl<'a> ObsClient<'a> {
 
     /// POST a `cmd=copy` to the target package and return the new
     /// revision number. Shared by [`ObsClient::copy_package`] and the
-    /// repair path, which copies with its own flags. The dry-run
-    /// guard and the credentials check live here, so both callers get
-    /// them: in dry-run the copy is recorded in the plan and nothing
-    /// is copied, and the result is `None`.
+    /// repair path, which copies with its own flags. The dry-run guard
+    /// lives here, so both callers get it: in dry-run the copy is
+    /// recorded in the plan and nothing is copied, and the result is
+    /// `None`.
     fn copy_to(
         &self,
         target_project: &str,
@@ -1285,13 +1278,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Set the devel project of package `package` in project `project`
-    /// on OBS (`GET` then `PUT /source/<project>/<package>/_meta`),
-    /// or remove it when `devel_project` is None. `devel_package`
-    /// names a different package in the devel project (a cross-package
+    /// on OBS (`GET` then `PUT /source/<project>/<package>/_meta`), or
+    /// remove it when `devel_project` is None. `devel_package` names a
+    /// different package in the devel project (a cross-package
     /// mapping); it is ignored when `devel_project` is None. Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the change is recorded in the plan and
-    /// nothing is changed — the guard answers before the method's internal credentials check, like `create_package`.
+    /// credentials (validated at client construction). In dry-run the
+    /// change is recorded in the plan and nothing is changed.
     ///
     /// An agent sets the devel project so the package resolves its
     /// branch source (and its submit target) through the right
@@ -1347,18 +1339,16 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a change it cannot verify.
-        // Detection: a dry run reads the current meta and runs the
-        // same document edit the live write runs, planning the
-        // change only when the edit changes the document — setting
-        // the devel that is already there (or unsetting one that
-        // is not) plans as a skip instead, so the plan says what
-        // the dry run in fact does. The comparison is the write's
-        // own, so a redundant `package` attribute equal to the
-        // package's own name reads as a change exactly when the
-        // live write would drop it.
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: a dry run reads the current meta
+        // and runs the same document edit the live write runs, planning
+        // the change only when the edit changes the document — setting
+        // the devel that is already there (or unsetting one that is
+        // not) plans as a skip instead, so the plan says what the dry
+        // run in fact does. The comparison is the write's own, so a
+        // redundant `package` attribute equal to the package's own name
+        // reads as a change exactly when the live write would drop it.
         if dry_run.enabled() {
             let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
             let body = self.http.get_with(&url, &self.credentials)?;
@@ -1445,12 +1435,12 @@ impl<'a> ObsClient<'a> {
         Ok((doc, changed))
     }
 
-    /// Link package `source_package` in project `source_project`
-    /// into `target_package` in project `target_project` on OBS: the
-    /// target package becomes a link at the source (a `PUT` of its
-    /// `_meta` and its `_link`). Requires credentials; without them
-    /// the call fails loudly before any request. In dry-run the link
-    /// is recorded in the plan and nothing is linked — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Link package `source_package` in project `source_project` into
+    /// `target_package` in project `target_project` on OBS: the target
+    /// package becomes a link at the source (a `PUT` of its `_meta` and
+    /// its `_link`). Requires credentials (validated at client
+    /// construction). In dry-run the link is recorded in the plan and
+    /// nothing is linked.
     ///
     /// An agent links a package when it wants the target to track the
     /// source (the link expands to the source's files on read) without
@@ -1523,8 +1513,7 @@ impl<'a> ObsClient<'a> {
         // plan, so the plan refuses a link the live path would refuse.
         refuse_devel_project_target(self, target_project, target_package, "link-package", bypass)?;
         // The dry-run guard: in dry-run the link is recorded in the
-        // plan and nothing is linked — not even the credentials check
-        // runs.
+        // plan and nothing is linked —
         if !dry_run.allow(&format!(
             "link package {source_project}/{source_package} to {target_project}/{target_package}{}{}",
             link_option_suffix(options),
@@ -1777,14 +1766,12 @@ impl<'a> ObsClient<'a> {
         Ok(None)
     }
 
-    /// Repair a broken source link in `project`/`package` on OBS:
-    /// strip the apply/delete patches that fail to apply and pin
-    /// the link at a revision where it expands, by editing its
-    /// `_link` and PUTting it back. Requires credentials; without
-    /// them the call fails loudly before any request. In dry-run
-    /// the repair is recorded in the plan and nothing is repaired
-    /// — the guard answers before the method's internal credentials check, like
-    /// `create_package`.
+    /// Repair a broken source link in `project`/`package` on OBS: strip
+    /// the apply/delete patches that fail to apply and pin the link at
+    /// a revision where it expands, by editing its `_link` and PUTting
+    /// it back. Requires credentials (validated at client
+    /// construction). In dry-run the repair is recorded in the plan and
+    /// nothing is repaired.
     ///
     /// An agent repairs a link when a linked package stops
     /// expanding — usually because the link target moved on and a
@@ -1841,9 +1828,8 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a repair the live path would refuse.
         refuse_devel_project_target(self, project, package, "repair-link", bypass)?;
-        // The dry-run guard: in dry-run the repair is recorded in
-        // the plan and nothing is repaired — not even the
-        // credentials check runs.
+        // The dry-run guard: in dry-run the repair is recorded in the
+        // plan and nothing is repaired —
         if !dry_run.allow(&format!(
             "repair link {project}/{package}{}",
             plan_bypass_suffix(bypass)
@@ -1973,12 +1959,11 @@ impl<'a> ObsClient<'a> {
         Ok(())
     }
 
-    /// Set the revision of the source link in `project`/`package`
-    /// on OBS: write the `rev` (and, for an md5 revision, the
-    /// `vrev`) onto its `_link` and PUT it back. Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the revision is recorded in the plan
-    /// and nothing is set — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Set the revision of the source link in `project`/`package` on
+    /// OBS: write the `rev` (and, for an md5 revision, the `vrev`) onto
+    /// its `_link` and PUT it back. Requires credentials (validated at
+    /// client construction). In dry-run the revision is recorded in the
+    /// plan and nothing is set.
     ///
     /// An agent sets a link revision when a linked package must
     /// stop following its target: pinning it at the revision that
@@ -2044,9 +2029,8 @@ impl<'a> ObsClient<'a> {
                 format!("set link revision of {project}/{package} to expanded {rev}")
             }
         };
-        // The dry-run guard: in dry-run the revision is recorded
-        // in the plan and nothing is set — not even the
-        // credentials check runs.
+        // The dry-run guard: in dry-run the revision is recorded in the
+        // plan and nothing is set —
         let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(None);
@@ -2056,15 +2040,14 @@ impl<'a> ObsClient<'a> {
         self.set_link_rev_with_link(project, package, revision, &link_body)
     }
 
-    /// Set the link revision of every linked package in `project`
-    /// on OBS, with the same modes as [`ObsClient::set_link_rev`]
-    /// except a pinned revision: pinning every link in a project
-    /// to one revision is almost certainly a mistake, so a pinned
-    /// revision needs a package (use `set_link_rev` for one
-    /// package at a time). Packages without a link are skipped.
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the revision is recorded
-    /// in the plan and nothing is set.
+    /// Set the link revision of every linked package in `project` on
+    /// OBS, with the same modes as [`ObsClient::set_link_rev`] except a
+    /// pinned revision: pinning every link in a project to one revision
+    /// is almost certainly a mistake, so a pinned revision needs a
+    /// package (use `set_link_rev` for one package at a time). Packages
+    /// without a link are skipped. Requires credentials (validated at
+    /// client construction). In dry-run the revision is recorded in the
+    /// plan and nothing is set.
     ///
     /// An agent sets a project's link revisions when a whole
     /// project of links must stop following its targets — a test
@@ -2109,24 +2092,18 @@ impl<'a> ObsClient<'a> {
                 "setting a pinned link revision needs a package: use set_link_rev for one package at a time",
             ));
         }
-        // The opt-in devel-project guard, per linked package:
-        // when it can refuse (on, not bypassed) and credentials
-        // exist, the project listing is read and every package
-        // WITH a link is guarded before the dry-run plan, so a
-        // dry-run refuses what live would refuse. A package
+        // The opt-in devel-project guard, per linked package: when it
+        // can refuse (on, not bypassed), the project listing is read
+        // and every package WITH a link is guarded before the dry-run
+        // plan, so a dry-run refuses what live would refuse. A package
         // without a link is skipped, as the set below skips it —
         // guarding it would refuse a bulk op no write to it could
-        // justify. Every blocking package is named, not just the
-        // first. The link bodies are read once here and reused
-        // below. Without credentials the listing cannot be read:
-        // the auth check below still fails the live call loudly,
-        // and a dry-run records the plan as before. The cheap
-        // checks run first, like `refuse_devel_project_target`:
-        // an implausible target never reads the environment or
-        // the listing, and the infallible credentials check runs
-        // before the fallible environment read, so a malformed
-        // `.env` cannot turn a dry-run plan or a missing-credentials
-        // failure into a config error.
+        // justify. Every blocking package is named, not just the first.
+        // The link bodies are read once here and reused below. The
+        // cheap checks run first, like `refuse_devel_project_target`:
+        // an implausible target never reads the environment or the
+        // listing, so a malformed `.env` cannot turn a dry-run plan
+        // into a config error.
         let mut prelinked: Option<Vec<(String, String)>> = None;
         if !bypass.bypasses() && is_plausible_devel_target(project) && devel_write_guard_enabled()?
         {
@@ -2227,12 +2204,11 @@ impl<'a> ObsClient<'a> {
         Ok(set)
     }
 
-    /// Set the link revision on an already-fetched `_link`
-    /// document: resolve the revision when the mode needs it,
-    /// apply the `rev`/`vrev` attributes, and PUT the link back.
-    /// The credentials check and the `_link` fetch live in the
-    /// callers, so the project form can skip packages without a
-    /// link instead of failing on them.
+    /// Set the link revision on an already-fetched `_link` document:
+    /// resolve the revision when the mode needs it, apply the
+    /// `rev`/`vrev` attributes, and PUT the link back. The `_link`
+    /// fetch lives in the callers, so the project form can skip
+    /// packages without a link instead of failing on them.
     fn set_link_rev_with_link(
         &self,
         project: &str,
@@ -2381,11 +2357,11 @@ impl<'a> ObsClient<'a> {
         Ok((rev, vrev))
     }
 
-    /// Convert a package holding a classic source link into a branch
-    /// on OBS (`POST /source/<project>/<package>?cmd=linktobranch`).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the conversion is recorded in
-    /// the plan and nothing is converted — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Convert a package holding a classic source link into a branch on
+    /// OBS (`POST /source/<project>/<package>?cmd=linktobranch`).
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the conversion is recorded in the plan and nothing is
+    /// converted.
     ///
     /// An agent converts a link to a branch when it wants to work on
     /// the linked sources as its own package while keeping the
@@ -2429,9 +2405,8 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a conversion the live path would refuse.
         refuse_devel_project_target(self, project, package, "link-to-branch", bypass)?;
-        // The dry-run guard: in dry-run the conversion is recorded
-        // in the plan and nothing is converted — not even the
-        // credentials check runs.
+        // The dry-run guard: in dry-run the conversion is recorded in
+        // the plan and nothing is converted —
         if !dry_run.allow(&format!(
             "convert link {project}/{package} to a branch{}",
             plan_bypass_suffix(bypass)
@@ -2455,17 +2430,17 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Replace a link with its expanded sources on OBS: copy the
-    /// package onto itself with the link expanded, so the link is
-    /// gone and the package holds the sources as its own files
-    /// (`POST /source/<project>/<package>?cmd=copy&...&expand=1`).
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the detach is recorded in the
-    /// plan and nothing is detached — the guard refuses up front,
-    /// before the plan (see [`refuse_maintained_product_target`]).
-    /// A project naming a maintained product is refused up front. Returns the new
-    /// revision, or None in dry-run — and None when the link is
-    /// dropped instead of copied, because the file delete reports
-    /// only status-ok and no revision.
+    /// package onto itself with the link expanded, so the link is gone
+    /// and the package holds the sources as its own files (`POST
+    /// /source/<project>/<package>?cmd=copy&...&expand=1`). Requires
+    /// credentials (validated at client construction). In dry-run the
+    /// detach is recorded in the plan and nothing is detached — the
+    /// guard refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]). A project naming a
+    /// maintained product is refused up front. Returns the new
+    /// revision, or None in dry-run — and None when the link is dropped
+    /// instead of copied, because the file delete reports only
+    /// status-ok and no revision.
     ///
     /// An agent detaches a branch when it no longer wants the package
     /// tied to its link target: after the detach the package builds
@@ -2507,9 +2482,8 @@ impl<'a> ObsClient<'a> {
         // below runs unchecked: the guards above already cleared
         // this (project, package) with the same force.
         refuse_devel_project_target(self, project, package, "detach-branch", bypass)?;
-        // The dry-run guard: in dry-run the detach is recorded in
-        // the plan and nothing is detached — not even the credentials
-        // check runs.
+        // The dry-run guard: in dry-run the detach is recorded in the
+        // plan and nothing is detached —
         if !dry_run.allow(&format!(
             "detach branch {project}/{package} (replace the link with its expanded sources){}",
             plan_bypass_suffix(bypass)

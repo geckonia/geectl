@@ -1179,26 +1179,23 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Write the project meta of `project` (`PUT
-    /// /source/<project>/_meta` with the meta edited in place):
-    /// kind, title, description, URL, scmsync, devel, persons,
-    /// groups, repositories, and maintenance. The fetched document
-    /// is edited in place, so
-    /// settings outside the typed meta (lock, publish, build flags)
-    /// survive untouched; nothing is PUT when nothing changed. Only
-    /// the fields that differ are touched, so an unchanged write
+    /// /source/<project>/_meta` with the meta edited in place): kind,
+    /// title, description, URL, scmsync, devel, persons, groups,
+    /// repositories, and maintenance. The fetched document is edited in
+    /// place, so settings outside the typed meta (lock, publish, build
+    /// flags) survive untouched; nothing is PUT when nothing changed.
+    /// Only the fields that differ are touched, so an unchanged write
     /// keeps the document order it fetched. A write that leaves
-    /// `scmsync` set has a server side effect: the server declines
-    /// the project's open requests and cleans up its packages, even
-    /// when the write changed something else. Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the write is recorded in the plan and nothing is
-    /// written — the guard answers before the method's internal credentials check, like
-    /// `create_package`. Repository validation runs on what will
-    /// actually be written: a dry run reads the current meta and
-    /// validates only the repositories it changes, exactly as the
-    /// live write does, so an unrelated repository cannot block an
-    /// unrelated change in either mode. Same rule for maintenance:
-    /// both modes validate only added entries.
+    /// `scmsync` set has a server side effect: the server declines the
+    /// project's open requests and cleans up its packages, even when
+    /// the write changed something else. Requires credentials
+    /// (validated at client construction). In dry-run the write is
+    /// recorded in the plan and nothing is written. Repository
+    /// validation runs on what will actually be written: a dry run
+    /// reads the current meta and validates only the repositories it
+    /// changes, exactly as the live write does, so an unrelated
+    /// repository cannot block an unrelated change in either mode. Same
+    /// rule for maintenance: both modes validate only added entries.
     ///
     /// An agent writes project meta to correct a project's title or
     /// description, point it at its git source, or change who
@@ -1632,19 +1629,17 @@ impl<'a> ObsClient<'a> {
     /// Disable the repository named `name` for the builds of package
     /// `package` in project `project`: the package meta gains a
     /// repository-scoped `<disable>` build flag for it, so the package
-    /// stops building in that repository while the repository stays
-    /// in the project and every other package is unaffected — a gate
+    /// stops building in that repository while the repository stays in
+    /// the project and every other package is unaffected — a gate
     /// disables one base in the package meta instead of removing it
     /// from the project, which would drop it for every package. The
-    /// repository must be one of the project's repositories: a name
-    /// the project does not carry is refused, naming the repositories
-    /// it does carry, so a typo cannot silently disable nothing.
-    /// Disabling a repository that is already disabled writes
-    /// nothing and reports no change. Requires credentials. In
-    /// dry-run the disable is recorded in the plan and nothing is
-    /// written — the guard answers before the method's internal credentials check, like
-    /// `set_package_meta`. `bypass` bypasses the opt-in
-    /// devel-project write guard.
+    /// repository must be one of the project's repositories: a name the
+    /// project does not carry is refused, naming the repositories it
+    /// does carry, so a typo cannot silently disable nothing. Disabling
+    /// a repository that is already disabled writes nothing and reports
+    /// no change. Requires credentials. In dry-run the disable is
+    /// recorded in the plan and nothing is written. `bypass` bypasses
+    /// the opt-in devel-project write guard.
     pub fn disable_package_repository(
         &self,
         project: &str,
@@ -1713,12 +1708,11 @@ impl<'a> ObsClient<'a> {
         };
         refuse_devel_project_target(self, project, package, operation, bypass)?;
         let verb = if enable { "enable" } else { "disable" };
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a write it cannot verify.
-        // Detection: a dry run reads the project and package meta
-        // and plans the flag only when it would change — a flag
-        // already in the desired state plans as a skip instead, so
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: a dry run reads the project and
+        // package meta and plans the flag only when it would change — a
+        // flag already in the desired state plans as a skip instead, so
         // the plan says what the dry run in fact does.
         if dry_run.enabled() {
             let (_, project_meta) = self.read_project_meta(project)?;
@@ -1777,21 +1771,20 @@ impl<'a> ObsClient<'a> {
         Ok(true)
     }
 
-    /// Update the package meta of `package` in `project` from its
-    /// spec file (`updatepacmetafromspec`): the spec's `Summary`
-    /// becomes the title, its `Url` the URL, and its `%description`
-    /// section the description — like osc. The spec file is found by
-    /// listing the package files when exactly one `*.spec` exists;
-    /// otherwise the caller names it with `spec`. The listing and
-    /// the spec read go through the authenticated source endpoints,
-    /// so restricted projects and the `_project` pseudo-package
-    /// work: the public source routes cannot address them. The other meta
-    /// fields (release name, devel, persons, groups, scmsync,
-    /// build flags) are kept as they are, and nothing is PUT when
-    /// nothing changed.
-    /// Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the update is recorded in the
-    /// plan and nothing is written — the guard answers before the method's internal credentials check, like `create_package`.
+    /// Update the package meta of `package` in `project` from its spec
+    /// file (`updatepacmetafromspec`): the spec's `Summary` becomes the
+    /// title, its `Url` the URL, and its `%description` section the
+    /// description — like osc. The spec file is found by listing the
+    /// package files when exactly one `*.spec` exists; otherwise the
+    /// caller names it with `spec`. The listing and the spec read go
+    /// through the authenticated source endpoints, so restricted
+    /// projects and the `_project` pseudo-package work: the public
+    /// source routes cannot address them. The other meta fields
+    /// (release name, devel, persons, groups, scmsync, build flags) are
+    /// kept as they are, and nothing is PUT when nothing changed.
+    /// Requires credentials (validated at client construction). In
+    /// dry-run the update is recorded in the plan and nothing is
+    /// written.
     ///
     /// An agent updates package meta from the spec after editing the
     /// spec, so the meta shown on the server matches the package
@@ -1879,20 +1872,19 @@ impl<'a> ObsClient<'a> {
         Ok((body, meta))
     }
 
-    /// Grant the role in `grant` to its person and/or group on project `project`
-    /// (direct grant: read the project meta, add the role, write it
-    /// back). The role in `grant` must be one of the local roles the server
-    /// grants on projects and packages: maintainer, bugowner,
-    /// reviewer, downloader, reader. A pair already present is left
-    /// alone, so granting a role that is already held writes
+    /// Grant the role in `grant` to its person and/or group on project
+    /// `project` (direct grant: read the project meta, add the role,
+    /// write it back). The role in `grant` must be one of the local
+    /// roles the server grants on projects and packages: maintainer,
+    /// bugowner, reviewer, downloader, reader. A pair already present
+    /// is left alone, so granting a role that is already held writes
     /// nothing. `removed` names the (login, roles) pairs the caller
-    /// already removed — or planned to remove, in dry-run — before
-    /// this grant: the skip decision reads the post-removal state,
-    /// so a grant restoring a removed role plans a write instead of
-    /// a skip against the stale read. Requires credentials; without
-    /// them the call fails loudly before any request. In dry-run the
-    /// grant is recorded in the plan and nothing is written — the
-    /// guard answers before the method's internal credentials check, like `create_package`.
+    /// already removed — or planned to remove, in dry-run — before this
+    /// grant: the skip decision reads the post-removal state, so a
+    /// grant restoring a removed role plans a write instead of a skip
+    /// against the stale read. Requires credentials (validated at
+    /// client construction). In dry-run the grant is recorded in the
+    /// plan and nothing is written.
     ///
     /// Returns whether the meta changed, or would change in
     /// dry-run; granting a role already held returns `false`.
@@ -1916,13 +1908,12 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("project {project:?}"))?;
         let grantees = grantee_phrase(grant)?;
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a write it cannot verify.
-        // Detection: the grant is computed from the meta just read,
-        // so a grant already held plans as a skip instead of a
-        // write — the plan says what the dry run in fact does. The
-        // read and the write share one snapshot, so a change
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: the grant is computed from the
+        // meta just read, so a grant already held plans as a skip
+        // instead of a write — the plan says what the dry run in fact
+        // does. The read and the write share one snapshot, so a change
         // between them cannot be overwritten.
         let (body, mut meta) = self.read_project_meta(project)?;
         // The caller may have removed roles the read still shows —
@@ -1993,13 +1984,12 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("package {project:?}/{package:?}"))?;
         let grantees = grantee_phrase(grant)?;
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a write it cannot verify.
-        // Detection: the grant is computed from the meta just read,
-        // so a grant already held plans as a skip instead of a
-        // write — the plan says what the dry run in fact does. The
-        // read and the write share one snapshot, so a change
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: the grant is computed from the
+        // meta just read, so a grant already held plans as a skip
+        // instead of a write — the plan says what the dry run in fact
+        // does. The read and the write share one snapshot, so a change
         // between them cannot be overwritten.
         let (body, mut meta) = self.read_package_meta(project, package)?;
         // The caller may have removed roles the read still shows —
@@ -2040,22 +2030,20 @@ impl<'a> ObsClient<'a> {
         self.write_package_meta(project, package, &body, &meta)
     }
 
-    /// Remove the role in `grant` from its person and/or group on project
-    /// `project` (direct removal: read the project meta, remove the
-    /// role, write it back). Force-confirmed: without `force` the
-    /// call refuses — removing access is destructive. A dry-run plan needs no force. A pair that is
-    /// not present is an error, never a silent no-op. Removing the
-    /// last maintainer is refused even with force: grant a maintainer
-    /// role to someone else first, or ask an administrator to restore
-    /// one — a project with no maintainer leaves a non-admin user
-    /// unable to write it. The zero-maintainer state itself is
-    /// reachable only by writing the project meta directly with
-    /// [`ObsClient::set_project_meta`], which this guard does not
-    /// block. Requires credentials;
-    /// without them the call fails loudly before any request. In
-    /// dry-run the removal is recorded in the plan and nothing is
-    /// written — the guard answers before the method's internal credentials check, like
-    /// `create_package`.
+    /// Remove the role in `grant` from its person and/or group on
+    /// project `project` (direct removal: read the project meta, remove
+    /// the role, write it back). Force-confirmed: without `force` the
+    /// call refuses — removing access is destructive. A dry-run plan
+    /// needs no force. A pair that is not present is an error, never a
+    /// silent no-op. Removing the last maintainer is refused even with
+    /// force: grant a maintainer role to someone else first, or ask an
+    /// administrator to restore one — a project with no maintainer
+    /// leaves a non-admin user unable to write it. The zero-maintainer
+    /// state itself is reachable only by writing the project meta
+    /// directly with [`ObsClient::set_project_meta`], which this guard
+    /// does not block. Requires credentials (validated at client
+    /// construction). In dry-run the removal is recorded in the plan
+    /// and nothing is written.
     ///
     /// Returns whether the meta changed, or would change in
     /// dry-run.
@@ -2097,14 +2085,13 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a removal it cannot verify.
-        // Detection: the removal is computed from the meta just
-        // read — a pair that is not present fails here, like the
-        // live path, and removing the last maintainer is refused
-        // here too, so the plan refuses a removal the live path
-        // would refuse. The read and the write share one snapshot.
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: the removal is computed from the
+        // meta just read — a pair that is not present fails here, like
+        // the live path, and removing the last maintainer is refused
+        // here too, so the plan refuses a removal the live path would
+        // refuse. The read and the write share one snapshot.
         let (body, mut meta) = self.read_project_meta(project)?;
         let (persons, groups) = remove_role_from_lists(
             &meta.persons,
@@ -2194,12 +2181,11 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        // The read needs credentials, like the live path's read:
-        // without them the plan fails closed with MissingCredentials
-        // (exit 51) instead of printing a removal it cannot verify.
-        // Detection: the removal is computed from the meta just
-        // read — a pair that is not present fails here, like the
-        // live path, so the plan refuses a removal the live path
+        // The read is authenticated with the client's validated
+        // credentials, like the live path's read: the plan prints only
+        // what it verified. Detection: the removal is computed from the
+        // meta just read — a pair that is not present fails here, like
+        // the live path, so the plan refuses a removal the live path
         // would refuse. The read and the write share one snapshot.
         let (body, mut meta) = self.read_package_meta(project, package)?;
         let (persons, groups) = remove_role_from_lists(
@@ -2227,19 +2213,18 @@ impl<'a> ObsClient<'a> {
         self.write_package_meta(project, package, &body, &meta)
     }
 
-    /// Set the bugowner of project `project` to the person or
-    /// group in `grant` (direct write: read the project meta,
-    /// replace every bugowner entry with the one named, write it
-    /// back). The grant's role must be `bugowner` and it names
-    /// exactly one of a person and a group. Replacing bugowners
-    /// other than the one named is force-confirmed: without
-    /// `force` the live call refuses, while a dry-run plan names
-    /// that refusal. Setting the bugowner already held, or
-    /// setting one where none is held, needs no force and writes
-    /// nothing when nothing changes. Returns whether the meta
+    /// Set the bugowner of project `project` to the person or group in
+    /// `grant` (direct write: read the project meta, replace every
+    /// bugowner entry with the one named, write it back). The grant's
+    /// role must be `bugowner` and it names exactly one of a person and
+    /// a group. Replacing bugowners other than the one named is
+    /// force-confirmed: without `force` the live call refuses, while a
+    /// dry-run plan names that refusal. Setting the bugowner already
+    /// held, or setting one where none is held, needs no force and
+    /// writes nothing when nothing changes. Returns whether the meta
     /// changed, or would change in dry-run; setting the bugowner
-    /// already held returns `false`. Requires credentials;
-    /// without them the call fails loudly before any request.
+    /// already held returns `false`. Requires credentials (validated at
+    /// client construction).
     pub fn set_bugowner_project(
         &self,
         project: &str,
