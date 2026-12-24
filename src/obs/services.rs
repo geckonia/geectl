@@ -19,7 +19,6 @@ use super::ServiceState;
 use super::parse_status_code;
 use super::parse_status_ok;
 use super::tag_attr;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{format_body_preview, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -1075,7 +1074,7 @@ impl ObsClient<'_> {
         project: &str,
         package: &str,
     ) -> Result<Option<Vec<ServiceDef>>, GeectlError> {
-        self.list_services_via(self.has_auth(), project, package)
+        self.list_services_via(true, project, package)
     }
 
     /// The `_service` read shared by [`ObsClient::list_services`]
@@ -1216,13 +1215,6 @@ impl ObsClient<'_> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid service name: {service:?}"),
-            ));
-        }
-        // Live only: credentials first, so a hidden package's public 404 cannot mask the missing credentials.
-        if !dry_run.enabled() && !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot trigger services without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // The `_service` check runs before the dry-run guard, so a missing file, a mistyped name, or an unreadable file fails the plan, like live.

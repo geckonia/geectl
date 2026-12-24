@@ -5,6 +5,7 @@ use super::OBS_API_BASE;
 use super::devel_packages::DevelPackagesIndex;
 use super::validate_base;
 use crate::auth::Credentials;
+use crate::auth::ObsCredentials;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -16,18 +17,34 @@ use crate::url::lowercase_scheme;
 /// and the remote reads (file and directory reads, history, meta,
 /// search, owners, person, link target, project diff).
 ///
-/// The client holds the HTTP client and the OBS credentials — a
-/// username + SSH key (Signature, preferred), an API token
-/// (Bearer), or a username/password pair (Basic, fallback
-/// only) —
-/// resolved by the caller through geectl's auth surface, e.g.
-/// `EnvObsAuth`. Every remote read and the filing POST need
-/// credentials and fail loudly without them: there is no
-/// unauthenticated client.
+/// The client holds the HTTP client and validated OBS
+/// credentials ([`ObsCredentials`]: a username + SSH key
+/// (Signature, preferred), an API token (Bearer), or a
+/// username/password pair (Basic, fallback only)), resolved
+/// by the caller through geectl's auth surface, e.g.
+/// `EnvObsAuth`, and refused at construction when they
+/// cannot authenticate OBS. There is no unauthenticated
+/// client and no per-operation credential check: holding a
+/// client is the proof.
+///
+/// Lifetime contract: a client is a snapshot. Its
+/// credentials are the ones resolved at construction, the
+/// HTTP client it borrows froze its proxy and session-cookie
+/// configuration at its own construction, and the `.env`
+/// snapshot behind resolution is cached for the process
+/// (see `crate::auth::load_dotenv`) — while each fresh
+/// resolution re-snapshots the process environment. A
+/// long-lived (daemon) consumer therefore picks up rotated
+/// credentials, a changed proxy, or a changed `.env` file
+/// only by rebuilding: re-resolve, build a new HTTP client,
+/// and construct a new `ObsClient`. Nothing on a live
+/// client re-reads the environment, and no operation
+/// silently falls back to a lower-precedence credential
+/// when the snapshot's credential is refused.
 pub struct ObsClient<'a> {
     pub(crate) http: &'a dyn HttpClient,
     pub(crate) base: String,
-    pub(crate) credentials: Credentials,
+    pub(crate) credentials: ObsCredentials,
     pub(crate) debug: Debug,
     /// The clock the deadline-bounded retries read and sleep on:
     /// the system clock in production, a controllable clock in
@@ -149,30 +166,15 @@ impl<'a> ObsClient<'a> {
         http: &'a dyn HttpClient,
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
-        match &credentials {
-            Credentials::Basic { .. }
-            | Credentials::Bearer { .. }
-            | Credentials::Signature { .. } => Ok(ObsClient {
-                http,
-                base: OBS_API_BASE.to_string(),
-                credentials,
-                debug: Debug::disabled(),
-                retry_clock: system_retry_clock(),
-                devel_packages_memo: OnceLock::new(),
-                devel_packages_credentials: default_devel_packages_credentials(),
-            }),
-            Credentials::None => Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "no OBS credentials configured {}",
-                    crate::auth::OBS_CREDENTIALS_HINT
-                ),
-            )),
-            Credentials::SshKey { .. } => Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
-            )),
-        }
+        Ok(ObsClient {
+            http,
+            base: OBS_API_BASE.to_string(),
+            credentials: ObsCredentials::try_from(credentials)?,
+            debug: Debug::disabled(),
+            retry_clock: system_retry_clock(),
+            devel_packages_memo: OnceLock::new(),
+            devel_packages_credentials: default_devel_packages_credentials(),
+        })
     }
 
     /// The canonical OBS API base for `base`: validated like a
@@ -200,31 +202,15 @@ impl<'a> ObsClient<'a> {
         base: &str,
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
-        let base = Self::normalize_base(base)?;
-        match &credentials {
-            Credentials::Basic { .. }
-            | Credentials::Bearer { .. }
-            | Credentials::Signature { .. } => Ok(ObsClient {
-                http,
-                base,
-                credentials,
-                debug: Debug::disabled(),
-                retry_clock: system_retry_clock(),
-                devel_packages_memo: OnceLock::new(),
-                devel_packages_credentials: default_devel_packages_credentials(),
-            }),
-            Credentials::None => Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "no OBS credentials configured {}",
-                    crate::auth::OBS_CREDENTIALS_HINT
-                ),
-            )),
-            Credentials::SshKey { .. } => Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
-            )),
-        }
+        Ok(ObsClient {
+            http,
+            base: Self::normalize_base(base)?,
+            credentials: ObsCredentials::try_from(credentials)?,
+            debug: Debug::disabled(),
+            retry_clock: system_retry_clock(),
+            devel_packages_memo: OnceLock::new(),
+            devel_packages_credentials: default_devel_packages_credentials(),
+        })
     }
 
     /// Inject the Gitea credentials the devel-packages index
@@ -266,20 +252,21 @@ impl<'a> ObsClient<'a> {
         self
     }
 
-    /// The credentials, if any.
+    /// The validated OBS credentials, as the general
+    /// [`Credentials`] the HTTP seam applies: always
+    /// `Basic`, `Bearer`, or `Signature`, never `None` or a
+    /// git SSH key. Operations that need the acting
+    /// username check [`Credentials::username`] themselves
+    /// (a Bearer token names no user).
     pub fn credentials(&self) -> &Credentials {
-        &self.credentials
+        self.credentials.as_credentials()
     }
 
-    /// True when OBS credentials are configured: a username +
-    /// SSH key, an API token, or a Basic pair. Operations that
-    /// need the acting username check
-    /// [`Credentials::username`] themselves.
-    pub(crate) fn has_auth(&self) -> bool {
-        matches!(
-            self.credentials,
-            Credentials::Basic { .. } | Credentials::Bearer { .. } | Credentials::Signature { .. }
-        )
+    /// The validated OBS credentials as [`ObsCredentials`],
+    /// for a consumer that wants the type-state proof
+    /// itself rather than the general form.
+    pub fn obs_credentials(&self) -> &ObsCredentials {
+        &self.credentials
     }
 }
 
@@ -349,7 +336,7 @@ mod tests {
             },
         )
         .expect("a Signature client is accepted");
-        assert!(client.has_auth());
+        assert_eq!(client.credentials().username(), Some("alice"));
         let err = ObsClient::with_credentials(
             &http,
             Credentials::SshKey {

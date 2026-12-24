@@ -9850,29 +9850,20 @@ pub fn commit(
     // the checkout's project is the Gitea owner, not an OBS
     // project, and the push goes to a fork with no OBS side to
     // sync — guarding it would run an OBS maintenance lookup on
-    // a Gitea login. A git-backed commit that is not a
-    // pull-request checkout is `GitBacked`: the push goes to
-    // Gitea and OBS syncs it later, so the guard cannot fall back
-    // to the name when the lookup cannot run — the push would land
-    // while OBS is unreachable or credential-less. An OBS-backend
-    // commit writes through the queried server, so it keeps the
-    // server-mediated fallbacks.
+    // a Gitea login. Every other commit — OBS-backend or
+    // git-backed — runs the guard against the matched client:
+    // a lookup that cannot run fails closed live, so the push
+    // cannot land while OBS is unreachable.
     if !is_pull_request_checkout(wc) {
         // The guards read the server, so the matched client is
         // required before them; a pull-request checkout runs no
         // guard and needs no client at all.
         let client = require_matched_obs_client(client, instance_base)?;
-        let route = if matches!(wc.backend, Backend::Git) {
-            crate::obs::maintenance::GuardRoute::GitBacked
-        } else {
-            crate::obs::maintenance::GuardRoute::ServerMediated
-        };
         crate::obs::maintenance::refuse_maintained_product_target(
             client,
             &wc.project,
             "commit",
             dry_run,
-            route,
         )?;
         // The opt-in devel-project guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
         // a direct write into the package's own devel project is refused

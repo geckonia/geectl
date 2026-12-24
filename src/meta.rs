@@ -293,9 +293,6 @@ impl<'a> MetaClient<'a> {
                 // like the live path's read — without them the plan
                 // fails closed with MissingCredentials (exit 51),
                 // like the live path.
-                if !obs.has_auth() {
-                    return Err(missing_obs_arm(target));
-                }
                 // One shared snapshot for the merge and the write:
                 // the leaf re-reading would merge the first
                 // snapshot's meta onto a second snapshot's body and
@@ -325,9 +322,6 @@ impl<'a> MetaClient<'a> {
                 // like the live path's read — without them the plan
                 // fails closed with MissingCredentials (exit 51),
                 // like the live path.
-                if !obs.has_auth() {
-                    return Err(missing_obs_arm(target));
-                }
                 // One shared snapshot for the merge and the write:
                 // the leaf re-reading would merge the first
                 // snapshot's meta onto a second snapshot's body and

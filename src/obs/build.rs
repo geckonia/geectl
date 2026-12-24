@@ -14,7 +14,7 @@ use super::remote::is_md5;
 use super::single_element_text;
 use super::valid_obs_filename;
 use super::validate_repository_entry;
-use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::auth::Credentials;
 use crate::debug::strip_terminal_controls_marked;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -2504,21 +2504,6 @@ impl AddRepositoryOutcome {
 }
 
 impl<'a> ObsClient<'a> {
-    /// Refuse a credentialed build read without OBS
-    /// credentials, before any request: every `/build` endpoint
-    /// requires authentication, so a call without credentials
-    /// would 401 — a failed lookup must fail closed, never read as
-    /// "no build state".
-    fn require_build_credentials(&self) -> Result<(), GeectlError> {
-        if self.has_auth() {
-            return Ok(());
-        }
-        Err(GeectlError::new(
-            ErrorKind::MissingCredentials,
-            format!("reading build state requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-        ))
-    }
-
     /// The build-results URL for `project` and `query`: `GET
     /// /build/<project>/_result` with the query's filters, in a fixed
     /// order (package, repositories, architectures, code, multibuild,
@@ -2609,7 +2594,6 @@ impl<'a> ObsClient<'a> {
                 "invalid OBS results state hash: empty oldstate".to_string(),
             ));
         }
-        self.require_build_credentials()?;
         let url = self.results_url(project, query);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_build_results(&body)
@@ -3354,7 +3338,6 @@ impl<'a> ObsClient<'a> {
                 "--full and --start cannot be combined: pass at most one",
             ));
         }
-        self.require_build_credentials()?;
         // The tail fetch asks for one byte past the cap: the first
         // byte of the body is then the byte before the cap window,
         // which says whether the window starts on a line boundary —
@@ -3450,7 +3433,6 @@ impl<'a> ObsClient<'a> {
         arch: &str,
     ) -> Result<Option<String>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, "_status"],
@@ -3485,7 +3467,6 @@ impl<'a> ObsClient<'a> {
         arch: &str,
     ) -> Result<Option<JobStatus>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, "_jobstatus"],
@@ -3510,7 +3491,6 @@ impl<'a> ObsClient<'a> {
         arch: &str,
     ) -> Result<BuildInfo, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, "_buildinfo"],
@@ -3722,14 +3702,6 @@ impl<'a> ObsClient<'a> {
         if !Self::build_control_plan(project, repository, arch, package, action, dry_run)? {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot {cmd} package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let url = build_url(
             &self.base,
             &["build", project],
@@ -3829,14 +3801,6 @@ impl<'a> ObsClient<'a> {
             return Ok(());
         }
         let what = Self::wipe_binaries_target(project, options);
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot wipe binaries in {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let mut codes: Vec<Option<WipeCode>> = Vec::new();
         for code in &options.codes {
             if !codes.contains(&Some(*code)) {
@@ -3904,7 +3868,6 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, "_buildconfig"],
@@ -3926,7 +3889,6 @@ impl<'a> ObsClient<'a> {
         limit: Option<u32>,
     ) -> Result<Vec<BuildHistoryEntry>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        self.require_build_credentials()?;
         let limit = limit.map(|n| n.to_string());
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         if let Some(limit) = &limit {
@@ -3961,7 +3923,6 @@ impl<'a> ObsClient<'a> {
         code: Option<&str>,
     ) -> Result<Vec<JobHistoryEntry>, GeectlError> {
         Self::validate_build_coordinates(project, package, repository, arch)?;
-        self.require_build_credentials()?;
         if let Some(code) = code {
             if code.is_empty() {
                 return Err(GeectlError::new(
@@ -4053,7 +4014,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS source revision: {revision:?} is not a srcmd5"),
             ));
         }
-        self.require_build_credentials()?;
         let display = |expanded_srcmd5, rows, incomplete| BuildDisplay {
             project: project.to_string(),
             package: package.to_string(),
@@ -4293,7 +4253,6 @@ impl<'a> ObsClient<'a> {
         arch: &str,
     ) -> Result<Vec<BinaryFile>, GeectlError> {
         Self::validate_build_coordinates(project, package, repository, arch)?;
-        self.require_build_credentials()?;
         let package = package.unwrap_or("_repository");
         let url = build_url(
             &self.base,
@@ -4357,7 +4316,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS binary filename: {filename:?}"),
             ));
         }
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, filename],
@@ -4465,7 +4423,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS binary filename: {filename:?}"),
             ));
         }
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, package, filename],
@@ -4559,7 +4516,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS binary name: {binary:?}"),
             ));
         }
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, "_repository"],
@@ -4627,7 +4583,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS binary filename: {filename:?}"),
             ));
         }
-        self.require_build_credentials()?;
         let view = if ext { "fileinfo_ext" } else { "fileinfo" };
         let mut pairs: Vec<(&str, &str)> = vec![("view", view)];
         if with_filelist {
@@ -4657,7 +4612,6 @@ impl<'a> ObsClient<'a> {
         package: Option<&str>,
     ) -> Result<Vec<PackageDeps>, GeectlError> {
         Self::validate_build_coordinates(project, package, repository, arch)?;
-        self.require_build_credentials()?;
         let mut pairs: Vec<(&str, &str)> = vec![("view", "pkgnames")];
         if let Some(package) = package {
             pairs.push(("package", package));
@@ -4686,7 +4640,6 @@ impl<'a> ObsClient<'a> {
         package: &str,
     ) -> Result<Vec<PackageDeps>, GeectlError> {
         Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["build", project, repository, arch, "_builddepinfo"],
@@ -4768,7 +4721,6 @@ impl<'a> ObsClient<'a> {
                 "invalid OBS constraints: empty".to_string(),
             ));
         }
-        self.require_build_credentials()?;
         let url = build_url(
             &self.base,
             &["worker"],
@@ -4797,14 +4749,6 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "reading project repositories requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
             ));
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
@@ -4873,12 +4817,6 @@ impl<'a> ObsClient<'a> {
     ) -> Result<AddRepositoryOutcome, GeectlError> {
         if !Self::add_repository_plan(project, repository, disable_publish, dry_run)? {
             return Ok(AddRepositoryOutcome::Unchanged);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         // The guard's edit reports only whether the document
         // changed, so the outcome — the repository added, or only
@@ -4980,14 +4918,6 @@ impl<'a> ObsClient<'a> {
     ) -> Result<bool, GeectlError> {
         if !Self::remove_repository_plan(project, name, dry_run)? {
             return Ok(false);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot remove a repository without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         self.edit_project_meta(project, |doc, _| remove_repository_from_meta(doc, name))
     }

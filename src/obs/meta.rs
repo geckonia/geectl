@@ -18,7 +18,6 @@ use super::tag_attr;
 use super::tag_attr_names;
 use super::valid_obs_filename;
 use super::validate_repository_settings;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{RoleKind, valid_obs_name, valid_role_name};
@@ -1077,17 +1076,15 @@ fn is_bare_section(line: &str, section: &str) -> bool {
 impl<'a> ObsClient<'a> {
     /// The meta-write prelude, shared by the five meta-write entry
     /// points: validate the names, check the meta names the target
-    /// it is for, run the opt-in devel-project guard before the
-    /// dry-run plan, and require credentials for the read. One
+    /// it is for, and run the opt-in devel-project guard before the
+    /// dry-run plan. One
     /// prelude, so a change to the order — the guard-before-plan
     /// rule in particular — lands once instead of five times.
     /// `meta` is the target the meta names, when the entry point
     /// carries one; `spec` is the spec file name, when the entry
     /// point names one (validated between the names and the guard);
-    /// `operation` is the devel-guard operation string;
-    /// `credentials_what` is the verb phrase in the credentials
-    /// refusal ("set package meta", "update package meta from
-    /// spec"). The project entry points have no devel guard and no
+    /// `operation` is the devel-guard operation string. The
+    /// project entry points have no devel guard and no
     /// package, so they use [`ObsClient::check_project_meta_write_prelude`].
     // The parameter list is the shared prelude's shape: one
     // call carries every input the five entry points vary.
@@ -1099,7 +1096,6 @@ impl<'a> ObsClient<'a> {
         meta: Option<&PackageMeta>,
         spec: Option<&str>,
         operation: &str,
-        credentials_what: &str,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
@@ -1132,12 +1128,12 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, operation, bypass)?;
-        self.require_meta_write_credentials(credentials_what)
+        Ok(())
     }
 
     /// The project half of the meta-write prelude: validate the
-    /// project name, check the meta names it, and require
-    /// credentials for the read. The project writes carry no devel
+    /// project name and check the meta names it. The project
+    /// writes carry no devel
     /// guard, so the package helper's guard step does not apply.
     fn check_project_meta_write_prelude(
         &self,
@@ -1154,19 +1150,6 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("project meta is for {:?}, not {project:?}", meta.name),
-            ));
-        }
-        self.require_meta_write_credentials("set project meta")
-    }
-
-    /// Require credentials for a meta write's read: without them the
-    /// plan fails closed with MissingCredentials (exit 51) instead
-    /// of printing a write it cannot verify.
-    fn require_meta_write_credentials(&self, what: &str) -> Result<(), GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         Ok(())
@@ -1443,7 +1426,6 @@ impl<'a> ObsClient<'a> {
             Some(meta),
             None,
             "set-package-meta",
-            "set package meta",
             bypass,
         )?;
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -1470,7 +1452,6 @@ impl<'a> ObsClient<'a> {
             Some(meta),
             None,
             "set-package-meta",
-            "set package meta",
             bypass,
         )?;
         self.set_package_meta_from_body(project, package, meta, dry_run, bypass, snapshot)
@@ -1735,14 +1716,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot {verb} a repository for package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: a dry run reads the project and package meta
         // and plans the flag only when it would change — a flag
         // already in the desired state plans as a skip instead, so
@@ -1841,7 +1814,6 @@ impl<'a> ObsClient<'a> {
             None,
             spec,
             "update-package-meta-from-spec",
-            "update package meta from spec",
             bypass,
         )?;
         // The spec name the plan names is the one the update reads —
@@ -1885,12 +1857,6 @@ impl<'a> ObsClient<'a> {
     /// write from the same snapshot they read, so a change between
     /// the read and the write cannot be overwritten.
     pub fn read_project_meta(&self, project: &str) -> Result<(String, ProjectMeta), GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot read project meta without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         let meta = parse_project_meta(&body)?;
@@ -1907,12 +1873,6 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<(String, PackageMeta), GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot read package meta without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         let meta = parse_package_meta(&body)?;
@@ -1959,14 +1919,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot add a role on project {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: the grant is computed from the meta just read,
         // so a grant already held plans as a skip instead of a
         // write — the plan says what the dry run in fact does. The
@@ -2044,14 +1996,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot add a role on package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: the grant is computed from the meta just read,
         // so a grant already held plans as a skip instead of a
         // write — the plan says what the dry run in fact does. The
@@ -2156,14 +2100,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a removal it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot remove a role on project {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: the removal is computed from the meta just
         // read — a pair that is not present fails here, like the
         // live path, and removing the last maintainer is refused
@@ -2261,14 +2197,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a removal it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot remove a role on package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: the removal is computed from the meta just
         // read — a pair that is not present fails here, like the
         // live path, so the plan refuses a removal the live path
@@ -2326,14 +2254,6 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let grantees = validate_bugowner_grant(grant, &format!("project {project:?}"))?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot set the bugowner on project {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let (body, mut meta) = self.read_project_meta(project)?;
         let (persons, groups, replaced) = set_bugowner_lists(&meta.persons, &meta.groups, grant);
         if persons == meta.persons && groups == meta.groups {
@@ -2376,14 +2296,6 @@ impl<'a> ObsClient<'a> {
             }
         }
         let grantees = validate_bugowner_grant(grant, &format!("package {project:?}/{package:?}"))?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot set the bugowner on package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let (body, mut meta) = self.read_package_meta(project, package)?;
         let (persons, groups, replaced) = set_bugowner_lists(&meta.persons, &meta.groups, grant);
         if persons == meta.persons && groups == meta.groups {
@@ -7286,44 +7198,6 @@ mod tests {
                 .set_bugowner_project("home:scarabeus_iv", &grant, true, &DryRun::new(false))
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "{grant:?}");
-        }
-        assert!(http.get_calls().is_empty());
-        assert!(http.put_calls().is_empty());
-    }
-
-    #[test]
-    fn set_bugowner_without_credentials_names_the_ssh_key_option() {
-        // The MissingCredentials guidance names every credential
-        // form has_auth accepts, the username + SSH key included.
-        let http = FakeHttp::new();
-        let mut client = project_client(&http);
-        client.credentials = crate::auth::Credentials::None;
-        let grant = RoleGrant::person("bob", "bugowner");
-        for err in [
-            client
-                .set_bugowner_project("home:scarabeus_iv", &grant, true, &DryRun::new(false))
-                .unwrap_err(),
-            client
-                .set_bugowner_package(
-                    "home:scarabeus_iv",
-                    "foo",
-                    &grant,
-                    true,
-                    &DryRun::new(false),
-                )
-                .unwrap_err(),
-        ] {
-            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-            assert!(
-                err.context.contains(OBS_CREDENTIALS_HINT),
-                "{}",
-                err.context
-            );
-            assert!(
-                err.context.contains("GEECTL_OBS_SSH_KEY"),
-                "{}",
-                err.context
-            );
         }
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());

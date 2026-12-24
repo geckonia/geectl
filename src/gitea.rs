@@ -58,7 +58,7 @@ use crate::obs::ObsClient;
 use crate::obs::Repository;
 use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
-use crate::obs::maintenance::{GuardRoute, refuse_maintained_product_target};
+use crate::obs::maintenance::refuse_maintained_product_target;
 use crate::obs::request::validate_comment_body;
 use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
@@ -6960,13 +6960,7 @@ impl<'a> GiteaClient<'a> {
         // before the Gitea fork and the target-project creation —
         // a refused fork must litter nothing.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(
-                obs,
-                target,
-                "branch create",
-                dry_run,
-                GuardRoute::GiteaFork,
-            )?;
+            refuse_maintained_product_target(obs, target, "branch create", dry_run)?;
         }
         // The dry-run guard: in dry-run the fork is recorded in the
         // plan and nothing is created — not even the meta read
@@ -7361,13 +7355,7 @@ impl<'a> GiteaClient<'a> {
         // and before the Gitea fork and the target-project
         // creation — a refused branch must litter nothing.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(
-                obs,
-                target,
-                "maintenance-branch",
-                dry_run,
-                GuardRoute::GiteaFork,
-            )?;
+            refuse_maintained_product_target(obs, target, "maintenance-branch", dry_run)?;
         }
         // The dry-run guard: in dry-run the setup is recorded in
         // the plan and nothing is created — not even the pool

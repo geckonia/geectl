@@ -1586,9 +1586,7 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
-            if needs_current {
-                require_set_meta_credentials(&client, "project meta")?;
-            }
+            if needs_current {}
             let (snapshot, current) = if needs_current {
                 client.read_project_meta(&project)?
             } else {
@@ -1705,9 +1703,7 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
-            if needs_current {
-                require_set_meta_credentials(&client, "package meta")?;
-            }
+            if needs_current {}
             let (snapshot, current) = if needs_current {
                 client.read_package_meta(&project, &package)?
             } else {
@@ -4677,18 +4673,6 @@ fn dry_run_meta_payload(mut payload: Value) -> Value {
         });
     }
     payload
-}
-
-/// Fail a live `set-*-meta` closed when no OBS credentials are
-/// configured: the authenticated reads and the writes need them.
-fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<(), GeectlError> {
-    if client.has_auth() {
-        return Ok(());
-    }
-    Err(GeectlError::new(
-        ErrorKind::MissingCredentials,
-        format!("cannot set {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
-    ))
 }
 
 /// The `set-project-meta` result: the payload carries the meta as

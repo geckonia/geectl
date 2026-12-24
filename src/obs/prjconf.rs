@@ -82,7 +82,6 @@ use super::DryRun;
 use super::ObsClient;
 use super::Owner;
 use super::parse_status_ok;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::is_terminal_safe;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -3833,14 +3832,6 @@ impl ObsClient<'_> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot read a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, "_config"], &[]);
         self.http.get_with(&url, &self.credentials)
     }
@@ -3866,14 +3857,6 @@ impl ObsClient<'_> {
         }
         if !dry_run.allow(&format!("put config for {project}")) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot write a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let url = build_url(&self.base, &["source", project, "_config"], &[]);
         let body = self.http.put(&url, config, &self.credentials)?;
@@ -4154,14 +4137,6 @@ impl ObsClient<'_> {
         // is an authenticated read that fails closed without
         // credentials, so the read must never precede this gate —
         // the way `project_config` enforces it.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot validate a project config without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let meta = self.project_meta(project)?;
         // Past the repository bound the call refuses before any
         // buildconfig fetch: a partial evaluation would hand `clean`

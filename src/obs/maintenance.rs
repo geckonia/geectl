@@ -16,7 +16,7 @@ use super::tag_has_duplicate_attr;
 use super::valid_attribute_name;
 use super::valid_entity_refs;
 use super::validate_search_term;
-use crate::auth::{OBS_CREDENTIALS_HINT, snapshot_env};
+use crate::auth::snapshot_env;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{
@@ -43,36 +43,17 @@ use crate::xml::xml_unescape;
 /// `branch-package`, `maintenance-branch`, `branch create`,
 /// `detach-branch`).
 ///
-/// When the lookup cannot run, the route decides: a server-mediated
-/// write fails closed on a transport failure, a Gitea-fork push
-/// fails closed too — both Gitea composites write to OBS after the
-/// guard — and a git-backed commit fails closed live; in dry-run
-/// a lookup that cannot run records an unverified marker in the
-/// plan and falls back to the name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GuardRoute {
-    /// The write goes through the queried OBS server (every OBS
-    /// leaf): a transport failure fails closed; without credentials
-    /// the name decides, since no write is possible without them.
-    ServerMediated,
-    /// The write goes to a Gitea fork and OBS syncs it later (the
-    /// Gitea `branch` and `maintenance-branch` composites): a
-    /// transport failure fails closed — the composites write to OBS
-    /// after the guard, so a failed lookup must refuse.
-    GiteaFork,
-    /// The write goes to Gitea and OBS syncs it later (a git-backed
-    /// commit that is not a pull-request checkout): fails closed
-    /// whenever the lookup cannot run — no credentials or any
-    /// lookup failure is an error, live.
-    GitBacked,
-}
+/// When the lookup cannot run, a live write fails closed —
+/// the Gitea composites write to OBS after the guard, and a
+/// git-backed push would land while OBS is unreachable — and
+/// in dry-run a lookup that cannot run records an unverified
+/// marker in the plan and falls back to the name.
 
 pub(crate) fn refuse_maintained_product_target(
     client: &ObsClient,
     project: &str,
     operation: &str,
     dry_run: &DryRun,
-    route: GuardRoute,
 ) -> Result<(), GeectlError> {
     if is_maintained_product(project) {
         // A maintenance-project write would bypass the incident process;
@@ -91,30 +72,7 @@ pub(crate) fn refuse_maintained_product_target(
     if is_home_project(project) {
         return Ok(());
     }
-    // Any other name: the server's maintenance attribute decides, when the client carries
-    // credentials. Without them the guard decides from the name alone — no server-mediated
-    // write is possible without them, the fork push carries its own Gitea token, and a
-    // later live run re-checks with the lookup once credentials exist; only a live
-    // git-backed commit fails closed without credentials.
-    if !client.has_auth() {
-        if route == GuardRoute::GitBacked && !dry_run.enabled() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot verify {project} is not a maintained product without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
-        // In dry-run the guard is a preview, like the failed lookup
-        // below: no credentials means the check did not run, so the
-        // plan names the gap instead of promising the write.
-        if dry_run.enabled() {
-            dry_run.note(&format!(
-                "unverified: could not check whether {project} is a maintained product (no credentials configured); live may refuse this write"
-            ));
-        }
-        return Ok(());
-    }
+    // Any other name: the server's maintenance attribute decides.
     match client.maintenance_project_for(project) {
         Ok(Some(maintainer)) => Err(GeectlError::new(
             ErrorKind::MaintainedProductWrite,
@@ -133,7 +91,7 @@ pub(crate) fn refuse_maintained_product_target(
             ));
             Ok(())
         }
-        // A failed lookup fails closed on every route, including the Gitea-fork route:
+        // A failed lookup fails closed, including on the Gitea-fork route:
         // both Gitea composites write to OBS after the guard (the fork POST, the
         // target-project creation, the package creation), so a transient outage at
         // guard time that recovers before the POST would otherwise let an
@@ -153,12 +111,11 @@ pub(crate) fn require_patchinfo_project(
     project: &str,
     operation: &str,
     dry_run: &DryRun,
-    route: GuardRoute,
 ) -> Result<(), GeectlError> {
     if is_patchinfo_project(project) {
         return Ok(());
     }
-    refuse_maintained_product_target(client, project, operation, dry_run, route)?;
+    refuse_maintained_product_target(client, project, operation, dry_run)?;
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
         format!(
@@ -645,14 +602,6 @@ impl<'a> ObsClient<'a> {
             &["source"],
             &self.branch_query(package, options, true),
         );
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "listing maintained instances requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Only the no-match 404 is the empty answer: the branch
         // command raises NotFoundError ("no packages found by
         // search criteria") when no maintained instance matches,
@@ -744,13 +693,7 @@ impl<'a> ObsClient<'a> {
         // default branch project plus a maintenance incident
         // request.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(
-                self,
-                target,
-                "maintenance-branch",
-                dry_run,
-                GuardRoute::ServerMediated,
-            )?;
+            refuse_maintained_product_target(self, target, "maintenance-branch", dry_run)?;
         }
         let defaults = MaintenanceBranchOptions::new();
         let attribute = if options.attribute != defaults.attribute {
@@ -788,14 +731,6 @@ impl<'a> ObsClient<'a> {
             &["source"],
             &self.branch_query(package, options, false),
         );
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "branching a maintained package requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // A permission denial here names the `:Update` fallback:
         // branch the package from the `:Update` project instead.
         let body = self
@@ -882,14 +817,6 @@ impl<'a> ObsClient<'a> {
             Some(project) => project.to_string(),
             None => self.maintenance_project(attribute)?,
         };
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "creating a maintenance incident requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let mut query = vec![("cmd", "createmaintenanceincident")];
         if noaccess {
             query.push(("noaccess", "1"));
@@ -937,26 +864,12 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        require_patchinfo_project(
-            self,
-            project,
-            "patchinfo-create",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        require_patchinfo_project(self, project, "patchinfo-create", dry_run)?;
         if !dry_run.allow(&format!(
             "create patchinfo in {project} (unverified: dry-run does not list packages{})",
             if force { "; force" } else { "" }
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot create patchinfo in {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let matches = patchinfo_matches(&self.list_packages(project)?);
         let name = match matches.len() {
@@ -1044,25 +957,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        require_patchinfo_project(
-            self,
-            project,
-            "patchinfo-update",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        require_patchinfo_project(self, project, "patchinfo-update", dry_run)?;
         if !dry_run.allow(&format!(
             "update patchinfo for {project}/{package} (unverified: dry-run does not list packages)"
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot update patchinfo for {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let packages = self.list_packages(project)?;
         if !packages.iter().any(|name| name == package) {
@@ -1503,14 +1402,8 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "copy-package",
-            &dry,
-            GuardRoute::ServerMediated,
-        )
-        .unwrap();
+        refuse_maintained_product_target(&client, "openSUSE:Factory", "copy-package", &dry)
+            .unwrap();
         assert_eq!(
             dry.plan(),
             vec!["[dry-run] unverified: could not check whether openSUSE:Factory is a maintained product (maintenance lookup failed); live may refuse this write".to_string()]
@@ -2191,7 +2084,6 @@ mod tests {
                 project,
                 "upload-file",
                 &DryRun::new(false),
-                GuardRoute::ServerMediated,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -2207,14 +2099,8 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
-            refuse_maintained_product_target(
-                &client,
-                "home:alice",
-                "commit",
-                &DryRun::new(false),
-                GuardRoute::ServerMediated
-            )
-            .is_ok()
+            refuse_maintained_product_target(&client, "home:alice", "commit", &DryRun::new(false),)
+                .is_ok()
         );
         assert!(
             refuse_maintained_product_target(
@@ -2222,7 +2108,6 @@ mod tests {
                 "openSUSE:Factory",
                 "commit",
                 &DryRun::new(false),
-                GuardRoute::ServerMediated
             )
             .is_ok()
         );
@@ -2245,7 +2130,6 @@ mod tests {
             "openSUSE:Leap:16.0",
             "branch-package",
             &DryRun::new(false),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -2268,7 +2152,6 @@ mod tests {
             "openSUSE:Factory",
             "commit",
             &DryRun::new(false),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -2289,14 +2172,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
         assert!(
-            refuse_maintained_product_target(
-                &client,
-                "openSUSE:Factory",
-                "commit",
-                &dry,
-                GuardRoute::ServerMediated
-            )
-            .is_ok()
+            refuse_maintained_product_target(&client, "openSUSE:Factory", "commit", &dry,).is_ok()
         );
         assert_eq!(
             dry.plan(),
@@ -2319,7 +2195,6 @@ mod tests {
             "openSUSE:Leap:16.0",
             "branch-package",
             &DryRun::new(true),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -2327,9 +2202,9 @@ mod tests {
     }
 
     #[test]
-    fn maintained_product_target_transport_failure_fails_closed_on_every_route() {
-        // A transport failure fails closed on every route,
-        // including the Gitea-fork route: both Gitea composites
+    fn maintained_product_target_transport_failure_fails_closed() {
+        // A transport failure fails closed, including on the
+        // Gitea-fork route: both Gitea composites
         // write to OBS after the guard (the fork POST, the
         // target-project creation, the package creation), so a
         // lookup that cannot run must refuse — a transient outage
@@ -2340,21 +2215,14 @@ mod tests {
             ErrorKind::NetworkError,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        for route in [
-            GuardRoute::ServerMediated,
-            GuardRoute::GiteaFork,
-            GuardRoute::GitBacked,
-        ] {
-            let err = refuse_maintained_product_target(
-                &client,
-                "openSUSE:Factory",
-                "commit",
-                &DryRun::new(false),
-                route,
-            )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::NetworkError);
-        }
+        let err = refuse_maintained_product_target(
+            &client,
+            "openSUSE:Factory",
+            "commit",
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     #[test]
@@ -2362,7 +2230,7 @@ mod tests {
         // A server error or auth failure fails closed on the
         // Gitea-fork route like every other route — and so does a
         // transport failure (see
-        // maintained_product_target_transport_failure_fails_closed_on_every_route).
+        // maintained_product_target_transport_failure_fails_closed).
         for kind in [ErrorKind::ServerError, ErrorKind::AuthFailed] {
             let http = FakeHttp::new().with_get_error(
                 &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
@@ -2374,7 +2242,6 @@ mod tests {
                 "openSUSE:Factory",
                 "branch create",
                 &DryRun::new(false),
-                GuardRoute::GiteaFork,
             )
             .unwrap_err();
             assert_eq!(err.kind(), kind);
@@ -2394,14 +2261,8 @@ mod tests {
         assert!(http.get_calls().is_empty());
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(
-            refuse_maintained_product_target(
-                &client,
-                "home:alice",
-                "commit",
-                &DryRun::new(false),
-                GuardRoute::GitBacked
-            )
-            .is_ok()
+            refuse_maintained_product_target(&client, "home:alice", "commit", &DryRun::new(false),)
+                .is_ok()
         );
     }
 
@@ -2427,7 +2288,6 @@ mod tests {
                 "openSUSE:Factory",
                 "commit",
                 &DryRun::new(false),
-                GuardRoute::GitBacked,
             )
             .unwrap_err();
             assert_eq!(err.kind(), kind);
@@ -2437,7 +2297,6 @@ mod tests {
                     "openSUSE:Factory",
                     "commit",
                     &DryRun::new(true),
-                    GuardRoute::GitBacked,
                 )
                 .is_ok()
             );
@@ -2457,7 +2316,6 @@ mod tests {
                 "openSUSE:Factory",
                 "commit",
                 &DryRun::new(true),
-                GuardRoute::GitBacked,
             )
             .is_ok()
         );
@@ -2477,7 +2335,6 @@ mod tests {
             "openSUSE:Factory",
             "commit",
             &DryRun::new(false),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
@@ -2498,7 +2355,6 @@ mod tests {
             "openSUSE:Factory",
             "commit",
             &DryRun::new(false),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
@@ -2517,7 +2373,6 @@ mod tests {
                 "openSUSE:Factory",
                 "commit",
                 &DryRun::new(false),
-                GuardRoute::ServerMediated
             )
             .is_ok()
         );
@@ -2526,7 +2381,6 @@ mod tests {
             "openSUSE:Leap:15.6:Update",
             "commit",
             &DryRun::new(false),
-            GuardRoute::ServerMediated,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);

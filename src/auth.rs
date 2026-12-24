@@ -293,6 +293,80 @@ impl Credentials {
     }
 }
 
+/// OBS credentials that can authenticate an OBS HTTP request:
+/// Signature (username + SSH key, preferred), Bearer (API
+/// token, instances supporting it), or Basic
+/// (username/password, fallback only) — validated once at
+/// construction, so a holder never re-checks whether its
+/// credentials can act. [`Credentials::None`] and a git-only
+/// [`Credentials::SshKey`] cannot authenticate OBS and are
+/// refused by [`TryFrom`] with `MissingCredentials`, the same
+/// refusal client construction always made; the precedence
+/// (SSH Signature, then Bearer, then Basic) and the
+/// password-beside-key refusal live in resolution, before
+/// this type is built, and are unchanged by it.
+///
+/// The inner [`Credentials`] stays reachable
+/// ([`Self::as_credentials`], and `Deref`) for the HTTP seam
+/// and for consumers that judge the form themselves; what
+/// the type removes is the unauthenticated state, not the
+/// form. There is no constructor from parts and no mutation:
+/// a rotated credential is a new value in a rebuilt client
+/// (see the lifetime contract on `ObsClient`).
+#[derive(Clone)]
+pub struct ObsCredentials(Credentials);
+
+impl ObsCredentials {
+    /// The validated credentials, as the general
+    /// [`Credentials`] the HTTP seam applies. The value is
+    /// always `Basic`, `Bearer`, or `Signature`.
+    pub fn as_credentials(&self) -> &Credentials {
+        &self.0
+    }
+
+    /// The username, when the form carries one (`Basic` and
+    /// `Signature`; a `Bearer` token names no user).
+    pub fn username(&self) -> Option<&str> {
+        self.0.username()
+    }
+}
+
+impl std::ops::Deref for ObsCredentials {
+    type Target = Credentials;
+
+    fn deref(&self) -> &Credentials {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ObsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Credentials redacts its secrets; delegate so the
+        // wrapper cannot print what the inner type hides.
+        self.0.fmt(f)
+    }
+}
+
+impl TryFrom<Credentials> for ObsCredentials {
+    type Error = GeectlError;
+
+    fn try_from(credentials: Credentials) -> Result<Self, GeectlError> {
+        match credentials {
+            Credentials::Basic { .. }
+            | Credentials::Bearer { .. }
+            | Credentials::Signature { .. } => Ok(ObsCredentials(credentials)),
+            Credentials::None => Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("no OBS credentials configured {OBS_CREDENTIALS_HINT}"),
+            )),
+            Credentials::SshKey { .. } => Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer tokens on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate it",
+            )),
+        }
+    }
+}
+
 /// The credential scope a resolution effectively read: the
 /// plain variables, or one instance alias's variables. The
 /// scope is the resolver's selection, not the caller's guess:
