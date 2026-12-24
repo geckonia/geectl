@@ -36,9 +36,14 @@
 //!   (see `auth_breaker`).
 //! - [`config`]: the XDG config file (endpoint URLs only, never
 //!   credentials) and the secure-write primitive.
-//! - [`cli`]: the clap CLI definition for every command group — the shipped
-//!   binary parses these types, and the `geectl-gen` generator builds the same
-//!   `Command` from them, so the generated assets can never drift from the CLI.
+//! - the CLI layer (`cli`, the `cli_*` command groups, and
+//!   `cli_dispatch`): the clap definition for every command
+//!   group and the binary dispatch over it, internal to the
+//!   crate so clap types never freeze into the library surface.
+//!   The shipped binary enters through [`run_cli`]; the
+//!   `geectl-gen` generator builds its assets from
+//!   [`cli_command`], the same command tree the binary parses,
+//!   so the generated assets can never drift from the CLI.
 //! - `env`: environment access — process-environment reads,
 //!   child-process commands, and thread spawns, with per-thread
 //!   pinned overrides under `cfg(test)` so tests never mutate
@@ -111,34 +116,35 @@ pub mod checkout_record;
 // the module because the lint fires in the derive-generated impl,
 // where an enum-level allow does not reach.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli;
+pub(crate) mod cli;
 pub(crate) mod cli_arms;
-pub mod cli_branch;
+pub(crate) mod cli_branch;
+pub(crate) mod cli_dispatch;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli_build;
-pub mod cli_changelog;
-pub mod cli_check;
+pub(crate) mod cli_build;
+pub(crate) mod cli_changelog;
+pub(crate) mod cli_check;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli_gitea;
+pub(crate) mod cli_gitea;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli_local_build;
-pub mod cli_maintenance;
-pub mod cli_meta;
-pub mod cli_person;
-pub mod cli_prjconf;
-pub mod cli_ptf;
-pub mod cli_pull_request;
+pub(crate) mod cli_local_build;
+pub(crate) mod cli_maintenance;
+pub(crate) mod cli_meta;
+pub(crate) mod cli_person;
+pub(crate) mod cli_prjconf;
+pub(crate) mod cli_ptf;
+pub(crate) mod cli_pull_request;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli_remote;
+pub(crate) mod cli_remote;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod cli_request;
-pub mod cli_service;
-pub mod cli_working_copy;
+pub(crate) mod cli_request;
+pub(crate) mod cli_service;
+pub(crate) mod cli_working_copy;
 pub mod config;
 pub mod debug;
 pub mod download;
@@ -157,7 +163,7 @@ pub mod obs;
 pub mod obs_name;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-pub mod osc_shim;
+pub(crate) mod osc_shim;
 pub mod oscrc;
 pub mod path_encoding;
 pub mod periodic;
@@ -238,3 +244,22 @@ pub(crate) mod table;
 mod test_scan;
 pub(crate) mod text;
 pub(crate) mod xml;
+
+/// Run the shipped binary: parse the process arguments, dispatch
+/// one command (or the osc shim, when argv[0] names `osc`), print
+/// the result payload or the structured error, and return the
+/// process exit code. The CLI definition and dispatch are
+/// internal to the crate; this entry and [`cli_command`] are the
+/// whole binary-facing surface, so clap types never freeze into
+/// the library API a downstream consumer links.
+pub fn run_cli() -> std::process::ExitCode {
+    cli_dispatch::real_main()
+}
+
+/// The clap `Command` tree the shipped binary parses, for the
+/// `geectl-gen` man-page and completion generator: the same tree
+/// [`run_cli`] parses, so the generated assets can never drift
+/// from the CLI.
+pub fn cli_command() -> clap::Command {
+    cli::cli_command()
+}

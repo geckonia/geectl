@@ -932,25 +932,12 @@ pub struct ReleaseArgs {
     source_rev: Vec<String>,
 }
 
-/// Run one `request` subcommand, returning the command output:
-/// the JSON payload, a human rendering of the same data, and the
-/// exit code the outcome asks for (0 except `forward-check`,
-/// whose outcome codes are `forward_check_exit_code`).
-/// Run one `request` subcommand with no reviewer-group filter:
-/// a search with `--reviewer-group` goes through
-/// [`run_with_reviewer_groups`].
-pub fn run(
-    command: RequestCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-) -> Result<CommandOutput, GeectlError> {
-    run_with_reviewer_groups(command, debug, live, instance, Vec::new())
-}
-
-/// Run one `request` subcommand with a reviewer-group filter:
-/// only requests with an open review addressed to one of
-/// `reviewer_group` (OBS only).
+/// Run one `request` subcommand with a reviewer-group filter
+/// (empty for no filter; only `search` reads it, OBS only),
+/// returning the command output: the JSON payload, a human
+/// rendering of the same data, and the exit code the outcome
+/// asks for (0 except `forward-check`, whose outcome codes are
+/// `forward_check_exit_code`).
 pub fn run_with_reviewer_groups(
     command: RequestCommand,
     debug: &Debug,
@@ -6678,7 +6665,7 @@ mod tests {
         // variant keeps its exact shape while repeated groups
         // still parse on the search leaf, through the top-level
         // parser — never a global the deeper match could shadow.
-        let (cli, flags) = crate::cli::try_parse_cli_with_flags([
+        let (cli, flags) = crate::cli::try_parse_cli([
             "geectl",
             "request",
             "search",
@@ -9844,7 +9831,7 @@ mod tests {
         let _env = crate::obs::test_support::pin_effective_env_unset();
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
-        let err = run(cli.command, &Debug::disabled(), true, None)
+        let err = run_with_reviewer_groups(cli.command, &Debug::disabled(), true, None, Vec::new())
             .expect_err("a zero limit must fail at the gate without credentials");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }

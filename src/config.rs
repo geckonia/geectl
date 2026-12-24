@@ -134,7 +134,7 @@ pub struct Config {
 /// header carries. It lives in the config file's `[identity]`
 /// section (`name` / `email`), or comes from the `VC_REALNAME` /
 /// `VC_MAILADDR` environment, the OBS account, or git — in that
-/// order (see [`crate::cli_changelog::resolve_changelog_identity`]).
+/// order (see `crate::cli_changelog::resolve_changelog_identity`).
 /// A source yields an identity only whole: a name without an
 /// email (or the reverse) is a misconfiguration, never a
 /// half-identity.

@@ -4282,7 +4282,7 @@ const DOTENV_FILE: &str = ".env";
 /// in the working directory, which is a trust boundary — a `.env`
 /// dropped into a checkout or unpacked from a tarball must not
 /// redirect authed requests on its own. Only the literal value `1`
-/// opts in, like `GEECTL_DEBUG` (see `resolve_debug` in `main.rs`).
+/// opts in, like `GEECTL_DEBUG` (see `resolve_debug` in `cli_dispatch.rs`).
 const DOTENV_OPT_IN_VAR: &str = "GEECTL_DOTENV";
 
 /// Whether the value of the opt-in variable opts into `.env` loading.
@@ -4506,7 +4506,7 @@ fn load_dotenv_at(path: &Path) -> Result<Option<HashMap<String, String>>, Geectl
 
 /// The `.env` file, loaded once per process: the first caller reads
 /// it, every later caller reuses the same snapshot, so the file
-/// cannot change under a run between the startup load in `main.rs`
+/// cannot change under a run between the startup load in `cli_dispatch.rs`
 /// and a later [`snapshot_env`] call. [`load_dotenv_at`] stays
 /// uncached, for tests that load explicit paths.
 #[cfg(not(test))]

@@ -1344,7 +1344,7 @@ pub fn run_remote(
             // Content commands render verbatim: the text IS the file.
             // The writer terminates the payload with a trailing newline
             // (an already-terminated payload is untouched — see
-            // `terminated` in main.rs), so a file ending in a newline
+            // `terminated` in cli_dispatch.rs), so a file ending in a newline
             // gains no extra blank line.
             Ok(cat_result(&project, &package, &file, rev, content))
         }

@@ -1241,7 +1241,7 @@ mod tests {
     use clap::Parser;
 
     /// The binary's CLI shape for parsing tests only: the
-    /// `maintenance` group as it is registered in `main.rs`,
+    /// `maintenance` group as it is registered in `cli.rs`,
     /// including the global `--live` flag. The group is nested one
     /// level under the top level, exactly as in the real CLI —
     /// `geectl maintenance maintenance-branch …`, never the flat
@@ -1250,7 +1250,7 @@ mod tests {
     #[command(name = "geectl")]
     struct TestCli {
         /// Actually perform mutations (mirrors the global `--live`
-        /// in `main.rs`).
+        /// in `cli.rs`).
         #[arg(long, global = true)]
         live: bool,
         #[command(subcommand)]
