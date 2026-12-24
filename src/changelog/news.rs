@@ -560,8 +560,10 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
 /// (`2.0 (2026-01-01)`, `Version 2.0 - January 2026`,
 /// `2.0, released on the 1st of January 2026`,
 /// `2.0 (release date: January 1, 2026 CET)`,
-/// `2.0 (2026-01-01T12:00:00Z)`), a prerelease or LTS suffix
-/// (`2.0-rc1`, `2.0 LTS`), or the version repeated
+/// `2.0 (January 1, 2026 IST)`, `2.0 (2026-01-01T12:00:00Z)`),
+/// a prerelease or LTS suffix (`2.0-rc1`, `2.0 LTS`), a
+/// release-kind phrase (`2.0 maintenance release`,
+/// `2.0 security release`), or the version repeated
 /// (`2.0 (version 2.0)`).
 /// Only date and version words are discounted, so a summary
 /// riding on the heading (`2.0 (Jan 2026): Fix a crash`,
@@ -614,12 +616,27 @@ fn is_heading_dressing_word(word: &str) -> bool {
             // the ISO 8601 `T` separator / `Z` designator a
             // timestamp token splits into (`2026-01-01T12:00:00Z`).
             | "st" | "nd" | "rd" | "th" | "of" | "on" | "at" | "the" | "date" | "am" | "pm"
-            | "t" | "z" | "utc" | "gmt" | "bst" | "cet" | "cest" | "eet" | "eest" | "msk"
-            | "ast" | "adt" | "est" | "edt" | "cst" | "cdt" | "mst" | "mdt" | "pst" | "pdt"
-            | "akst" | "akdt" | "hst"
-            // Version dressing.
+            | "t" | "z"
+            // Timezone abbreviations: Europe/Africa, the
+            // Americas, Asia, and Oceania. Common-word
+            // abbreviations (CAT, PET, ART) stay body words.
+            | "utc" | "gmt" | "wet" | "west" | "bst" | "ist" | "cet" | "cest" | "eet" | "eest"
+            | "msk" | "fet" | "trt" | "sast" | "gst" | "azt" | "samt"
+            | "nst" | "ndt" | "ast" | "adt" | "est" | "edt" | "cst" | "cdt" | "mst" | "mdt"
+            | "pst" | "pdt" | "akst" | "akdt" | "hst" | "hast" | "hadt" | "sst" | "sdt" | "chst"
+            | "brt" | "clt" | "pyt" | "uyt"
+            | "pkt" | "npt" | "bdt" | "mmt" | "ict" | "wib" | "wita" | "wit" | "sgt" | "hkt"
+            | "jst" | "kst" | "yekt" | "omst" | "novt" | "krat" | "irkt" | "yakt" | "vlat"
+            | "magt" | "pett"
+            | "awst" | "acst" | "acdt" | "aest" | "aedt" | "nzst" | "nzdt" | "chast" | "chadt"
+            | "fjt"
+            // Version dressing, release kinds included
+            // (`maintenance` / `bugfix` / `bug-fix` / `point` /
+            // `security` / `hotfix` / `minor` / `major` release).
             | "version" | "release" | "released" | "v" | "alpha" | "beta" | "rc" | "pre"
             | "preview" | "dev" | "snapshot" | "final" | "stable" | "build" | "lts"
+            | "maintenance" | "bugfix" | "bug" | "fix" | "hotfix" | "point" | "security"
+            | "minor" | "major" | "feature" | "patch"
     )
 }
 
@@ -778,6 +795,29 @@ mod tests {
             "2.0 (January 1, 2026 PST)",
             "2.0 (2026-01-01T12:00:00Z)",
             "2.0, released on the 1st of January 2026 at 12:00 CET",
+            // Timezone abbreviations beyond the first list, and
+            // release-kind dressing: a maintenance / bugfix /
+            // point / security release heading is still pure.
+            "2.0 (January 1, 2026 IST)",
+            "2.0 (January 1, 2026 JST)",
+            "2.0 (January 1, 2026 WEST)",
+            "2.0 (January 1, 2026 AEST)",
+            "2.0 (January 1, 2026 ACST)",
+            "2.0 (January 1, 2026 AWST)",
+            "2.0 (January 1, 2026 NZST)",
+            "2.0 (January 1, 2026 KST)",
+            "2.0 (January 1, 2026 SAST)",
+            "2.0 (January 1, 2026 WET)",
+            "2.0 maintenance release",
+            "2.0 bugfix release",
+            "2.0 bug-fix release",
+            "2.0 point release",
+            "2.0 security release",
+            "2.0 hotfix release",
+            "2.0 minor release",
+            "2.0 feature release",
+            "2.0 patch release",
+            "2.0 (maintenance release, January 1, 2026 IST)",
             "2.0-rc1",
             "2.0 (version 2.0)",
             "2.0 \u{1b}[31m(2026-01-01)\u{1b}[0m",
@@ -798,6 +838,10 @@ mod tests {
             "2.0: Fix a crash",
             "2.0 (Jan 2026): Fix a crash",
             "2.0: January fixes",
+            "2.0 security release: Fix a crash",
+            "2.0 maintenance release: Fix a crash",
+            "2.0: Security fix for a crash",
+            "2.0 (Jan 2026 IST): Fix a crash",
         ] {
             assert!(
                 extract_version_section(&format!("{heading}\n"), "2.0").is_some(),
