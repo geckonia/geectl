@@ -9,7 +9,7 @@ requirements to implementation decisions and identify coupled parameters.
 geectl is one crate with a library and two binaries:
 
 `src/lib.rs` — the library. The binary is a thin CLI over it, so tools can link the same logic instead of shelling out to the binary. The library is the core; the binary is one consumer of it.
-`src/main.rs` — the binary. Argument parsing (clap), one exit path, stdout carries only the result payload.
+`src/main.rs` — the binary entry: a thin shell that runs the library dispatch (`geectl::run_cli`) on a thread with an explicit stack. Argument parsing (clap), command dispatch, rendering, and the one exit path live in the library's CLI layer (`cli_dispatch`), internal to the crate; stdout carries only the result payload.
 `src/bin/geectl-gen.rs` — the feature-gated generator for the checked-in man pages and shell completions (`man/`, `completions/`); built only with `--features gen`, never linked into the shipped binary. Regenerate with `cargo run --features gen --bin geectl-gen`; the assets-drift step in the `test` CI job fails when the committed assets differ from a fresh regeneration.
 
 The library modules:
@@ -26,6 +26,7 @@ The library modules:
 | `cli_build` | `build` commands: the CLI surface for the build-status library batch. |
 | `cli_changelog` | `changelog` CLI commands (`geectl changelog ...`). |
 | `cli_check` | Pre-submit checks: the install-conflict file-list diff over built packages, and the `Source:`/`Patch:` cross-check against committed files. |
+| `cli_dispatch` | The binary dispatch, internal to the crate: parse, resolve format/debug/config, run one command (or the osc shim's translated steps), and render the single output/error exit path. The shipped binary enters through `geectl::run_cli`; the asset generator through `geectl::cli_command`, the one deliberate clap-typed entry. |
 | `cli_gitea` | `gitea` — the Gitea command group: repository and branch reads plus the repo mutations. |
 | `cli_local_build` | `local-build` — the podman build vertical's command group. |
 | `cli_maintenance` | `maintenance` — the maintenance command group: the maintained-instances listing, maintenance branching, and maintenance submission. |
@@ -51,6 +52,7 @@ The library modules:
 | `obs_name` | The OBS project/package name rule. |
 | `osc_shim` | The `osc` compatibility shim: a compact translation of the daily-driver osc surface into geectl calls. |
 | `oscrc` | One-time import of the osc instance mapping from an oscrc file. |
+| `output` | `CommandOutput`: a leaf command's JSON payload, the text rendering of the same data, and the outcome exit code, carried as one crate-internal type so a payload and its rendering cannot be separated or re-paired. |
 | `path_encoding` | One percent-encoding for names that become path segments. |
 | `periodic` | `periodic` — the daily periodic cache cleanup: the scheduler entries that run `local-build prune --apply` once a day. |
 | `person` | A person search across both backends: the OBS person-match and the Gitea user search. |

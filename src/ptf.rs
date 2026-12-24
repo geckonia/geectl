@@ -392,10 +392,25 @@ struct PreambleLine<'a> {
     /// The line without its trailing whitespace (the newline
     /// included).
     line: &'a [u8],
-    /// The literal directive: the first whitespace-delimited
+    /// The normalized directive: the first whitespace-delimited
     /// token, truncated at a second `%` so `%prep%{?foo}` reads
-    /// as `%prep`. Empty on a blank line.
-    directive: &'a [u8],
+    /// as `%prep`, and ASCII-lowercased so every consumer
+    /// compare reads the same classification. Empty on a blank
+    /// line.
+    directive: Vec<u8>,
+    /// The first token as written, before truncation and case
+    /// normalization: a consumer that relies on the exact
+    /// directive (patch placement's `%prep` / `%autosetup`)
+    /// judges this, not the truncated form.
+    raw_directive: &'a [u8],
+    /// The raw token carried a macro suffix the normalized
+    /// directive truncated away (`%autosetup%{?foo:-N}`).
+    truncated: bool,
+    /// A comment line ending in a backslash: it does not open a
+    /// continuation here, but whether rpm swallows the next
+    /// physical line is not provable from the spec, so a
+    /// consumer that would misplace on either reading refuses.
+    comment_continuation: bool,
     /// Conditional nesting after this line's own conditional
     /// directive, if any.
     conditional_depth: usize,
@@ -457,26 +472,35 @@ impl<'a> Iterator for PreambleScanner<'a> {
         let start = self.offset;
         self.offset += raw.len();
         let skipped = self.continued || self.macro_depths != [0; 3];
-        self.continued = line.ends_with(b"\\");
+        // A comment does not open a backslash continuation: the
+        // next line keeps its own classification, and the flag
+        // lets a consumer refuse where either reading of the
+        // comment would misplace it. A continued tag value is
+        // not a comment, so its continuation still swallows the
+        // next physical line.
+        let comment = !skipped && line.trim_ascii_start().starts_with(b"#");
+        let comment_continuation = comment && line.ends_with(b"\\");
+        self.continued = line.ends_with(b"\\") && !comment;
         scan_macro_nesting(line, &mut self.macro_depths);
-        let directive = line
+        let raw_directive = line
             .trim_ascii_start()
             .split(|byte| byte.is_ascii_whitespace())
             .next()
             .unwrap_or_default();
-        let directive = directive
-            .get(1..)
-            .and_then(|rest| {
-                rest.iter()
-                    .position(|&byte| byte == b'%')
-                    .map(|idx| &directive[..idx + 1])
-            })
-            .unwrap_or(directive);
+        let truncated_token = raw_directive.get(1..).and_then(|rest| {
+            rest.iter()
+                .position(|&byte| byte == b'%')
+                .map(|idx| &raw_directive[..idx + 1])
+        });
+        let truncated = truncated_token.is_some();
+        let directive = truncated_token
+            .unwrap_or(raw_directive)
+            .to_ascii_lowercase();
         if !skipped {
-            match directive {
-                _ if is_conditional_open(directive) => {
+            match directive.as_slice() {
+                _ if is_conditional_open(&directive) => {
                     self.conditional_depth += 1;
-                    if directive == b"%if"
+                    if directive.as_slice() == b"%if"
                         && line.trim_ascii_start()[3..].trim_ascii() == b"0"
                         && self.inactive_depth.is_none()
                     {
@@ -487,7 +511,7 @@ impl<'a> Iterator for PreambleScanner<'a> {
                     if self.inactive_depth == Some(self.conditional_depth) {
                         self.inactive_depth = None;
                     }
-                    if directive == b"%endif" {
+                    if directive.as_slice() == b"%endif" {
                         self.conditional_depth = self.conditional_depth.saturating_sub(1);
                     }
                 }
@@ -498,6 +522,9 @@ impl<'a> Iterator for PreambleScanner<'a> {
             start,
             line,
             directive,
+            raw_directive,
+            truncated,
+            comment_continuation,
             conditional_depth: self.conditional_depth,
             inactive: self.inactive_depth.is_some(),
             skipped,
@@ -514,11 +541,21 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     // which branch rpm takes, so the refusal stays fail-closed.
     let mut conditional_section = false;
     for scanned in PreambleScanner::new(content) {
+        // Before the main Release is identified, a comment
+        // continuation may swallow the tag or the section
+        // boundary that scopes it: refuse rather than guess.
+        // After it, the range already names the main tag.
+        if scanned.comment_continuation && range.is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "cannot identify an unconditional Release: comment continuation in the spec preamble",
+            ));
+        }
         if scanned.skipped || scanned.inactive {
             continue;
         }
         let line = scanned.line;
-        if is_spec_section(scanned.directive) {
+        if is_spec_section(&scanned.directive) {
             if scanned.conditional_depth == 0 {
                 break;
             }
@@ -575,8 +612,8 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     })
 }
 
-/// Whether a directive opens a spec conditional, for the
-/// shared preamble scanner.
+/// Whether a normalized directive opens a spec conditional,
+/// for the shared preamble scanner.
 fn is_conditional_open(directive: &[u8]) -> bool {
     matches!(
         directive,
@@ -783,6 +820,23 @@ mod tests {
         assert_eq!(&scriptlet[release_value_range(scriptlet).unwrap()], b"1");
         let inactive = b"%if 0\nRelease: 9\n%description\n%endif\nRelease: 1\n";
         assert_eq!(&inactive[release_value_range(inactive).unwrap()], b"1");
+        // Conditional directives normalize case in the shared
+        // scanner, like every other directive compare.
+        let inactive_upper = b"%IF 0\nRelease: 9\n%DESCRIPTION\n%ENDIF\nRelease: 1\n";
+        assert_eq!(
+            &inactive_upper[release_value_range(inactive_upper).unwrap()],
+            b"1"
+        );
+        // %ELSE clears the inactive block (the Release after it
+        // is judged, and refused as conditional), where an
+        // unrecognized %ELSE would leave it skipped entirely.
+        let else_upper = b"%if 0\nRelease: 9\n%ELSE\nRelease: 1\n%ENDIF\n";
+        assert!(
+            release_value_range(else_upper)
+                .unwrap_err()
+                .to_string()
+                .contains("tag in the spec preamble")
+        );
     }
 
     #[test]
@@ -796,6 +850,8 @@ mod tests {
             "%if 0\nRelease: 9\n%endif\n%define reltag Release\n%{reltag}: 1\n",
             "%if%{nil} 0\nRelease: 9\n%endif\n%{expand:Release: 1}\n",
             "  Release: 1\n",
+            "# comment \\\nRelease: 1\n",
+            "# comment \\\n%package sub\nRelease: 2\n",
             "Release: \n",
         ] {
             assert_eq!(

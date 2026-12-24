@@ -39,11 +39,14 @@
 //! - the CLI layer (`cli`, the `cli_*` command groups, and
 //!   `cli_dispatch`): the clap definition for every command
 //!   group and the binary dispatch over it, internal to the
-//!   crate so clap types never freeze into the library surface.
-//!   The shipped binary enters through [`run_cli`]; the
-//!   `geectl-gen` generator builds its assets from
+//!   crate so the derive tree never freezes into the library
+//!   surface. The shipped binary enters through [`run_cli`];
+//!   the `geectl-gen` generator builds its assets from
 //!   [`cli_command`], the same command tree the binary parses,
 //!   so the generated assets can never drift from the CLI.
+//!   That entry is the one deliberate clap-typed exception: it
+//!   returns a `clap::Command`, so a downstream linker of it
+//!   couples to the clap major version.
 //! - `env`: environment access — process-environment reads,
 //!   child-process commands, and thread spawns, with per-thread
 //!   pinned overrides under `cfg(test)` so tests never mutate
@@ -120,15 +123,15 @@ pub(crate) mod cli;
 pub(crate) mod cli_arms;
 pub(crate) mod cli_branch;
 pub(crate) mod cli_dispatch;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod cli_build;
 pub(crate) mod cli_changelog;
 pub(crate) mod cli_check;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod cli_gitea;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod cli_local_build;
 pub(crate) mod cli_maintenance;
@@ -137,10 +140,10 @@ pub(crate) mod cli_person;
 pub(crate) mod cli_prjconf;
 pub(crate) mod cli_ptf;
 pub(crate) mod cli_pull_request;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod cli_remote;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod cli_request;
 pub(crate) mod cli_service;
@@ -161,7 +164,7 @@ pub mod meta;
 pub mod metrics;
 pub mod obs;
 pub mod obs_name;
-// Derive parser frame; see the note above pub mod cli.
+// Derive parser frame; see the note above pub(crate) mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub(crate) mod osc_shim;
 pub mod oscrc;
@@ -250,9 +253,11 @@ pub(crate) mod xml;
 /// one command (or the osc shim, when argv[0] names `osc`), print
 /// the result payload or the structured error, and return the
 /// process exit code. The CLI definition and dispatch are
-/// internal to the crate; this entry and [`cli_command`] are the
-/// whole binary-facing surface, so clap types never freeze into
-/// the library API a downstream consumer links.
+/// internal to the crate; this entry and [`cli_command`] are
+/// the whole binary-facing surface, so the clap derive tree
+/// never freezes into the library API a downstream consumer
+/// links. [`cli_command`] is the one deliberate exception: it
+/// returns a `clap::Command` for the asset generator.
 pub fn run_cli() -> std::process::ExitCode {
     cli_dispatch::real_main()
 }
@@ -260,7 +265,10 @@ pub fn run_cli() -> std::process::ExitCode {
 /// The clap `Command` tree the shipped binary parses, for the
 /// `geectl-gen` man-page and completion generator: the same tree
 /// [`run_cli`] parses, so the generated assets can never drift
-/// from the CLI.
+/// from the CLI. This is the one deliberate clap-typed entry in
+/// the public API: a downstream linker of it couples to the
+/// clap major version, unlike the derive tree, which stays
+/// crate-internal.
 pub fn cli_command() -> clap::Command {
     cli::cli_command()
 }

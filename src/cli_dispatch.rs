@@ -13,8 +13,10 @@
 //! This module and the `cli` / `cli_*` modules are the CLI
 //! layer, internal to the crate: the shipped binary enters
 //! through [`crate::run_cli`] and the asset generator through
-//! [`crate::cli_command`], so clap types never freeze into the
-//! library surface a downstream consumer links.
+//! [`crate::cli_command`], so the clap derive tree never
+//! freezes into the library surface a downstream consumer
+//! links. [`crate::cli_command`] is the one deliberate
+//! exception: it returns a `clap::Command`.
 
 use crate::auth::{
     AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey, dispatch_for_call,
@@ -1588,9 +1590,10 @@ fn run_branch_checkout(
         Err(code) => return code,
     };
     // The branch step carries no outcome code: it is always
-    // `maintenance maintenance-branch`, which exits 0 or errors
-    // (only the request leaf carries outcome codes), so there is
-    // no code to propagate past the checkout.
+    // `maintenance maintenance-branch`, a leaf that exits 0 or
+    // errors (outcome codes live on other leaves, e.g. the
+    // request forward-check and pull-request validate), so
+    // there is no code to propagate past the checkout.
     let text = match run(
         cli,
         debug,
@@ -1719,8 +1722,8 @@ mod tests {
     #[test]
     fn reviewer_group_repeated_on_the_request_search_leaf_parses() {
         // Repeated groups parse on the request search leaf,
-        // through the actual top-level parser — and apart from
-        // the public `Search` variant, which keeps its shape.
+        // through the actual top-level parser — extracted apart
+        // from the `Search` variant, which keeps its shape.
         let (cli, flags) = crate::cli::try_parse_cli([
             "geectl",
             "request",
@@ -1747,8 +1750,8 @@ mod tests {
     #[test]
     fn expect_flags_on_the_changelog_validate_leaf_parse() {
         // Repeated flags parse on the changelog validate leaf,
-        // through the actual top-level parser — and apart from
-        // the public `Validate` variant, which keeps its shape.
+        // through the actual top-level parser — extracted apart
+        // from the `Validate` variant, which keeps its shape.
         let (cli, flags) = crate::cli::try_parse_cli([
             "geectl",
             "changelog",
