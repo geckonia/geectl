@@ -44,7 +44,6 @@
 //! `show` call away.
 
 use crate::auth::{Credentials, EnvGiteaAuth, SecretValue, dispatch_for_call};
-use crate::cli::CommandOutput;
 use crate::config;
 use crate::debug::{
     Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
@@ -59,6 +58,7 @@ use crate::obs::{
     AcceptCleanupOutcome, DryRun, FreshnessOutcome, ObsClient, RequestAction, RequestState,
     ReviewTarget, VerdictScope,
 };
+use crate::output::CommandOutput;
 use crate::plan::add_plan;
 use crate::pull_request::{
     ActOutcome, GiteaTreeValidation, GiteaTreeVerdict, MergeCleanupOutcome, MergeForwardOutcome,
@@ -597,7 +597,7 @@ pub struct SearchArgs {
 /// validate arm exits 24 on a failing verdict, every other leaf
 /// exits 0. A search with `--reviewer-group` filters on the flag
 /// on the search itself (OBS only).
-pub fn run_pull_request_output(
+pub fn run_pull_request(
     command: PullRequestCommand,
     debug: &Debug,
     live: bool,
@@ -607,7 +607,7 @@ pub fn run_pull_request_output(
     // exits 0. The validate arm assigns it from inside its
     // client closure (see `validate_exit_code`).
     let mut exit_code = 0u8;
-    let (payload, text) = match command {
+    let output = match command {
         PullRequestCommand::Show { reference } => {
             // Credentials resolve first: with neither arm
             // configured the call fails closed before the handle
@@ -690,7 +690,7 @@ pub fn run_pull_request_output(
                     let client = PullRequestClient::new(Some(obs), None);
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
-                    Ok((
+                    Ok(CommandOutput::new(
                         comment_payload(&reference, &comment, &dry_run)?,
                         comment_text(&reference, &comment, &args.body, &dry_run),
                     ))
@@ -704,7 +704,7 @@ pub fn run_pull_request_output(
                             args.parent.as_deref(),
                             &dry_run,
                         )?;
-                        Ok((
+                        Ok(CommandOutput::new(
                             comment_payload(&reference, &comment, &dry_run)?,
                             comment_text(&reference, &comment, &args.body, &dry_run),
                         ))
@@ -734,7 +734,7 @@ pub fn run_pull_request_output(
                     args.body.as_deref(),
                     &dry_run,
                 )?;
-                Ok((
+                Ok(CommandOutput::new(
                     edit_payload(&reference, &pr, &dry_run)?,
                     edit_text(&reference, &args.title, &args.body, &dry_run),
                 ))
@@ -747,7 +747,7 @@ pub fn run_pull_request_output(
                 PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comments = client.comments(&reference)?;
-                    Ok((
+                    Ok(CommandOutput::new(
                         comments_payload(&reference, &comments)?,
                         comments_text(&reference, &comments),
                     ))
@@ -756,7 +756,7 @@ pub fn run_pull_request_output(
                     crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         let client = PullRequestClient::new(None, Some(gitea));
                         let comments = client.comments(&reference)?;
-                        Ok((
+                        Ok(CommandOutput::new(
                             comments_payload(&reference, &comments)?,
                             comments_text(&reference, &comments),
                         ))
@@ -771,7 +771,7 @@ pub fn run_pull_request_output(
             let client = PullRequestClient::new(Some(obs), Some(gitea));
             let status =
                 client.build_status(&reference, &VerdictScope::default(), args.deadline_secs)?;
-            Ok((
+            Ok(CommandOutput::new(
                 build_status_payload(&reference, &status)?,
                 build_status_text(&reference, &status),
             ))
@@ -781,7 +781,7 @@ pub fn run_pull_request_output(
             refuse_obs_ref(&reference, "pr-staging")?;
             let client = PullRequestClient::new(Some(obs), Some(gitea));
             let staging = client.staging(&reference)?;
-            Ok((
+            Ok(CommandOutput::new(
                 staging_payload(&reference, &staging)?,
                 staging_text(&reference, &staging)?,
             ))
@@ -793,7 +793,7 @@ pub fn run_pull_request_output(
                 let client = PullRequestClient::new(obs, Some(gitea));
                 let validation = client.validate_gitea(&reference)?;
                 exit_code = validate_exit_code(validation.verdict);
-                Ok((
+                Ok(CommandOutput::new(
                     validate_payload(&reference, &validation)?,
                     validate_text(&reference, &validation)?,
                 ))
@@ -812,7 +812,7 @@ pub fn run_pull_request_output(
                         args.comment.as_deref(),
                         &dry_run,
                     )?;
-                    Ok((
+                    Ok(CommandOutput::new(
                         request_review_payload(&reference, &outcome, &dry_run)?,
                         request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
                     ))
@@ -826,7 +826,7 @@ pub fn run_pull_request_output(
                             args.comment.as_deref(),
                             &dry_run,
                         )?;
-                        Ok((
+                        Ok(CommandOutput::new(
                             request_review_payload(&reference, &outcome, &dry_run)?,
                             request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
                         ))
@@ -848,7 +848,7 @@ pub fn run_pull_request_output(
                         &args.exclude,
                         &dry_run,
                     )?;
-                    Ok((
+                    Ok(CommandOutput::new(
                         cancel_payload(&reference, &cancelled, &dry_run)?,
                         cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
                     ))
@@ -863,7 +863,7 @@ pub fn run_pull_request_output(
                             &args.exclude,
                             &dry_run,
                         )?;
-                        Ok((
+                        Ok(CommandOutput::new(
                             cancel_payload(&reference, &cancelled, &dry_run)?,
                             cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
                         ))
@@ -1031,11 +1031,7 @@ pub fn run_pull_request_output(
             }
         }
     }?;
-    Ok(CommandOutput {
-        payload,
-        text,
-        exit_code,
-    })
+    Ok(output.with_exit_code(exit_code))
 }
 
 /// The search query from the flags: the backend, states,
@@ -1162,7 +1158,7 @@ fn submit(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let filing = submit_filing(&args);
     // With --repo, --head and --base all given, the flags name
@@ -1233,7 +1229,7 @@ fn submit(
                     .with_validators(validators);
                 let outcome = client.submit_from_checkout(&wc, &filing, None, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
-                Ok((
+                Ok(CommandOutput::new(
                     submit_payload(
                         &outcome.submitted,
                         &outcome.warnings,
@@ -1300,7 +1296,7 @@ fn submit(
                 &dry_run,
             )?;
             record_submitted_pull_request(&wc.root, &outcome.submitted);
-            Ok((
+            Ok(CommandOutput::new(
                 submit_payload(
                     &outcome.submitted,
                     &outcome.warnings,
@@ -1338,7 +1334,7 @@ fn submit_git_from_flags(
     debug: &Debug,
     instance: Option<&str>,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let (base, instances) = gitea_instance()?;
     // The token resolves before any flag validation: auth
     // precedes validation, in both modes. The token serves the
@@ -1367,7 +1363,7 @@ fn submit_git_from_flags(
     let _ = crate::pull_request::git_submit_parts(None, filing, &base)?;
     let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
     let outcome = client.submit_git_from_flags(filing, dry_run)?;
-    Ok((
+    Ok(CommandOutput::new(
         submit_payload(
             &outcome.submitted,
             &outcome.warnings,
@@ -1514,7 +1510,7 @@ fn review_act_with(
         Option<&str>,
         &DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // Credentials resolve first: the any-arm check fails closed
     // before the handle parses. The --commit refusal and the review
     // target validate after the arm's client resolves — the library
@@ -1553,7 +1549,7 @@ fn review_act_with(
                 args.commit.as_deref(),
                 &dry_run,
             )?;
-            Ok((
+            Ok(CommandOutput::new(
                 review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
                 review_act_text(
                     present,
@@ -1592,7 +1588,7 @@ fn review_act_with(
                 args.commit.as_deref(),
                 &dry_run,
             )?;
-            Ok((
+            Ok(CommandOutput::new(
                 review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
                 review_act_text(
                     present,
@@ -1682,7 +1678,7 @@ fn merge_obs(
     allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
     crate::cli_arms::with_obs(debug, instance, |obs| {
@@ -1738,7 +1734,11 @@ fn merge_obs(
         };
         let mut payload = level_act_payload(&reference, &act, &dry_run)?;
         let mut text = level_act_text("merge", "merged", &reference, &act, message, &dry_run);
-        let (cleanup_payload, cleanup_text) = merge_cleanup_render(&reference, &outcome, &dry_run);
+        let CommandOutput {
+            payload: cleanup_payload,
+            text: cleanup_text,
+            ..
+        } = merge_cleanup_render(&reference, &outcome, &dry_run);
         if let Value::Object(map) = &mut payload {
             map.insert("cleanup".to_string(), cleanup_payload);
         }
@@ -1758,7 +1758,7 @@ fn merge_obs(
                 )));
             }
             text.push_str(&format!("; would forward after merge{forward_note}"));
-            return Ok((payload, text));
+            return Ok(CommandOutput::new(payload, text));
         }
         // Live: the merge landed and the forward ran with it.
         let MergeForwardOutcome::Obs(forward) = &outcome.forward else {
@@ -1780,7 +1780,7 @@ fn merge_obs(
             "; {}",
             crate::cli_request::forward_text(forward, &dry_run)
         ));
-        Ok((payload, text))
+        Ok(CommandOutput::new(payload, text))
     })
 }
 
@@ -1807,7 +1807,7 @@ fn merge_gitea(
     allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference: PullRequestRef = reference.parse()?;
     // The merge's own arm is Gitea; the OBS client only verifies
@@ -1860,7 +1860,11 @@ fn merge_gitea(
         };
         let mut payload = level_act_payload(&reference, &act, &dry_run)?;
         let mut text = level_act_text("merge", "merged", &reference, &act, message, &dry_run);
-        let (cleanup_payload, cleanup_text) = merge_cleanup_render(&reference, &outcome, &dry_run);
+        let CommandOutput {
+            payload: cleanup_payload,
+            text: cleanup_text,
+            ..
+        } = merge_cleanup_render(&reference, &outcome, &dry_run);
         if let Value::Object(map) = &mut payload {
             map.insert("cleanup".to_string(), cleanup_payload);
         }
@@ -1868,7 +1872,7 @@ fn merge_gitea(
             text.push_str(&format!("; {cleanup_text}"));
         }
         if no_forward {
-            return Ok((payload, text));
+            return Ok(CommandOutput::new(payload, text));
         }
         if !live {
             let forward_note = match forward_message {
@@ -1893,7 +1897,7 @@ fn merge_gitea(
                 }
             }
             text.push_str(&format!("; would forward after merge{forward_note}"));
-            return Ok((payload, text));
+            return Ok(CommandOutput::new(payload, text));
         }
         // Live: the merge landed and the forward ran with it.
         let MergeForwardOutcome::Gitea(action) = &outcome.forward else {
@@ -1918,7 +1922,7 @@ fn merge_gitea(
             "; {}",
             crate::cli_request::forward_action_text(action, &dry_run)
         ));
-        Ok((payload, text))
+        Ok(CommandOutput::new(payload, text))
     })
 }
 
@@ -1932,14 +1936,14 @@ fn merge_cleanup_render(
     reference: &PullRequestRef,
     outcome: &MergeOutcome,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     match &outcome.cleanup {
         MergeCleanupOutcome::NotRun { error } => {
             let id = match reference {
                 PullRequestRef::Obs(id) => crate::cli_request::request_id_json(&id.to_string()),
                 PullRequestRef::Gitea { .. } => Value::String(reference.to_string()),
             };
-            (
+            CommandOutput::new(
                 json!({
                     "id": id,
                     "dry_run": dry_run.enabled(),
@@ -1949,14 +1953,14 @@ fn merge_cleanup_render(
                 "branch cleanup not run".to_string(),
             )
         }
-        MergeCleanupOutcome::Obs(cleanup) => (
+        MergeCleanupOutcome::Obs(cleanup) => CommandOutput::new(
             crate::cli_request::accept_cleanup_json(cleanup, dry_run, &outcome.cleanup_plan),
             crate::cli_request::accept_cleanup_text(cleanup, dry_run),
         ),
         MergeCleanupOutcome::Gitea {
             reference,
             outcomes,
-        } => (
+        } => CommandOutput::new(
             merge_gitea_cleanup_json(reference, outcomes, dry_run, &outcome.cleanup_plan),
             merge_gitea_cleanup_text(outcomes, dry_run),
         ),
@@ -2033,7 +2037,7 @@ fn level_act_with(
     past: &str,
     message: Option<&str>,
     act: impl FnOnce(&PullRequestClient, &PullRequestRef, &DryRun) -> Result<ActOutcome, GeectlError>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
     let reference: PullRequestRef = reference.parse()?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -2041,7 +2045,7 @@ fn level_act_with(
         PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let outcome = act(&client, &reference, &dry_run)?;
-            Ok((
+            Ok(CommandOutput::new(
                 level_act_payload(&reference, &outcome, &dry_run)?,
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
@@ -2049,7 +2053,7 @@ fn level_act_with(
         PullRequestRef::Gitea { .. } => crate::cli_arms::with_gitea(debug, instance, |gitea| {
             let client = PullRequestClient::new(None, Some(gitea));
             let outcome = act(&client, &reference, &dry_run)?;
-            Ok((
+            Ok(CommandOutput::new(
                 level_act_payload(&reference, &outcome, &dry_run)?,
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
@@ -2296,7 +2300,7 @@ fn cleanup(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let wc = if live {
         working_copy::open(&current_dir()?)
@@ -2356,7 +2360,7 @@ fn cleanup_with(
     wc: &working_copy::WorkingCopy,
     id: u64,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let vertical = LocalBuild::from_config(obs, effective_config)?;
     let roots = vertical.roots_for_package(&wc.project, &wc.package)?;
     if dry_run.enabled() {
@@ -2535,7 +2539,7 @@ fn cleanup_with_gitea(
     wc: &working_copy::WorkingCopy,
     record: &working_copy::SubmittedRecord,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let reference = &record.reference;
     let vertical = LocalBuild::from_config(obs, effective_config)?;
     let roots = vertical.roots_for_package(&wc.project, &wc.package)?;
@@ -2755,7 +2759,7 @@ fn cleanup_result(
     roots: &[CleanupRootOutcome],
     record_cleared: bool,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let mut payload = json!({
         "project": project,
         "package": package,
@@ -2823,7 +2827,7 @@ fn cleanup_result(
             "\nrequest state not read in dry-run; the roots wipe only if {reference} is {verb}"
         ));
     }
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// One cleanup root's metrics as text: the measured entries and
@@ -3366,14 +3370,17 @@ fn diff_with(
     client: &PullRequestClient,
     reference: &PullRequestRef,
     xml: bool,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let diff = client.diff(reference, xml)?;
     let payload = json!({
         "reference": reference.to_string(),
         "diff": diff,
         "xml": xml,
     });
-    Ok((payload, render_diff_text(reference, &diff)))
+    Ok(CommandOutput::new(
+        payload,
+        render_diff_text(reference, &diff),
+    ))
 }
 
 fn render_diff_text(reference: &PullRequestRef, diff: &str) -> String {
@@ -3387,9 +3394,12 @@ fn render_diff_text(reference: &PullRequestRef, diff: &str) -> String {
 fn show_with(
     client: &PullRequestClient,
     reference: &PullRequestRef,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let pr = client.show(reference)?;
-    Ok((payload_json(&pr)?, render_pull_request_text(&pr)))
+    Ok(CommandOutput::new(
+        payload_json(&pr)?,
+        render_pull_request_text(&pr),
+    ))
 }
 
 /// Search pull requests through the uniform client: the JSON
@@ -3402,7 +3412,7 @@ fn search_with(
     query: &PullRequestSearch,
     reviewer_groups: &[String],
     coordinates: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let result = client.search_with_reviewer_groups(query, reviewer_groups)?;
     let summaries = result.summaries;
     let skipped = result.skipped;
@@ -3426,7 +3436,7 @@ fn search_with(
     for line in skipped_lines(&skipped_items) {
         eprintln!("{line}");
     }
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         render_search_text(coordinates, &summaries, &skipped)?,
     ))
@@ -4113,7 +4123,8 @@ mod tests {
             backend: Some(PullRequestBackend::Gitea),
             ..Default::default()
         };
-        let (payload, text) = search_with(&client, &query, &[], " backend=gitea").unwrap();
+        let CommandOutput { payload, text, .. } =
+            search_with(&client, &query, &[], " backend=gitea").unwrap();
         assert_eq!(payload["count"], 1);
         assert_eq!(payload["pull_requests"].as_array().unwrap().len(), 1);
         assert_eq!(payload["skipped_items"].as_array().unwrap().len(), 1);
@@ -4354,7 +4365,7 @@ mod tests {
             repo: None,
             target: Vec::new(),
         };
-        let err = run_pull_request_output(
+        let err = run_pull_request(
             PullRequestCommand::Search(args),
             &Debug::disabled(),
             true,
@@ -5335,7 +5346,7 @@ mod tests {
     #[test]
     fn cleanup_result_json_and_text_agree() {
         let dry_run = DryRun::new(false);
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             cleanup_result("home:alice", "foo", None, None, &[], false, &dry_run).unwrap();
         assert_eq!(payload["recorded"], serde_json::Value::Null);
         assert_eq!(payload["state"], serde_json::Value::Null);
@@ -5352,7 +5363,7 @@ mod tests {
             status: "pending",
             refused: None,
         };
-        let (payload, text) = cleanup_result(
+        let CommandOutput { payload, text, .. } = cleanup_result(
             "home:alice",
             "foo",
             Some(PullRequestRef::Obs(1398492)),
@@ -5380,7 +5391,7 @@ mod tests {
             status: "wiped",
             refused: None,
         };
-        let (payload, text) = cleanup_result(
+        let CommandOutput { payload, text, .. } = cleanup_result(
             "home:alice",
             "foo",
             Some(PullRequestRef::Obs(1398492)),
@@ -5462,7 +5473,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
+        let CommandOutput { payload, text, .. } =
+            cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], "accepted");
         assert_eq!(payload["recorded"], "obs:1398492");
         assert_eq!(payload["roots"][0]["status"], "wiped");
@@ -5522,7 +5534,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
+        let CommandOutput { payload, text, .. } =
+            cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], "review");
         assert_eq!(payload["roots"][0]["status"], "pending");
         assert_eq!(payload["record_cleared"], false);
@@ -5576,7 +5589,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(true);
-        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
+        let CommandOutput { payload, text, .. } =
+            cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], serde_json::Value::Null);
         assert_eq!(payload["roots"][0]["status"], "planned");
         assert_eq!(payload["dry_run"], true);
@@ -5700,7 +5714,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with_gitea(
+        let CommandOutput { payload, text, .. } = cleanup_with_gitea(
             Some(&obs),
             &client,
             &cfg,
@@ -5978,7 +5992,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, _) = cleanup_with_gitea(
+        let CommandOutput { payload, .. } = cleanup_with_gitea(
             Some(&obs),
             &client,
             &cfg,
@@ -6026,7 +6040,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, _) = cleanup_with_gitea(
+        let CommandOutput { payload, .. } = cleanup_with_gitea(
             Some(&obs),
             &client,
             &cfg,
@@ -6075,7 +6089,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with_gitea(
+        let CommandOutput { payload, text, .. } = cleanup_with_gitea(
             Some(&obs),
             &client,
             &cfg,
@@ -6665,7 +6679,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(true);
-        let (payload, text) = cleanup_with_gitea(
+        let CommandOutput { payload, text, .. } = cleanup_with_gitea(
             Some(&obs),
             &client,
             &cfg,
@@ -7773,7 +7787,7 @@ mod tests {
         let _guard = guard_loopback_obs(port);
         let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, false);
-        let output = run_pull_request_output(
+        let output = run_pull_request(
             PullRequestCommand::Show {
                 reference: "obs:127".to_string(),
             },
@@ -7806,7 +7820,7 @@ mod tests {
         let _guard = guard_loopback_obs(port);
         let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, true);
-        let _output = run_pull_request_output(
+        let _output = run_pull_request(
             PullRequestCommand::Show {
                 reference: "obs:127".to_string(),
             },

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::debug::{Debug, flatten_one_line};
 use crate::obs::types::{DevelGuardBypass, DryRun};
+use crate::output::CommandOutput;
 
 /// The mutation result: the payload with `dry_run` (and the plan,
 /// when one was recorded) plus the text rendering in order.
@@ -14,14 +15,14 @@ pub(crate) fn mutation_result(
     result_line: String,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     payload["dry_run"] = json!(dry_run);
     let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
     if let Some(plan) = plan {
         payload["plan"] = json!(plan);
         lines.extend(plan);
     }
-    (payload, lines.join("\n"))
+    CommandOutput::new(payload, lines.join("\n"))
 }
 
 /// Add the dry-run `plan` lines recorded on the mode to a payload.
@@ -105,7 +106,7 @@ mod tests {
     #[test]
     fn mutation_result_carries_dry_run_and_plan_in_order() {
         let payload = json!({ "owner": "pool", "repo": "systemd" });
-        let (payload, text) = mutation_result(
+        let CommandOutput { payload, text, .. } = mutation_result(
             payload,
             "owner: pool repo: systemd".to_string(),
             "dry-run: would delete repository pool/systemd".to_string(),

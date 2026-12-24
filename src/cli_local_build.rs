@@ -50,11 +50,12 @@ use crate::local_build::{
     validate_build_request,
 };
 use crate::obs::{DryRun, ObsClient};
+use crate::output::CommandOutput;
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
 use crate::table::with_header;
 use crate::validators::ValidatorRegistry;
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 /// The engine selection flags on `local-build build`, hidden
@@ -462,7 +463,7 @@ pub fn run_local_build(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
@@ -624,7 +625,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "record": record,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Precommit {
             directory,
@@ -643,7 +644,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "record": record,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::SpecCleaner {
             directory,
@@ -666,7 +667,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "result": result,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Build {
             directory,
@@ -786,7 +787,7 @@ pub fn run_local_build(
                 "precommit": precommit,
                 "record": record,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Wipe {
             repo,
@@ -837,7 +838,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "outcome": outcome,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Prune { apply } => {
             // `--apply` is the leaf's own confirmation, and `--live`
@@ -859,7 +860,7 @@ pub fn run_local_build(
                 "dry_run": !apply,
                 "report": report,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::PeriodicInstall => {
             let os = periodic_os()?;
@@ -879,7 +880,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "outcome": outcome,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::PeriodicUninstall => {
             let os = periodic_os()?;
@@ -893,7 +894,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "outcome": outcome,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::PeriodicStatus => {
             let os = periodic_os()?;
@@ -906,7 +907,7 @@ pub fn run_local_build(
                 "platform": os.name(),
                 "status": status,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Chroot {
             directory,
@@ -944,7 +945,7 @@ pub fn run_local_build(
                 "dry_run": !live,
                 "record": record,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         LocalBuildCommand::Log {
             repo,
@@ -1496,7 +1497,7 @@ fn log_result(
     tail: Option<usize>,
     full: bool,
     log: &BuildLog,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "spec": spec,
         "project": project,
@@ -1507,7 +1508,7 @@ fn log_result(
         "full": full,
         "log": log,
     });
-    (payload, render_build_log(log))
+    CommandOutput::new(payload, render_build_log(log))
 }
 
 /// A build log as text: the log lines verbatim.
@@ -3141,7 +3142,7 @@ mod tests {
 
     #[test]
     fn log_renders_the_lines_verbatim() {
-        let (_, text) = log_result(
+        let CommandOutput { text, .. } = log_result(
             &PathBuf::from("/tmp/pkg"),
             "home:foo",
             "standard",
@@ -3156,7 +3157,7 @@ mod tests {
             lines: vec![],
             ..build_log_fixture()
         };
-        let (_, text) = log_result(
+        let CommandOutput { text, .. } = log_result(
             &PathBuf::from("/tmp/pkg"),
             "home:foo",
             "standard",
@@ -3177,7 +3178,7 @@ mod tests {
     #[test]
     fn log_text_carries_every_line_and_the_payload_carries_the_rest() {
         let log = build_log_fixture();
-        let (payload, text) = log_result(
+        let CommandOutput { payload, text, .. } = log_result(
             &PathBuf::from("/tmp/pkg"),
             "home:foo",
             "standard",
@@ -3191,8 +3192,8 @@ mod tests {
         assert_eq!(payload["project"], "home:foo");
         assert_eq!(payload["repo"], "standard");
         assert_eq!(payload["arch"], "x86_64");
-        assert_eq!(payload["flavor"], Value::Null);
-        assert_eq!(payload["tail"], Value::Null);
+        assert_eq!(payload["flavor"], serde_json::Value::Null);
+        assert_eq!(payload["tail"], serde_json::Value::Null);
         assert_eq!(payload["full"], false);
         assert_eq!(payload["log"]["log_path"], "/tmp/root/.build.log");
         assert_eq!(payload["log"]["verdict"], "green");
@@ -3214,7 +3215,7 @@ mod tests {
         // the text stays verbatim (no truncation notice is prepended).
         let mut truncated = build_log_fixture();
         truncated.truncated = true;
-        let (payload, text) = log_result(
+        let CommandOutput { payload, text, .. } = log_result(
             &PathBuf::from("/tmp/pkg"),
             "home:foo",
             "standard",

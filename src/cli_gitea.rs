@@ -61,6 +61,7 @@ use crate::obs::{
     package_show_url,
 };
 use crate::obs_name::valid_obs_name;
+use crate::output::CommandOutput;
 use crate::plan::add_plan;
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, ReviewComment, build_comment_body};
@@ -528,7 +529,7 @@ pub fn run_gitea(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     // The Gitea client builds before any arm validates or plans:
     // auth precedes validation, in both modes. Reads are always
@@ -684,7 +685,7 @@ pub fn run_gitea(
                 &outcomes,
                 &dry_run,
             )?;
-            Ok((
+            Ok(CommandOutput::new(
                 build_comment_payload(
                     &reference,
                     &args.project,
@@ -706,7 +707,7 @@ pub fn run_gitea(
         GiteaCommand::RepoGet { owner, repo } => {
             let repository = client.repo_get(&owner, &repo)?;
             let payload = gitea_repository_json(&repository);
-            Ok((payload, render_repository(&repository)))
+            Ok(CommandOutput::new(payload, render_repository(&repository)))
         }
         GiteaCommand::RepoList(args) => {
             let repos = client.repo_list(args.owner.as_deref(), args.org.as_deref())?;
@@ -715,7 +716,7 @@ pub fn run_gitea(
                 "org": args.org,
                 "repositories": repos.iter().map(gitea_repository_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(&repo_list_header(&args), render_repositories(&repos)?),
             ))
@@ -726,7 +727,7 @@ pub fn run_gitea(
                 "query": query,
                 "repositories": repos.iter().map(gitea_repository_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(&repo_search_header(&query), render_repositories(&repos)?),
             ))
@@ -738,7 +739,7 @@ pub fn run_gitea(
                 "full_name": user.full_name,
                 "email": user.email,
             });
-            Ok((payload, render_whoami(&user)))
+            Ok(CommandOutput::new(payload, render_whoami(&user)))
         }
         GiteaCommand::RepoCreate(args) => {
             let options = RepoCreateOptions {
@@ -822,7 +823,7 @@ pub fn run_gitea(
                 "repo": repo,
                 "branches": branches.iter().map(gitea_branch_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo}"),
@@ -837,7 +838,7 @@ pub fn run_gitea(
         } => {
             let branch = client.branch_get(&owner, &repo, &branch)?;
             let payload = gitea_branch_json(&branch);
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo}"),
@@ -858,7 +859,7 @@ pub fn run_gitea(
                 "head": head,
             });
             // Content command: the text IS the SHA.
-            Ok((payload, head))
+            Ok(CommandOutput::new(payload, head))
         }
         GiteaCommand::BranchCreate {
             owner,
@@ -880,7 +881,7 @@ pub fn run_gitea(
         GiteaCommand::PoolResolve { package, release } => {
             let resolved = client.pool_resolve(&package, &release)?;
             let payload = pool_resolution_json(&package, &release, &resolved);
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("package: {package} release: {release}"),
@@ -907,7 +908,7 @@ pub fn run_gitea(
                 "content": content,
             });
             // Content command: the text IS the file content.
-            Ok((payload, content))
+            Ok(CommandOutput::new(payload, content))
         }
         GiteaCommand::RepoTree {
             owner,
@@ -934,7 +935,7 @@ pub fn run_gitea(
                     .map(gitea_tree_entry_json)
                     .collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo}"),
@@ -950,7 +951,7 @@ pub fn run_gitea(
                 "sha": sha,
                 "statuses": statuses.iter().map(commit_status_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo} commit: {sha}"),
@@ -1023,7 +1024,7 @@ pub fn run_gitea(
                     text.push_str(&line);
                 }
             }
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
     }
 }
@@ -1099,7 +1100,7 @@ fn staging_search_result(
     repo: &str,
     options: &StagingSearchOptions,
     result: &StagingSearchResult,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "owner": owner,
         "repo": repo,
@@ -1136,7 +1137,7 @@ fn staging_search_result(
     for skipped in &result.skipped {
         text.push_str(&format!("\nskipped: {skipped} carries no PR: references"));
     }
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// The `staging-group` result: the target, what was grouped
@@ -1145,7 +1146,7 @@ fn staging_group_result(
     options: &StagingGroupOptions,
     result: Option<&StagingGroupResult>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = match &options.target {
         Some(target) => format!("target: {target}"),
         None => match &options.target_repo {
@@ -1202,7 +1203,7 @@ fn staging_remove_result(
     options: &StagingRemoveOptions,
     result: Option<&StagingRemoveResult>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "target": result.map(|result| gitea_pr_json(&result.target)),
         "removed": result.map(|result| staging_ref_strings(&result.removed)),
@@ -1963,7 +1964,7 @@ fn repo_create_result(
     args: &RepoCreateArgs,
     created: Option<&GiteaRepository>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "name": args.name,
         "private": args.private,
@@ -2008,7 +2009,7 @@ fn branch_create_result(
     from: &Option<String>,
     created: Option<&GiteaBranch>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "owner": owner,
         "repo": repo,
@@ -2048,7 +2049,7 @@ fn repo_delete_result(
     destroy_shipped_history: bool,
     deleted: Option<&String>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "owner": owner,
         "repo": repo,
@@ -2082,7 +2083,7 @@ fn repo_fork_result(
     args: &RepoForkArgs,
     forked: Option<&GiteaRepository>,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "owner": args.owner,
         "repo": args.repo,
@@ -2108,10 +2109,7 @@ fn repo_fork_result(
 /// The pool-create dry-run plan: the steps the live run would
 /// perform, recorded from local data alone — no server is read.
 /// The CLI resolves the token before calling it.
-fn pool_create_plan(
-    args: &PoolCreateArgs,
-    dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+fn pool_create_plan(args: &PoolCreateArgs, dry_run: &DryRun) -> Result<CommandOutput, GeectlError> {
     let names = pool_create_names(args)?;
     dry_run.note(&format!(
         "would: create Gitea repository {}/{} from template {} (with git content) (unverified: dry-run does not check the template exists or the name is free)",
@@ -2165,7 +2163,7 @@ fn pool_create(
     obs: &ObsClient<'_>,
     args: &PoolCreateArgs,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     if dry_run.enabled() {
         return pool_create_plan(args, dry_run);
     }
@@ -2699,7 +2697,7 @@ fn pool_create_result(
     scmsync_url: Option<&str>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "package": package,
         "project": project,
@@ -2852,8 +2850,8 @@ fn render_commit_statuses(statuses: &[GiteaCommitStatus]) -> Result<String, Geec
 /// rendering: the whole document in both — the typed form is the
 /// document, so the payload carries the project scope and every
 /// package scope, and the text lists them one per line.
-fn maintainers_result(owner: &str, repo: &str, maintainership: &Maintainership) -> (Value, String) {
-    (
+fn maintainers_result(owner: &str, repo: &str, maintainership: &Maintainership) -> CommandOutput {
+    CommandOutput::new(
         maintainership_json(owner, repo, maintainership),
         with_header(
             &format!("owner: {owner} repo: {repo}"),
@@ -2866,8 +2864,8 @@ fn maintainers_result(owner: &str, repo: &str, maintainership: &Maintainership) 
 /// team. A team carries its id, name, description, organization,
 /// and permission — the per-unit grants are repo-access detail,
 /// not the membership identity, and are not carried.
-fn team_list_result(org: &str, teams: &[GiteaTeam]) -> Result<(Value, String), GeectlError> {
-    Ok((
+fn team_list_result(org: &str, teams: &[GiteaTeam]) -> Result<CommandOutput, GeectlError> {
+    Ok(CommandOutput::new(
         json!({
             "org": org,
             "teams": teams.iter().map(gitea_team_json).collect::<Vec<_>>(),
@@ -2914,8 +2912,8 @@ fn render_teams(teams: &[GiteaTeam]) -> Result<String, GeectlError> {
 
 /// The `team-list-members` result as JSON: the team id and the
 /// member logins, in server order.
-fn team_members_result(id: i64, members: &[GiteaOwner]) -> (Value, String) {
-    (
+fn team_members_result(id: i64, members: &[GiteaOwner]) -> CommandOutput {
+    CommandOutput::new(
         json!({
             "team_id": id,
             "members": members.iter().map(|member| member.login.clone()).collect::<Vec<_>>(),
@@ -2944,8 +2942,8 @@ fn render_team_members(members: &[GiteaOwner]) -> String {
 /// the text states the membership outright. The login is a server
 /// string, so it is stripped at the render like the other team
 /// renders, with newlines flattened to one line.
-fn team_member_result(id: i64, member: &GiteaOwner) -> (Value, String) {
-    (
+fn team_member_result(id: i64, member: &GiteaOwner) -> CommandOutput {
+    CommandOutput::new(
         json!({
             "team_id": id,
             "login": member.login,
@@ -3231,7 +3229,8 @@ mod tests {
         let http = FakeHttp::new();
         let (obs, gitea) = pool_clients(&http);
         let dry_run = DryRun::new(true);
-        let (payload, text) = pool_create(&gitea, &obs, &pool_args(), &dry_run).unwrap();
+        let CommandOutput { payload, text, .. } =
+            pool_create(&gitea, &obs, &pool_args(), &dry_run).unwrap();
         assert_eq!(payload["package"], "new-package");
         assert_eq!(payload["project"], "home:alice");
         assert_eq!(payload["template"], "pool/new_package");
@@ -3296,7 +3295,8 @@ mod tests {
                 r#"<status code="ok"/>"#,
             );
         let (obs, gitea) = pool_clients(&http);
-        let (payload, text) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        let CommandOutput { payload, text, .. } =
+            pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
         assert_eq!(payload["package"], "new-package");
         assert_eq!(payload["project"], "home:alice");
         assert_eq!(payload["git_backed"], true);
@@ -3364,7 +3364,8 @@ mod tests {
             scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
             ..pool_args()
         };
-        let (payload, _) = pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap();
+        let CommandOutput { payload, .. } =
+            pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap();
         assert_eq!(payload["scmsync_url"], scmsync);
         assert_eq!(payload["git_backed"], true);
         let puts = http.put_calls();
@@ -3441,7 +3442,8 @@ mod tests {
             scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
             ..pool_args()
         };
-        let (payload, _) = pool_create(&gitea, &obs, &args, &DryRun::new(true)).unwrap();
+        let CommandOutput { payload, .. } =
+            pool_create(&gitea, &obs, &args, &DryRun::new(true)).unwrap();
         let plan = payload["plan"].as_array().unwrap();
         assert_eq!(plan.len(), 4);
         assert_eq!(
@@ -3493,7 +3495,8 @@ mod tests {
                 r#"<status code="ok"/>"#,
             );
         let (obs, gitea) = pool_clients(&http);
-        let (payload, _) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        let CommandOutput { payload, .. } =
+            pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
         assert_eq!(payload["branch"], "main");
         assert_eq!(payload["head"], "0123456789abcdef0123456789abcdef01234567");
     }
@@ -3540,7 +3543,8 @@ mod tests {
                 r#"<status code="ok"/>"#,
             );
         let (obs, gitea) = pool_clients(&http);
-        let (payload, _) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        let CommandOutput { payload, .. } =
+            pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
         assert_eq!(payload["branch"], "main");
         assert_eq!(payload["head"], "0123456789abcdef0123456789abcdef01234567");
     }
@@ -4337,7 +4341,8 @@ mod tests {
             sample_team(7, "factory-team", GiteaAccessMode::None),
             sample_team(8, "reviewers", GiteaAccessMode::Read),
         ];
-        let (payload, text) = team_list_result("pool", &teams).expect("table renders");
+        let CommandOutput { payload, text, .. } =
+            team_list_result("pool", &teams).expect("table renders");
         assert_eq!(payload["org"], json!("pool"));
         assert_eq!(payload["teams"][0]["id"], json!(7));
         assert_eq!(payload["teams"][0]["name"], json!("factory-team"));
@@ -4362,7 +4367,8 @@ mod tests {
             "fa\u{1b}[2Jctory\nteam",
             GiteaAccessMode::Unknown("o\u{202e}wner".to_string()),
         )];
-        let (payload, text) = team_list_result("pool", &teams).expect("table renders");
+        let CommandOutput { payload, text, .. } =
+            team_list_result("pool", &teams).expect("table renders");
         assert_eq!(payload["teams"][0]["name"], json!("fa\u{1b}[2Jctory\nteam"));
         assert_eq!(payload["teams"][0]["permission"], json!("o\u{202e}wner"));
         assert!(!text.contains('\u{1b}'), "text: {text}");
@@ -4376,7 +4382,8 @@ mod tests {
 
     #[test]
     fn team_list_result_empty_is_no_teams() {
-        let (payload, text) = team_list_result("pool", &[]).expect("table renders");
+        let CommandOutput { payload, text, .. } =
+            team_list_result("pool", &[]).expect("table renders");
         assert_eq!(payload["teams"], json!([]));
         assert_eq!(text, "org: pool\nno teams");
     }
@@ -4391,7 +4398,7 @@ mod tests {
                 login: "bob".to_string(),
             },
         ];
-        let (payload, text) = team_members_result(7, &members);
+        let CommandOutput { payload, text, .. } = team_members_result(7, &members);
         assert_eq!(payload["team_id"], json!(7));
         assert_eq!(payload["members"], json!(["alice", "bob"]));
         assert_eq!(text, "team: 7\nalice\nbob");
@@ -4410,7 +4417,7 @@ mod tests {
                 login: "b\u{202e}ob\r\nforged".to_string(),
             },
         ];
-        let (payload, text) = team_members_result(7, &members);
+        let CommandOutput { payload, text, .. } = team_members_result(7, &members);
         assert_eq!(
             payload["members"],
             json!(["a\u{1b}[2Jlice", "b\u{202e}ob\r\nforged"])
@@ -4423,14 +4430,14 @@ mod tests {
 
     #[test]
     fn team_members_result_empty_is_no_members() {
-        let (payload, text) = team_members_result(7, &[]);
+        let CommandOutput { payload, text, .. } = team_members_result(7, &[]);
         assert_eq!(payload["members"], json!([]));
         assert_eq!(text, "team: 7\nno members");
     }
 
     #[test]
     fn team_member_result_states_the_membership() {
-        let (payload, text) = team_member_result(
+        let CommandOutput { payload, text, .. } = team_member_result(
             7,
             &GiteaOwner {
                 login: "fbui".to_string(),
@@ -4446,7 +4453,7 @@ mod tests {
         // The login is a server string: the JSON arm carries it
         // verbatim, while the text render strips escape sequences
         // and flattens the newline to one line.
-        let (payload, text) = team_member_result(
+        let CommandOutput { payload, text, .. } = team_member_result(
             7,
             &GiteaOwner {
                 login: "f\u{1b}[2Jbar\nforged".to_string(),
@@ -4486,7 +4493,8 @@ mod tests {
 
     #[test]
     fn maintainers_result_renders_project_and_package_lines() {
-        let (payload, text) = maintainers_result("pool", "systemd", &maintainership_fixture());
+        let CommandOutput { payload, text, .. } =
+            maintainers_result("pool", "systemd", &maintainership_fixture());
         assert_eq!(payload["owner"], json!("pool"));
         assert_eq!(payload["repo"], json!("systemd"));
         assert_eq!(payload["version"], json!("1.0"));
@@ -4510,7 +4518,7 @@ mod tests {
             project: MaintainerInfo::default(),
             packages: Default::default(),
         };
-        let (payload, text) = maintainers_result("pool", "systemd", &empty);
+        let CommandOutput { payload, text, .. } = maintainers_result("pool", "systemd", &empty);
         assert_eq!(payload["packages"], json!({}));
         assert_eq!(text, "owner: pool repo: systemd\nno maintainers");
     }

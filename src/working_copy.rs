@@ -28580,14 +28580,15 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let (payload, text) = crate::cli_working_copy::checkout_pr_with(
-            &client.base,
-            &gitea,
-            &pr_reference(),
-            &dir.path,
-            Some(&auth),
-        )
-        .unwrap();
+        let crate::output::CommandOutput { payload, text, .. } =
+            crate::cli_working_copy::checkout_pr_with(
+                &client.base,
+                &gitea,
+                &pr_reference(),
+                &dir.path,
+                Some(&auth),
+            )
+            .unwrap();
         let target = dir.path.join("alice").join("foo");
         let target_text = target.to_string_lossy();
         assert_eq!(payload["reference"].as_str(), Some("gitea:alice/foo#7"));

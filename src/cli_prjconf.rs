@@ -46,6 +46,7 @@ use crate::obs::{
     DryRun, PrjconfCleanResult, PrjconfFinding, PrjconfSetResult, PrjconfSeverity, PrjconfSkipped,
     PrjconfValidation, format_prjconf_report, prjconf_finding_line, prjconf_skipped_line,
 };
+use crate::output::CommandOutput;
 use crate::table::with_header;
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -125,7 +126,7 @@ pub fn run_prjconf(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match command {
@@ -135,13 +136,19 @@ pub fn run_prjconf(
                 "project": project,
                 "config": config,
             });
-            Ok((payload, with_header(&format!("project: {project}"), config)))
+            Ok(CommandOutput::new(
+                payload,
+                with_header(&format!("project: {project}"), config),
+            ))
         }
         PrjconfCommand::Set { project, from_file } => {
             let config = read_candidate(&from_file)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let result = client.set_project_config(&project, &config, &dry_run)?;
-            Ok((set_json(&result), render_set(&result, live)))
+            Ok(CommandOutput::new(
+                set_json(&result),
+                render_set(&result, live),
+            ))
         }
         PrjconfCommand::Validate { project } => {
             let validation = client.validate_project_config(&project)?;
@@ -153,7 +160,10 @@ pub fn run_prjconf(
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let result = client.clean_project_config(&project, &dry_run, include_path_dependent)?;
-            Ok((clean_json(&result), render_clean(&result, live)))
+            Ok(CommandOutput::new(
+                clean_json(&result),
+                render_clean(&result, live),
+            ))
         }
     }
 }
@@ -166,7 +176,7 @@ pub fn run_prjconf(
 fn run_validate(
     project: &str,
     validation: &PrjconfValidation,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     if validation
         .findings
         .iter()
@@ -193,7 +203,7 @@ fn run_validate(
             validation.findings.len()
         ));
     }
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 /// Prepend the one-line coordinate header to a text rendering

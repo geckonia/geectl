@@ -122,6 +122,7 @@ use crate::obs::{
     validate_meta_scmsync, validate_meta_url, validate_role,
 };
 use crate::obs_name::{RoleKind, valid_obs_login, valid_obs_name, valid_role_name};
+use crate::output::CommandOutput;
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
 };
@@ -1324,7 +1325,7 @@ pub fn run_remote(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     // The client builds once, before any arm validates or plans:
     // auth precedes validation, in both modes. Every arm of the
@@ -1388,7 +1389,7 @@ pub fn run_remote(
                 expand,
                 &listing,
             );
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 render_list_files_text(&project, &package, &listing)?,
             ))
@@ -1402,7 +1403,10 @@ pub fn run_remote(
             let payload = json!({
                 "projects": projects,
             });
-            Ok((payload, render_project_names(&projects)?))
+            Ok(CommandOutput::new(
+                payload,
+                render_project_names(&projects)?,
+            ))
         }
         RemoteCommand::ListStagingProjects {
             project,
@@ -1422,7 +1426,7 @@ pub fn run_remote(
                 "project": project,
                 "projects": projects.iter().map(staging_project_json).collect::<Vec<_>>(),
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::StagingProject {
             project,
@@ -1441,7 +1445,7 @@ pub fn run_remote(
             );
             let mut payload = staging_project_json(&staging);
             payload["project"] = json!(project);
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::PackageLog {
             project,
@@ -1458,7 +1462,7 @@ pub fn run_remote(
                 "limit": limit,
                 "entries": entries.iter().map(history_entry_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
@@ -1490,17 +1494,17 @@ pub fn run_remote(
             } else {
                 text
             };
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::ProjectMeta { project } => {
             let meta = client.project_meta(&project)?;
             let payload = project_meta_json(&meta);
-            Ok((payload, render_project_meta(&meta)))
+            Ok(CommandOutput::new(payload, render_project_meta(&meta)))
         }
         RemoteCommand::PackageMeta { project, package } => {
             let meta = client.package_meta(&project, &package)?;
             let payload = package_meta_json(&meta);
-            Ok((payload, render_package_meta(&meta)))
+            Ok(CommandOutput::new(payload, render_package_meta(&meta)))
         }
         RemoteCommand::PackageScmsync { project, package } => {
             let meta = client.package_meta(&project, &package)?;
@@ -1516,13 +1520,13 @@ pub fn run_remote(
                     ),
                     None => (None, None),
                 };
-            let (payload, text) = package_scmsync_payload(
+            let CommandOutput { payload, text, .. } = package_scmsync_payload(
                 &project,
                 &package,
                 scmsync.as_deref(),
                 tracking_branch.as_deref(),
             )?;
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::SetProjectMeta {
             project,
@@ -1905,7 +1909,7 @@ pub fn run_remote(
                 "devel_project": devel_project,
                 "packages": matches.iter().map(package_match_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(&header, render_package_matches(&label, &matches)?),
             ))
@@ -1923,7 +1927,7 @@ pub fn run_remote(
                 "exact": exact,
                 "projects": matches.iter().map(project_match_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("term: {term}"),
@@ -1941,7 +1945,7 @@ pub fn run_remote(
                 "login": userid,
                 "projects": matches.iter().map(project_match_json).collect::<Vec<_>>(),
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::SearchPackagesByPerson { userid } => {
             let matches = client.search_packages_by_person(&userid)?;
@@ -1953,7 +1957,7 @@ pub fn run_remote(
                 "login": userid,
                 "packages": matches.iter().map(package_match_json).collect::<Vec<_>>(),
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::CountScmsyncProjects { url_prefix } => {
             let count = client.count_scmsync_projects(&url_prefix)?;
@@ -1965,7 +1969,7 @@ pub fn run_remote(
                 "url_prefix": url_prefix,
                 "count": count,
             });
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::ListScmsyncProjects {
             url_prefix,
@@ -1981,7 +1985,7 @@ pub fn run_remote(
                 "truncated": list.truncated(),
                 "projects": list.projects,
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("url-prefix: {url_prefix}"),
@@ -2000,7 +2004,7 @@ pub fn run_remote(
                 "package": package,
                 "owners": owners.iter().map(owner_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
@@ -2014,7 +2018,7 @@ pub fn run_remote(
                 "binary": binary,
                 "owners": owners.iter().map(owner_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("binary: {binary}"),
@@ -2028,7 +2032,7 @@ pub fn run_remote(
                 "package": package,
                 "owners": owners.iter().map(owner_json).collect::<Vec<_>>(),
             });
-            Ok((
+            Ok(CommandOutput::new(
                 payload,
                 with_header(
                     &format!("package: {package}"),
@@ -2112,7 +2116,7 @@ pub fn run_remote(
             let login = resolve_whois_login(&login, client.credentials())?;
             let person = client.whois(&login)?;
             let payload = person_json(&person);
-            Ok((payload, render_person(&person)))
+            Ok(CommandOutput::new(payload, render_person(&person)))
         }
         RemoteCommand::GroupMembers { group } => {
             let members = client.group_members(&group)?;
@@ -2158,7 +2162,7 @@ pub fn run_remote(
             } else {
                 text
             };
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::DevelProject {
             package,
@@ -2210,7 +2214,7 @@ pub fn run_remote(
             } else {
                 text
             };
-            Ok((payload, text))
+            Ok(CommandOutput::new(payload, text))
         }
         RemoteCommand::RepoAdd {
             project,
@@ -2988,7 +2992,7 @@ fn maintainers_union(
     instances: &[(String, String)],
     project: &str,
     package: &str,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let owners = client.owners(project, package)?;
     let obs = obs_maintainers_with_scope(&owners, package);
     let meta = client.package_meta(project, package)?;
@@ -3214,7 +3218,7 @@ fn repo_add_result(
     disable_publish: bool,
     outcome: AddRepositoryOutcome,
     dry_run: &DryRun,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "repository": repository_json(repository),
@@ -3248,12 +3252,7 @@ fn repo_add_result(
 /// remove changed anything, and the plan in dry-run. Shared by the
 /// live arm and the client-free dry-run plan, so the two report
 /// the same payload and line.
-fn repo_remove_result(
-    project: &str,
-    name: &str,
-    changed: bool,
-    dry_run: &DryRun,
-) -> (Value, String) {
+fn repo_remove_result(project: &str, name: &str, changed: bool, dry_run: &DryRun) -> CommandOutput {
     let payload = json!({
         "project": project,
         "repository": name,
@@ -3288,7 +3287,7 @@ fn cat_result(
     file: &str,
     rev: Option<RevisionSpec>,
     content: String,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -3302,7 +3301,7 @@ fn cat_result(
         "content": content.clone(),
     });
     // Content commands render verbatim: the text IS the file.
-    (payload, content)
+    CommandOutput::new(payload, content)
 }
 
 /// The `download` result: the payload carries the coordinates, the
@@ -3317,7 +3316,7 @@ fn download_result(
     rev: Option<&RevisionSpec>,
     output: &Path,
     bytes: u64,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -3326,7 +3325,7 @@ fn download_result(
         "path": output.to_string_lossy(),
         "size_bytes": bytes,
     });
-    (
+    CommandOutput::new(
         payload,
         with_header(
             &format!("project: {project} package: {package} file: {file}"),
@@ -3367,7 +3366,7 @@ fn upload_file_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -3404,7 +3403,7 @@ fn create_project_result(
     description: &str,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "title": title,
@@ -3436,7 +3435,7 @@ fn create_package_result(
     options: &CreatePackageOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     // The scmsync is user-supplied and may carry userinfo: the result
     // names the sanitized URL, never the raw one — the same
     // sanitization the dry-run plan line already applies, so the
@@ -3500,7 +3499,7 @@ fn create_token_result(
     created: Option<&CreatedToken>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "operation": options.operation.as_str(),
         "project": options.project,
@@ -3537,22 +3536,24 @@ fn create_token_result(
         ),
         _ => format!("operation: {}", options.operation.as_str()),
     };
-    let (payload, mut text) = mutation_result(payload, header, result_line, dry_run, plan);
+    let CommandOutput {
+        payload, mut text, ..
+    } = mutation_result(payload, header, result_line, dry_run, plan);
     if let Some(secret_line) = secret_line {
         text.push('\n');
         text.push_str(&secret_line);
     }
-    (payload, text)
+    CommandOutput::new(payload, text)
 }
 
 /// The `list-tokens` result: the payload carries the tokens; the
 /// text renders them as a table, or `no tokens`. The secret rides
 /// both: listing is how a token is recovered, like `osc token`.
-fn list_tokens_result(tokens: Vec<TokenEntry>) -> Result<(Value, String), GeectlError> {
+fn list_tokens_result(tokens: Vec<TokenEntry>) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "tokens": tokens.iter().map(token_entry_json).collect::<Vec<_>>(),
     });
-    Ok((payload, render_token_entries(&tokens)?))
+    Ok(CommandOutput::new(payload, render_token_entries(&tokens)?))
 }
 
 fn token_entry_json(entry: &TokenEntry) -> Value {
@@ -3606,7 +3607,7 @@ fn render_token_entries(tokens: &[TokenEntry]) -> Result<String, GeectlError> {
 
 /// The `delete-token` result: the payload carries the id; the text
 /// states the deletion, or the dry-run plan.
-fn delete_token_result(id: u64, dry_run: bool, plan: Option<Vec<String>>) -> (Value, String) {
+fn delete_token_result(id: u64, dry_run: bool, plan: Option<Vec<String>>) -> CommandOutput {
     let payload = json!({
         "id": id,
     });
@@ -3631,7 +3632,7 @@ fn delete_package_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -3672,7 +3673,7 @@ fn delete_link_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -3701,7 +3702,7 @@ fn delete_file_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -4729,7 +4730,7 @@ fn set_project_meta_result(
     dry_run: bool,
     plan: Option<Vec<String>>,
     meta_plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let result_line = if dry_run {
         // A person-only call records no meta slice: the meta write
         // never ran, so the empty slice never triggers the skip
@@ -4807,7 +4808,7 @@ fn set_package_meta_result(
     dry_run: bool,
     plan: Option<Vec<String>>,
     meta_plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let suffix = plan_bypass_suffix(bypass);
     let result_line = if dry_run {
         // A person-only call records no meta slice: the meta write
@@ -4876,7 +4877,7 @@ fn update_package_meta_from_spec_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -4916,7 +4917,7 @@ fn delete_project_result(
     options: &DeleteProjectOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "recursive": options.recursive,
@@ -4959,7 +4960,7 @@ fn undelete_package_result(
     bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -4986,7 +4987,7 @@ fn undelete_project_result(
     project: &str,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
     });
@@ -5034,7 +5035,7 @@ fn aggregate_package_result(
     options: &AggregateOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "source_project": source_project,
         "source_package": source_package,
@@ -5081,7 +5082,7 @@ fn release_package_result(
     options: &ReleaseOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -5114,7 +5115,7 @@ fn release_project_result(
     options: &ReleaseOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "repository": options.repository,
@@ -5148,7 +5149,7 @@ fn lock_result(
     message: Option<&str>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let (header, scope) = match package {
         Some(package) => (
             format!("project: {project} package: {package}"),
@@ -5183,7 +5184,7 @@ fn unlock_result(
     message: &str,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let (header, scope) = match package {
         Some(package) => (
             format!("project: {project} package: {package}"),
@@ -5217,7 +5218,7 @@ fn add_channels_result(
     options: &AddChannelsOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let (header, scope) = match package {
         Some(package) => (
             format!("project: {project} package: {package}"),
@@ -5253,7 +5254,7 @@ fn add_containers_result(
     options: &AddContainersOptions,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let header = format!("project: {project} package: {package}");
     let suffix = if options.extend_package_names {
         " (extend package names)"
@@ -5281,14 +5282,14 @@ fn add_containers_result(
 fn list_packages_result(
     project: &str,
     packages: Vec<String>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     packages_result("project", "project", project, packages)
 }
 
 fn devel_packages_result(
     devel_project: &str,
     packages: Vec<String>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     packages_result("devel_project", "devel-project", devel_project, packages)
 }
 
@@ -5300,11 +5301,11 @@ fn packages_result(
     label: &str,
     project: &str,
     packages: Vec<String>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let mut payload = serde_json::Map::new();
     payload.insert(key.to_string(), json!(project));
     payload.insert("packages".to_string(), json!(packages));
-    Ok((
+    Ok(CommandOutput::new(
         Value::Object(payload),
         with_header(
             &format!("{label}: {project}"),
@@ -5685,7 +5686,7 @@ fn maintainer_command(
     role: &str,
     force: Option<bool>,
     bypass_devel_guard: bool,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let grant = RoleGrant::new(person, group, role);
     validate_maintainer_change(action, project, package, &grant)?;
     if let Some(package) = package {
@@ -5765,7 +5766,7 @@ fn maintainer_result(
     changed: bool,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -5835,13 +5836,13 @@ fn maintainers_result(
     project: &str,
     package: &str,
     maintainers: Vec<NamedRole>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
         "maintainers": maintainers.iter().map(named_role_json).collect::<Vec<_>>(),
     });
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
@@ -5853,12 +5854,12 @@ fn maintainers_result(
 fn project_maintainers_result(
     project: &str,
     maintainers: Vec<NamedRole>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "project": project,
         "maintainers": maintainers.iter().map(named_role_json).collect::<Vec<_>>(),
     });
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &format!("project: {project}"),
@@ -6010,7 +6011,7 @@ fn maintainers_union_result(
     git_repo: Option<&str>,
     git_status: &str,
     maintainers: Vec<UnionMaintainer>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
@@ -6018,7 +6019,7 @@ fn maintainers_union_result(
         "git_status": git_status,
         "maintainers": maintainers.iter().map(union_maintainer_json).collect::<Vec<_>>(),
     });
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
@@ -6088,7 +6089,7 @@ fn link_target_result(
     project: &str,
     package: &str,
     target: &Option<(String, String)>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -6101,7 +6102,7 @@ fn link_target_result(
         Some((project, package)) => format!("link: {project}/{package}"),
         None => "no link".to_string(),
     };
-    (
+    CommandOutput::new(
         payload,
         with_header(&format!("project: {project} package: {package}"), text),
     )
@@ -6116,7 +6117,7 @@ fn expand_link_result(
     package: &str,
     rev: Option<&RevisionSpec>,
     expanded: &ExpandedLink,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
@@ -6151,7 +6152,7 @@ fn expand_link_result(
         }
         None => "no link".to_string(),
     };
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
@@ -6160,11 +6161,7 @@ fn expand_link_result(
     ))
 }
 
-fn devel_project_result(
-    target: &str,
-    package: &str,
-    devel: Option<DevelRecord>,
-) -> (Value, String) {
+fn devel_project_result(target: &str, package: &str, devel: Option<DevelRecord>) -> CommandOutput {
     let payload = json!({
         "project": target,
         "package": package,
@@ -6183,7 +6180,7 @@ fn devel_project_result(
         }
         None => "no devel project".to_string(),
     };
-    (
+    CommandOutput::new(
         payload,
         with_header(&format!("project: {target} package: {package}"), text),
     )
@@ -6196,7 +6193,7 @@ fn devel_project_result(
 fn versions_result(
     package: &str,
     versions: Vec<ProductVersion>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // The version is server-parsed spec text: the payload keeps it
     // raw, like the other builders, and only the table strips it at
     // the render, leaving a marker where characters were removed.
@@ -6223,7 +6220,7 @@ fn versions_result(
             ]
         })
         .collect();
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &format!("package: {package}"),
@@ -6244,7 +6241,7 @@ fn published_version_result(
     package: &str,
     arch: &str,
     versions: Vec<PublishedVersion>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     // The version fields are server text: the payload keeps them
     // raw, like the other builders, and only the table strips them
     // at the render, leaving a marker where characters were
@@ -6270,7 +6267,7 @@ fn published_version_result(
     });
     let header = format!("project: {project} repository: {repository} package: {package}");
     if versions.is_empty() {
-        return Ok((
+        return Ok(CommandOutput::new(
             payload,
             with_header(&header, "no published version".to_string()),
         ));
@@ -6292,7 +6289,7 @@ fn published_version_result(
             ]
         })
         .collect();
-    Ok((
+    Ok(CommandOutput::new(
         payload,
         with_header(
             &header,
@@ -6632,7 +6629,7 @@ fn person_json(person: &Person) -> Value {
 /// `no members`. Logins are server strings: strip terminal
 /// controls (visibly marked) and flatten every line separator, so a login
 /// cannot inject a line or an escape sequence.
-fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
+fn group_members_result(group: &str, members: &[String]) -> CommandOutput {
     let payload = json!({
         "group": group,
         "members": members,
@@ -6649,7 +6646,7 @@ fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
                 .join("\n")
         )
     };
-    (payload, text)
+    CommandOutput::new(payload, text)
 }
 
 fn file_patch_status(status: FilePatchStatus) -> &'static str {
@@ -8340,7 +8337,7 @@ fn convert_to_gitea_plan(
     scmsync_base: Option<&str>,
     private: bool,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let names = convert_to_gitea_names(
         project,
         package,
@@ -8427,7 +8424,7 @@ fn convert_to_gitea(
     private: bool,
     force: bool,
     dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     if dry_run.enabled() {
         return convert_to_gitea_plan(
             project,
@@ -8676,7 +8673,7 @@ fn convert_to_gitea_result(
     team: Option<(&str, &[String])>,
     dry_run: bool,
     plan: Option<Vec<String>>,
-) -> (Value, String) {
+) -> CommandOutput {
     let payload = json!({
         "project": project,
         "package": package,
@@ -8732,7 +8729,7 @@ fn package_scmsync_payload(
     package: &str,
     scmsync: Option<&str>,
     tracking_branch: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<CommandOutput, GeectlError> {
     let Some(url) = scmsync else {
         let payload = json!({
             "project": project,
@@ -8743,7 +8740,7 @@ fn package_scmsync_payload(
             "branch": Value::Null,
         });
         let text = format!("project: {project} package: {package}\ngit_backed: false");
-        return Ok((payload, text));
+        return Ok(CommandOutput::new(payload, text));
     };
     // The stored scmsync is server content displayed by design, but
     // a credential in it must never reach the payload, the text, or
@@ -8785,7 +8782,7 @@ fn package_scmsync_payload(
     if let Some(branch) = &branch {
         text.push_str(&format!("\nbranch: {branch}"));
     }
-    Ok((payload, text))
+    Ok(CommandOutput::new(payload, text))
 }
 
 fn render_package_matches(term: &str, matches: &[PackageMatch]) -> Result<String, GeectlError> {
@@ -9559,7 +9556,7 @@ mod tests {
 
     #[test]
     fn group_members_result_renders_one_login_per_line() {
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             group_members_result("reviewers", &["alice".to_string(), "bob".to_string()]);
         assert_eq!(payload["group"], json!("reviewers"));
         assert_eq!(payload["members"], json!(["alice", "bob"]));
@@ -9571,7 +9568,7 @@ mod tests {
         // Logins are server strings: the JSON arm carries them
         // verbatim, while the text render strips escape sequences
         // and flattens every line separator so one login cannot inject a line.
-        let (payload, text) = group_members_result(
+        let CommandOutput { payload, text, .. } = group_members_result(
             "reviewers",
             &[
                 "a\u{1b}[2Jlice\u{7}".to_string(),
@@ -9595,7 +9592,7 @@ mod tests {
 
     #[test]
     fn group_members_result_empty_is_no_members() {
-        let (payload, text) = group_members_result("reviewers", &[]);
+        let CommandOutput { payload, text, .. } = group_members_result("reviewers", &[]);
         assert_eq!(payload["members"], json!([]));
         assert_eq!(text, "group: reviewers\nno members");
     }
@@ -9824,7 +9821,7 @@ mod tests {
 
     #[test]
     fn upload_file_result_carries_revision_in_both_formats() {
-        let (payload, text) = upload_file_result(
+        let CommandOutput { payload, text, .. } = upload_file_result(
             "P",
             "K",
             "vim.spec",
@@ -9843,7 +9840,7 @@ mod tests {
             text,
             "project: P package: K file: vim.spec\ndry_run: false\nuploaded file vim.spec to project P package K (revision 7) (bypass-devel-guard)"
         );
-        let (payload, text) = upload_file_result(
+        let CommandOutput { payload, text, .. } = upload_file_result(
             "P",
             "K",
             "vim.spec",
@@ -9903,7 +9900,7 @@ mod tests {
 
     #[test]
     fn create_project_result_carries_title_in_both_formats() {
-        let (payload, text) = create_project_result(
+        let CommandOutput { payload, text, .. } = create_project_result(
             "home:alice",
             "Alice",
             "A very long description",
@@ -9919,7 +9916,7 @@ mod tests {
             text,
             "project: home:alice\ndry_run: false\ncreated project home:alice (title: Alice)"
         );
-        let (payload, text) = create_project_result(
+        let CommandOutput { payload, text, .. } = create_project_result(
             "home:alice",
             "Alice",
             "A very long description",
@@ -10149,7 +10146,7 @@ mod tests {
 
     #[test]
     fn maintainer_result_names_confirmations_and_no_ops() {
-        let (payload, text) = maintainer_result(
+        let CommandOutput { payload, text, .. } = maintainer_result(
             "delete",
             "test:factory",
             Some("test-pkgA"),
@@ -10170,7 +10167,7 @@ mod tests {
             "{text}"
         );
 
-        let (payload, text) = maintainer_result(
+        let CommandOutput { payload, text, .. } = maintainer_result(
             "add",
             "test:factory",
             Some("test-pkgA"),
@@ -10191,7 +10188,7 @@ mod tests {
             "{text}"
         );
 
-        let (payload, text) = maintainer_result(
+        let CommandOutput { payload, text, .. } = maintainer_result(
             "set-bugowner",
             "test:factory",
             None,
@@ -10214,7 +10211,7 @@ mod tests {
             "[dry-run] would skip: bugowner for person bob already set on project test:factory"
                 .to_string(),
         ]);
-        let (payload, text) = maintainer_result(
+        let CommandOutput { payload, text, .. } = maintainer_result(
             "set-bugowner",
             "test:factory",
             Some("test-pkgA"),
@@ -10238,7 +10235,7 @@ mod tests {
 
     #[test]
     fn create_package_result_carries_scmsync_in_both_formats() {
-        let (payload, text) = create_package_result(
+        let CommandOutput { payload, text, .. } = create_package_result(
             "P",
             "K",
             "Vi",
@@ -10263,7 +10260,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\ncreated package K in project P (title: Vi; scmsync: https://example.com/vim#main)"
         );
-        let (payload, text) = create_package_result(
+        let CommandOutput { payload, text, .. } = create_package_result(
             "P",
             "K",
             "Vi",
@@ -10288,7 +10285,7 @@ mod tests {
         // value in the JSON payload and the text line, while the
         // dry-run plan line next to it already showed the sanitized
         // URL. Both formats name the sanitized URL now.
-        let (payload, text) = create_package_result(
+        let CommandOutput { payload, text, .. } = create_package_result(
             "P",
             "K",
             "Vi",
@@ -10332,7 +10329,8 @@ mod tests {
             scm_token: Some("ghp_scm_pat".into()),
             ..CreateTokenOptions::default()
         };
-        let (payload, text) = create_token_result(&options, Some(&created), false, None);
+        let CommandOutput { payload, text, .. } =
+            create_token_result(&options, Some(&created), false, None);
         assert_eq!(payload.get("scm_token"), None);
         assert!(!text.contains("ghp_scm_pat"));
         assert_eq!(payload["operation"], "workflow");
@@ -10430,7 +10428,8 @@ mod tests {
             description: Some("nightly rebuild".to_string()),
             scm_token: None,
         };
-        let (payload, text) = create_token_result(&options, Some(&created), false, None);
+        let CommandOutput { payload, text, .. } =
+            create_token_result(&options, Some(&created), false, None);
         assert_eq!(payload["operation"], "rebuild");
         assert_eq!(payload["project"], "test:factory");
         assert_eq!(payload["package"], "test-pkgA");
@@ -10442,7 +10441,7 @@ mod tests {
             text,
             "operation: rebuild project: test:factory package: test-pkgA\ndry_run: false\ncreated rebuild token 1 for package test-pkgA in project test:factory\ntoken: s3cr3t-token"
         );
-        let (payload, text) = create_token_result(
+        let CommandOutput { payload, text, .. } = create_token_result(
             &CreateTokenOptions {
                 operation: TokenOperation::Runservice,
                 ..CreateTokenOptions::default()
@@ -10492,7 +10491,8 @@ mod tests {
                 package: Some("geectl".to_string()),
             },
         ];
-        let (payload, text) = list_tokens_result(tokens).expect("table renders");
+        let CommandOutput { payload, text, .. } =
+            list_tokens_result(tokens).expect("table renders");
         assert_eq!(payload["tokens"].as_array().unwrap().len(), 2);
         assert_eq!(payload["tokens"][0]["id"], 12795);
         assert_eq!(payload["tokens"][0]["token"], "ybtQ9GiEPCyhqQbjaXpYzjzX");
@@ -10501,18 +10501,19 @@ mod tests {
         assert!(text.contains("ybtQ9GiEPCyhqQbjaXpYzjzX"));
         assert!(text.contains("nightly"));
         assert!(text.contains("home:scarabeus_iv"));
-        let (payload, text) = list_tokens_result(Vec::new()).expect("table renders");
+        let CommandOutput { payload, text, .. } =
+            list_tokens_result(Vec::new()).expect("table renders");
         assert_eq!(payload["tokens"].as_array().unwrap().len(), 0);
         assert_eq!(text, "no tokens");
     }
 
     #[test]
     fn delete_token_result_states_the_deletion_in_both_formats() {
-        let (payload, text) = delete_token_result(42, false, None);
+        let CommandOutput { payload, text, .. } = delete_token_result(42, false, None);
         assert_eq!(payload["id"], 42);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(text, "token: 42\ndry_run: false\ndeleted token 42");
-        let (payload, text) = delete_token_result(
+        let CommandOutput { payload, text, .. } = delete_token_result(
             42,
             true,
             Some(vec!["[dry-run] would: delete token 42".to_string()]),
@@ -10633,7 +10634,7 @@ mod tests {
 
     #[test]
     fn delete_link_result_carries_coordinates_in_both_formats() {
-        let (payload, text) = delete_link_result(
+        let CommandOutput { payload, text, .. } = delete_link_result(
             "P",
             "K",
             DevelGuardBypass::Bypass,
@@ -10649,7 +10650,8 @@ mod tests {
             text,
             "project: P package: K\ndry_run: true\ndry-run: would delete link of package K from project P (bypass-devel-guard)\n[dry-run] would: delete link of P/K"
         );
-        let (payload, text) = delete_link_result("P", "K", DevelGuardBypass::Enforce, false, None);
+        let CommandOutput { payload, text, .. } =
+            delete_link_result("P", "K", DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
@@ -10688,7 +10690,7 @@ mod tests {
 
     #[test]
     fn delete_file_result_carries_coordinates_in_both_formats() {
-        let (payload, text) = delete_file_result(
+        let CommandOutput { payload, text, .. } = delete_file_result(
             "P",
             "K",
             "foo.spec",
@@ -10711,7 +10713,7 @@ mod tests {
             text,
             "project: P package: K file: foo.spec\ndry_run: true\ndry-run: would delete file foo.spec from package K in project P (bypass-devel-guard)\n[dry-run] would: delete file P/K/foo.spec"
         );
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             delete_file_result("P", "K", "foo.spec", DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
@@ -11318,7 +11320,8 @@ mod tests {
         let mut meta = sample_project_meta();
         meta.url = Some("https://user:MARKER@example.com/foo".to_string());
         meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
-        let (payload, text) = set_project_meta_result(&meta, &fields, false, None, None);
+        let CommandOutput { payload, text, .. } =
+            set_project_meta_result(&meta, &fields, false, None, None);
         assert!(!payload.to_string().contains("MARKER"), "{payload}");
         assert!(!text.contains("MARKER"), "{text}");
         assert!(text.contains("url: https://example.com/foo"));
@@ -11342,7 +11345,7 @@ mod tests {
         let mut meta = empty_package_meta("home:alice", "foo");
         meta.url = Some("https://user:MARKER@example.com/foo".to_string());
         meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
-        let (payload, text) = set_package_meta_result(
+        let CommandOutput { payload, text, .. } = set_package_meta_result(
             &meta,
             &fields,
             DevelGuardBypass::from_flag(false),
@@ -12715,7 +12718,7 @@ mod tests {
         let mut meta = sample_project_meta();
         meta.url = Some("https://user:MARKER@example.com/foo".to_string());
         meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
-        let (payload, text) = set_project_meta_result(
+        let CommandOutput { payload, text, .. } = set_project_meta_result(
             &meta,
             &["description: New description".to_string()],
             false,
@@ -12733,7 +12736,7 @@ mod tests {
         let mut meta = empty_package_meta("home:alice", "foo");
         meta.url = Some("https://user:MARKER@example.com/foo".to_string());
         meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
-        let (payload, text) = set_package_meta_result(
+        let CommandOutput { payload, text, .. } = set_package_meta_result(
             &meta,
             &["description: New description".to_string()],
             DevelGuardBypass::from_flag(false),
@@ -12750,7 +12753,7 @@ mod tests {
     #[test]
     fn set_project_meta_result_names_the_file_in_the_result_line() {
         let meta = sample_project_meta();
-        let (_, text) = set_project_meta_result(
+        let CommandOutput { text, .. } = set_project_meta_result(
             &meta,
             &["from-file: meta.xml".to_string()],
             true,
@@ -12770,7 +12773,7 @@ mod tests {
         let plan = Some(vec![
             "[dry-run] would skip: project meta of openSUSE:Factory already matches".to_string(),
         ]);
-        let (_, text) = set_project_meta_result(
+        let CommandOutput { text, .. } = set_project_meta_result(
             &meta,
             &["title: Factory".to_string()],
             true,
@@ -12800,7 +12803,7 @@ mod tests {
         let meta_plan = Some(vec![
             "[dry-run] would skip: project meta of openSUSE:Factory already matches".to_string(),
         ]);
-        let (payload, text) = set_project_meta_result(
+        let CommandOutput { payload, text, .. } = set_project_meta_result(
             &meta,
             &["title: Factory".to_string()],
             true,
@@ -12833,7 +12836,7 @@ mod tests {
             "[dry-run] would skip: maintainer role for person alice already present on project openSUSE:Factory"
                 .to_string(),
         ]);
-        let (_, text) = set_project_meta_result(
+        let CommandOutput { text, .. } = set_project_meta_result(
             &meta,
             &["add-person: alice:maintainer".to_string()],
             true,
@@ -12858,7 +12861,7 @@ mod tests {
             "[dry-run] would: add maintainer role for person bob on project openSUSE:Factory"
                 .to_string(),
         ]);
-        let (_, text) = set_project_meta_result(
+        let CommandOutput { text, .. } = set_project_meta_result(
             &meta,
             &["add-person: bob:maintainer".to_string()],
             true,
@@ -12888,7 +12891,7 @@ mod tests {
             groups: vec![],
             build: vec![],
         };
-        let (_, text) = set_package_meta_result(
+        let CommandOutput { text, .. } = set_package_meta_result(
             &meta,
             &["from-file: meta.xml".to_string()],
             DevelGuardBypass::Enforce,
@@ -13243,7 +13246,8 @@ mod tests {
     fn set_project_meta_result_carries_meta_and_fields_in_both_formats() {
         let meta = sample_project_meta();
         let fields = vec!["title: Factory".to_string()];
-        let (payload, text) = set_project_meta_result(&meta, &fields, true, None, None);
+        let CommandOutput { payload, text, .. } =
+            set_project_meta_result(&meta, &fields, true, None, None);
         assert_eq!(payload["name"], "openSUSE:Factory");
         assert_eq!(payload["title"], "Factory");
         assert_eq!(payload["dry_run"], true);
@@ -13251,7 +13255,11 @@ mod tests {
         assert!(payload.get("scmsync").is_none());
         assert!(payload.get("devel").is_none());
         assert!(payload.get("groups").is_none());
-        let (payload, live_text) = set_project_meta_result(&meta, &fields, false, None, None);
+        let CommandOutput {
+            payload,
+            text: live_text,
+            ..
+        } = set_project_meta_result(&meta, &fields, false, None, None);
         assert_eq!(payload["scmsync"], serde_json::Value::Null);
         assert_eq!(payload["groups"], json!([]));
         assert_eq!(
@@ -13272,13 +13280,16 @@ mod tests {
         let meta = sample_project_meta();
         assert_eq!(meta.kind, None);
         let fields = vec!["kind: standard".to_string()];
-        let (payload, _) = set_project_meta_result(&meta, &fields, true, None, None);
+        let CommandOutput { payload, .. } =
+            set_project_meta_result(&meta, &fields, true, None, None);
         assert_eq!(payload["kind"], serde_json::Value::Null);
-        let (payload, _) = set_project_meta_result(&meta, &fields, false, None, None);
+        let CommandOutput { payload, .. } =
+            set_project_meta_result(&meta, &fields, false, None, None);
         assert_eq!(payload["kind"], serde_json::Value::Null);
         // Without the flag, the dry-run payload still drops the key.
         let fields = vec!["title: Factory".to_string()];
-        let (payload, _) = set_project_meta_result(&meta, &fields, true, None, None);
+        let CommandOutput { payload, .. } =
+            set_project_meta_result(&meta, &fields, true, None, None);
         assert!(payload.get("kind").is_none());
     }
 
@@ -13298,7 +13309,7 @@ mod tests {
             build: vec![],
         };
         let fields = vec!["title: Vi Improved".to_string()];
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             set_package_meta_result(&meta, &fields, DevelGuardBypass::Enforce, true, None, None);
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["name"], "vim");
@@ -13313,8 +13324,11 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\ndry_run: true\ndry-run: would set package meta of openSUSE:Factory/vim (title: Vi Improved)"
         );
-        let (payload, live_text) =
-            set_package_meta_result(&meta, &fields, DevelGuardBypass::Enforce, false, None, None);
+        let CommandOutput {
+            payload,
+            text: live_text,
+            ..
+        } = set_package_meta_result(&meta, &fields, DevelGuardBypass::Enforce, false, None, None);
         assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(payload["scmsync"], serde_json::Value::Null);
@@ -13323,15 +13337,21 @@ mod tests {
             live_text,
             "project: openSUSE:Factory package: vim\ndry_run: false\nset package meta of openSUSE:Factory/vim (title: Vi Improved)"
         );
-        let (payload, bypass_text) =
-            set_package_meta_result(&meta, &fields, DevelGuardBypass::Bypass, false, None, None);
+        let CommandOutput {
+            payload,
+            text: bypass_text,
+            ..
+        } = set_package_meta_result(&meta, &fields, DevelGuardBypass::Bypass, false, None, None);
         assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(
             bypass_text,
             "project: openSUSE:Factory package: vim\ndry_run: false\nset package meta of openSUSE:Factory/vim (title: Vi Improved) (bypass-devel-guard)"
         );
-        let (payload, bypass_dry_text) =
-            set_package_meta_result(&meta, &fields, DevelGuardBypass::Bypass, true, None, None);
+        let CommandOutput {
+            payload,
+            text: bypass_dry_text,
+            ..
+        } = set_package_meta_result(&meta, &fields, DevelGuardBypass::Bypass, true, None, None);
         assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(
             bypass_dry_text,
@@ -13357,7 +13377,7 @@ mod tests {
         let plan = Some(vec![
             "[dry-run] would skip: package meta of P/vim already matches".to_string(),
         ]);
-        let (_, text) = set_package_meta_result(
+        let CommandOutput { text, .. } = set_package_meta_result(
             &meta,
             &["title: Vim".to_string()],
             DevelGuardBypass::Enforce,
@@ -13399,7 +13419,7 @@ mod tests {
         let meta_plan = Some(vec![
             "[dry-run] would skip: package meta of P/vim already matches".to_string(),
         ]);
-        let (payload, text) = set_package_meta_result(
+        let CommandOutput { payload, text, .. } = set_package_meta_result(
             &meta,
             &["title: Vim".to_string()],
             DevelGuardBypass::Enforce,
@@ -13445,7 +13465,7 @@ mod tests {
             "[dry-run] would skip: maintainer role for person alice already present on package P/vim"
                 .to_string(),
         ]);
-        let (_, text) = set_package_meta_result(
+        let CommandOutput { text, .. } = set_package_meta_result(
             &meta,
             &["add-person: alice:maintainer".to_string()],
             DevelGuardBypass::Enforce,
@@ -13464,7 +13484,7 @@ mod tests {
 
     #[test]
     fn update_package_meta_from_spec_result_states_the_update_in_both_formats() {
-        let (payload, text) = update_package_meta_from_spec_result(
+        let CommandOutput { payload, text, .. } = update_package_meta_from_spec_result(
             "P",
             "vim",
             &Some("vim.spec".to_string()),
@@ -13481,7 +13501,11 @@ mod tests {
             text,
             "project: P package: vim\ndry_run: true\ndry-run: would update package meta of P/vim from spec vim.spec"
         );
-        let (payload, live_text) = update_package_meta_from_spec_result(
+        let CommandOutput {
+            payload,
+            text: live_text,
+            ..
+        } = update_package_meta_from_spec_result(
             "P",
             "vim",
             &None,
@@ -13496,7 +13520,11 @@ mod tests {
             live_text,
             "project: P package: vim\ndry_run: false\nupdated package meta of P/vim from the spec file"
         );
-        let (payload, bypass_text) = update_package_meta_from_spec_result(
+        let CommandOutput {
+            payload,
+            text: bypass_text,
+            ..
+        } = update_package_meta_from_spec_result(
             "P",
             "vim",
             &None,
@@ -13509,7 +13537,11 @@ mod tests {
             bypass_text,
             "project: P package: vim\ndry_run: false\nupdated package meta of P/vim from the spec file (bypass-devel-guard)"
         );
-        let (payload, bypass_dry_text) = update_package_meta_from_spec_result(
+        let CommandOutput {
+            payload,
+            text: bypass_dry_text,
+            ..
+        } = update_package_meta_from_spec_result(
             "P",
             "vim",
             &Some("vim.spec".to_string()),
@@ -13529,7 +13561,7 @@ mod tests {
         let plan = Some(vec![
             "[dry-run] would skip: package meta of P/vim already matches the spec".to_string(),
         ]);
-        let (_, text) = update_package_meta_from_spec_result(
+        let CommandOutput { text, .. } = update_package_meta_from_spec_result(
             "P",
             "vim",
             &Some("vim.spec".to_string()),
@@ -13546,7 +13578,7 @@ mod tests {
 
     #[test]
     fn delete_package_result_carries_force_in_both_formats() {
-        let (payload, text) = delete_package_result(
+        let CommandOutput { payload, text, .. } = delete_package_result(
             "P",
             "K",
             &DeletePackageOptions {
@@ -13568,7 +13600,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\ndeleted package K from project P (force, bypass-devel-guard)"
         );
-        let (payload, text) = delete_package_result(
+        let CommandOutput { payload, text, .. } = delete_package_result(
             "P",
             "K",
             &DeletePackageOptions::default(),
@@ -13622,7 +13654,7 @@ mod tests {
 
     #[test]
     fn delete_project_result_carries_options_in_both_formats() {
-        let (payload, text) = delete_project_result(
+        let CommandOutput { payload, text, .. } = delete_project_result(
             "P",
             &DeleteProjectOptions {
                 recursive: true,
@@ -13642,7 +13674,7 @@ mod tests {
             text,
             "project: P\ndry_run: false\ndeleted project P (recursive, force)"
         );
-        let (payload, text) = delete_project_result(
+        let CommandOutput { payload, text, .. } = delete_project_result(
             "P",
             &DeleteProjectOptions::default(),
             true,
@@ -13673,7 +13705,7 @@ mod tests {
 
     #[test]
     fn undelete_package_result_carries_coordinates_in_both_formats() {
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             undelete_package_result("P", "K", DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["project"], "P");
@@ -13683,7 +13715,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nrestored deleted package K in project P"
         );
-        let (payload, text) = undelete_package_result(
+        let CommandOutput { payload, text, .. } = undelete_package_result(
             "P",
             "K",
             DevelGuardBypass::Bypass,
@@ -13714,14 +13746,14 @@ mod tests {
 
     #[test]
     fn undelete_project_result_carries_project_in_both_formats() {
-        let (payload, text) = undelete_project_result("P", false, None);
+        let CommandOutput { payload, text, .. } = undelete_project_result("P", false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
             text,
             "project: P\ndry_run: false\nrestored deleted project P"
         );
-        let (payload, text) = undelete_project_result(
+        let CommandOutput { payload, text, .. } = undelete_project_result(
             "P",
             true,
             Some(vec![
@@ -13829,7 +13861,7 @@ mod tests {
             disable_publish: true,
             force: DevelGuardBypass::Enforce,
         };
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             aggregate_package_result("SP", "SK", "TP", "TK", &options, false, None);
         assert_eq!(payload["source_project"], "SP");
         assert_eq!(payload["source_package"], "SK");
@@ -13845,7 +13877,7 @@ mod tests {
             text,
             "source: SP/SK target: TP/TK\ndry_run: false\naggregated package SP/SK into TP/TK (no sources, publish disabled, 2 repository mappings)"
         );
-        let (payload, text) = aggregate_package_result(
+        let CommandOutput { payload, text, .. } = aggregate_package_result(
             "SP",
             "SK",
             "TP",
@@ -13869,7 +13901,7 @@ mod tests {
             text,
             "source: SP/SK target: TP/TK\ndry_run: true\ndry-run: would aggregate package SP/SK into TP/TK\n[dry-run] would: aggregate package SP/SK into TP/TK (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)"
         );
-        let (payload, text) = aggregate_package_result(
+        let CommandOutput { payload, text, .. } = aggregate_package_result(
             "SP",
             "SK",
             "TP",
@@ -13949,7 +13981,8 @@ mod tests {
             set_release: Some("1.0".to_string()),
             no_delay: true,
         };
-        let (payload, text) = release_package_result("P", "K", &options, false, None);
+        let CommandOutput { payload, text, .. } =
+            release_package_result("P", "K", &options, false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["repository"], "standard");
@@ -13963,7 +13996,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nreleased package K in project P (repository standard, architecture x86_64, to TP/TR, release tag 1.0, no delay)"
         );
-        let (payload, text) = release_package_result(
+        let CommandOutput { payload, text, .. } = release_package_result(
             "P",
             "K",
             &ReleaseOptions::default(),
@@ -14044,7 +14077,8 @@ mod tests {
             set_release: Some("1.0".to_string()),
             no_delay: true,
         };
-        let (payload, text) = release_project_result("P", &options, false, None);
+        let CommandOutput { payload, text, .. } =
+            release_project_result("P", &options, false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["repository"], "standard");
         assert_eq!(payload["architecture"], "x86_64");
@@ -14057,7 +14091,7 @@ mod tests {
             text,
             "project: P\ndry_run: false\nreleased project P (repository standard, architecture x86_64, to TP/TR, release tag 1.0, no delay)"
         );
-        let (payload, text) = release_project_result(
+        let CommandOutput { payload, text, .. } = release_project_result(
             "P",
             &ReleaseOptions::default(),
             true,
@@ -14106,7 +14140,8 @@ mod tests {
 
     #[test]
     fn lock_result_carries_scope_and_message_in_both_formats() {
-        let (payload, text) = lock_result("P", Some("K"), Some("freeze"), false, None);
+        let CommandOutput { payload, text, .. } =
+            lock_result("P", Some("K"), Some("freeze"), false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["message"], "freeze");
@@ -14115,7 +14150,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nlocked package K in project P"
         );
-        let (payload, text) = lock_result(
+        let CommandOutput { payload, text, .. } = lock_result(
             "P",
             None,
             None,
@@ -14159,7 +14194,8 @@ mod tests {
 
     #[test]
     fn unlock_result_carries_scope_and_message_in_both_formats() {
-        let (payload, text) = unlock_result("P", Some("K"), "release done", false, None);
+        let CommandOutput { payload, text, .. } =
+            unlock_result("P", Some("K"), "release done", false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["message"], "release done");
@@ -14168,7 +14204,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nunlocked package K in project P"
         );
-        let (payload, text) = unlock_result(
+        let CommandOutput { payload, text, .. } = unlock_result(
             "P",
             None,
             "release done",
@@ -14229,7 +14265,8 @@ mod tests {
             enable_all: true,
             ..AddChannelsOptions::default()
         };
-        let (payload, text) = add_channels_result("P", Some("K"), &options, false, None);
+        let CommandOutput { payload, text, .. } =
+            add_channels_result("P", Some("K"), &options, false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["enable_all"], true);
@@ -14239,7 +14276,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nadded channels to package K in project P (enable all)"
         );
-        let (payload, text) = add_channels_result(
+        let CommandOutput { payload, text, .. } = add_channels_result(
             "P",
             None,
             &AddChannelsOptions::default(),
@@ -14298,7 +14335,8 @@ mod tests {
         let options = AddContainersOptions {
             extend_package_names: true,
         };
-        let (payload, text) = add_containers_result("P", "K", &options, false, None);
+        let CommandOutput { payload, text, .. } =
+            add_containers_result("P", "K", &options, false, None);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["extend_package_names"], true);
@@ -14307,7 +14345,7 @@ mod tests {
             text,
             "project: P package: K\ndry_run: false\nadded containers to package K in project P (extend package names)"
         );
-        let (payload, text) = add_containers_result(
+        let CommandOutput { payload, text, .. } = add_containers_result(
             "P",
             "K",
             &AddContainersOptions::default(),
@@ -15218,7 +15256,7 @@ mod tests {
         // by design, but the credential must never reach the payload
         // or the text: the report names the sanitized URL, while the
         // repo and branch still resolve from the stored value.
-        let (payload, text) = package_scmsync_payload(
+        let CommandOutput { payload, text, .. } = package_scmsync_payload(
             "openSUSE:Factory",
             "systemd",
             Some("https://user:MARKER@src.opensuse.org/pool/systemd#slfo-1.2"),
@@ -15239,7 +15277,7 @@ mod tests {
 
     #[test]
     fn package_scmsync_payload_reports_a_git_backed_package() {
-        let (payload, text) = package_scmsync_payload(
+        let CommandOutput { payload, text, .. } = package_scmsync_payload(
             "openSUSE:Factory",
             "systemd",
             Some("https://src.opensuse.org/pool/systemd#slfo-1.2"),
@@ -15260,7 +15298,7 @@ mod tests {
 
     #[test]
     fn package_scmsync_payload_reports_the_tracking_branch_when_the_fragment_pins_a_commit() {
-        let (payload, text) = package_scmsync_payload(
+        let CommandOutput { payload, text, .. } = package_scmsync_payload(
             "openSUSE:Factory",
             "systemd",
             Some(
@@ -15278,7 +15316,7 @@ mod tests {
     #[test]
     fn package_scmsync_payload_reports_the_tracking_branch_when_the_fragment_is_an_abbreviated_pin()
     {
-        let (payload, text) = package_scmsync_payload(
+        let CommandOutput { payload, text, .. } = package_scmsync_payload(
             "openSUSE:Factory",
             "systemd",
             Some("https://src.opensuse.org/pool/systemd?trackingbranch=slfo-1.2#e490820"),
@@ -15297,7 +15335,7 @@ mod tests {
         // `{url}#{revision}`, and the revision is a commit SHA, so
         // without the body's `trackingbranch:` line the branch
         // would read null. Live: SUSE:SLFO:1.2/systemd's obsinfo.
-        let (payload, text) = package_scmsync_payload(
+        let CommandOutput { payload, text, .. } = package_scmsync_payload(
             "SUSE:SLFO:1.2",
             "systemd",
             Some("https://src.opensuse.org/pool/systemd#a5cf6407a4e1ca631bbb66f0b14e63b74f925f6e30cd40996ceb16a049d93dd6"),
@@ -15312,7 +15350,7 @@ mod tests {
 
     #[test]
     fn package_scmsync_payload_reports_an_obs_native_package_as_not_git_backed() {
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             package_scmsync_payload("openSUSE:Factory", "vim", None, None).unwrap();
         assert_eq!(payload["git_backed"], false);
         assert!(payload["scmsync_url"].is_null());
@@ -15735,7 +15773,7 @@ mod tests {
 
     #[test]
     fn link_target_result_carries_target_in_both_formats() {
-        let (payload, text) = link_target_result(
+        let CommandOutput { payload, text, .. } = link_target_result(
             "openSUSE:Factory",
             "vim",
             &Some(("editors".to_string(), "vim".to_string())),
@@ -15746,7 +15784,8 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\nlink: editors/vim"
         );
-        let (payload, text) = link_target_result("openSUSE:Factory", "vim", &None);
+        let CommandOutput { payload, text, .. } =
+            link_target_result("openSUSE:Factory", "vim", &None);
         assert_eq!(payload["target"], Value::Null);
         assert_eq!(text, "project: openSUSE:Factory package: vim\nno link");
     }
@@ -15773,7 +15812,7 @@ mod tests {
             branch: true,
             levels: vec![],
         };
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             expand_link_result("home:alice", "foo", None, &expanded).expect("table renders");
         assert_eq!(payload["target"]["project"], "openSUSE:Factory");
         assert_eq!(payload["target"]["package"], "foo");
@@ -15801,7 +15840,7 @@ mod tests {
             branch: false,
             levels: vec![],
         };
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             expand_link_result("openSUSE:Factory", "foo", None, &plain).expect("table renders");
         assert_eq!(payload["target"], Value::Null);
         assert_eq!(payload["branch"], false);
@@ -15811,7 +15850,7 @@ mod tests {
 
     #[test]
     fn cat_result_is_verbatim_with_rev_null_or_some() {
-        let (payload, text) = cat_result(
+        let CommandOutput { payload, text, .. } = cat_result(
             "openSUSE:Factory",
             "vim",
             "vim.spec",
@@ -15821,7 +15860,7 @@ mod tests {
         assert_eq!(payload["rev"], Value::Null);
         assert_eq!(payload["content"], "Name: vim\n");
         assert_eq!(text, "Name: vim\n");
-        let (payload, text) = cat_result(
+        let CommandOutput { payload, text, .. } = cat_result(
             "openSUSE:Factory",
             "vim",
             "vim.spec",
@@ -15830,7 +15869,7 @@ mod tests {
         );
         assert_eq!(payload["rev"], 12);
         assert_eq!(text, "Name: vim\n");
-        let (payload, text) = cat_result(
+        let CommandOutput { payload, text, .. } = cat_result(
             "openSUSE:Factory",
             "vim",
             "vim.spec",
@@ -15844,7 +15883,7 @@ mod tests {
         // The `Sha` arm exists for match exhaustiveness only: the
         // client refuses a SHA before the result renders, so a live
         // `cat` never carries one.
-        let (payload, text) = cat_result(
+        let CommandOutput { payload, text, .. } = cat_result(
             "openSUSE:Factory",
             "vim",
             "vim.spec",
@@ -15862,7 +15901,7 @@ mod tests {
         // The expected path strings come from the path's display:
         // a `/tmp/...` literal renders with backslashes on Windows.
         let path = Path::new("/tmp/vim-9.1.tar.gz");
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             download_result("openSUSE:Factory", "vim", "vim-9.1.tar.gz", None, path, 6);
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["package"], "vim");
@@ -15880,7 +15919,7 @@ mod tests {
                 path.display()
             )
         );
-        let (payload, text) = download_result(
+        let CommandOutput { payload, text, .. } = download_result(
             "openSUSE:Factory",
             "vim",
             "vim-9.1.tar.gz",
@@ -15891,7 +15930,7 @@ mod tests {
         assert_eq!(payload["rev"], "2");
         assert!(text.contains("downloaded vim-9.1.tar.gz (6 bytes)"));
         let md5 = RevisionSpec::parse("AABBCCDDAABBCCDDAABBCCDDAABBCCDD").unwrap();
-        let (payload, _) = download_result(
+        let CommandOutput { payload, .. } = download_result(
             "openSUSE:Factory",
             "vim",
             "vim-9.1.tar.gz",
@@ -15904,7 +15943,7 @@ mod tests {
 
     #[test]
     fn list_packages_result_renders_table_or_empty_line() {
-        let (payload, text) = list_packages_result(
+        let CommandOutput { payload, text, .. } = list_packages_result(
             "openSUSE:Factory",
             vec!["curl".to_string(), "vim".to_string()],
         )
@@ -15913,7 +15952,7 @@ mod tests {
         assert_eq!(payload["packages"][0], "curl");
         assert_eq!(payload["packages"][1], "vim");
         assert_eq!(text, "project: openSUSE:Factory\nNAME\ncurl\nvim");
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             list_packages_result("openSUSE:Factory", vec![]).expect("table renders");
         assert_eq!(payload["packages"], json!([]));
         assert_eq!(text, "project: openSUSE:Factory\nno packages");
@@ -15921,13 +15960,13 @@ mod tests {
 
     #[test]
     fn devel_packages_result_renders_table_or_empty_line() {
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             devel_packages_result("devel:languages:python", vec!["foo".to_string()])
                 .expect("table renders");
         assert_eq!(payload["devel_project"], "devel:languages:python");
         assert_eq!(payload["packages"][0], "foo");
         assert_eq!(text, "devel-project: devel:languages:python\nNAME\nfoo");
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             devel_packages_result("devel:languages:python", vec![]).expect("table renders");
         assert_eq!(payload["packages"], json!([]));
         assert_eq!(text, "devel-project: devel:languages:python\nno packages");
@@ -15935,7 +15974,7 @@ mod tests {
 
     #[test]
     fn maintainers_result_renders_table_or_empty_line() {
-        let (payload, text) = maintainers_result(
+        let CommandOutput { payload, text, .. } = maintainers_result(
             "openSUSE:Factory",
             "vim",
             vec![NamedRole {
@@ -15954,7 +15993,7 @@ mod tests {
         assert!(text.contains("maintainer"));
         assert!(text.contains("EMAIL"));
         assert!(text.contains("alice@example.com"));
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             maintainers_result("openSUSE:Factory", "vim", vec![]).expect("table renders");
         assert_eq!(payload["maintainers"], json!([]));
         assert_eq!(
@@ -15965,7 +16004,7 @@ mod tests {
 
     #[test]
     fn project_maintainers_result_renders_table_or_empty_line() {
-        let (payload, text) = project_maintainers_result(
+        let CommandOutput { payload, text, .. } = project_maintainers_result(
             "openSUSE:Tools",
             vec![NamedRole {
                 name: "alice".to_string(),
@@ -15984,7 +16023,7 @@ mod tests {
         assert!(text.contains("maintainer"));
         assert!(text.contains("EMAIL"));
         assert!(text.contains("alice@example.com"));
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             project_maintainers_result("openSUSE:Tools", vec![]).expect("table renders");
         assert_eq!(payload["maintainers"], json!([]));
         assert_eq!(text, "project: openSUSE:Tools\nno maintainers");
@@ -16330,7 +16369,7 @@ mod tests {
             )],
             vec!["alice".to_string(), "bob".to_string()],
         );
-        let (payload, text) = maintainers_union_result(
+        let CommandOutput { payload, text, .. } = maintainers_union_result(
             "devel:languages:perl",
             "perl-Mojolicious",
             Some("perl/_ObsPrj"),
@@ -16353,7 +16392,7 @@ mod tests {
         assert!(text.contains("bob"));
         assert!(text.contains("obs, git"));
         assert!(text.contains("bob@example.com"));
-        let (payload, text) =
+        let CommandOutput { payload, text, .. } =
             maintainers_union_result("openSUSE:Factory", "vim", None, "no-scmsync", vec![])
                 .expect("table renders");
         assert_eq!(payload["git_repo"], Value::Null);
@@ -16363,7 +16402,7 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\ngit: none\nno maintainers"
         );
-        let (_, text) = maintainers_union_result(
+        let CommandOutput { text, .. } = maintainers_union_result(
             "openSUSE:Factory",
             "vim",
             Some("pool/vim"),
@@ -16372,7 +16411,7 @@ mod tests {
         )
         .expect("table renders");
         assert!(text.contains("git: pool/vim (no entry for vim)"));
-        let (_, text) = maintainers_union_result(
+        let CommandOutput { text, .. } = maintainers_union_result(
             "openSUSE:Factory",
             "vim",
             Some("pool/vim"),
@@ -16385,7 +16424,7 @@ mod tests {
 
     #[test]
     fn devel_project_result_carries_pair_or_none_line() {
-        let (payload, text) = devel_project_result(
+        let CommandOutput { payload, text, .. } = devel_project_result(
             "openSUSE:Factory",
             "vim",
             Some(DevelRecord {
@@ -16403,7 +16442,8 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\ndevel project: editors package: vim (source: obs-meta)"
         );
-        let (payload, text) = devel_project_result("openSUSE:Factory", "vim", None);
+        let CommandOutput { payload, text, .. } =
+            devel_project_result("openSUSE:Factory", "vim", None);
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["devel_project"], Value::Null);
         assert_eq!(payload["devel_package"], Value::Null);
@@ -16415,7 +16455,7 @@ mod tests {
         // A non-Factory target is the query coordinate, not the
         // answer: the header carries it so two runs cannot be
         // confused in text mode.
-        let (payload, text) = devel_project_result(
+        let CommandOutput { payload, text, .. } = devel_project_result(
             "test:factory",
             "vim",
             Some(DevelRecord {
@@ -16433,7 +16473,7 @@ mod tests {
 
     #[test]
     fn versions_result_carries_a_row_per_product() {
-        let (payload, text) = versions_result(
+        let CommandOutput { payload, text, .. } = versions_result(
             "vim",
             vec![
                 ProductVersion {
@@ -16465,7 +16505,7 @@ mod tests {
         // leaves its marker where the run was removed. The payload
         // keeps the version raw, like the other builders.
         let version = extract_spec_version("Name: foo\nVersion: 1.0\u{202e}2.0\nRelease: 1\n");
-        let (payload, text) = versions_result(
+        let CommandOutput { payload, text, .. } = versions_result(
             "foo",
             vec![ProductVersion {
                 product: "openSUSE:Factory".to_string(),
@@ -16483,7 +16523,7 @@ mod tests {
 
     #[test]
     fn published_version_result_carries_the_rows() {
-        let (payload, text) = published_version_result(
+        let CommandOutput { payload, text, .. } = published_version_result(
             "openSUSE:Tumbleweed",
             "standard",
             "bash",
@@ -16517,7 +16557,7 @@ mod tests {
 
     #[test]
     fn published_version_result_reports_no_version() {
-        let (payload, text) = published_version_result(
+        let CommandOutput { payload, text, .. } = published_version_result(
             "openSUSE:Tumbleweed",
             "standard",
             "nosuchpkg",
@@ -17101,7 +17141,7 @@ mod tests {
         let http = FakeHttp::new();
         let (obs, gitea) = convert_clients(&http);
         let dry_run = DryRun::new(true);
-        let (payload, text) = convert_to_gitea(
+        let CommandOutput { payload, text, .. } = convert_to_gitea(
             &obs,
             &gitea,
             "home:alice",
@@ -17158,7 +17198,7 @@ mod tests {
         let http = FakeHttp::new();
         let (obs, gitea) = convert_clients(&http);
         let dry_run = DryRun::new(true);
-        let (payload, text) = convert_to_gitea(
+        let CommandOutput { payload, text, .. } = convert_to_gitea(
             &obs,
             &gitea,
             "home:alice",
@@ -17262,7 +17302,7 @@ mod tests {
         let http = FakeHttp::new();
         let (obs, gitea) = convert_clients(&http);
         let dry_run = DryRun::new(true);
-        let (payload, _) = convert_to_gitea(
+        let CommandOutput { payload, .. } = convert_to_gitea(
             &obs,
             &gitea,
             "home:alice",
@@ -18524,7 +18564,7 @@ mod tests {
 
     #[test]
     fn convert_to_gitea_result_names_the_team_members() {
-        let (payload, text) = convert_to_gitea_result(
+        let CommandOutput { payload, text, .. } = convert_to_gitea_result(
             "home:alice",
             "foo",
             "pool/foo",
@@ -18547,7 +18587,7 @@ mod tests {
 
     #[test]
     fn convert_to_gitea_result_dry_run_names_the_planned_team() {
-        let (payload, text) = convert_to_gitea_result(
+        let CommandOutput { payload, text, .. } = convert_to_gitea_result(
             "home:alice",
             "foo",
             "pool/foo",
