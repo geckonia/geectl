@@ -17,5 +17,6 @@
 //!   model; only the helpers geectl also uses are public API,
 //!   the rest is doc-hidden seam.
 
+pub mod spec;
 pub mod text;
 pub mod version;

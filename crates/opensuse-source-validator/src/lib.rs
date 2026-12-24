@@ -17,7 +17,7 @@
 
 pub mod changelog;
 pub mod error;
-pub mod spec;
+pub use opensuse_spec_model::spec;
 pub use opensuse_spec_model::text;
 pub mod validators;
 pub use opensuse_spec_model::version;
