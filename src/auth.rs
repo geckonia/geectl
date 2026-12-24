@@ -13,7 +13,7 @@
 //! them. A `.env` file in the working directory is an
 //! environment-variable source, not a config file: with explicit
 //! opt-in (see [`load_dotenv`]) it merges into the environment
-//! snapshot (see [`snapshot_env`]). There is no
+//! snapshot. There is no
 //! plaintext fallback and no obfuscation option, and a
 //! credential-shaped value in a config file is a refusal to run
 //! (see the design doc and `crate::config`).
@@ -52,12 +52,15 @@
 //! changes nothing. A constructed client keeps the credentials it was
 //! built with ([`ObsCredentials`] for OBS), and the HTTP client froze
 //! its proxy and session-cookie configuration at its own construction.
-//! A long-lived (daemon) consumer picks up rotated credentials or a
-//! changed proxy only by rebuilding: re-resolve, build a new HTTP
+//! A long-lived (daemon) consumer picks up rotated OBS credentials
+//! or a changed proxy only by rebuilding: re-resolve, build a new HTTP
 //! client, construct a new client. A changed `.env` file needs a
 //! restart: re-resolving in the same process still reads the cached
-//! snapshot. Nothing re-reads the environment on a live client's
-//! behalf, and a refused credential never falls back to a
+//! snapshot. A live client's OBS credentials, proxy, and cookies
+//! never re-read the environment; the devel-packages Gitea
+//! credentials (resolved at first index consult unless injected)
+//! and the devel write-guard opt-in (per guard call) are the
+//! exceptions. A refused credential never falls back to a
 //! lower-precedence one.
 //!
 //! A consumer that must select, pass through, mount, or
@@ -1508,8 +1511,8 @@ fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>, Str
 /// Read a secret file in production: the contents, refused when
 /// the file is readable by group or other (unix mode `& 0o077`
 /// must be zero) — the same rule as the SSH key in
-/// the Gitea SSH key resolution and the `.env` file in
-/// [`load_dotenv_at`]. A password or token other users can read
+/// the Gitea SSH key resolution and the `.env` file loaded by
+/// [`load_dotenv`]. A password or token other users can read
 /// is a misconfiguration, not a secret, so the refusal names the
 /// path, the mode, and the fix, never the content. On non-Unix
 /// there is no mode to check (`None`). See
@@ -3903,7 +3906,7 @@ static DOTENV_CACHE: OnceLock<Result<Option<HashMap<String, String>>, GeectlErro
     OnceLock::new();
 
 /// Load the `.env` file from the current working directory, if
-/// present — see [`load_dotenv_at`]. The file is looked up in the
+/// present. The file is looked up in the
 /// working directory only, never in a parent directory, and only
 /// when the environment opts in with `GEECTL_DOTENV=1`: without
 /// the opt-in the file is never read, so a stray `.env` in a
@@ -4117,8 +4120,7 @@ impl EnvObsAuth {
     }
 
     /// The optional form of [`Self::credentials_for_url`]: `None` when
-    /// nothing is configured at all (see
-    /// [`resolve_obs_for_url_optional`]), for a caller that must
+    /// nothing is configured at all, for a caller that must
     /// tell absent from misconfigured. Never a credential-less
     /// read: the caller skips the arm or reports it unconfigured.
     pub fn credentials_for_url_optional(
@@ -4191,8 +4193,8 @@ impl EnvObsAuth {
     }
 
     /// OBS credentials strictly for one named instance from the
-    /// process environment — the `--instance` path. See
-    /// [`resolve_obs_for_instance`]: only the alias's own variables
+    /// process environment — the `--instance` path: only the
+    /// alias's own variables
     /// resolve (the plain scope only feeds the same-instance
     /// cross-scope check when the alias URL is `default_url`),
     /// and a missing credential fails closed.
@@ -4238,8 +4240,7 @@ impl EnvObsAuth {
 
     /// Whether any credential variable is set for one named instance
     /// from the process environment — the `--instance` presence
-    /// check (see [`obs_instance_vars_set`]). The alias variables
-    /// are the same variable set [`Self::credentials_for_instance`]
+    /// check. The alias variables are the same variable set [`Self::credentials_for_instance`]
     /// resolves, snapshotted again for this check. The resolver
     /// itself still fails closed on a missing credential.
     pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
@@ -4319,8 +4320,7 @@ impl EnvObsAuth {
     /// The descriptor of the OBS credential for one API URL
     /// from the process environment, strictly: the effective
     /// scope, winning form, and source variables of
-    /// [`Self::credentials_for_url`], no secret. See
-    /// [`resolve_obs_for_url_descriptor`].
+    /// [`Self::credentials_for_url`], no secret.
     pub fn descriptor_for_url(
         url: &str,
         default_url: &str,
@@ -4391,8 +4391,7 @@ impl EnvObsAuth {
 
     /// The descriptor of the OBS credential strictly for one
     /// named instance from the process environment — the
-    /// `--instance` path, described without its secret. See
-    /// [`resolve_obs_for_instance_descriptor`].
+    /// `--instance` path, described without its secret.
     pub fn descriptor_for_instance(
         alias: &str,
         default_url: &str,
@@ -4506,8 +4505,9 @@ impl EnvObsAuth {
     }
 }
 
-/// Gitea Bearer auth from the process environment. See
-/// [`resolve_gitea_bearer`].
+/// Gitea Bearer auth from the process environment.
+/// [`AuthProvider::credentials`] resolves the plain-scope token
+/// variables, `Credentials::None` when nothing is configured.
 pub struct EnvGiteaAuth;
 
 impl AuthProvider for EnvGiteaAuth {
@@ -4523,7 +4523,7 @@ impl AuthProvider for EnvGiteaAuth {
 impl EnvGiteaAuth {
     /// The descriptor of the plain-scope Gitea credential
     /// from the process environment: `None` when nothing is
-    /// configured. See [`resolve_gitea_bearer_descriptor`].
+    /// configured.
     pub fn descriptor(&self) -> Result<Option<ResolvedCredential>, GeectlError> {
         Ok(self
             .credentials_and_descriptor()?
@@ -4593,8 +4593,7 @@ impl EnvGiteaAuth {
     }
 
     /// The optional form of [`Self::credentials_for_url`]: `None` when
-    /// nothing is configured at all (see
-    /// [`resolve_gitea_bearer_for_url_optional`]), for a caller
+    /// nothing is configured at all, for a caller
     /// that must tell absent from misconfigured. Never a
     /// credential-less read: the caller skips the arm or reports
     /// it unconfigured.
@@ -4683,8 +4682,7 @@ impl EnvGiteaAuth {
     /// The descriptor of the Gitea credential for one URL
     /// from the process environment, strictly: the effective
     /// scope and token source of
-    /// [`Self::credentials_for_url`], no secret. See
-    /// [`resolve_gitea_bearer_for_url_descriptor`].
+    /// [`Self::credentials_for_url`], no secret.
     pub fn descriptor_for_url(
         url: &str,
         default_url: &str,
@@ -4779,7 +4777,6 @@ impl EnvGiteaAuth {
     /// The descriptor of the Gitea credential strictly for
     /// one named instance from the process environment —
     /// the `--instance` path, described without its secret.
-    /// See [`resolve_gitea_for_instance_descriptor`].
     pub fn descriptor_for_instance(
         alias: &str,
         instances: &[(String, String)],
@@ -4861,8 +4858,9 @@ impl EnvGiteaAuth {
     }
 }
 
-/// Gitea SSH key from the process environment. See
-/// [`resolve_gitea_ssh_key`].
+/// Gitea SSH key from the process environment:
+/// [`AuthProvider::credentials`] resolves the plain-scope key
+/// variable, `Credentials::None` when it is not set.
 pub struct GiteaSshKey;
 
 impl AuthProvider for GiteaSshKey {
@@ -4876,8 +4874,7 @@ impl AuthProvider for GiteaSshKey {
 }
 impl GiteaSshKey {
     /// The Gitea SSH key for one named instance from the process
-    /// environment — the `--instance` path. See
-    /// [`resolve_gitea_ssh_key_for_instance`]: the alias's own
+    /// environment — the `--instance` path: the alias's own
     /// variable wins when set, else the plain one, and a
     /// set-but-misconfigured key fails closed. The alias and plain
     /// variables are snapshotted so resolution sees one consistent
@@ -4901,7 +4898,7 @@ impl GiteaSshKey {
 
     /// The descriptor of the plain-scope Gitea SSH key from
     /// the process environment: `None` when the variable is
-    /// not set. See [`resolve_gitea_ssh_key_descriptor`].
+    /// not set.
     pub fn descriptor(&self) -> Result<Option<ResolvedCredential>, GeectlError> {
         Ok(self
             .credentials_and_descriptor()?
@@ -4926,8 +4923,7 @@ impl GiteaSshKey {
     /// `--instance` path, with the effective scope naming
     /// whether the alias variable or the plain fallback
     /// supplied the key. `None` when neither variable is
-    /// set. See
-    /// [`resolve_gitea_ssh_key_for_instance_descriptor`].
+    /// set.
     pub fn descriptor_for_instance(
         alias: &str,
         instances: &[(String, String)],
