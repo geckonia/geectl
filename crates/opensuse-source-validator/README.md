@@ -28,5 +28,9 @@ digest-checked, so a clean pass does not establish that they
 can be read or match upstream. For downloadable HTTP(S)
 sources this is reported as skipped; a plain local archive
 source emits no such notice.
+`-V`/`--version` prints the version and `-h`/`--help` the usage
+text, each as the sole argument. The man page is
+`man/opensuse-source-check.1` in this crate and ships in the
+geectl release tarballs beside both binaries.
 This is the packager-facing pre-submission check, not a
 server-side service.

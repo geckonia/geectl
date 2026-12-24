@@ -1,0 +1,76 @@
+.TH opensuse-source-check 1 "" "opensuse-source-check"
+.SH NAME
+opensuse-source-check \- run the openSUSE source validators over a local package directory
+.SH SYNOPSIS
+.B opensuse-source-check
+[\fB\-\-base\fR \fIDIR\fR]
+[\fB\-\-entries\fR \fIN\fR]
+[\fB\-\-force\fR]
+[\fB\-\-target\fR \fBtumbleweed\fR|\fBrelease\fR]
+\fIDIR\fR
+.br
+.B opensuse-source-check
+\fB\-h\fR|\fB\-\-help\fR
+.br
+.B opensuse-source-check
+\fB\-V\fR|\fB\-\-version\fR
+.SH DESCRIPTION
+Runs the openSUSE source validators over the package directory
+\fIDIR\fR before submission: the same typed checks geectl and
+freshcrab run, without geectl, an OBS client, or auth.
+\fIDIR\fR must hold a
+.B .spec
+file.
+.PP
+Findings print one per line as
+\fIseverity\fR\fB:\fR \fIrule\fR\fB:\fR \fImessage\fR.
+Rules that could not run print as
+\fBskipped:\fR
+lines, so a clean pass never hides them.
+This is a pre-submission check, not a server-side service.
+.SH OPTIONS
+.TP
+\fB\-\-base\fR \fIDIR\fR
+Base package directory to compare against (copyright-holder,
+version-downgrade, changelog). An empty base directory is a first
+submission: there is no base to compare against. A base with no
+.B .spec
+file still compares against its
+.B .changes
+file.
+.TP
+\fB\-\-entries\fR \fIN\fR
+Lint the newest \fIN\fR
+.B .changes
+entries. \fIN\fR must be at least 1.
+.TP
+\fB\-\-force\fR
+Downgrade error findings to warnings.
+.TP
+\fB\-\-target\fR \fBtumbleweed\fR|\fBrelease\fR
+Submission target kind for the version-downgrade guard.
+Default: none.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print the usage text. Only as the sole argument.
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print the version. Only as the sole argument.
+.SH "EXIT STATUS"
+.TP
+.B 0
+No error findings.
+.TP
+.B 1
+Error findings.
+.TP
+.B 2
+Usage or read failure.
+.SH LIMITS
+No network, no auth: URL sources are not downloaded, and
+referenced archives are not read or digest-checked, so a clean
+pass does not establish that they can be read or match upstream.
+For downloadable HTTP(S) sources this is reported as skipped; a
+plain local archive source emits no such notice.
+.SH "SEE ALSO"
+.BR geectl (1)

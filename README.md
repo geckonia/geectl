@@ -271,6 +271,11 @@ The job is a required status check: it gates PRs. The provisioning lives in
 geectl is distributed as an OBS package with tagged releases, fetched via
 zypper. Containers fetch the released version — no building random hashes.
 
+The release tarballs also carry `opensuse-source-check`, the standalone
+sibling binary: it runs the source validators over a local package
+directory before submission, without geectl, an OBS client, or auth.
+See [crates/opensuse-source-validator/README.md](crates/opensuse-source-validator/README.md).
+
 ## Keeping dependencies fresh
 
 A weekly `freshness` workflow FAILS on any outdated dependency, any

@@ -269,6 +269,54 @@ fn help_does_not_mask_invalid_args() {
     assert_eq!(out.status.code(), Some(2));
     let out = run_os(&[OsStr::new("--help")]);
     assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("-V, --version"),
+        "usage names the version flag: {stdout}"
+    );
+}
+
+#[test]
+fn version_prints_name_and_crate_version() {
+    for flag in ["-V", "--version"] {
+        let out = run_os(&[OsStr::new(flag)]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{flag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("opensuse-source-check {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag} stdout"
+        );
+        assert!(out.stderr.is_empty(), "{flag} stderr is empty");
+    }
+}
+
+#[test]
+fn version_does_not_mask_invalid_args() {
+    // Like --help, --version is a solo flag: combined with a
+    // directory, repeated, or beside an unknown option it is a
+    // usage failure, never a version print that hides the rest.
+    for args in [
+        vec!["--version", "--version"],
+        vec!["-V", "-V"],
+        vec!["--version", "somedir"],
+        vec!["somedir", "--version"],
+        vec!["--bogus", "--version"],
+        vec!["--help", "--version"],
+    ] {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let out = run_os(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
 
 #[test]
