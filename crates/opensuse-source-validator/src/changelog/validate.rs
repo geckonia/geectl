@@ -3217,18 +3217,57 @@ pub fn is_todo_marker(content: &str) -> bool {
         || content.starts_with("Upstream highlights (TODO:")
 }
 
-/// Whether a rendered entry line carries an unfilled generation
+/// Whether a rendered bullet carries an unfilled generation
 /// slot: the bullet marker is stripped, then the same
-/// marker-shaped predicate judges the content. A continuation
-/// line (`    reason: TODO`) carries no bullet marker and judges
-/// as its trimmed content.
+/// marker-shaped predicate judges the content. The text judged
+/// is the bullet joined over its continuation lines, never a
+/// physical line: a prose bullet wrapped so `TODO:` starts a
+/// continuation line is still prose, and a wrapped marker is
+/// still a marker.
 pub fn is_todo_marker_line(line: &str) -> bool {
     let trimmed = line.trim();
     let content = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
         .unwrap_or(trimmed);
     is_todo_marker(content)
+}
+
+/// Whether an entry still carries an unfilled generation slot,
+/// judged on bullets joined over their continuations. The one
+/// slot shape joining hides is the `reason: TODO` continuation
+/// under a mechanical add/drop bullet — joined, it reads as part
+/// of that bullet — so that shape is judged on its physical
+/// line, but only under the mechanical parent `generate` emits
+/// it under: the same words wrapped out of a prose bullet are
+/// prose, not a slot.
+pub fn entry_has_todo_slot(entry: &Entry) -> bool {
+    if entry
+        .bullets()
+        .iter()
+        .any(|(_, text, _)| is_todo_marker_line(text))
+    {
+        return true;
+    }
+    let mut parent_mechanical = false;
+    for (_, line) in entry.body_nonblank() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent == 0
+            || trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("+ ")
+        {
+            // A new bullet (or an unbulleted top-level line, which
+            // `bullets()` reads as a bullet of its own): it is the
+            // parent any following continuation hangs under.
+            parent_mechanical = is_mechanical_bullet(trimmed);
+        } else if trimmed.trim() == "reason: TODO" && parent_mechanical {
+            return true;
+        }
+    }
+    false
 }
 
 /// changes-file-format (file-global): the file ends with a newline, and
@@ -3300,10 +3339,7 @@ fn check_bare_update(
     report: &mut ValidationReport,
 ) {
     // A leftover generation slot is never a finished entry, update line or not.
-    let has_todo_slot = entry
-        .body_nonblank()
-        .iter()
-        .any(|(_, line)| is_todo_marker_line(line));
+    let has_todo_slot = entry_has_todo_slot(entry);
     if has_todo_slot {
         report.findings.push(Finding {
             rule: Rule::EntryNeedsDetail,
@@ -3473,7 +3509,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
     let lines = entry.body_nonblank();
     // A leftover generation slot already fires its own entry-needs-detail finding
     // in `check_bare_update`: one finding per entry, not two.
-    if lines.iter().any(|(_, line)| is_todo_marker_line(line)) {
+    if entry_has_todo_slot(entry) {
         return;
     }
     // A degenerate empty bullet carries no text: it neither counts
@@ -9827,7 +9863,7 @@ mod tests {
         );
         // Prose mentioning TODO is not a slot, in the same shapes
         // `generate` preserves as detail: only a marker-shaped
-        // line (bare `TODO`, `TODO: ...`, `reason: TODO`, or the
+        // bullet (bare `TODO`, `TODO: ...`, `reason: TODO`, or the
         // upstream-highlights header) is an unfilled slot. A
         // substring test flagged every one of these.
         for body in [
@@ -9838,6 +9874,13 @@ mod tests {
             "- Update to 2.0\n  * TODO comments are now documented",
             "- Update to 2.0\n  * See https://example.com/TODO:release-notes for the details",
             "- Update to 2.0\n  * Document the Upstream highlights (TODO: distill) header shape",
+            // Wrapped prose: the wrap lands a marker shape at a
+            // continuation's start, but the bullet joined over its
+            // continuations is ordinary prose — judging physical
+            // lines flagged every one of these as a slot.
+            "- Update to 2.0\n  * Document the marker syntax used by the generator in full detail\n    TODO: is how a slot starts",
+            "- Update to 2.0\n  * Document the marker syntax used by the generator in full detail\n    TODO",
+            "- Update to 2.0\n  * Explain the slot shape used by the generator\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -9868,6 +9911,13 @@ mod tests {
             "- Add fix-crash.patch\n    reason: TODO",
             "- Fix the crash on startup\n  * Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
             "- Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
+            // Wrapped markers: the bullet joined over its
+            // continuations is still marker-shaped, and the
+            // `reason: TODO` continuation under a mechanical
+            // add/drop bullet is still the generated slot.
+            "- Fix the crash on startup\n  * TODO: summarize the upstream changes in full detail\n    for the user-facing items",
+            "- Update to 2.0\n  * Upstream highlights (TODO: distill to the user-facing items;\n    drop CI, test-only and non-Linux noise):\n  * Fix a crash upstream",
+            "- Update to 2.0\n  * Add fix-crash.patch\n    reason: TODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),

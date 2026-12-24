@@ -311,17 +311,21 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
     }
 }
 
-/// The detail and slot counts of the `-m` messages, judged per
-/// physical message line with the one marker predicate: a line
-/// with non-marker content is detail, a marker line is a slot.
-/// Judging rendered lines instead would let a wrapped marker's
-/// continuation line read as detail, and a wrap landing `TODO:`
-/// at a continuation's start read as a slot.
+/// The detail and slot counts of the `-m` messages, judged with
+/// the one marker predicate on each message joined the way it
+/// renders — one bullet, its physical lines as continuations:
+/// a marker-shaped bullet is a slot, any other bullet is detail.
+/// Judging physical lines instead let a wrap (or a written break)
+/// landing `TODO:` at a continuation's start read as a slot in
+/// prose, and a marker's continuation line read as detail; the
+/// validator judges the rendered bullet joined, so this side
+/// must too or the two disagree on the same entry.
 fn message_detail_and_slots(messages: &[String]) -> (bool, usize) {
     let mut has_detail = false;
     let mut slots = 0;
     for message in messages {
         let text = strip_terminal_controls(message);
+        let mut parts: Vec<&str> = Vec::new();
         for physical in text.lines() {
             let trimmed = physical.trim();
             let clean = if trimmed == "-" || trimmed == "*" || trimmed == "+" {
@@ -334,14 +338,17 @@ fn message_detail_and_slots(messages: &[String]) -> (bool, usize) {
                     .unwrap_or(trimmed)
                     .trim()
             };
-            if clean.is_empty() {
-                continue;
+            if !clean.is_empty() {
+                parts.push(clean);
             }
-            if is_todo_marker(clean) {
-                slots += 1;
-            } else {
-                has_detail = true;
-            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        if is_todo_marker(&parts.join(" ")) {
+            slots += 1;
+        } else {
+            has_detail = true;
         }
     }
     (has_detail, slots)
@@ -555,8 +562,8 @@ pub fn generate(
         .collect();
     // A message of TODO markers alone is not detail: it must not
     // clear needs-detail or replace the highlights slot. Detail
-    // and slots share the one marker-shaped predicate, judged per
-    // physical message line.
+    // and slots share the one marker-shaped predicate, judged on
+    // each message joined as the bullet it renders.
     let (has_message_detail, message_slots) = message_detail_and_slots(messages);
     if has_message_detail {
         // A TODO marker beside real detail is still an unfilled
@@ -2288,6 +2295,81 @@ mod tests {
             "entry: {}",
             generated.entry
         );
+    }
+
+    #[test]
+    fn wrapped_todo_prose_round_trips_through_the_validator() {
+        // A prose message long enough to wrap `TODO:` onto a
+        // continuation line is detail with no slot, and the entry
+        // it renders validates without an unfilled-slot finding:
+        // both sides judge the bullet joined over its
+        // continuations, never the physical lines. Judging
+        // physical lines, the validator flagged the continuation
+        // as a slot in an entry `generate` had just cleared.
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix a crash\n".to_string(),
+        };
+        use crate::changelog::validate::Rule;
+        for message in [
+            // Wraps with `TODO:` starting the continuation line.
+            "Document the marker syntax used by the generator in full detail TODO: is how a slot starts",
+            // The same prose with the break written into the
+            // message: one bullet, judged joined.
+            "Document the marker syntax\nTODO: is how a slot starts",
+            "Explain the slot shape used by the generator\nreason: TODO",
+        ] {
+            let generated = generate(
+                &local,
+                Some(&target),
+                "Jane Packager <jane@example.com>",
+                Some(&news),
+                &[message.to_string()],
+            )
+            .expect("generation runs");
+            assert!(!generated.needs_detail, "entry: {}", generated.entry);
+            assert_eq!(generated.slots, 0, "entry: {}", generated.entry);
+            let written = snapshot(&[("foo.spec", &local_spec), ("foo.changes", &generated.entry)]);
+            let report = validate(&written, None, &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail),
+                "message {message:?} entry: {} findings: {:?}",
+                generated.entry,
+                report.findings
+            );
+        }
+        // The wrap really lands `TODO:` on a continuation line.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &["Document the marker syntax used by the generator in full detail TODO: is how a slot starts".to_string()],
+        )
+        .expect("generation runs");
+        assert!(
+            generated.entry.contains("\n    TODO: is how a slot starts"),
+            "entry: {}",
+            generated.entry
+        );
+        // A marker-first message is a slot however its
+        // continuations read: it clears nothing.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &["TODO: summarize\nFix a crash".to_string()],
+        )
+        .expect("generation runs");
+        assert!(generated.needs_detail, "entry: {}", generated.entry);
+        assert!(generated.entry.contains("Upstream highlights"));
     }
 
     #[test]
