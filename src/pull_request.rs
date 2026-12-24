@@ -3509,7 +3509,7 @@ impl<'a> PullRequestClient<'a> {
                 let mut preflight_skipped = false;
                 if options.forward {
                     match self.obs {
-                        Some(obs) if obs_ready(obs) => {
+                        Some(_obs) => {
                             self.preflight_gitea_forward(
                                 owner,
                                 repo,
@@ -3711,15 +3711,6 @@ impl<'a> PullRequestClient<'a> {
             Some(obs) => obs,
             None => return not_run(missing_obs_arm()),
         };
-        if !obs_ready(obs) {
-            self.debug.emit("decision: skipping the merge-time branch cleanup: no OBS credentials in dry-run, so the home package cannot be resolved");
-            return not_run(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot clean up the branch home without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let (owner, repo, number) = match reference {
             PullRequestRef::Gitea {
                 owner,
@@ -4805,16 +4796,6 @@ struct GiteaMergeHeadInputs {
     branch: String,
     default_branch: String,
     repo_url: String,
-}
-
-/// Whether the OBS arm carries credentials that can act: a Basic
-/// pair, a Bearer token, or a username + SSH key. A constructed
-/// client always carries one — credential-less resolution and
-/// construction refuse with `MissingCredentials`, reads included
-/// — so this is the defence-in-depth check before filing,
-/// forwarding, or cleanup.
-fn obs_ready(obs: &ObsClient) -> bool {
-    obs.has_auth()
 }
 
 /// The OBS packages synced from a Gitea repo and branch, verified:

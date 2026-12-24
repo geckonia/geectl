@@ -14,8 +14,7 @@ use super::ObsClient;
 use super::common::map_maintenance_permission_denied;
 use super::is_md5;
 use super::maintenance::{
-    GuardRoute, devel_write_guard_enabled, refuse_devel_project_target,
-    refuse_maintained_product_target,
+    devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
 };
 use super::parse_directory;
 use super::parse_directory_rev;
@@ -27,7 +26,6 @@ use super::parse_status_ok;
 use super::prjconf::rpmcrab_stanza_present;
 use super::single_element_text;
 use super::status_data;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
@@ -520,13 +518,7 @@ impl<'a> ObsClient<'a> {
         // and no explicit target the server default is a `home:`
         // branch project, which is never a maintained product.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(
-                self,
-                target,
-                "branch-package",
-                dry_run,
-                GuardRoute::ServerMediated,
-            )?;
+            refuse_maintained_product_target(self, target, "branch-package", dry_run)?;
             // The opt-in devel-project guard, like the refusal
             // above: off by default, `--bypass-devel-guard`
             // bypasses it. Only an explicit target can be a devel
@@ -587,12 +579,6 @@ impl<'a> ObsClient<'a> {
             rpmcrab,
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot branch a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         // An scmsync-managed source cannot be branched: its sources
         // live in git, so a plain branch would freeze a snapshot the
@@ -774,12 +760,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS target package name: {target:?}"),
             ));
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot fork a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "fork"), ("scmsync", scmsync)];
         if let Some(target_project) = target_project {
             query.push(("target_project", target_project));
@@ -863,13 +843,7 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly:
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
-        refuse_maintained_product_target(
-            self,
-            target_project,
-            "copy-package",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        refuse_maintained_product_target(self, target_project, "copy-package", dry_run)?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it. It runs before the dry-run plan
@@ -1039,13 +1013,7 @@ impl<'a> ObsClient<'a> {
         // target client, like the devel mapping below: the write
         // lands on the target instance, so the target's
         // maintenance attribute decides.
-        refuse_maintained_product_target(
-            target,
-            target_project,
-            "copy-package",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        refuse_maintained_product_target(target, target_project, "copy-package", dry_run)?;
         // The opt-in devel-project guard, like the refusal above:
         // it runs before the target package is created, so a
         // refused copy leaves nothing behind. The mapping is
@@ -1091,23 +1059,6 @@ impl<'a> ObsClient<'a> {
                 copied_files: 0,
                 skipped_files: 0,
             });
-        }
-        if !target.has_auth() {
-            // The plain variables are never forwarded to the target
-            // (see `resolve_obs_for_url`), so the error must
-            // name the alias setup for the target — naming the plain
-            // ones would send the user in a circle: set them, and the
-            // resolver refuses to forward them. The library has no
-            // config file to read the alias from, so it names the
-            // `[instances]` entry to add; the CLI resolver names the
-            // concrete variables once the alias exists.
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_SSH_KEY_<ALIAS> (SSH Signature, preferred), or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> (Basic, fallback only) (GEECTL_OBS_APIKEY[_FILE]_<ALIAS> Bearer only on instances supporting it) for that alias — the source instance's credentials are never forwarded to the target",
-                    target.base,
-                ),
-            ));
         }
         let source_meta = self.package_meta(source_project, source_package)?;
         let listing =
@@ -1219,12 +1170,6 @@ impl<'a> ObsClient<'a> {
         } else if let Some(revision) = revision {
             query.push(("rev", revision.as_str()));
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading the source file requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, package, file], &query);
         self.http.get_bytes(&url, &self.credentials)
     }
@@ -1267,12 +1212,6 @@ impl<'a> ObsClient<'a> {
             copy_project_option_suffix(options),
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot copy a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "copy"), ("oproject", source_project)];
         if options.with_binaries {
@@ -1327,12 +1266,6 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Option<u64>, GeectlError> {
         if !dry_run.allow(plan_action) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot copy a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let url = build_url(
             &self.base,
@@ -1417,14 +1350,6 @@ impl<'a> ObsClient<'a> {
         // The read needs credentials, like the live path's read:
         // without them the plan fails closed with MissingCredentials
         // (exit 51) instead of printing a change it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot set a devel project without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         // Detection: a dry run reads the current meta and runs the
         // same document edit the live write runs, planning the
         // change only when the edit changes the document — setting
@@ -1606,12 +1531,6 @@ impl<'a> ObsClient<'a> {
             plan_bypass_suffix(bypass),
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot link a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let source_url = build_url(
             &self.base,
@@ -1931,12 +1850,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot repair a link without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let directory_url = build_url(
             &self.base,
             &["source", project, package],
@@ -2138,14 +2051,6 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&plan) {
             return Ok(None);
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot set a link revision without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let link_url = build_url(&self.base, &["source", project, package, "_link"], &[]);
         let link_body = self.http.get_with(&link_url, &self.credentials)?;
         self.set_link_rev_with_link(project, package, revision, &link_body)
@@ -2223,10 +2128,7 @@ impl<'a> ObsClient<'a> {
         // `.env` cannot turn a dry-run plan or a missing-credentials
         // failure into a config error.
         let mut prelinked: Option<Vec<(String, String)>> = None;
-        if !bypass.bypasses()
-            && is_plausible_devel_target(project)
-            && self.has_auth()
-            && devel_write_guard_enabled()?
+        if !bypass.bypasses() && is_plausible_devel_target(project) && devel_write_guard_enabled()?
         {
             let url = build_url(&self.base, &["source", project], &[]);
             let directory = self.http.get_with(&url, &self.credentials)?;
@@ -2293,14 +2195,6 @@ impl<'a> ObsClient<'a> {
         let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(Vec::new());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot set a link revision without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let mut set = Vec::new();
         if let Some(linked) = prelinked {
@@ -2544,14 +2438,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot convert a link to a branch without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let url = build_url(
             &self.base,
             &["source", project, package],
@@ -2613,13 +2499,7 @@ impl<'a> ObsClient<'a> {
         // copies the package inside the project, and the
         // copy-failure triage must never run for it — one of its
         // arms deletes a file.
-        refuse_maintained_product_target(
-            self,
-            project,
-            "detach-branch",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        refuse_maintained_product_target(self, project, "detach-branch", dry_run)?;
         // The opt-in devel-project guard, like the refusal above:
         // the detach copies the package inside its own project,
         // so a devel-project branch detaches into its devel
@@ -2635,12 +2515,6 @@ impl<'a> ObsClient<'a> {
             plan_bypass_suffix(bypass)
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot detach a branch without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         // The copy underneath is the plain server copy, not the
         // guarded leaf: the guards above already cleared this

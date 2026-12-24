@@ -18,7 +18,6 @@ use super::parse_request_ids_with_targets;
 use super::request_block_matches_action;
 use super::valid_attribute_name;
 use super::validate_request_id;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{Debug, flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -4020,10 +4019,6 @@ enum TargetDevelCheck {
     /// it can never equal a recorded devel, so a non-Factory
     /// target is filed without verification.
     SkippedNonDevelSource,
-    /// A non-Factory dry-run without credentials: the check needs
-    /// an authenticated read, so the plan records the skip and the
-    /// live filing verifies first.
-    SkippedDryRunWithoutCredentials,
     /// A non-Factory target that can never be a devel project:
     /// a home or branch project, a staging project, or a release
     /// or maintenance project. The Factory record cannot name
@@ -4625,17 +4620,6 @@ impl<'a> SrFiling<'a> {
         exclude_ids: &[u64],
     ) -> Vec<OpenSubmission> {
         self.open_submission_warnings_skipped.borrow_mut().clear();
-        if !self.obs.has_auth() {
-            self.record_warnings_skipped(
-                "open-submission warnings unavailable: no OBS credentials",
-            );
-            if self.dry_run.enabled() {
-                self.dry_run.note(
-                    "open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them",
-                );
-            }
-            return Vec::new();
-        }
         let mut warnings = match open_obs_submissions(
             self.obs,
             &payload.target_project,
@@ -4779,29 +4763,15 @@ impl<'a> SrFiling<'a> {
     /// This is the Forward row of the dedup policy table
     /// ([`dedup_policy_for`]): foreign Refuse, and the post-create
     /// sweep runs.
-    /// Run a server-side dedup check that needs credentials, or skip
-    /// it with a plan note when a credential-less dry-run cannot run
-    /// it: the plan records the skip instead of printing "would
-    /// file" for a filing the live run would refuse. Live mode
-    /// always runs the check — without credentials the search fails
-    /// closed. Returns the check's value when it ran, `None` when it
-    /// was skipped, so the caller drops the "(unverified: dry-run
-    /// does not check ...)" qualifier from its plan text when the
-    /// check ran.
-    // The skip only fires for a client without credentials;
-    // client construction refuses without them, so from the CLI
-    // the check always runs. The branch stays as defense for
-    // such a client.
-    fn dedup_check_or_skip_in_dry_run<T>(
+    /// Run a server-side dedup check: the client always
+    /// carries validated credentials, so the check runs on
+    /// the dry-run path too — a plan must refuse a filing
+    /// the live guard would refuse.
+    fn dedup_check<T>(
         &self,
-        skipped_note: &str,
         check: impl FnOnce() -> Result<T, GeectlError>,
-    ) -> Result<Option<T>, GeectlError> {
-        if self.dry_run.enabled() && !self.obs.has_auth() {
-            self.dry_run.note(skipped_note);
-            return Ok(None);
-        }
-        Ok(Some(check()?))
+    ) -> Result<T, GeectlError> {
+        check()
     }
 
     fn refuse_foreign_open_forward(&self, payload: &SrPayload) -> Result<(), GeectlError> {
@@ -4878,10 +4848,7 @@ impl<'a> SrFiling<'a> {
         // before anything files, and the post-create sweep reports
         // one that lands between the check and the create.
         if dedup_policy_for(DedupAction::Forward).foreign == ForeignDedup::Refuse {
-            self.dedup_check_or_skip_in_dry_run(
-                "open-forward check skipped: no OBS credentials in dry-run; the live filing checks for an open forward for the same hop first",
-                || self.refuse_foreign_open_forward(payload),
-            )?;
+            self.dedup_check(|| self.refuse_foreign_open_forward(payload))?;
         }
         let supersede_note = format!(
             "would: supersede the open forward from {}/{} to {}/{} with the new request",
@@ -5392,12 +5359,6 @@ impl<'a> SrFiling<'a> {
                         payload.source_project, payload.source_package
                     ));
                 }
-                TargetDevelCheck::SkippedDryRunWithoutCredentials => {
-                    self.dry_run.note(&format!(
-                        "target devel verification skipped: no OBS credentials in dry-run; the live filing verifies {}/{} first",
-                        payload.target_project, payload.target_package
-                    ));
-                }
                 // Unreachable from the target-meta arm: the
                 // non-devel-target skip belongs to the
                 // Factory-record arm below.
@@ -5434,9 +5395,7 @@ impl<'a> SrFiling<'a> {
                         payload.target_project, payload.target_package
                     ));
                 }
-                Some(TargetDevelCheck::SkippedNonDevelSource)
-                | Some(TargetDevelCheck::SkippedDryRunWithoutCredentials)
-                | None => {}
+                Some(TargetDevelCheck::SkippedNonDevelSource) | None => {}
             }
             for note in dry_run_supersede {
                 self.dry_run.note(note);
@@ -5863,23 +5822,6 @@ impl<'a> SrFiling<'a> {
         if !is_plausible_devel_target(&payload.target_project) {
             return Ok(TargetDevelCheck::SkippedNonDevelTarget);
         }
-        if !self.obs.has_auth() {
-            // A Factory filing fails closed without credentials,
-            // live and dry-run alike; so does a live non-Factory
-            // filing, which could not file without them anyway. A
-            // non-Factory dry-run plans without credentials
-            // instead: the check is skipped and the plan records
-            // the skip.
-            if !is_factory && self.dry_run.enabled() {
-                return Ok(TargetDevelCheck::SkippedDryRunWithoutCredentials);
-            }
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "verifying the target devel record requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
         self.verify_recorded_devel(
@@ -5948,17 +5890,6 @@ impl<'a> SrFiling<'a> {
         if !is_plausible_devel_target(&payload.target_project) {
             return Ok(TargetDevelCheck::SkippedNonDevelTarget);
         }
-        if !self.obs.has_auth() {
-            if self.dry_run.enabled() {
-                return Ok(TargetDevelCheck::SkippedDryRunWithoutCredentials);
-            }
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "verifying the devel record requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
         self.verify_recorded_devel(
@@ -6007,9 +5938,6 @@ impl<'a> SrFiling<'a> {
     /// failure is logged on the debug channel first, so a
     /// transport failure is visible instead of swallowed.
     fn check_scmsync_target(&self, payload: &SrPayload) -> Result<(), GeectlError> {
-        if !self.obs.has_auth() {
-            return Ok(());
-        }
         let scmsync = match self.obs.project_meta(&payload.target_project) {
             Ok(meta) => meta.scmsync,
             Err(err) if err.status() == Some(404) => return Ok(()),
@@ -6258,27 +6186,6 @@ impl<'a> SrFiling<'a> {
         let registry = &self.validators;
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        if payload.target_project != FACTORY_PROJECT
-            && !self.obs.has_auth()
-            && self.dry_run.enabled()
-        {
-            // The skip is recorded, not just logged: a dry-run plan
-            // that would-file with empty findings while the live
-            // filing with credentials may warn or refuse is a silent
-            // dry-run/live divergence. The filing carries the skip,
-            // and the dry-run branch renders it on the plan — the
-            // same shape as the target-devel skip.
-            self.debug.emit(
-                "decision: no OBS credentials in dry-run; skipping the source-vs-base validator check",
-            );
-            *self.validator_report.borrow_mut() = ValidatorReport::new(
-                Vec::new(),
-                vec![
-                    "skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
-                ],
-            );
-            return Ok(());
-        }
         // A missing package is no source to compare, and a missing
         // target is a first submission with no base: both skip, and
         // the skip is recorded on the filing — a clean pass never
@@ -6714,21 +6621,13 @@ impl<'a> SrFiling<'a> {
     /// route. A missing file is `NotFound`, never an
     /// empty read.
     fn spec_text(&self, project: &str, package: &str, file: &str) -> Result<String, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs.authed_cat(project, package, file)
-        } else {
-            self.obs.cat(project, package, file, None)
-        }
+        self.obs.authed_cat(project, package, file)
     }
 
     /// List a package's files, on the authenticated route. A
     /// missing package is `NotFound`.
     fn spec_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs.authed_directory_listing(project, package, &[])
-        } else {
-            self.obs.directory_listing(project, package, None, false)
-        }
+        self.obs.authed_directory_listing(project, package, &[])
     }
 
     /// List a package's files with the link expanded, on the
@@ -7297,23 +7196,12 @@ impl<'a> SrFiling<'a> {
         // filing the live check would refuse. Without credentials a
         // dry-run cannot run the searches, so it records the skip in
         // the plan instead.
-        let checked = self.dedup_check_or_skip_in_dry_run(
-            "open-incident check skipped: no OBS credentials in dry-run; the live filing checks for an open incident for the same identity first",
-            || self.check_no_open_maintenance_incident(payload, except),
-        )?;
-        let dedup_checked = checked.is_some();
-        let mut to_supersede = checked.unwrap_or_default();
-        let allow_action = if dedup_checked {
-            format!(
-                "file maintenance incident request for {sources} to {}",
-                payload.target_project
-            )
-        } else {
-            format!(
-                "file maintenance incident request for {sources} to {} (unverified: dry-run does not check the refile target or for an open incident for the same identity)",
-                payload.target_project
-            )
-        };
+        let mut to_supersede =
+            self.dedup_check(|| self.check_no_open_maintenance_incident(payload, except))?;
+        let allow_action = format!(
+            "file maintenance incident request for {sources} to {}",
+            payload.target_project
+        );
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be maintenance incident request (dry-run) ---");
@@ -7329,13 +7217,8 @@ impl<'a> SrFiling<'a> {
             self.dry_run
                 .note("--- end of would-be maintenance incident request ---");
             self.dry_run.note(&format!(
-                "would: supersede any open maintenance incident request for {sources} to {} with the new request{}",
-                payload.target_project,
-                if dedup_checked {
-                    ""
-                } else {
-                    " (unverified: dry-run does not check for an open incident for the same identity)"
-                }
+                "would: supersede any open maintenance incident request for {sources} to {} with the new request",
+                payload.target_project
             ));
             return Ok(None);
         }
@@ -7522,93 +7405,70 @@ impl<'a> SrFiling<'a> {
         // fires for a client without credentials; client
         // construction refuses without them, so from the CLI the
         // check always runs and the skip is dead defense.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open-release check skipped: no OBS credentials in dry-run; the live filing checks for an open release targeting the same package or, for a non-patchinfo source, its prefix family first",
-                || {
-                    // Live filing needs credentials before any read: the
-                    // patchinfo listing below reads authenticated, so without
-                    // them its 401 would mask the missing-credentials error.
-                    // The search fails fast
-                    // on its own, but it runs after the listing.
-                    if !self.obs.has_auth() {
-                        return Err(GeectlError::new(
-                            ErrorKind::MissingCredentials,
-                            format!(
-                                "filing a maintenance release requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                            ),
-                        ));
-                    }
-                    // An open maintenance release for the same identity
-                    // refuses the filing, like a change-devel or add-role filing.
-                    // The server refuses the create too (400 on an open release
-                    // for the same target or prefix family), so the client-side
-                    // refusal is the clearer error, and the remedy names the
-                    // next step: decline the open release, then file again. One
-                    // search for the whole filing — every action shares the
-                    // target project, and the search leaves the target package
-                    // out (the family cannot be expressed in the match), so the
-                    // body is identical per action and only the shape narrowing
-                    // differs. The match mirrors the server's release identity
-                    // (`uniq_key`: target project and package) plus, for a
-                    // non-patchinfo source, the target's prefix family (the
-                    // target minus a trailing numeric incident suffix, plus
-                    // `.<anything>`): the source is not part of it, so a release
-                    // of another source package to the same target blocks too,
-                    // and the same source package under another target package
-                    // does not. A patchinfo source refuses on the exact target
-                    // only, so the source listing names the branch per action.
-                    // The payload validates one target per source, so a first
-                    // target package always exists; its package is unused by
-                    // the search, only the project matters.
-                    let first_target_package = payload.target_packages.first().ok_or_else(|| {
+        self.dedup_check(|| {
+            // Live filing needs credentials before any read: the
+            // patchinfo listing below reads authenticated, so without
+            // them its 401 would mask the missing-credentials error.
+            // The search fails fast
+            // on its own, but it runs after the listing.
+            // An open maintenance release for the same identity
+            // refuses the filing, like a change-devel or add-role filing.
+            // The server refuses the create too (400 on an open release
+            // for the same target or prefix family), so the client-side
+            // refusal is the clearer error, and the remedy names the
+            // next step: decline the open release, then file again. One
+            // search for the whole filing — every action shares the
+            // target project, and the search leaves the target package
+            // out (the family cannot be expressed in the match), so the
+            // body is identical per action and only the shape narrowing
+            // differs. The match mirrors the server's release identity
+            // (`uniq_key`: target project and package) plus, for a
+            // non-patchinfo source, the target's prefix family (the
+            // target minus a trailing numeric incident suffix, plus
+            // `.<anything>`): the source is not part of it, so a release
+            // of another source package to the same target blocks too,
+            // and the same source package under another target package
+            // does not. A patchinfo source refuses on the exact target
+            // only, so the source listing names the branch per action.
+            // The payload validates one target per source, so a first
+            // target package always exists; its package is unused by
+            // the search, only the project matters.
+            let first_target_package = payload.target_packages.first().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    "a validated maintenance release payload names no target package",
+                )
+            })?;
+            let search_target =
+                Self::maintenance_release_target(payload, first_target_package, true);
+            let search_body = self.obs.open_action_request_body(&search_target)?;
+            for (source_package, target_package) in payload
+                .source_packages
+                .iter()
+                .zip(payload.target_packages.iter())
+            {
+                let prefix_family =
+                    !self.source_is_patchinfo(&payload.source_project, source_package)?;
+                let target =
+                    Self::maintenance_release_target(payload, target_package, prefix_family);
+                let what = format!("{}/{}", payload.target_project, target_package);
+                self.check_no_open_action_request_in_body(&search_body, &target, &what, None)
+                    .map_err(|err| {
                         GeectlError::new(
-                            ErrorKind::InternalError,
-                            "a validated maintenance release payload names no target package",
+                            err.kind(),
+                            format!(
+                                "{}; decline the open request first, then file again",
+                                err.context
+                            ),
                         )
                     })?;
-                    let search_target =
-                        Self::maintenance_release_target(payload, first_target_package, true);
-                    let search_body = self.obs.open_action_request_body(&search_target)?;
-                    for (source_package, target_package) in payload
-                        .source_packages
-                        .iter()
-                        .zip(payload.target_packages.iter())
-                    {
-                        let prefix_family =
-                            !self.source_is_patchinfo(&payload.source_project, source_package)?;
-                        let target = Self::maintenance_release_target(
-                            payload,
-                            target_package,
-                            prefix_family,
-                        );
-                        let what = format!("{}/{}", payload.target_project, target_package);
-                        self.check_no_open_action_request_in_body(&search_body, &target, &what, None)
-                            .map_err(|err| {
-                                GeectlError::new(
-                                    err.kind(),
-                                    format!(
-                                        "{}; decline the open request first, then file again",
-                                        err.context
-                                    ),
-                                )
-                            })?;
-                    }
-                    Ok(())
-                },
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!(
-                "file maintenance release request for {sources} to {}",
-                payload.target_project
-            )
-        } else {
-            format!(
-                "file maintenance release request for {sources} to {} (unverified: dry-run does not check for an open release targeting the same package or, for a non-patchinfo source, its prefix family)",
-                payload.target_project
-            )
-        };
+            }
+            Ok(())
+        })?;
+        let allow_action = format!(
+            "file maintenance release request for {sources} to {}",
+            payload.target_project
+        );
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be maintenance release request (dry-run) ---");
@@ -7642,9 +7502,7 @@ impl<'a> SrFiling<'a> {
         } else {
             &[("cmd", "create")]
         };
-        let (id, _) = self
-            .obs
-            .create_request_with_query(&xml, query, "maintenance release")?;
+        let (id, _) = self.obs.create_request_with_query(&xml, query)?;
         Ok(Some(id))
     }
 
@@ -7690,28 +7548,17 @@ impl<'a> SrFiling<'a> {
         // fires for a client without credentials; client
         // construction refuses without them, so from the CLI the
         // check always runs and the skip is dead defense.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open-release check skipped: no OBS credentials in dry-run; the live filing checks for an open release targeting the same source first",
-                || {
-                    if payload.source_packages.is_empty() {
-                        self.check_no_open_release(None, &payload.source_project)
-                    } else {
-                        for package in &payload.source_packages {
-                            self.check_no_open_release(Some(package), &payload.source_project)?;
-                        }
-                        Ok(())
-                    }
-                },
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!("file release request for {sources}")
-        } else {
-            format!(
-                "file release request for {sources} (unverified: dry-run does not check for an open release targeting the same source)"
-            )
-        };
+        self.dedup_check(|| {
+            if payload.source_packages.is_empty() {
+                self.check_no_open_release(None, &payload.source_project)
+            } else {
+                for package in &payload.source_packages {
+                    self.check_no_open_release(Some(package), &payload.source_project)?;
+                }
+                Ok(())
+            }
+        })?;
+        let allow_action = format!("file release request for {sources}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be release request (dry-run) ---");
@@ -7740,7 +7587,7 @@ impl<'a> SrFiling<'a> {
         } else {
             &[("cmd", "create")]
         };
-        let (id, _) = self.obs.create_request_with_query(&xml, query, "release")?;
+        let (id, _) = self.obs.create_request_with_query(&xml, query)?;
         Ok(Some(id))
     }
 
@@ -7800,29 +7647,14 @@ impl<'a> SrFiling<'a> {
         // refuse a filing the live check would refuse. Without
         // credentials a dry-run cannot run the search, so it records
         // the skip in the plan instead.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open change-devel check skipped: no OBS credentials in dry-run; the live filing checks for an open change-devel request for the same target first",
-                || self.check_no_open_change_devel(payload),
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!(
-                "file change devel request for {}/{} to {}/{}",
-                payload.source_project,
-                payload.source_package,
-                payload.target_project,
-                payload.target_package
-            )
-        } else {
-            format!(
-                "file change devel request for {}/{} to {}/{} (unverified: dry-run does not check for an open change-devel request for the same target)",
-                payload.source_project,
-                payload.source_package,
-                payload.target_project,
-                payload.target_package
-            )
-        };
+        self.dedup_check(|| self.check_no_open_change_devel(payload))?;
+        let allow_action = format!(
+            "file change devel request for {}/{} to {}/{}",
+            payload.source_project,
+            payload.source_package,
+            payload.target_project,
+            payload.target_package
+        );
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be change devel request (dry-run) ---");
@@ -7844,7 +7676,7 @@ impl<'a> SrFiling<'a> {
         let xml = payload.to_xml();
         let (id, _) = self
             .obs
-            .create_request_with_query(&xml, &[("cmd", "create")], "submit")?;
+            .create_request_with_query(&xml, &[("cmd", "create")])?;
         Ok(Some(id))
     }
 
@@ -7872,19 +7704,8 @@ impl<'a> SrFiling<'a> {
         // filing the live check would refuse. Without credentials a
         // dry-run cannot run the search, so it records the skip in
         // the plan instead.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open add-role check skipped: no OBS credentials in dry-run; the live filing checks for an open add-role request for the same target first",
-                || self.check_no_open_add_role(payload),
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!("file add-role request for {target}")
-        } else {
-            format!(
-                "file add-role request for {target} (unverified: dry-run does not check for an open add-role request for the same target)"
-            )
-        };
+        self.dedup_check(|| self.check_no_open_add_role(payload))?;
+        let allow_action = format!("file add-role request for {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be add-role request (dry-run) ---");
@@ -7905,7 +7726,7 @@ impl<'a> SrFiling<'a> {
         let xml = payload.to_xml();
         let (id, _) = self
             .obs
-            .create_request_with_query(&xml, &[("cmd", "create")], "add_role")?;
+            .create_request_with_query(&xml, &[("cmd", "create")])?;
         Ok(Some(id))
     }
 
@@ -7942,19 +7763,8 @@ impl<'a> SrFiling<'a> {
         // plan must refuse a filing the live checks would refuse.
         // Without credentials a dry-run cannot run the searches, so
         // it records the skip in the plan instead.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open-delete check skipped: no OBS credentials in dry-run; the live filing checks for an open delete request for the same target first",
-                || self.check_no_open_delete(payload),
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!("file delete request for {target}")
-        } else {
-            format!(
-                "file delete request for {target} (unverified: dry-run does not check for an open delete request for the same target)"
-            )
-        };
+        self.dedup_check(|| self.check_no_open_delete(payload))?;
+        let allow_action = format!("file delete request for {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be delete request (dry-run) ---");
@@ -7968,7 +7778,7 @@ impl<'a> SrFiling<'a> {
         let xml = payload.to_xml();
         let (id, _) = self
             .obs
-            .create_request_with_query(&xml, &[("cmd", "create")], "submit")?;
+            .create_request_with_query(&xml, &[("cmd", "create")])?;
         Ok(Some(id))
     }
 
@@ -7995,19 +7805,8 @@ impl<'a> SrFiling<'a> {
         let grantees = grantees.join(" and ");
         // The open set-bugowner check runs before the dry-run
         // branch, like the add-role check.
-        let dedup_checked = self
-            .dedup_check_or_skip_in_dry_run(
-                "open set-bugowner check skipped: no OBS credentials in dry-run; the live filing checks for an open set-bugowner request for the same target first",
-                || self.check_no_open_set_bugowner(payload),
-            )?
-            .is_some();
-        let allow_action = if dedup_checked {
-            format!("file set-bugowner request for {grantees} on {target}")
-        } else {
-            format!(
-                "file set-bugowner request for {grantees} on {target} (unverified: dry-run does not check for an open set-bugowner request for the same target)"
-            )
-        };
+        self.dedup_check(|| self.check_no_open_set_bugowner(payload))?;
+        let allow_action = format!("file set-bugowner request for {grantees} on {target}");
         if !self.dry_run.allow(&allow_action) {
             self.dry_run
                 .note("--- would-be set-bugowner request (dry-run) ---");
@@ -8026,9 +7825,9 @@ impl<'a> SrFiling<'a> {
             return Ok(None);
         }
         let xml = payload.to_xml();
-        let (id, _) =
-            self.obs
-                .create_request_with_query(&xml, &[("cmd", "create")], "set_bugowner")?;
+        let (id, _) = self
+            .obs
+            .create_request_with_query(&xml, &[("cmd", "create")])?;
         Ok(Some(id))
     }
 
@@ -8065,7 +7864,6 @@ impl<'a> SrFiling<'a> {
         let mut skipped: Vec<String> = Vec::new();
         let mut link_statuses: Vec<Option<SourceLinkStatus>> = Vec::new();
         let mut no_recorded_devel: Vec<NoRecordedDevel> = Vec::new();
-        let mut dedup_checked = true;
         for action in payload.actions() {
             match action {
                 CreateRequestAction::Submit { payload: sr } => {
@@ -8150,37 +7948,17 @@ impl<'a> SrFiling<'a> {
                     }
                 }
                 CreateRequestAction::Delete(delete) => {
-                    dedup_checked &= self
-                        .dedup_check_or_skip_in_dry_run(
-                            "open-delete check skipped: no OBS credentials in dry-run; the live filing checks for an open delete request for the same target first",
-                            || self.check_no_open_delete(delete),
-                        )?
-                        .is_some();
+                    self.dedup_check(|| self.check_no_open_delete(delete))?;
                 }
                 CreateRequestAction::AddRole(add_role) => {
-                    dedup_checked &= self
-                        .dedup_check_or_skip_in_dry_run(
-                            "open add-role check skipped: no OBS credentials in dry-run; the live filing checks for an open add-role request for the same target first",
-                            || self.check_no_open_add_role(add_role),
-                        )?
-                        .is_some();
+                    self.dedup_check(|| self.check_no_open_add_role(add_role))?;
                 }
                 CreateRequestAction::SetBugowner(set_bugowner) => {
-                    dedup_checked &= self
-                        .dedup_check_or_skip_in_dry_run(
-                            "open set-bugowner check skipped: no OBS credentials in dry-run; the live filing checks for an open set-bugowner request for the same target first",
-                            || self.check_no_open_set_bugowner(set_bugowner),
-                        )?
-                        .is_some();
+                    self.dedup_check(|| self.check_no_open_set_bugowner(set_bugowner))?;
                 }
                 CreateRequestAction::ChangeDevel(change_devel) => {
                     self.check_change_devel_git_backed(change_devel)?;
-                    dedup_checked &= self
-                        .dedup_check_or_skip_in_dry_run(
-                            "open change-devel check skipped: no OBS credentials in dry-run; the live filing checks for an open change-devel request for the same target first",
-                            || self.check_no_open_change_devel(change_devel),
-                        )?
-                        .is_some();
+                    self.dedup_check(|| self.check_no_open_change_devel(change_devel))?;
                 }
             }
         }
@@ -8195,8 +7973,6 @@ impl<'a> SrFiling<'a> {
             .join("; ");
         let unverified = if payload.has_submit() {
             " (unverified: dry-run does not check the scmsync target, source freshness, or open submit requests)"
-        } else if !dedup_checked {
-            " (unverified: dry-run does not check for open requests for the same targets)"
         } else {
             ""
         };
@@ -8328,9 +8104,7 @@ impl<'a> SrFiling<'a> {
             vec![("cmd", "create")]
         };
         let xml = payload.to_xml_for_filer(self.obs.credentials().username());
-        let (id, filer) = self
-            .obs
-            .create_request_with_query(&xml, &query, "multi-action")?;
+        let (id, filer) = self.obs.create_request_with_query(&xml, &query)?;
         let mut foreign: Vec<String> = Vec::new();
         for action in payload.actions() {
             if let CreateRequestAction::Submit { payload: sr } = action {
@@ -8405,12 +8179,6 @@ impl<'a> SrFiling<'a> {
         source_rev: &str,
         noun: &str,
     ) -> Result<(), GeectlError> {
-        if self.dry_run.enabled() && !self.obs.has_auth() {
-            self.dry_run.note(&format!(
-                "pinned source revision check skipped for {source_project}/{source_package}: no OBS credentials in dry-run; the live filing verifies rev {source_rev} first"
-            ));
-            return Ok(());
-        }
         let (listing, (rev, _, srcmd5)) = self
             .obs
             .directory_listing_expanded(source_project, source_package)?;

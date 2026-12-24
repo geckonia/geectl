@@ -3513,7 +3513,9 @@ mod tests {
                 endpoints.instance.as_deref()
             )
             .unwrap()
-            .has_auth()
+            .credentials()
+            .username()
+                == Some("alice")
         );
     }
 

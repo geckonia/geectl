@@ -3,7 +3,6 @@ use super::common::open_xml_document;
 use super::elements;
 use super::meta_envelope;
 use super::tag_attr;
-use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -197,12 +196,6 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS project name: {workflow_project:?}"),
             ));
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("listing staging projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(
             &self.base,
             &["staging", workflow_project, "staging_projects"],
@@ -236,14 +229,6 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS project name: {name:?}"),
-            ));
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "reading a staging project requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
             ));
         }
         let url = build_url(

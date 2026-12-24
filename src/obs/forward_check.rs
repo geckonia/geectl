@@ -1249,9 +1249,9 @@ impl<'a> Checker<'a> {
                 // exist now. Only the new decline-carried API
                 // preserves the failure as an error. Forward-check
                 // keeps the legacy metadata fallback for a
-                // historical 404 too: with credentials the meta
-                // still naming the package fails closed as hidden,
-                // a meta 404 (or no credentials) reads as absent,
+                // historical 404 too: the meta still naming the
+                // package fails closed as hidden, a meta 404
+                // reads as absent,
                 // so the revision did not carry.
                 if self.missing_historical_listing_fails_closed
                     && let Some(rev) = rev
@@ -1263,23 +1263,20 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
-                if self.obs.has_auth() {
-                    match self.obs.package_meta(project, package) {
-                        Ok(_) => {
-                            return Err(GeectlError::new(
-                                ErrorKind::ServerError,
-                                format!(
-                                    "cannot read the files of {project}/{package}: the package is not publicly readable"
-                                ),
-                            ));
-                        }
-                        Err(meta_err) if meta_err.status() == Some(404) => {
-                            return Ok(None);
-                        }
-                        Err(meta_err) => return Err(meta_err),
+                match self.obs.package_meta(project, package) {
+                    Ok(_) => {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "cannot read the files of {project}/{package}: the package is not publicly readable"
+                            ),
+                        ));
                     }
+                    Err(meta_err) if meta_err.status() == Some(404) => {
+                        return Ok(None);
+                    }
+                    Err(meta_err) => return Err(meta_err),
                 }
-                return Ok(None);
             }
             Err(err) => return Err(err),
         };

@@ -61,8 +61,7 @@ use super::element_text;
 use super::elements;
 use super::filter_history;
 use super::maintenance::{
-    GuardRoute, refuse_delete_of_devel_package, refuse_devel_project_target,
-    refuse_maintained_product_target,
+    refuse_delete_of_devel_package, refuse_devel_project_target, refuse_maintained_product_target,
 };
 use super::meta_envelope;
 use super::meta_roles;
@@ -81,7 +80,7 @@ use super::valid_entity_refs;
 use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
-use crate::auth::{Credentials, OBS_BEARER_USERNAME_GUIDANCE, OBS_CREDENTIALS_HINT};
+use crate::auth::{Credentials, OBS_BEARER_USERNAME_GUIDANCE};
 use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -4447,12 +4446,6 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&plan) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot delete a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         if !options.force {
             let blocking = self.open_requests_for_package(project, package)?;
             if !blocking.is_empty() {
@@ -4533,12 +4526,6 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(), GeectlError> {
         if !Self::create_project_plan(project, title, description, dry_run)? {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot create a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let meta = format!(
             "<project name=\"{}\"><title>{}</title><description>{}</description></project>",
@@ -4683,12 +4670,6 @@ impl<'a> ObsClient<'a> {
         if !Self::create_package_plan(project, package, title, description, dry_run)? {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let meta = format!(
             "<package name=\"{}\" project=\"{}\"><title>{}</title><description>{}</description></package>",
             xml_escape(package),
@@ -4750,13 +4731,7 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly: the
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
-        refuse_maintained_product_target(
-            self,
-            project,
-            "upload-file",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        refuse_maintained_product_target(self, project, "upload-file", dry_run)?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
@@ -4770,12 +4745,6 @@ impl<'a> ObsClient<'a> {
             plan_bypass_suffix(bypass)
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let url = build_url(&self.base, &["source", project, package, filename], &[]);
         let body = self.http.put_file(&url, content, &self.credentials)?;
@@ -4817,13 +4786,7 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly: the
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
-        refuse_maintained_product_target(
-            self,
-            project,
-            "upload-file",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
+        refuse_maintained_product_target(self, project, "upload-file", dry_run)?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
@@ -4867,12 +4830,6 @@ impl<'a> ObsClient<'a> {
             plan_bypass_suffix(bypass)
         )) {
             return Ok(None);
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let url = build_url(&self.base, &["source", project, package, filename], &[]);
         let body = self.http.put_bytes(&url, content, &self.credentials)?;
@@ -4957,12 +4914,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(None);
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot stage a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(
             &self.base,
             &["source", project, package, filename],
@@ -5023,55 +4974,15 @@ impl<'a> ObsClient<'a> {
         // username: an explicit file-list user names the commit, it
         // does not authenticate it - without usable HTTP credentials
         // the POST would go out unauthenticated.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only, or configure a Bearer token and set the file-list user — for the selected credential scope, an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"
-                ),
-            ));
-        }
-        // Resolve the credential variant exhaustively before the
-        // file-list user override: the typed refusal must cover
-        // the explicit-username path too, even if `has_auth()`
-        // changes and one of the refused variants reaches this
-        // match. The override below only picks which username
-        // names the commit; it never decides whether the
-        // credentials can authenticate it.
-        let credential_username = match &self.credentials {
-            Credentials::Basic { username, .. } | Credentials::Signature { username, .. } => {
-                Some(username.clone())
-            }
-            // A Bearer token authenticates but names no user: the
-            // missing input is the username, not the credential, so
-            // it resolves to no username here and the ConfigError
-            // below fires only when no explicit file-list user
-            // names the commit either.
-            Credentials::Bearer { .. } => None,
-            // `None` and `SshKey` are refused by the `has_auth()`
-            // check above, so neither reaches this match today,
-            // but they are matched explicitly, not by a wildcard,
-            // so adding a credential variant fails compilation
-            // here instead of reaching a catch-all at runtime.
-            // The refusal stays a typed MissingCredentials error
-            // even if the authentication predicate changes and
-            // one of them reaches this match — including on the
-            // explicit-username path.
-            Credentials::None => {
-                return Err(GeectlError::new(
-                    ErrorKind::MissingCredentials,
-                    format!(
-                        "cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username + SSH key (SSH Signature, preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), or a username/password pair as a Basic fallback only, or configure a Bearer token and set the file-list user — for the selected credential scope, an SSH key takes precedence over an API key and a Basic pair, and a password beside an SSH key is refused"
-                    ),
-                ));
-            }
-            Credentials::SshKey { .. } => {
-                return Err(GeectlError::new(
-                    ErrorKind::MissingCredentials,
-                    "cannot commit a file list with a git SSH key: OBS HTTP accepts SSH Signature credentials (preferred; for api.opensuse.org register the public key in SUSE ID at id.suse.com), Basic credentials as a fallback only, and Bearer only on instances supporting it (api.opensuse.org rejects Bearer); a git SSH key alone cannot authenticate an HTTP request",
-                ));
-            }
-        };
+        // The credential username, before the file-list user
+        // override: the override only picks which username
+        // names the commit; authentication is the validated
+        // credentials the client was constructed with. A
+        // Bearer token authenticates but names no user, so it
+        // resolves to no username here and the ConfigError
+        // below fires only when no explicit file-list user
+        // names the commit either.
+        let credential_username = self.credentials.username().map(str::to_string);
         // The explicit file-list user names the commit; otherwise
         // the credential username does. A Bearer token with no
         // explicit user is the missing-username case, not a
@@ -5401,12 +5312,6 @@ impl<'a> ObsClient<'a> {
             ));
         }
         assert_obs_revision(rev.as_ref())?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading a package file requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let mut query: Vec<(&str, &str)> = Vec::new();
         let rev_text;
         if let Some(rev) = rev {
@@ -5786,14 +5691,6 @@ impl<'a> ObsClient<'a> {
             query.push(("rev", &rev_text));
         }
         if include_deleted {
-            if !self.has_auth() {
-                return Err(GeectlError::new(
-                    ErrorKind::MissingCredentials,
-                    format!(
-                        "cannot list deleted files of package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                    ),
-                ));
-            }
             query.push(("deleted", "1"));
         }
         self.authed_directory_listing(project, package, &query)
@@ -6106,12 +6003,6 @@ impl<'a> ObsClient<'a> {
     /// without them the read fails before any request.
     pub fn project_meta(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
         validate_obs_names(&[("project", project)])?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading project meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_project_meta(&body)
@@ -6130,12 +6021,6 @@ impl<'a> ObsClient<'a> {
     /// any request.
     pub fn package_meta(&self, project: &str, package: &str) -> Result<PackageMeta, GeectlError> {
         validate_project_package(project, package)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading package meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_package_meta(&body)
@@ -6256,12 +6141,6 @@ impl<'a> ObsClient<'a> {
     /// list.
     pub fn search_packages(&self, term: &str) -> Result<Vec<PackageMatch>, GeectlError> {
         let term = validate_search_term(term)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("searching packages requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let match_expr = format!(
             "contains(@name,'{term}') or contains(title,'{term}') or contains(description,'{term}')"
         );
@@ -6355,14 +6234,6 @@ impl<'a> ObsClient<'a> {
         let project = validate_equality_search_term(project)?;
         let repository = validate_equality_search_term(repository)?;
         let binary = validate_equality_search_term(binary)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching published binaries requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!(
             "@name={} and @project={} and @repository={}",
             xpath_string_literal(binary),
@@ -6434,14 +6305,6 @@ impl<'a> ObsClient<'a> {
             ("package", package),
             ("arch", arch),
         ])?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "reading the published version requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let rows = self.published_version_from_search(project, repository, package, arch)?;
         if !rows.is_empty() {
             return Ok(rows);
@@ -6781,12 +6644,6 @@ impl<'a> ObsClient<'a> {
     /// is an error, never an empty list.
     pub fn search_projects(&self, term: &str) -> Result<Vec<ProjectMatch>, GeectlError> {
         let term = validate_search_term(term)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("searching projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let match_expr = format!(
             "contains(@name,'{term}') or contains(title,'{term}') or contains(description,'{term}')"
         );
@@ -6823,14 +6680,6 @@ impl<'a> ObsClient<'a> {
         userid: &str,
     ) -> Result<Vec<ProjectMatch>, GeectlError> {
         let userid = validate_equality_search_term(userid)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("person/@userid={}", xpath_string_literal(userid));
         let url = build_url(
             &self.base,
@@ -6862,14 +6711,6 @@ impl<'a> ObsClient<'a> {
         userid: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
         let userid = validate_equality_search_term(userid)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("person/@userid={}", xpath_string_literal(userid));
         let url = build_url(
             &self.base,
@@ -6907,14 +6748,6 @@ impl<'a> ObsClient<'a> {
         groups: &[String],
     ) -> Result<Vec<ProjectMatch>, GeectlError> {
         let match_expr = person_or_groups_match(userid, groups)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         self.search_projects_paged(&match_expr, userid)
     }
 
@@ -6936,14 +6769,6 @@ impl<'a> ObsClient<'a> {
         groups: &[String],
     ) -> Result<Vec<PackageMatch>, GeectlError> {
         let match_expr = person_or_groups_match(userid, groups)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         self.search_packages_paged(&match_expr, &format!("person {userid:?}"))
     }
 
@@ -7092,14 +6917,6 @@ impl<'a> ObsClient<'a> {
             Some(term) => Some(validate_search_term(term)?),
             None => None,
         };
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by devel project requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = match term {
             Some(term) => format!(
                 "(contains(@name,'{term}') or contains(title,'{term}') or contains(description,'{term}')) and devel/@project='{project}'"
@@ -7186,14 +7003,6 @@ impl<'a> ObsClient<'a> {
         package: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
         validate_project_package(project, package)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by devel package requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("devel/@project='{project}' and devel/@package='{package}'");
         let url = build_url(
             &self.base,
@@ -7301,14 +7110,6 @@ impl<'a> ObsClient<'a> {
         // instead of resolving to Skipped after the merge.
         let repo_url = crate::url::normalize_repo_url(repo_url)?;
         let repo_url = validate_search_term(&repo_url)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by scmsync URL requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("contains(scmsync,'{}')", repo_url.to_ascii_lowercase());
         self.search_packages_paged(&match_expr, &format!("scmsync URL {repo_url:?}"))
     }
@@ -7342,14 +7143,6 @@ impl<'a> ObsClient<'a> {
     /// empty list.
     pub fn search_packages_by_name(&self, name: &str) -> Result<Vec<PackageMatch>, GeectlError> {
         let name = validate_search_term(name)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "searching packages by name requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("contains(@name,'{}')", name.to_ascii_lowercase());
         let label = format!("name {:?}", crate::url::sanitize_url_for_error(name));
         let mut matches = self.search_packages_paged(&match_expr, &label)?;
@@ -7371,24 +7164,14 @@ impl<'a> ObsClient<'a> {
     /// Run the scmsync-prefix project search
     /// (`GET /search/project/id?match=starts-with(scmsync,'...')`)
     /// and return the raw response body. Shared by the count and the
-    /// list, so the two cannot diverge on validation, credentials,
-    /// or the XPath: `limit`/`offset` page the rows, and `verb`
-    /// (`counting`/`listing`) names the operation in the
-    /// credentials error.
+    /// list, so the two cannot diverge on validation or the XPath: `limit`/`offset` page the rows.
     fn scmsync_search(
         &self,
         url_prefix: &str,
         limit: Option<u32>,
         offset: Option<u32>,
-        verb: &str,
     ) -> Result<String, GeectlError> {
         let url_prefix = validate_search_term(url_prefix)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("{verb} scmsync projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let match_expr = format!("starts-with(scmsync,'{url_prefix}')");
         let limit = limit.map(|n| n.to_string());
         let offset = offset.map(|n| n.to_string());
@@ -7407,7 +7190,7 @@ impl<'a> ObsClient<'a> {
         // The count reads only the `matches` attribute, so one row
         // is enough: a broad prefix must not fetch every project
         // element just to count them.
-        let body = self.scmsync_search(url_prefix, Some(1), None, "counting")?;
+        let body = self.scmsync_search(url_prefix, Some(1), None)?;
         parse_search_matches(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
@@ -7445,12 +7228,6 @@ impl<'a> ObsClient<'a> {
         params: &[(&str, &str)],
         label: &str,
     ) -> Result<Vec<Owner>, GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("searching owners requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["search", "owner"], params);
         let body = self.http.get_with(&url, &self.credentials)?;
         let complete = !params.iter().any(|(key, _)| *key == "binary");
@@ -7532,7 +7309,7 @@ impl<'a> ObsClient<'a> {
         }
         let limit = limit.unwrap_or(DEFAULT_LIMIT);
         let offset = offset.unwrap_or(0);
-        let body = self.scmsync_search(url_prefix, Some(limit), Some(offset), "listing")?;
+        let body = self.scmsync_search(url_prefix, Some(limit), Some(offset))?;
         let total = parse_search_matches(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
@@ -7601,14 +7378,6 @@ impl<'a> ObsClient<'a> {
         target_project: &str,
     ) -> Result<Option<String>, GeectlError> {
         let target_project = validate_search_term(target_project)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("maintenance/maintains/@project='{target_project}'");
         let url = build_url(
             &self.base,
@@ -7645,14 +7414,6 @@ impl<'a> ObsClient<'a> {
         // literal below (XPath has no string escape), so a quote or
         // a backslash in it would break out of the literal.
         validate_search_term(attribute)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let match_expr = format!("attribute/@name='{attribute}'");
         let url = build_url(
             &self.base,
@@ -7801,12 +7562,6 @@ impl<'a> ObsClient<'a> {
     /// request. An unknown login is an error, never an empty person.
     pub fn whois(&self, login: &str) -> Result<Person, GeectlError> {
         validate_login(login)?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading a person requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["person", login], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_person(&body).ok_or_else(|| {
@@ -7826,12 +7581,6 @@ impl<'a> ObsClient<'a> {
     /// never an empty list.
     pub fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
         validate_obs_names(&[("group", group)])?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("reading a group requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["group", group], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_group_members(&body).ok_or_else(|| {
@@ -7849,12 +7598,6 @@ impl<'a> ObsClient<'a> {
     /// `<person>` entries only, so group-mediated memberships need
     /// the group names first.
     pub fn group_list(&self) -> Result<Vec<String>, GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("listing OBS groups requires OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let url = build_url(&self.base, &["group"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         crate::obs::build::parse_directory_entry_names(&body)
@@ -8587,12 +8330,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot delete a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         self.delete_file_unchecked(project, package, filename)
     }
 
@@ -8629,14 +8366,6 @@ impl<'a> ObsClient<'a> {
             plan_bypass_suffix(bypass)
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot delete the link of a package without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         self.delete_file_unchecked(project, package, "_link")
     }
@@ -8711,12 +8440,6 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(), GeectlError> {
         if !Self::delete_project_plan(project, options, dry_run)? {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot delete a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         // The server deletes a non-empty project without complaint,
         // so the must-be-empty guard is client-side: list the
@@ -8795,14 +8518,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot restore a deleted package without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let url = build_url(
             &self.base,
             &["source", project, package],
@@ -8851,14 +8566,6 @@ impl<'a> ObsClient<'a> {
     pub fn undelete_project(&self, project: &str, dry_run: &DryRun) -> Result<(), GeectlError> {
         if !Self::undelete_project_plan(project, dry_run)? {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot restore a deleted project without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let url = build_url(&self.base, &["source", project], &[("cmd", "undelete")]);
         let body = self.http.post(&url, "", &self.credentials)?;
@@ -8957,14 +8664,6 @@ impl<'a> ObsClient<'a> {
             "aggregate-package",
             options.force,
         )?;
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot aggregate a package without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
-        }
         let source_url = build_url(
             &self.base,
             &["source", source_project, source_package, "_meta"],
@@ -9092,12 +8791,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot release a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         self.release(
             &[project, package],
             options,
@@ -9130,12 +8823,6 @@ impl<'a> ObsClient<'a> {
             release_option_suffix(options),
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot release a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         self.release(&[project], options, &format!("release project {project}"))
     }
@@ -9269,12 +8956,6 @@ impl<'a> ObsClient<'a> {
             return Ok(());
         }
         let what = Self::lock_target(project, package);
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot lock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let path: Vec<&str> = match package {
             Some(package) => vec![project, package],
             None => vec![project],
@@ -9355,12 +9036,6 @@ impl<'a> ObsClient<'a> {
             return Ok(());
         }
         let what = Self::lock_target(project, package);
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot unlock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let query: Vec<(&str, &str)> = vec![("cmd", "unlock"), ("comment", message)];
         let path: Vec<&str> = match package {
             Some(package) => vec![project, package],
@@ -9404,14 +9079,6 @@ impl<'a> ObsClient<'a> {
             add_channels_option_suffix(options)
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot add channels to {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "addchannels")];
         if options.enable_all {
@@ -9457,14 +9124,6 @@ impl<'a> ObsClient<'a> {
             "add containers to package {project}/{package}{suffix}"
         )) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "cannot add containers to package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
-                ),
-            ));
         }
         let mut query: Vec<(&str, &str)> = vec![("cmd", "addcontainers")];
         if options.extend_package_names {
@@ -9567,12 +9226,6 @@ impl<'a> ObsClient<'a> {
             .as_ref()
             .map(|t| t.expose().trim())
             .filter(|t| !t.is_empty());
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot create a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -9614,12 +9267,6 @@ impl<'a> ObsClient<'a> {
     /// a login, so a Bearer <redacted> fails closed before any request.
     /// The list carries each token's secret, like `osc token`.
     pub fn list_tokens(&self) -> Result<Vec<TokenEntry>, GeectlError> {
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot list tokens without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
-        }
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -9650,12 +9297,6 @@ impl<'a> ObsClient<'a> {
     pub fn delete_token(&self, id: u64, dry_run: &DryRun) -> Result<(), GeectlError> {
         if !Self::delete_token_plan(id, dry_run)? {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot delete a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         let Some(login) = self.credentials.username() else {
             return Err(GeectlError::new(
@@ -9744,12 +9385,6 @@ impl<'a> ObsClient<'a> {
             dry_run,
         )? {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
-            ));
         }
         // A project managed in git creates its own packages through
         // the sync: refuse to create one by hand. The project must
