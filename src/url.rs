@@ -161,8 +161,8 @@ pub(crate) use opensuse_source_validator::support::value_may_carry_credentials;
 pub(crate) use opensuse_source_validator::support::{
     after_leading_scheme, authority_has_userinfo, decode_name_spelling, is_credential_name,
     is_name_format_char, normalize_name, percent_decode, raw_authority_has_ignored_characters,
-    strip_userinfo_from_authority, text_has_credential_assignment, url_has_credential_pair,
-    url_has_nested_credential_url, url_text_has_userinfo,
+    text_has_credential_assignment, url_has_credential_pair, url_has_nested_credential_url,
+    url_text_has_userinfo,
 };
 pub use opensuse_source_validator::support::{
     redact_credentials_in_text, sanitize_authority_for_error, sanitize_url_for_display,
@@ -281,14 +281,27 @@ pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, Geect
 
 /// Strip what does not change which instance an authority names:
 /// userinfo (`user@host`) and the scheme's default port
-/// (`:443` for https, `:80` for http). A non-default port is
-/// kept — it names a different instance. An encoded userinfo
-/// (`user:pass%40host`) strips the same way: it names the same host.
+/// (`:443` for https, `:80` for http, `:22` for ssh, `:9418`
+/// for git). A non-default port is kept — it names a different
+/// instance. Only a literal `@` separates userinfo: an encoded
+/// one (`github.com%40src.opensuse.org`) is host text naming
+/// no such host, never userinfo in front of the spoofed one —
+/// unlike the error sanitizer, which over-strips encoded
+/// spellings so a credential cannot hide in one. The authority
+/// ends at the first `?` or `#`: what follows is query or
+/// fragment text, so `github.com#@src.opensuse.org` names
+/// github.com, not the instance after the fragment mark.
 pub(crate) fn normalize_authority(authority: &str, scheme: &str) -> String {
-    let hostport = strip_userinfo_from_authority(authority).unwrap_or(authority);
+    let authority = authority.split(['?', '#']).next().unwrap_or(authority);
+    let hostport = match authority.rsplit_once('@') {
+        Some((_userinfo, hostport)) => hostport,
+        None => authority,
+    };
     let default_port = match scheme {
         "https" => ":443",
         "http" => ":80",
+        "ssh" => ":22",
+        "git" => ":9418",
         _ => "",
     };
     hostport
@@ -298,7 +311,7 @@ pub(crate) fn normalize_authority(authority: &str, scheme: &str) -> String {
 }
 
 /// Normalize a repo URL the way the scmsync URL parser does, so the
-/// prefix search and the parse cannot disagree on what names a
+/// scmsync search and the parse cannot disagree on what names a
 /// repo: strip a `git+` scheme prefix, strip userinfo and the
 /// scheme's default port from the authority, strip a trailing
 /// `.git` and trailing slashes from the path. The scheme must be
@@ -1130,8 +1143,27 @@ mod tests {
         assert!(!is_bare_authority("user:MARKER%40host"));
         assert!(!is_bare_authority("user%3AMARKER%2540host"));
         assert!(is_bare_authority("api.opensuse.org"));
-        assert_eq!(normalize_authority("user:MARKER%40host", "https"), "host");
+        // An encoded @ with no literal @ is host text, not
+        // userinfo: it must not strip to the spoofed host.
+        assert_eq!(
+            normalize_authority("github.com%40src.opensuse.org", "https"),
+            "github.com%40src.opensuse.org"
+        );
+        assert_eq!(normalize_authority("user%40evil@host", "https"), "host");
+        // The authority ends at a query/fragment delimiter:
+        // what follows it is not userinfo naming another host.
+        assert_eq!(
+            normalize_authority("github.com#@src.opensuse.org", "https"),
+            "github.com"
+        );
+        assert_eq!(
+            normalize_authority("github.com?@src.opensuse.org", "https"),
+            "github.com"
+        );
         assert_eq!(normalize_authority("user@host:443", "https"), "host");
+        assert_eq!(normalize_authority("git@host:22", "ssh"), "host");
+        assert_eq!(normalize_authority("host:9418", "git"), "host");
+        assert_eq!(normalize_authority("git@host:2222", "ssh"), "host:2222");
     }
 
     #[test]
@@ -2379,7 +2411,7 @@ mod tests {
     #[test]
     fn normalize_repo_url_matches_the_parse() {
         // Every spelling the parse accepts normalises to the same
-        // repo URL the prefix search sends.
+        // repo URL the scmsync search sends.
         for spelling in [
             "https://src.opensuse.org/pool/systemd",
             "https://src.opensuse.org/pool/systemd.git",

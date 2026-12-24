@@ -283,9 +283,11 @@ pub enum GiteaCommand {
         #[arg(long = "type", value_parser = ["backlog", "in-progress", "on-hold"])]
         staging_type: String,
         /// The review state required of referenced package
-        /// pull requests: `approved` needs at least one
-        /// approval and every reviewer's latest verdict
-        /// approved; `all` takes every referenced package.
+        /// pull requests: `approved` needs each package pull
+        /// request open and not a draft, with at least one
+        /// approval recorded against its current head and
+        /// every reviewer's latest verdict such an approval;
+        /// `all` takes every referenced package.
         #[arg(long, value_parser = ["approved", "all"], default_value = "approved")]
         package_review_state: String,
         /// Only pull requests targeting this branch; repeatable.
@@ -1482,12 +1484,14 @@ fn refuse_pool_repo_delete_if_shipped(
 }
 
 /// The OBS packages synced from a Gitea repo: the two-arm
-/// discovery `resolve_forward_package` uses — the scmsync-prefix
-/// search finds packages whose meta carries `<scmsync>`, and the
-/// name search finds Factory packages, whose meta carries none —
-/// with each hit verified against its own scmsync, so a prefix
-/// collision (`foo` vs `foobar`) or a same-named repo on another
-/// host cannot implicate a package that does not sync from this
+/// discovery `resolve_forward_package` uses — the
+/// case-insensitive `contains` scmsync search finds packages
+/// whose meta carries `<scmsync>`, and the name search finds
+/// Factory packages, whose meta carries none — with each hit
+/// verified against its own scmsync, so a substring collision
+/// (the repo URL matching inside a longer stored value, `foo`
+/// inside `foobar`) or a same-named repo on another host cannot
+/// implicate a package that does not sync from this
 /// repo. Any branch counts: deleting the repo kills every branch
 /// a package tracks, so there is no branch matching here. A hit
 /// whose scmsync does not parse is skipped, not an error: it
@@ -5240,7 +5244,14 @@ mod tests {
         build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", &format!("starts-with(scmsync,'{repo_url}')"))],
+            &[
+                (
+                    "match",
+                    &format!("contains(scmsync,'{}')", repo_url.to_ascii_lowercase()),
+                ),
+                ("limit", "1000"),
+                ("offset", "0"),
+            ],
         )
     }
 
@@ -5248,7 +5259,14 @@ mod tests {
         build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", &format!("@name='{name}'"))],
+            &[
+                (
+                    "match",
+                    &format!("contains(@name,'{}')", name.to_ascii_lowercase()),
+                ),
+                ("limit", "1000"),
+                ("offset", "0"),
+            ],
         )
     }
 
@@ -5328,6 +5346,42 @@ mod tests {
             "gitea",
             bypass,
         )
+    }
+
+    #[test]
+    fn scmsync_source_discovery_folds_owner_repo_case() {
+        // The delete guard shares the forward discovery
+        // arms: a canonical `XMPP/LibStrophe` whose package
+        // is `libstrophe` and whose stored scmsync spells
+        // the owner in lower case is still found, or the
+        // guard would pass over a live source repo.
+        let http = FakeHttp::new()
+            .with_get(
+                &scmsync_search_url("https://src.opensuse.org/XMPP/LibStrophe"),
+                &search_hits(&[("network:messaging:xmpp", "libstrophe")]),
+            )
+            .with_get(&name_search_url("LibStrophe"), &search_hits(&[]))
+            .with_get(
+                &package_meta_url("network:messaging:xmpp", "libstrophe"),
+                &scmsync_meta(
+                    "network:messaging:xmpp",
+                    "libstrophe",
+                    "https://src.opensuse.org/xmpp/libstrophe#main",
+                ),
+            );
+        assert_eq!(
+            resolve_scmsync_source_packages(
+                &obs_client(&http),
+                "https://src.opensuse.org/XMPP/LibStrophe",
+                "XMPP",
+                "LibStrophe",
+            )
+            .unwrap(),
+            vec![(
+                "network:messaging:xmpp".to_string(),
+                "libstrophe".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -5673,8 +5727,8 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_source_guard_skips_prefix_collision_hits() {
-        // The prefix search matches `gitea2` too; its own scmsync
+    fn scmsync_source_guard_skips_substring_collision_hits() {
+        // The scmsync search matches `gitea2` too; its own scmsync
         // names another repo, so it is skipped, and `gitea` itself
         // is dropped, not a devel source, unmaintained.
         let http = FakeHttp::new()
@@ -5865,6 +5919,17 @@ mod tests {
         assert!(!is_production_gitea_base("https://src.opensuse.org:80"));
         assert!(!is_production_gitea_base("http://127.0.0.1:3001"));
         assert!(!is_production_gitea_base("https://example.org"));
+        // A fragment/query or encoded @ is not userinfo:
+        // the real host is the one before it.
+        assert!(!is_production_gitea_base(
+            "https://example.org#@src.opensuse.org"
+        ));
+        assert!(!is_production_gitea_base(
+            "https://example.org?@src.opensuse.org"
+        ));
+        assert!(!is_production_gitea_base(
+            "https://example.org%40src.opensuse.org"
+        ));
     }
 
     #[test]

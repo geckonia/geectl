@@ -361,10 +361,10 @@ forwards afterwards: the target package is resolved from the
 pull request's base repo and branch through its scmsync record,
 and the same hop — linkinfo, recorded devel, maintenance
 incident — files the forward from that package. The resolution
-runs two package searches per pull request (a scmsync-prefix
-search and an exact-name search), then one meta read per
-candidate package (plus one obsinfo read when its meta carries
-no scmsync); a package whose name differs
+runs two package searches per pull request (a case-insensitive
+scmsync `contains` search and an exact-name search), then one
+meta read per candidate package (plus one obsinfo read when its
+meta carries no scmsync); a package whose name differs
 from its repo name is found by neither search when its meta
 carries no scmsync, so it resolves to nothing-to-forward. A preflight
 failure — a missing OBS credential, an ambiguous or
@@ -465,8 +465,9 @@ diff). `search_packages` and
 `search_projects` match a substring against name, title, and
 description — the search is a substring match — and the term is
 non-empty and `'`-free. `search_packages_by_scmsync` matches a
-scmsync URL prefix and `search_packages_by_name` matches a
-package name exactly — the two arms the pull-request forward
+scmsync URL as a case-insensitive substring and
+`search_packages_by_name` matches a package name exactly,
+case-insensitively — the two arms the pull-request forward
 resolves a repo with — and `package_scmsync` reads the package's
 scmsync URL from its meta, falling back to its `_scmsync.obsinfo`
 when the meta carries none (the public twin reads the public

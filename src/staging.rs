@@ -28,7 +28,7 @@ use crate::gitea::{
     PrEditOptions, validate_gitea_name,
 };
 use crate::obs::DryRun;
-use crate::url::build_url;
+use crate::url::{build_url, normalize_authority};
 
 /// The label a staging project pull request carries while it
 /// waits to be grouped.
@@ -75,9 +75,11 @@ impl StagingType {
 /// package pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageReviewState {
-    /// Every referenced package pull request stands approved:
-    /// at least one approval, and no reviewer's latest verdict
-    /// is anything but an approval.
+    /// Every referenced package pull request is open and not
+    /// a draft and stands approved at its current head: at
+    /// least one approval recorded against that head, and no
+    /// reviewer's latest verdict is anything but such an
+    /// approval.
     Approved,
     /// No review filter.
     All,
@@ -272,12 +274,15 @@ pub fn remove_pr_references(body: &str, references: &[StagingPrRef], base_url: &
     out
 }
 
-/// Whether a package pull request stands approved: at least
-/// one approval, and every reviewer's latest verdict (comment
-/// and dismissed reviews aside) is an approval. A team review
-/// counts under the team's name.
-fn reviews_approved(reviews: &[GiteaReview]) -> bool {
-    let mut latest: BTreeMap<String, &str> = BTreeMap::new();
+/// Whether a package pull request stands approved at
+/// `head_sha`: at least one approval, and every reviewer's
+/// latest verdict (comment and dismissed reviews aside) is
+/// an approval recorded against that head. A stale approval
+/// approves a head that no longer stands, and an unpinned
+/// one approves no head that can be named: neither is
+/// current. A team review counts under the team's name.
+fn reviews_approved(reviews: &[GiteaReview], head_sha: &str) -> bool {
+    let mut latest: BTreeMap<String, (&str, Option<&str>)> = BTreeMap::new();
     for review in reviews {
         if review.dismissed || review.state == "COMMENT" {
             continue;
@@ -287,9 +292,13 @@ fn reviews_approved(reviews: &[GiteaReview]) -> bool {
             (None, Some(team)) => format!("team:{}", team.name.to_ascii_lowercase()),
             (None, None) => continue,
         };
-        latest.insert(who, review.state.as_str());
+        latest.insert(who, (review.state.as_str(), review.commit_id.as_deref()));
     }
-    !latest.is_empty() && latest.values().all(|state| *state == "APPROVED")
+    !latest.is_empty()
+        && latest.values().all(|(state, commit_id)| {
+            *state == "APPROVED"
+                && commit_id.is_some_and(|commit| commit.eq_ignore_ascii_case(head_sha))
+        })
 }
 
 /// The title a group gets when none is named: the referenced
@@ -618,6 +627,13 @@ fn base_coords(
             ),
         )
     })?;
+    // The coords ride into clone URLs and fetch/push
+    // refspecs: a base repo that is not one owner/repo pair,
+    // or a base branch carrying refspec syntax, refuses here
+    // rather than at the git command that would read it.
+    validate_gitea_name(owner, "base owner")?;
+    validate_gitea_name(name, "base repo")?;
+    validate_git_branch_name(&pr.base.branch)?;
     Ok((owner.to_string(), name.to_string(), pr.base.branch.clone()))
 }
 
@@ -702,8 +718,21 @@ impl GiteaClient<'_> {
             if options.package_review_state == PackageReviewState::Approved {
                 let mut approved = true;
                 for package in &references {
+                    // The approval must pin the package's
+                    // current head, so the package pull
+                    // request itself is read for that head —
+                    // and for its lifecycle: an approval on a
+                    // closed, merged, or draft package pull
+                    // request is stale like one on a moved
+                    // head, because that pull request can no
+                    // longer land as approved.
+                    let package_pr = self.pr_get(&package.owner, &package.repo, package.number)?;
+                    if package_pr.state != "open" || package_pr.draft || package_pr.merged {
+                        approved = false;
+                        break;
+                    }
                     let reviews = self.pr_reviews(&package.owner, &package.repo, package.number)?;
-                    if !reviews_approved(&reviews) {
+                    if !reviews_approved(&reviews, &package_pr.head.sha) {
                         approved = false;
                         break;
                     }
@@ -1233,6 +1262,8 @@ impl GiteaClient<'_> {
         branch: &str,
         target_branch: &str,
     ) -> Result<(), GeectlError> {
+        validate_git_branch_name(branch)?;
+        validate_git_branch_name(target_branch)?;
         let live = DryRun::new(false);
         match self.branch_get(target_owner, target_repo, branch) {
             Ok(existing) => {
@@ -1304,6 +1335,9 @@ impl GiteaClient<'_> {
         branch: &str,
         force: bool,
     ) -> Result<(), GeectlError> {
+        // Both branches are interpolated into refspecs below.
+        validate_git_branch_name(branch)?;
+        validate_git_branch_name(target_branch)?;
         let scratch = crate::env::scratch_dir_with_prefix("geectl-staging-").map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -1662,7 +1696,9 @@ impl GiteaClient<'_> {
             // with no body reference naming them.
             let slots: Vec<&Submodule> = submodules
                 .iter()
-                .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+                .filter(|submodule| {
+                    submodule_matches(submodule, target_ref, reference, self.base_url())
+                })
                 .collect();
             // A path another package's slot shares cannot
             // be dropped or reverted without orphaning that
@@ -1670,7 +1706,7 @@ impl GiteaClient<'_> {
             for slot in &slots {
                 if let Some(other) = submodules.iter().find(|submodule| {
                     submodule.path == slot.path
-                        && !submodule_matches(submodule, target_ref, reference)
+                        && !submodule_matches(submodule, target_ref, reference, self.base_url())
                 }) {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
@@ -1685,7 +1721,15 @@ impl GiteaClient<'_> {
             match slots.is_empty() {
                 false if body_names_it => plan.push((reference, slots)),
                 _ => {
-                    if verified_removal_commit(&dir, &base_sha, target_ref, reference)?.is_none() {
+                    if verified_removal_commit(
+                        &dir,
+                        &base_sha,
+                        target_ref,
+                        reference,
+                        self.base_url(),
+                    )?
+                    .is_none()
+                    {
                         return Err(if body_names_it {
                             GeectlError::new(
                                 ErrorKind::InvalidInput,
@@ -1741,7 +1785,11 @@ impl GiteaClient<'_> {
                             remove_gitmodules_section(&dir, &submodule.name)?;
                         } else {
                             removed_paths.push(&submodule.path);
-                            git(&dir, "rm", &["--", &submodule.path])?;
+                            // The path is one tree entry, not
+                            // a pathspec: glob and magic
+                            // characters in it match literally.
+                            let literal = format!(":(literal){}", submodule.path);
+                            git(&dir, "rm", &["--", &literal])?;
                             // `git rm` drops one .gitmodules
                             // section for the path; drop this
                             // slot's own as well when it is not
@@ -1829,13 +1877,15 @@ pub(crate) struct Submodule {
 
 /// Whether `submodule` is the submodule of the package
 /// `reference` names, judged by the owner/repo its URL
-/// resolves to.
+/// resolves to on the configured instance (`base_url`): the
+/// same owner/repo on another host is another package.
 fn submodule_matches(
     submodule: &Submodule,
     target_ref: &StagingPrRef,
     reference: &StagingPrRef,
+    base_url: &str,
 ) -> bool {
-    submodule_owner_repo(&submodule.url, target_ref).is_some_and(|(owner, repo)| {
+    submodule_owner_repo(&submodule.url, target_ref, base_url).is_some_and(|(owner, repo)| {
         owner.eq_ignore_ascii_case(&reference.owner) && repo.eq_ignore_ascii_case(&reference.repo)
     })
 }
@@ -2002,7 +2052,9 @@ fn read_submodules_at(dir: &Path, rev: &str) -> Result<Vec<Submodule>, GeectlErr
 }
 
 /// Parse `git config --list --null` output over a
-/// `.gitmodules` file into its submodules. A section
+/// `.gitmodules` file into its submodules. A path that is
+/// not a plain relative tree path refuses (see
+/// `validate_submodule_path`). A section
 /// carrying no complete slot refuses — a path without a
 /// URL, a URL without a path, branch or extra keys
 /// alone, a valueless key, an empty path or URL: it
@@ -2062,6 +2114,9 @@ fn parse_submodules(list: &str) -> Result<Vec<Submodule>, GeectlError> {
         if value.is_empty() && !key.ends_with(".branch") {
             return Err(incomplete(name));
         }
+        if key.ends_with(".path") {
+            validate_submodule_path(name, value)?;
+        }
         if map.insert(name.to_string(), value.to_string()).is_some() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -2104,6 +2159,7 @@ fn verified_removal_commit(
     base_sha: &str,
     target_ref: &StagingPrRef,
     reference: &StagingPrRef,
+    base_url: &str,
 ) -> Result<Option<String>, GeectlError> {
     let range = format!("{base_sha}..HEAD");
     let log = git(dir, "log", &["--format=%H%x00%s", &range])?;
@@ -2128,7 +2184,7 @@ fn verified_removal_commit(
         let parent_submodules = read_submodules_at(dir, &parent)?;
         let removed: Vec<&Submodule> = parent_submodules
             .iter()
-            .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+            .filter(|submodule| submodule_matches(submodule, target_ref, reference, base_url))
             .collect();
         if removed.is_empty() {
             return Ok(None);
@@ -2151,7 +2207,7 @@ fn verified_removal_commit(
         // the head: dropping the shared gitlink orphans
         // it, which the removal plan refuses outright.
         for other in parent_submodules.iter().filter(|other| {
-            !submodule_matches(other, target_ref, reference)
+            !submodule_matches(other, target_ref, reference, base_url)
                 && removed.iter().any(|slot| slot.path == other.path)
         }) {
             for rev in [sha, "HEAD"] {
@@ -2184,7 +2240,7 @@ fn verified_removal_commit(
         for rev in [sha, "HEAD"] {
             for submodule in read_submodules_at(dir, rev)?
                 .iter()
-                .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+                .filter(|submodule| submodule_matches(submodule, target_ref, reference, base_url))
             {
                 if section_beyond_base(submodule) {
                     return Ok(None);
@@ -2194,7 +2250,7 @@ fn verified_removal_commit(
         let head_submodules = read_submodules_at(dir, "HEAD")?;
         for submodule in head_submodules
             .iter()
-            .filter(|submodule| submodule_matches(submodule, target_ref, reference))
+            .filter(|submodule| submodule_matches(submodule, target_ref, reference, base_url))
         {
             if !stands_removed("HEAD", &submodule.path)? {
                 return Ok(None);
@@ -2205,15 +2261,68 @@ fn verified_removal_commit(
     Ok(None)
 }
 
-/// The owner/repo a submodule URL names, relative to the
-/// project repo the `.gitmodules` lives in. Relative URLs
-/// (`../../owner/repo`) resolve against the project repo's
-/// owner/repo path; absolute URLs name their last two path
-/// segments. `None` when the URL names no owner/repo pair.
-fn submodule_owner_repo(url: &str, project: &StagingPrRef) -> Option<(String, String)> {
+/// A submodule path must be a plain relative tree path:
+/// no leading `/`, no empty, `.`, or `..` component, and no
+/// control character. Anything else names no slot a removal
+/// could judge — it would ride into git as a pathspec or a
+/// cacheinfo path escaping the tree — so it refuses at the
+/// parse, whichever `.gitmodules` carries it. Glob and
+/// pathspec-magic characters are plain path characters:
+/// the git commands that take the path pass it literally.
+fn validate_submodule_path(name: &str, path: &str) -> Result<(), GeectlError> {
+    let plain = !path.is_empty()
+        && !path.chars().any(|c| c.is_control())
+        && path
+            .split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..");
+    if plain {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid .gitmodules entry submodule.{name}: path {path:?} is not a plain relative path"
+            ),
+        ))
+    }
+}
+
+/// The owner/repo a submodule URL names on the configured
+/// instance (`base_url`), relative to the project repo the
+/// `.gitmodules` lives in. Relative URLs (`../../owner/repo`)
+/// resolve against the project repo's owner/repo path on
+/// this instance. An absolute URL names a package here only
+/// when its authority is the configured authority — userinfo
+/// and the scheme's default port aside — so the same
+/// owner/repo on another host is another package, never
+/// this one. The scp-like form (`git@host:owner/repo`) names
+/// a host only, so it matches only when the configured
+/// authority carries no non-default port for it to miss. A
+/// bare `owner/repo`
+/// names no instance at all and resolves to nothing.
+/// `None` when the URL names no owner/repo pair here.
+fn submodule_owner_repo(
+    url: &str,
+    project: &StagingPrRef,
+    base_url: &str,
+) -> Option<(String, String)> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
-    if url.starts_with('.') {
+    let pair = |owner: &str, repo: &str| -> Option<(String, String)> {
+        validate_gitea_name(owner, "owner").ok()?;
+        validate_gitea_name(repo, "repo").ok()?;
+        Some((owner.to_string(), repo.to_string()))
+    };
+    let path_pair = |path: &str| -> Option<(String, String)> {
+        let mut parts = path.trim_start_matches('/').split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        pair(owner, repo)
+    };
+    if url.starts_with("./") || url.starts_with("../") {
         // Relative to the project repo: start from its
         // owner/repo segments and apply the relative path.
         let mut segments: Vec<&str> = vec![&project.owner, &project.repo];
@@ -2229,43 +2338,104 @@ fn submodule_owner_repo(url: &str, project: &StagingPrRef) -> Option<(String, St
         if segments.len() != 2 {
             return None;
         }
-        return Some((segments[0].to_string(), segments[1].to_string()));
+        return pair(segments[0], segments[1]);
     }
-    // Absolute: strip the scheme and authority, or the
-    // scp-like `git@host:` prefix, then take owner/repo.
-    let path = if let Some(rest) = url.split_once("://").map(|(_, rest)| rest) {
-        rest.split_once('/').map(|(_, path)| path)?
-    } else if let Some((_, path)) = url.split_once(':') {
-        path
-    } else {
-        url
+    // The configured authority, normalised the same way the
+    // candidate's is: userinfo and the default port do not
+    // name another instance, a non-default port does.
+    let (base_scheme, base_authority) = match base_url.trim_end_matches('/').split_once("://") {
+        Some((scheme, rest)) => (
+            scheme.to_ascii_lowercase(),
+            rest.split('/').next().unwrap_or(""),
+        ),
+        None => (String::new(), base_url.trim_end_matches('/')),
     };
-    let mut parts = path.trim_matches('/').split('/');
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+    let expected = normalize_authority(base_authority, &base_scheme);
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        let scheme = scheme.strip_prefix("git+").unwrap_or(&scheme);
+        if !matches!(scheme, "http" | "https" | "git" | "ssh") {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        // A `?` or `#` before the slash ends the authority:
+        // the text after it is query/fragment, not userinfo
+        // or path, so `github.com#@src.opensuse.org/...`
+        // and `src.opensuse.org#frag/...` name no package
+        // here however the pieces line up.
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\' || c == '?' || c == '#')
+        {
+            return None;
+        }
+        if !normalize_authority(authority, scheme).eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        return path_pair(path);
+    }
+    // The scp-like form: `[user@]host:path`. A colon after a
+    // slash is path text, not this form. It names a host
+    // only, so a configured authority carrying a
+    // non-default port — a different instance on the same
+    // host, which the absolute forms must spell — is never
+    // matched by it.
+    let expected_has_port = match expected.strip_prefix('[') {
+        Some(bracketed) => bracketed
+            .split_once(']')
+            .is_some_and(|(_inside, rest)| rest.starts_with(':')),
+        None => expected.contains(':'),
+    };
+    if expected_has_port {
         return None;
     }
-    Some((owner.to_string(), repo.to_string()))
+    let (host, path) = url.split_once(':')?;
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let expected_host = match expected.strip_prefix('[') {
+        Some(bracketed) => bracketed
+            .split_once(']')
+            .map_or(expected.as_str(), |(inside, _)| inside),
+        None => expected.split(':').next().unwrap_or(""),
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|bracketed| bracketed.strip_suffix(']'))
+        .unwrap_or(host);
+    if !host.eq_ignore_ascii_case(expected_host) {
+        return None;
+    }
+    path_pair(path)
 }
 
 /// The submodule commit the tree at `rev` records at
-/// `path`, when it carries a gitlink there.
+/// `path`, when it carries a gitlink there. The path goes
+/// to `ls-tree` as a `:(literal)` pathspec — glob and magic
+/// characters in it match that one entry — and the returned
+/// entry's path must be the probed path exactly, so a
+/// directory prefix listing its children never stands in
+/// for the slot. `-z` carries the name raw, unquoted.
 fn gitlink_at(dir: &Path, rev: &str, path: &str) -> Result<Option<String>, GeectlError> {
-    let out = git(dir, "ls-tree", &[rev, "--", path])?;
-    let Some(line) = out.lines().next() else {
-        return Ok(None);
-    };
-    // `<mode> <type> <sha>\t<path>`
-    let mut fields = line.split_whitespace();
-    let mode = fields.next().unwrap_or("");
-    let _kind = fields.next().unwrap_or("");
-    let sha = fields.next().unwrap_or("");
-    if mode == "160000" && !sha.is_empty() {
-        Ok(Some(sha.to_string()))
-    } else {
-        Ok(None)
+    let literal = format!(":(literal){path}");
+    let out = git(dir, "ls-tree", &["-z", rev, "--", &literal])?;
+    for entry in out.split('\0').filter(|entry| !entry.is_empty()) {
+        // `<mode> <type> <sha>\t<path>`
+        let Some((meta, name)) = entry.split_once('\t') else {
+            continue;
+        };
+        if name != path {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let _kind = fields.next().unwrap_or("");
+        let sha = fields.next().unwrap_or("");
+        return Ok((mode == "160000" && !sha.is_empty()).then(|| sha.to_string()));
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -2359,6 +2529,7 @@ mod tests {
 
     #[test]
     fn reviews_approved_needs_latest_verdicts_approved() {
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let review = |login: &str, state: &str| GiteaReview {
             id: None,
             user: Some(GiteaOwner {
@@ -2367,27 +2538,52 @@ mod tests {
             team: None,
             state: state.to_string(),
             body: None,
-            commit_id: None,
+            commit_id: Some(head.to_string()),
             dismissed: false,
             submitted_at: None,
         };
-        assert!(!reviews_approved(&[]));
-        assert!(reviews_approved(&[review("alice", "APPROVED")]));
-        assert!(!reviews_approved(&[
-            review("alice", "APPROVED"),
-            review("bob", "REQUEST_CHANGES"),
-        ]));
+        assert!(!reviews_approved(&[], head));
+        assert!(reviews_approved(&[review("alice", "APPROVED")], head));
+        assert!(!reviews_approved(
+            &[
+                review("alice", "APPROVED"),
+                review("bob", "REQUEST_CHANGES"),
+            ],
+            head
+        ));
         // The latest verdict per reviewer decides.
-        assert!(reviews_approved(&[
-            review("alice", "REQUEST_CHANGES"),
-            review("alice", "APPROVED"),
-        ]));
-        assert!(!reviews_approved(&[review("alice", "REQUEST_REVIEW")]));
+        assert!(reviews_approved(
+            &[
+                review("alice", "REQUEST_CHANGES"),
+                review("alice", "APPROVED"),
+            ],
+            head
+        ));
+        assert!(!reviews_approved(
+            &[review("alice", "REQUEST_REVIEW")],
+            head
+        ));
         // Comments do not block.
-        assert!(reviews_approved(&[
-            review("alice", "APPROVED"),
-            review("bob", "COMMENT"),
-        ]));
+        assert!(reviews_approved(
+            &[review("alice", "APPROVED"), review("bob", "COMMENT")],
+            head
+        ));
+        // A stale approval, and an unpinned one, are not
+        // approval of the current head.
+        let mut stale = review("alice", "APPROVED");
+        stale.commit_id = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        assert!(!reviews_approved(&[stale], head));
+        let mut unpinned = review("alice", "APPROVED");
+        unpinned.commit_id = None;
+        assert!(!reviews_approved(&[unpinned], head));
+        // One reviewer's stale approval beside another's
+        // current one is not approval at the head either.
+        let mut stale = review("bob", "APPROVED");
+        stale.commit_id = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        assert!(!reviews_approved(
+            &[review("alice", "APPROVED"), stale],
+            head
+        ));
     }
 
     #[test]
@@ -2412,27 +2608,496 @@ mod tests {
     fn submodule_owner_repo_resolves_relative_and_absolute() {
         let project = StagingPrRef::parse("openSUSE/Factory#1").unwrap();
         assert_eq!(
-            submodule_owner_repo("../../pool/systemd", &project),
+            submodule_owner_repo("../../pool/systemd", &project, BASE),
             Some(("pool".to_string(), "systemd".to_string()))
         );
         assert_eq!(
-            submodule_owner_repo("../../pool/systemd.git", &project),
+            submodule_owner_repo("../../pool/systemd.git", &project, BASE),
             Some(("pool".to_string(), "systemd".to_string()))
         );
         assert_eq!(
-            submodule_owner_repo("https://src.opensuse.org/pool/vim.git", &project),
+            submodule_owner_repo("https://src.opensuse.org/pool/vim.git", &project, BASE),
             Some(("pool".to_string(), "vim".to_string()))
         );
         assert_eq!(
-            submodule_owner_repo("git@src.opensuse.org:pool/emacs.git", &project),
+            submodule_owner_repo("git@src.opensuse.org:pool/emacs.git", &project, BASE),
             Some(("pool".to_string(), "emacs".to_string()))
         );
         assert_eq!(
-            submodule_owner_repo("../vim", &project),
+            submodule_owner_repo("../vim", &project, BASE),
             Some(("openSUSE".to_string(), "vim".to_string()))
         );
-        assert_eq!(submodule_owner_repo("../../pool", &project), None);
-        assert_eq!(submodule_owner_repo("../../../pool/vim", &project), None);
+        assert_eq!(submodule_owner_repo("../../pool", &project, BASE), None);
+        assert_eq!(
+            submodule_owner_repo("../../../pool/vim", &project, BASE),
+            None
+        );
+        // The authority decides: the same owner/repo on
+        // another host, a non-default port, or a userinfo
+        // spoof naming this host before another, is not a
+        // package on this instance. The default port, the
+        // ssh and git transports, and host case do not name
+        // another instance.
+        for url in [
+            "https://github.com/pool/systemd",
+            "https://src.opensuse.org:8443/pool/systemd",
+            "https://src.opensuse.org@github.com/pool/systemd",
+            // A query/fragment or an encoded @ before the
+            // slash is not userinfo: the real host is
+            // github.com (or the invalid encoded host), and
+            // the path after it is query/fragment text.
+            "https://github.com#@src.opensuse.org/pool/systemd",
+            "https://github.com?@src.opensuse.org/pool/systemd",
+            "https://github.com%40src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org#frag/pool/systemd",
+            "https://src.opensuse.org?x/pool/systemd",
+            "git@github.com:pool/systemd.git",
+            "ssh://git@github.com/pool/systemd",
+            "pool/systemd",
+            "/pool/systemd",
+        ] {
+            assert_eq!(submodule_owner_repo(url, &project, BASE), None, "{url}");
+        }
+        for url in [
+            "https://src.opensuse.org:443/pool/systemd",
+            "https://SRC.OPENSUSE.ORG/pool/systemd",
+            "ssh://git@src.opensuse.org/pool/systemd",
+            "ssh://git@src.opensuse.org:22/pool/systemd",
+            "git://src.opensuse.org/pool/systemd",
+        ] {
+            assert_eq!(
+                submodule_owner_repo(url, &project, BASE),
+                Some(("pool".to_string(), "systemd".to_string())),
+                "{url}"
+            );
+        }
+        // A non-default configured port names a different
+        // instance: the port-less scp-like form cannot name
+        // it, like the absolute forms above. The default
+        // port spelled out still matches.
+        assert_eq!(
+            submodule_owner_repo(
+                "git@src.opensuse.org:pool/systemd.git",
+                &project,
+                "https://src.opensuse.org:8443",
+            ),
+            None
+        );
+        assert_eq!(
+            submodule_owner_repo(
+                "git@localhost:pool/systemd.git",
+                &project,
+                "http://localhost:3001",
+            ),
+            None
+        );
+        assert_eq!(
+            submodule_owner_repo(
+                "git@src.opensuse.org:pool/systemd.git",
+                &project,
+                "https://src.opensuse.org:443",
+            ),
+            Some(("pool".to_string(), "systemd".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_submodules_refuses_paths_that_are_not_plain_relative() {
+        // A submodule path is a tree path: absolute, escaping,
+        // or non-normalised spellings name no slot a removal
+        // could judge, so they refuse instead of riding into
+        // git as a pathspec or a cacheinfo path.
+        for path in [
+            "/systemd",
+            "../systemd",
+            "pool/../systemd",
+            "./systemd",
+            "pool/./systemd",
+            "pool//systemd",
+            "systemd/",
+            ".",
+            "..",
+        ] {
+            let list = format!(
+                "submodule.systemd.path\n{path}\0submodule.systemd.url\n../../pool/systemd\0"
+            );
+            let err = parse_submodules(&list).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "path {path:?}");
+        }
+        // Glob and pathspec-magic characters are plain path
+        // characters once the path itself is relative.
+        for path in ["*", ":(exclude)vim", "pool/systemd"] {
+            let list = format!(
+                "submodule.systemd.path\n{path}\0submodule.systemd.url\n../../pool/systemd\0"
+            );
+            assert_eq!(parse_submodules(&list).unwrap()[0].path, path);
+        }
+    }
+
+    #[test]
+    fn submodule_matches_refuses_the_same_owner_repo_on_another_host() {
+        // The package identity is the configured instance's
+        // owner/repo: the same owner/repo on another host is
+        // another package, not this pull request's submodule.
+        let target = StagingPrRef::parse("openSUSE/Factory#9").unwrap();
+        let reference = StagingPrRef::parse("pool/systemd#12").unwrap();
+        let slot = |url: &str| Submodule {
+            name: "systemd".to_string(),
+            path: "systemd".to_string(),
+            url: url.to_string(),
+            branch: None,
+        };
+        assert!(!submodule_matches(
+            &slot("https://github.com/pool/systemd"),
+            &target,
+            &reference,
+            BASE
+        ));
+        assert!(!submodule_matches(
+            &slot("git@github.com:pool/systemd.git"),
+            &target,
+            &reference,
+            BASE
+        ));
+        assert!(!submodule_matches(
+            &slot("pool/systemd"),
+            &target,
+            &reference,
+            BASE
+        ));
+        assert!(submodule_matches(
+            &slot("https://src.opensuse.org/pool/systemd"),
+            &target,
+            &reference,
+            BASE
+        ));
+        assert!(submodule_matches(
+            &slot("../../pool/systemd"),
+            &target,
+            &reference,
+            BASE
+        ));
+    }
+
+    #[test]
+    fn base_coords_refuses_an_invalid_base_branch_or_repo() {
+        // The base branch is interpolated into fetch and push
+        // refspecs: a server-supplied branch carrying refspec
+        // syntax refuses before any git command reads it, as
+        // does a base repo that is not one owner/repo pair.
+        let reference = StagingPrRef::parse("openSUSE/Factory#9").unwrap();
+        let mut pr: GiteaPullRequest = serde_json::from_str(&pr_json(9, "", &[], "alice")).unwrap();
+        pr.base.branch = "factory:refs/heads/evil".to_string();
+        let err = base_coords(&pr, &reference).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let mut pr: GiteaPullRequest = serde_json::from_str(&pr_json(9, "", &[], "alice")).unwrap();
+        pr.base.repo.as_mut().unwrap().full_name = "openSUSE/Factory/extra".to_string();
+        assert!(base_coords(&pr, &reference).is_err());
+    }
+
+    /// One literal-path case for `gitlink_at`: the probed
+    /// path and a sibling entry standing beside it, whose
+    /// gitlink must not stand in for the probed one.
+    fn gitlink_at_literal_case(path: &str, sibling: &str) {
+        let dir = TestTempDir::new("staging-gitlink-literal");
+        git(&dir.0, "init", &["-q", "-b", "main"]).unwrap();
+        git(&dir.0, "config", &["user.name", "geectl"]).unwrap();
+        git(&dir.0, "config", &["user.email", "geectl@localhost"]).unwrap();
+        for (entry, sha) in [
+            (path, "1111111111111111111111111111111111111111"),
+            (sibling, "2222222222222222222222222222222222222222"),
+        ] {
+            let cacheinfo = format!("160000,{sha},{entry}");
+            git(
+                &dir.0,
+                "update-index",
+                &["--add", "--cacheinfo", &cacheinfo],
+            )
+            .unwrap();
+        }
+        git(&dir.0, "commit", &["-q", "-m", "gitlinks"]).unwrap();
+        assert_eq!(
+            gitlink_at(&dir.0, "HEAD", path).unwrap().as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            gitlink_at(&dir.0, "HEAD", sibling).unwrap().as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+        assert_eq!(gitlink_at(&dir.0, "HEAD", "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn gitlink_at_matches_the_path_literally() {
+        // A submodule path holding glob characters names
+        // that one tree entry: `[a]aa` reads its own
+        // gitlink, not its `aaa` sibling's. Brackets are
+        // the glob characters a Windows tree can carry;
+        // `*` and `?` name no NTFS file, and git refuses
+        // them in the index there.
+        gitlink_at_literal_case("[a]aa", "aaa");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gitlink_at_matches_pathspec_magic_literally() {
+        // A submodule path holding pathspec magic names that
+        // one tree entry: `:(exclude)aaa` must read its own
+        // gitlink; handed to `ls-tree` bare, the magic is
+        // parsed as pathspec syntax and refused.
+        // The colon names no NTFS file, so the case is
+        // unix-only; the literal pathspec itself is
+        // platform-independent.
+        gitlink_at_literal_case(":(exclude)aaa", "bbb");
+    }
+
+    #[test]
+    fn staging_search_approved_requires_an_approval_pinned_to_the_head() {
+        // Only the package whose approval records its current
+        // head selects: a stale approval and an unpinned one
+        // are not approval of the head that would be staged.
+        let labels = r#"[{"id": 11, "name": "staging/Backlog"}]"#;
+        let list = format!(
+            "[{}, {}, {}]",
+            pr_json(1, "PR: pool/systemd#12", &[STAGING_BACKLOG_LABEL], "alice"),
+            pr_json(2, "PR: pool/vim#3", &[STAGING_BACKLOG_LABEL], "alice"),
+            pr_json(3, "PR: pool/emacs#7", &[STAGING_BACKLOG_LABEL], "alice"),
+        );
+        let head = |number: u64, sha: &str| {
+            pr_json(number, "", &[], "alice")
+                .replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sha)
+        };
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/labels?page=1&limit=50",
+                labels,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls?state=open&labels=11&page=1&limit=50",
+                &list,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12",
+                &head(12, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12/reviews?page=1&limit=50",
+                r#"[{"id": 1, "user": {"login": "bob"}, "state": "APPROVED", "body": "", "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dismissed": false}]"#,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3",
+                &head(3, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3/reviews?page=1&limit=50",
+                r#"[{"id": 2, "user": {"login": "bob"}, "state": "APPROVED", "body": "", "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dismissed": false}]"#,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/emacs/pulls/7",
+                &head(7, "cccccccccccccccccccccccccccccccccccccccc"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/emacs/pulls/7/reviews?page=1&limit=50",
+                r#"[{"id": 3, "user": {"login": "bob"}, "state": "APPROVED", "body": "", "dismissed": false}]"#,
+            );
+        let result = client(&http)
+            .staging_search(
+                "openSUSE",
+                "Factory",
+                &StagingSearchOptions {
+                    staging_type: StagingType::Backlog,
+                    package_review_state: PackageReviewState::Approved,
+                    target_branches: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            result
+                .entries
+                .iter()
+                .map(|entry| entry.pr.number)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "only the head-pinned approval selects"
+        );
+    }
+
+    #[test]
+    fn staging_search_approved_skips_closed_merged_and_draft_packages() {
+        // An approval pinning the head of a package pull
+        // request that can no longer land — closed
+        // unmerged, merged, or draft — is stale like an
+        // approval on a moved head: only the open,
+        // non-draft package selects its staging PR.
+        let labels = r#"[{"id": 11, "name": "staging/Backlog"}]"#;
+        let list = format!(
+            "[{}, {}, {}, {}]",
+            pr_json(1, "PR: pool/systemd#12", &[STAGING_BACKLOG_LABEL], "alice"),
+            pr_json(2, "PR: pool/vim#3", &[STAGING_BACKLOG_LABEL], "alice"),
+            pr_json(3, "PR: pool/emacs#7", &[STAGING_BACKLOG_LABEL], "alice"),
+            pr_json(4, "PR: pool/zsh#9", &[STAGING_BACKLOG_LABEL], "alice"),
+        );
+        let approved = |id: u64| {
+            format!(
+                r#"[{{"id": {id}, "user": {{"login": "bob"}}, "state": "APPROVED", "body": "", "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dismissed": false}}]"#
+            )
+        };
+        let closed =
+            pr_json(3, "", &[], "alice").replace(r#""state": "open""#, r#""state": "closed""#);
+        let merged = pr_json(7, "", &[], "alice")
+            .replace(r#""state": "open""#, r#""state": "closed""#)
+            .replace(r#""merged": false"#, r#""merged": true"#);
+        let draft = pr_json(9, "", &[], "alice").replace(r#""draft": false"#, r#""draft": true"#);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/labels?page=1&limit=50",
+                labels,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/pulls?state=open&labels=11&page=1&limit=50",
+                &list,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12",
+                &pr_json(12, "", &[], "alice"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12/reviews?page=1&limit=50",
+                &approved(1),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3",
+                &closed,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3/reviews?page=1&limit=50",
+                &approved(2),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/emacs/pulls/7",
+                &merged,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/emacs/pulls/7/reviews?page=1&limit=50",
+                &approved(3),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/zsh/pulls/9",
+                &draft,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/zsh/pulls/9/reviews?page=1&limit=50",
+                &approved(4),
+            );
+        let result = client(&http)
+            .staging_search(
+                "openSUSE",
+                "Factory",
+                &StagingSearchOptions {
+                    staging_type: StagingType::Backlog,
+                    package_review_state: PackageReviewState::Approved,
+                    target_branches: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            result
+                .entries
+                .iter()
+                .map(|entry| entry.pr.number)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "only the open non-draft approved package selects"
+        );
+    }
+
+    #[test]
+    fn staging_remove_refuses_a_submodule_on_another_host() {
+        // A slot whose URL names the same owner/repo on
+        // another host is not the package's submodule on this
+        // instance: the removal refuses and pushes nothing.
+        let fixture = staging_remove_fixture_named_slots(
+            &[("systemd", "systemd", "https://github.com/pool/systemd")],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch_error(&fixture.target_url(), ErrorKind::ServerError);
+        let options = remove_options(&["pool/systemd#12"], false);
+        let err = client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unable to find a submodule"),
+            "error: {err}"
+        );
+        assert_eq!(fixture.head_branch_sha(), fixture.initial_head);
+    }
+
+    /// One literal-path removal case: the removed slot
+    /// stands at `path`, a second package's slot at
+    /// `sibling`, the entry a non-literal pathspec for
+    /// `path` would select. Removing the first must leave
+    /// the sibling standing.
+    fn staging_remove_literal_path_case(path: &str, sibling: &str) {
+        let fixture = staging_remove_fixture_named_slots(
+            &[("systemd", path, "systemd"), ("vim", sibling, "vim")],
+            &[],
+        );
+        let body = "PR: pool/systemd#12\nPR: pool/vim#3";
+        let target = target_pr_json(body, &fixture.initial_head, &fixture.base_sha);
+        let package = pr_json(12, "", &[], "alice");
+        let http = FakeHttp::new()
+            .with_get(&fixture.target_url(), &target)
+            .with_get(&fixture.package_url("systemd", 12), &package)
+            .with_patch_error(&fixture.target_url(), ErrorKind::ServerError);
+        let options = remove_options(&["pool/systemd#12"], false);
+        client_at(&http, &fixture.base_url)
+            .staging_remove(&options, &DryRun::new(false))
+            .unwrap_err();
+        let tree = git(
+            &fixture.head_repo,
+            "ls-tree",
+            &["-r", "refs/heads/for/factory/group-1"],
+        )
+        .unwrap();
+        assert!(
+            tree.lines()
+                .any(|line| line.ends_with(&format!("\t{sibling}"))),
+            "the sibling gitlink stands; tree: {tree}"
+        );
+        assert!(
+            !tree
+                .lines()
+                .any(|line| line.ends_with(&format!("\t{path}"))),
+            "the literal-path gitlink is gone; tree: {tree}"
+        );
+    }
+
+    #[test]
+    fn staging_remove_literal_glob_path_removes_only_that_slot() {
+        // The removed slot stands at `systemd[1]`: removing
+        // it must not take the `systemd1` entry the glob
+        // would match with it. Brackets are the glob
+        // characters a Windows tree can carry; `*` and `?`
+        // name no NTFS file, and git refuses them in the
+        // index there.
+        staging_remove_literal_path_case("systemd[1]", "systemd1");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staging_remove_star_path_removes_only_that_slot() {
+        // The removed slot stands at the path `*`: removing
+        // it must not take every other entry the glob would
+        // match with it. The star names no NTFS file, so
+        // the case is unix-only; the literal pathspec itself
+        // is platform-independent.
+        staging_remove_literal_path_case("*", "vim");
     }
 
     #[test]
@@ -2455,8 +3120,16 @@ mod tests {
                 &list,
             )
             .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12",
+                &pr_json(12, "", &[], "alice"),
+            )
+            .with_get(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/pulls/12/reviews?page=1&limit=50",
-                r#"[{"id": 1, "user": {"login": "bob"}, "state": "APPROVED", "body": "", "dismissed": false}]"#,
+                r#"[{"id": 1, "user": {"login": "bob"}, "state": "APPROVED", "body": "", "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dismissed": false}]"#,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3",
+                &pr_json(3, "", &[], "alice"),
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/pool/vim/pulls/3/reviews?page=1&limit=50",
@@ -3066,9 +3739,15 @@ PR: pool/systemd#12",
             slots
                 .iter()
                 .map(|(name, path, package)| {
-                    format!(
-                        "[submodule \"{name}\"]\n\tpath = {path}\n\turl = ../../pool/{package}\n"
-                    )
+                    // A package value carrying a URL stands
+                    // verbatim; a bare package name is the
+                    // relative pool URL the project records.
+                    let url = if package.contains("://") {
+                        (*package).to_string()
+                    } else {
+                        format!("../../pool/{package}")
+                    };
+                    format!("[submodule \"{name}\"]\n\tpath = {path}\n\turl = {url}\n")
                 })
                 .collect()
         }

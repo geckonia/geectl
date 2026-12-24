@@ -8872,7 +8872,7 @@ pub fn parse_scmsync_url(scmsync: &str) -> Result<ScmsyncUrl, GeectlError> {
         Some((before, query)) => (before, Some(query)),
         None => (before_fragment, None),
     };
-    // The repo URL normalises the way the prefix search does —
+    // The repo URL normalises the way the scmsync search does —
     // `git+` scheme prefix, userinfo, default ports, a trailing
     // `.git` — so the parse and the search agree on what names a
     // repo. The normaliser's error names the repo part; the

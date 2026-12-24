@@ -25,7 +25,7 @@ on\-hold
 .RE
 .TP
 \fB\-\-package\-review\-state\fR \fI<PACKAGE_REVIEW_STATE>\fR [default: approved]
-The review state required of referenced package pull requests: `approved` needs at least one approval and every reviewer\*(Aqs latest verdict approved; `all` takes every referenced package
+The review state required of referenced package pull requests: `approved` needs each package pull request open and not a draft, with at least one approval recorded against its current head and every reviewer\*(Aqs latest verdict such an approval; `all` takes every referenced package
 .br
 
 .br

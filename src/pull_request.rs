@@ -4819,12 +4819,14 @@ fn obs_ready(obs: &ObsClient) -> bool {
 
 /// The OBS packages synced from a Gitea repo and branch, verified:
 /// search OBS packages by the scmsync repo URL, then verify each
-/// hit against its own scmsync — the search is a prefix match, so
-/// a repo name that prefixes another matches both, and only a hit
+/// hit against its own scmsync — the scmsync arm is a
+/// case-insensitive `contains` search, so the repo URL can match
+/// anywhere inside a longer stored value (a repo name inside
+/// another, a URL embedded in a longer one), and only a hit
 /// whose parsed scmsync names this repo and branch is the package.
 /// A second search by package name discovers Factory packages,
-/// whose meta carries no `<scmsync>` for the prefix search to
-/// see; a hit the prefix search already found is verified once,
+/// whose meta carries no `<scmsync>` for the scmsync search to
+/// see; a hit the scmsync search already found is verified once,
 /// not twice. The scmsync read falls back to the package's
 /// `_scmsync.obsinfo` when the meta carries none, so a Factory
 /// package still verifies. The name arm searches by package name
@@ -4845,7 +4847,7 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// in first-seen order: the caller decides what more than one
 /// means, and the forward wrapper refuses to guess. A hit
 /// whose scmsync does not parse is skipped, not an error: it
-/// cannot be verified as this repo, and the search prefix alone
+/// cannot be verified as this repo, and the substring match alone
 /// does not prove it is. A hit whose `_scmsync.obsinfo` is present
 /// but unusable is skipped the same way: it cannot be verified as
 /// this repo either, and one malformed record must not abort the
@@ -4883,8 +4885,8 @@ fn resolve_forward_candidates(
         .map(|url| parse_scmsync_url(url).map(|parsed| parsed.authority))
         .transpose()?;
     let mut candidates = obs.search_packages_by_scmsync(repo_url)?;
-    // The alternate prefix search finds a package tracked by
-    // the backend-fetchable form, which the loopback prefix
+    // The alternate scmsync search finds a package tracked by
+    // the backend-fetchable form, which the loopback form
     // cannot see; a hit either search already found is verified
     // once, not twice.
     if let Some(alt) = &alt_repo_url {
@@ -4898,8 +4900,8 @@ fn resolve_forward_candidates(
         }
     }
     // The name arm discovers Factory packages, whose meta carries
-    // no `<scmsync>` for the prefix search to see; a hit the
-    // prefix search already found is verified once, not twice.
+    // no `<scmsync>` for the scmsync search to see; a hit the
+    // scmsync search already found is verified once, not twice.
     for found in obs.search_packages_by_name(repo)? {
         if !candidates
             .iter()
@@ -4909,7 +4911,7 @@ fn resolve_forward_candidates(
         }
     }
     // The name arm searches by package name alone, so its hits
-    // verify by owner/repo only — unlike the prefix arm, whose
+    // verify by owner/repo only — unlike the scmsync arm, whose
     // search term names the host. The same owner/repo on another
     // Gitea host (or a test instance) would match and forward to
     // the wrong project, so the host must match the PR's repo
@@ -4927,7 +4929,9 @@ fn resolve_forward_candidates(
         let Ok(parsed) = parse_scmsync_url(&scmsync) else {
             continue;
         };
-        if parsed.owner != owner || parsed.repo != repo {
+        // Gitea owner and repo names do not differ by case,
+        // like the authority comparison below.
+        if !parsed.owner.eq_ignore_ascii_case(owner) || !parsed.repo.eq_ignore_ascii_case(repo) {
             continue;
         }
         let authority_matches = parsed.authority.eq_ignore_ascii_case(&expected_authority)
@@ -9836,11 +9840,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             TREE_REPO_JSON,
         )
         .with_get(
-            "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+            "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fopensuse%2Fgeectl%27%29&limit=1000&offset=0",
             "<collection matches=\"2\"><package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description></package><package name=\"geectl\" project=\"home:bar\"><title>t</title><description>d</description></package></collection>",
         )
         .with_get(
-            "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+            "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27geectl%27%29&limit=1000&offset=0",
             "<collection matches=\"0\"></collection>",
         )
         .with_get(
@@ -9867,13 +9871,13 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             TREE_REPO_JSON,
         )
         .with_get(
-            "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+            "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fopensuse%2Fgeectl%27%29&limit=1000&offset=0",
             &format!(
                 "<collection matches=\"1\"><package name=\"foo\" project=\"{project}\"><title>foo</title></package></collection>"
             ),
         )
         .with_get(
-            "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+            "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27geectl%27%29&limit=1000&offset=0",
             "<collection matches=\"0\"></collection>",
         )
         .with_get(
@@ -14624,7 +14628,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn resolve_forward_package_discovers_a_factory_package_by_name() {
         // The live libstrophe shape: `openSUSE:Factory/libstrophe`
-        // carries no `<scmsync>` in meta, so the scmsync-prefix
+        // carries no `<scmsync>` in meta, so the scmsync
         // search answers empty — the name arm finds it, and the
         // obsinfo fallback verifies repo and branch. The obsinfo
         // revision pins the synced commit, the live shape, so the
@@ -14635,11 +14639,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14666,19 +14670,19 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .unwrap(),
             Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
         );
-        // Both searches ran: the prefix search alone would have
+        // Both searches ran: the scmsync search alone would have
         // resolved nothing.
         assert!(
             http.get_calls()
                 .iter()
-                .any(|(url, _)| url.contains("match=starts-with%28scmsync")),
-            "prefix search ran: {:?}",
+                .any(|(url, _)| url.contains("match=contains%28scmsync")),
+            "scmsync search ran: {:?}",
             http.get_calls()
         );
         assert!(
             http.get_calls()
                 .iter()
-                .any(|(url, _)| url.contains("match=%40name%3D")),
+                .any(|(url, _)| url.contains("match=contains%28%40name")),
             "name search ran: {:?}",
             http.get_calls()
         );
@@ -14693,11 +14697,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // the wrong project's package.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14730,11 +14734,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // host differs only in case still names the PR's repo.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14762,6 +14766,86 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+    fn resolve_forward_package_matches_owner_repo_case_insensitively() {
+        // Gitea owner and repo names do not differ by case:
+        // a package synced from the same repo spelled with
+        // different case is the same package, like the host
+        // comparison beside it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://src.opensuse.org/XMPP/LibStrophe\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+                None,
+            )
+            .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_discovers_when_both_arms_would_miss_on_case() {
+        // The reverse spelling: the canonical repo is
+        // `XMPP/LibStrophe`, the package is `libstrophe`,
+        // and the stored scmsync spells the owner in lower
+        // case. A case-sensitive scmsync arm misses on owner
+        // case and a case-sensitive name arm misses on
+        // repo-vs-package case, so discovery itself must
+        // fold, not only the verification.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"network:messaging:xmpp\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/network:messaging:xmpp/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"network:messaging:xmpp\"><scmsync>https://src.opensuse.org/xmpp/libstrophe#main</scmsync></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/XMPP/LibStrophe",
+                "XMPP",
+                "LibStrophe",
+                "main",
+                "main",
+                None,
+            )
+            .unwrap(),
+            Some((
+                "network:messaging:xmpp".to_string(),
+                "libstrophe".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn resolve_forward_package_skips_a_hit_with_an_unusable_obsinfo() {
         // A present-but-unusable obsinfo leaves the hit
         // unverifiable, so the loop skips it and resolves to the
@@ -14769,11 +14853,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"2\"><package name=\"libstrophe\" project=\"home:alice\"><title>libstrophe</title></package><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14816,11 +14900,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // to nothing — it does not abort with a server error.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"home:alice\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14854,11 +14938,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // refused as ambiguous with itself.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fpool%2Fsystemd%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fpool%2Fsystemd%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27systemd%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27systemd%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
             )
             .with_get(
@@ -14896,20 +14980,20 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // The regression (geckonia/geectl#966, merge-forward path):
         // the package was created with --scmsync-base, so its meta
         // carries the container URL while the pull request's clone
-        // URL names loopback — the loopback prefix search cannot
-        // see it. The alternate prefix search, by the base form,
+        // URL names loopback — the loopback scmsync search cannot
+        // see it. The alternate scmsync search, by the base form,
         // finds it, and the base host verifies it.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fpool%2Fsystemd%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fpool%2Fsystemd%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fpool%2Fsystemd%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fpool%2Fsystemd%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27systemd%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27systemd%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
             )
             .with_get(
@@ -14930,13 +15014,12 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .unwrap(),
             Some(("devel:systemd".to_string(), "systemd".to_string()))
         );
-        // The alternate prefix search ran: the loopback prefix
+        // The alternate scmsync search ran: the loopback form
         // alone would have resolved nothing.
         assert!(
-            http.get_calls().iter().any(|(url, _)| url.contains(
-                "match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000"
-            )),
-            "alternate prefix search ran: {:?}",
+            http.get_calls().iter().any(|(url, _)| url
+                .contains("match=contains%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000")),
+            "alternate scmsync search ran: {:?}",
             http.get_calls()
         );
     }
@@ -14944,22 +15027,22 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     #[test]
     fn resolve_forward_package_accepts_the_scmsync_base_host_from_the_name_arm() {
         // The Factory shape: the meta carries no `<scmsync>`, so
-        // both prefix searches answer empty — the name arm finds
+        // both scmsync searches answer empty — the name arm finds
         // the package, and the obsinfo fallback verifies it
         // against the base host, which names the same instance by
         // the name the backend fetches it under.
         const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -14997,11 +15080,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27libstrophe%27%29&limit=1000&offset=0",
                 "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
             )
             .with_get(
@@ -15418,11 +15501,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 REPO_JSON,
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+                "https://api.opensuse.org/search/package?match=contains%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fopensuse%2Fgeectl%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27geectl%27%29&limit=1000&offset=0",
                 "<collection matches=\"0\"></collection>",
             );
         let obs = obs_client(&http);
@@ -15459,11 +15542,11 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // preflight refuses before the merge lands, so the pull
         // request stays open and nothing is posted.
         use crate::url::build_url;
-        let match_expr = "starts-with(scmsync,'https://src.opensuse.org/openSUSE/geectl')";
+        let match_expr = "contains(scmsync,'https://src.opensuse.org/opensuse/geectl')";
         let search_url = build_url(
             "https://api.opensuse.org",
             &["search", "package"],
-            &[("match", match_expr)],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
         );
         let search_xml = "<collection matches=\"2\"><package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description></package><package name=\"geectl\" project=\"home:bar\"><title>t</title><description>d</description></package></collection>";
         let meta_xml = "<package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description><scmsync>https://src.opensuse.org/openSUSE/geectl#main</scmsync></package>";
@@ -15478,7 +15561,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             )
             .with_get(&search_url, search_xml)
             .with_get(
-                "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+                "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27geectl%27%29&limit=1000&offset=0",
                 search_xml,
             )
             .with_get(
