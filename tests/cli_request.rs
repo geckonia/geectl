@@ -443,6 +443,14 @@ fn request_forward_check_with_invalid_since_with_mine_fails() {
 
 #[test]
 fn request_forward_check_with_invalid_deadline_secs_fails() {
+    // A non-numeric value fails parsing before any check. A
+    // numeric value past the seven-day bound reaches the
+    // dispatch check, which runs after the client resolves:
+    // missing credentials take precedence (51), and with
+    // credentials the bound refuses as InvalidInput naming the
+    // flag, before any lookup. Zero stays valid for this
+    // deadline (covered end to end by
+    // `request_forward_check_zero_deadline_exits_48` in cli.rs).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -456,6 +464,31 @@ fn request_forward_check_with_invalid_deadline_secs_fails() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+    let args = [
+        "request",
+        "forward-check",
+        "--mine",
+        "--deadline-secs",
+        "604801",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(&dir)
+        .args(args)
+        .env("GEECTL_OBS_URL", "http://127.0.0.1:9")
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("--deadline-secs must be between 0 and 604800 seconds (got 604801)"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

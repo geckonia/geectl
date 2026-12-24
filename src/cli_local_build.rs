@@ -120,7 +120,7 @@ pub enum LocalBuildCommand {
         /// value that disagrees with the checkout refuses.
         #[arg(long)]
         project: Option<String>,
-        /// Timeout in seconds for the whole run.
+        /// Timeout in seconds for the whole run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
@@ -143,7 +143,7 @@ pub enum LocalBuildCommand {
         /// value that disagrees with the checkout refuses.
         #[arg(long)]
         project: Option<String>,
-        /// Timeout in seconds for the whole gate.
+        /// Timeout in seconds for the whole gate (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
@@ -156,7 +156,7 @@ pub enum LocalBuildCommand {
         /// Extra arguments for `spec-cleaner`, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
-        /// Timeout in seconds for the run.
+        /// Timeout in seconds for the run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
@@ -236,7 +236,7 @@ pub enum LocalBuildCommand {
         /// the cached or downloaded copy.
         #[arg(long, short = 'p')]
         prefer_packages: Option<PathBuf>,
-        /// Timeout in seconds for the whole run.
+        /// Timeout in seconds for the whole run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
         /// The engine selection (hidden flags; see
@@ -325,7 +325,7 @@ pub enum LocalBuildCommand {
         /// carries a `_multibuild` file.
         #[arg(long)]
         flavor: Option<String>,
-        /// Timeout in seconds for the whole run.
+        /// Timeout in seconds for the whole run (1 to 604800).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
@@ -424,6 +424,7 @@ fn validated_build_request(
     req.privileged = privileged;
     req.keep_rpms = keep_rpms.cloned();
     req.prefer_packages = prefer_packages.cloned();
+    crate::cli::validate_timeout_secs("--timeout-secs", timeout_secs, false)?;
     req.timeout_secs = timeout_secs;
     req.dry_run = !live;
     req.engine = BuildEngine::from_name(engine)?;
@@ -503,6 +504,25 @@ pub fn run_local_build(
     } else {
         None
     };
+    // Every leaf's timeout is bounded here, after the client
+    // resolves (so a bad timeout fails as InvalidInput once
+    // credentials resolve, like the other coordinates) and
+    // before any arm mints a deadline from it: an unbounded
+    // value would overflow `Instant + Duration` in the
+    // vertical. The build leaf validates again in
+    // `validated_build_request`, which other callers reach
+    // directly.
+    let timeout_secs = match &command {
+        LocalBuildCommand::ServiceRun { timeout_secs, .. }
+        | LocalBuildCommand::Precommit { timeout_secs, .. }
+        | LocalBuildCommand::SpecCleaner { timeout_secs, .. }
+        | LocalBuildCommand::Build { timeout_secs, .. }
+        | LocalBuildCommand::Chroot { timeout_secs, .. } => Some(*timeout_secs),
+        _ => None,
+    };
+    if let Some(timeout_secs) = timeout_secs {
+        crate::cli::validate_timeout_secs("--timeout-secs", timeout_secs, false)?;
+    }
     // A build's request is built and validated after the client
     // resolves: a bad coordinate fails as InvalidInput once
     // credentials resolve. The arm reuses the validated request
@@ -1509,6 +1529,47 @@ mod tests {
             Some(Command::LocalBuild { command }) => command,
             _ => panic!("expected a local-build command, got {:?}", args),
         }
+    }
+
+    #[test]
+    fn validated_build_request_refuses_an_unbounded_timeout() {
+        // A timeout near u64::MAX would overflow Instant +
+        // Duration downstream; the CLI bound refuses it as
+        // InvalidInput before any deadline is minted.
+        let dir = tempfile::tempdir().unwrap();
+        let config = config::Config::default();
+        let err = validated_build_request(
+            dir.path(),
+            "openSUSE:Factory",
+            "standard",
+            std::env::consts::ARCH,
+            None,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            u64::MAX,
+            "stock",
+            None,
+            None,
+            None,
+            &config,
+            false,
+        )
+        .expect_err("an unbounded timeout is refused");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("timeout"),
+            "error names the timeout: {}",
+            err.context
+        );
     }
 
     #[test]

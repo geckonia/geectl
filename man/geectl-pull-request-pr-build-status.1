@@ -10,7 +10,7 @@ Report the build status of a Gitea pull request\*(Aqs staged build: the judged v
 .SH OPTIONS
 .TP
 \fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR [default: 0]
-Deadline in seconds: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
+Deadline in seconds (at most 604800): the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

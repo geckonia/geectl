@@ -4,6 +4,7 @@
 //! the same `Command` from them, so the generated man pages and shell
 //! completions can never drift from the CLI.
 
+use crate::error::{ErrorKind, GeectlError};
 use crate::{
     cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_maintenance,
     cli_meta, cli_person, cli_prjconf, cli_ptf, cli_pull_request, cli_remote, cli_request,
@@ -12,6 +13,34 @@ use crate::{
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::path::PathBuf;
+
+/// The largest timeout/deadline a CLI flag may name, in seconds
+/// (seven days). Every `--timeout-secs` / `--deadline-secs` value
+/// is bounded by it before it reaches an `Instant + Duration`
+/// deadline: an unbounded `u64` overflows that addition and
+/// panics, and no local run or build wait legitimately budgets
+/// more than a week.
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Bound one CLI timeout/deadline flag value: at most
+/// [`MAX_TIMEOUT_SECS`], and non-zero unless the leaf documents
+/// zero as a meaning of its own (judge once, skip the wait).
+/// Refused as `InvalidInput` naming the flag, before any
+/// deadline is minted from it.
+pub(crate) fn validate_timeout_secs(
+    flag: &str,
+    secs: u64,
+    allow_zero: bool,
+) -> Result<(), GeectlError> {
+    let min = u64::from(!allow_zero);
+    if secs < min || secs > MAX_TIMEOUT_SECS {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{flag} must be between {min} and {MAX_TIMEOUT_SECS} seconds (got {secs})"),
+        ));
+    }
+    Ok(())
+}
 
 /// The output format. JSON is the default; it is the only format an agent
 /// should parse. `text` is a human-readable rendering of the same data.
@@ -620,6 +649,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_timeout_secs_bounds_the_flag() {
+        assert!(validate_timeout_secs("--timeout-secs", 1, false).is_ok());
+        assert!(validate_timeout_secs("--timeout-secs", MAX_TIMEOUT_SECS, false).is_ok());
+        for secs in [0, MAX_TIMEOUT_SECS + 1, u64::MAX] {
+            let err = validate_timeout_secs("--timeout-secs", secs, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.context.contains("--timeout-secs"), "{}", err.context);
+        }
+        // Zero keeps its documented meaning where a leaf has one.
+        assert!(validate_timeout_secs("--deadline-secs", 0, true).is_ok());
+        assert!(validate_timeout_secs("--deadline-secs", u64::MAX, true).is_err());
+    }
 
     #[test]
     fn commit_accepts_no_meta_sync() {

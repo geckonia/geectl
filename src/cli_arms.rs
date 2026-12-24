@@ -1,5 +1,4 @@
-//! The OBS/Gitea arm builders shared by the `pull-request` and
-//! `person` commands: the configured base URL and environment
+//! The OBS/Gitea arm builders shared by every CLI group: the configured base URL and environment
 //! credentials for each arm, and the one reason table for an
 //! unscoped search's skipped arm. The unscoped-search prelude
 //! lives here too: the try-client pair, the `with_obs` /
@@ -27,7 +26,7 @@ use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
-use crate::http::{Timeout, UreqClient};
+use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::ObsClient;
 
 /// Re-exported from the library layer: the backend spelling and
@@ -70,6 +69,28 @@ pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials
         }
     };
     Ok((base, default_url, file_config.instances, resolve))
+}
+
+/// The OBS endpoint triple for one call: the call's base URL
+/// (`--instance` when flagged, else config file / env /
+/// default), the configured default URL (the plain credential
+/// scope's instance), and the config file's `[instances]`
+/// table, for credential resolution. Credentials are NOT
+/// resolved here: callers that need them resolve through
+/// [`resolve_obs`] / [`obs_client_from`], and callers that only
+/// need the coordinates (merged reads, identity fallthroughs,
+/// owners lookups) read the triple without failing on absent
+/// credentials.
+pub type ObsEndpoint = (String, String, Vec<(String, String)>);
+
+pub fn obs_endpoint(instance: Option<&str>) -> Result<ObsEndpoint, GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    Ok((
+        config::obs_base_url(instance, &file_config)?,
+        config::obs_base_url(None, &file_config)?,
+        file_config.instances,
+    ))
 }
 
 /// The strict OBS resolution, shared by every call site that
@@ -204,11 +225,22 @@ pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentia
 /// credential fails closed before any backend is contacted.
 /// Half-set or malformed still fails fast.
 pub fn obs_client_from<'a>(
-    http: &'a UreqClient,
+    http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
     let (base, credentials) = resolve_obs(instance)?;
+    Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
+}
+
+/// Build the production-pinned OBS client
+/// ([`resolve_production_obs`]): the deletion guards' client,
+/// whose reads `--instance` must not redirect.
+pub fn production_obs_client_from<'a>(
+    http: &'a dyn HttpClient,
+    debug: &Debug,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (base, credentials) = resolve_production_obs()?;
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 
@@ -252,7 +284,7 @@ pub fn with_gitea<T>(
 /// search pushes the backend to its `skipped` list, the
 /// pull-request search derives it from the search result.
 pub fn try_obs_client<'a>(
-    http: &'a UreqClient,
+    http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
@@ -276,7 +308,7 @@ pub fn try_obs_client<'a>(
 /// the behaviour matches [`try_obs_client`]: no credentials
 /// configured anywhere is the absent arm.
 pub fn try_obs_client_optional<'a>(
-    http: &'a UreqClient,
+    http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {

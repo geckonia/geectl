@@ -39,14 +39,12 @@
 //! with one header line echoing the query coordinates (`project: …`);
 //! findings follow as `repository/project:line: kind: message` lines.
 
-use crate::config;
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
-use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::http::{Timeout, UreqClient};
 use crate::obs::{
-    DryRun, ObsClient, PrjconfCleanResult, PrjconfFinding, PrjconfSetResult, PrjconfSeverity,
-    PrjconfSkipped, PrjconfValidation, format_prjconf_report, prjconf_finding_line,
-    prjconf_skipped_line,
+    DryRun, PrjconfCleanResult, PrjconfFinding, PrjconfSetResult, PrjconfSeverity, PrjconfSkipped,
+    PrjconfValidation, format_prjconf_report, prjconf_finding_line, prjconf_skipped_line,
 };
 use crate::table::with_header;
 use clap::Subcommand;
@@ -129,7 +127,7 @@ pub fn run_prjconf(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     match command {
         PrjconfCommand::Show { project } => {
             let config = client.project_config(&project)?;
@@ -196,22 +194,6 @@ fn run_validate(
         ));
     }
     Ok((payload, text))
-}
-
-/// An `ObsClient` for the effective OBS base (config file / env /
-/// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. A missing credential refuses
-/// at resolution with `MissingCredentials`, reads included.
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let (obs_url, credentials) = config::obs_endpoint(instance, &file_config)?;
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
 }
 
 /// Prepend the one-line coordinate header to a text rendering

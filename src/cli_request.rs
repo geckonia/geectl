@@ -252,8 +252,9 @@ pub enum RequestCommand {
         /// to the authenticated username.
         #[arg(long)]
         user: Option<String>,
-        /// Deadline in seconds: start no new lookups after it, and
-        /// report the packages not looked up as UNKNOWN. A run
+        /// Deadline in seconds (at most 604800): start no new
+        /// lookups after it, and report the packages not looked
+        /// up as UNKNOWN. A run
         /// still going past the deadline reports cut off even when
         /// every package was looked up. Without it the run has no
         /// time limit.
@@ -1143,6 +1144,9 @@ pub fn run_with_reviewer_groups(
             arm_forward_check_interrupt(debug);
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             with_client(debug, instance, |client| {
+                if let Some(deadline_secs) = deadline_secs {
+                    crate::cli::validate_timeout_secs("--deadline-secs", deadline_secs, true)?;
+                }
                 // Auth precedes validation: exactly one source,
                 // the --since shape, the batch/argument pairs and
                 // the names all validate after the client resolves,
@@ -4293,29 +4297,18 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
     }
 }
 
-/// Build the OBS client from the effective config and the
-/// environment credentials for the configured base URL (resolved
-/// for the URL from its instance alias — see
-/// `auth::dispatch_for_call`), wiring the debug sink through. The
-/// client borrows the transport, so both live in this scope and
-/// the caller runs inside it.
-///
-/// Credentials resolve once per call through the shared strict
-/// resolver (`cli_arms::resolve_obs`): a half-configured,
-/// conflicting, or malformed set fails fast here with a
-/// `ConfigError`, and a call without credentials fails closed with
-/// `MissingCredentials` before any backend is contacted (see
-/// `ObsClient::try_change_state` and `accept_cleanup`).
+/// Run `f` with the OBS client for the configured instance:
+/// the shared strict runner ([`crate::cli_arms::with_obs`]) —
+/// credentials resolve once per call, a half-configured set
+/// fails fast with `ConfigError`, and a call without
+/// credentials fails closed with `MissingCredentials` before
+/// any backend is contacted.
 pub(crate) fn with_client<T>(
     debug: &Debug,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
-    f(&client)
+    crate::cli_arms::with_obs(debug, instance, f)
 }
 
 // ---------- JSON converters ----------

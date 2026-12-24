@@ -424,9 +424,10 @@ pub struct PrBuildStatusArgs {
     /// An OBS handle is refused: the staging read is a Gitea
     /// pull-request read.
     reference: String,
-    /// Deadline in seconds: the wait fails with a timeout past
-    /// it while the verdict is PENDING. Zero judges once and
-    /// returns the outcome even when it is PENDING.
+    /// Deadline in seconds (at most 604800): the wait fails with
+    /// a timeout past it while the verdict is PENDING. Zero
+    /// judges once and returns the outcome even when it is
+    /// PENDING.
     #[arg(long, default_value_t = 0)]
     deadline_secs: u64,
 }
@@ -779,6 +780,7 @@ pub fn run_pull_request_output(
             }
         }
         PullRequestCommand::PrBuildStatus(args) => with_both(debug, instance, |obs, gitea| {
+            crate::cli::validate_timeout_secs("--deadline-secs", args.deadline_secs, true)?;
             let reference: PullRequestRef = args.reference.parse()?;
             refuse_obs_ref(&reference, "pr-build-status")?;
             let client = PullRequestClient::new(Some(obs), Some(gitea));
@@ -796,7 +798,7 @@ pub fn run_pull_request_output(
             let staging = client.staging(&reference)?;
             Ok((
                 staging_payload(&reference, &staging)?,
-                staging_text(&reference, &staging),
+                staging_text(&reference, &staging)?,
             ))
         }),
         PullRequestCommand::Validate { reference } => {
@@ -1112,29 +1114,6 @@ pub(crate) fn parse_search_target(
         return Err(invalid());
     }
     Ok((first.to_string(), second.to_string()))
-}
-
-/// The OBS client for a Gitea merge's forward, or `None` when
-/// no OBS credentials are configured: the merge's own arm is
-/// Gitea, so the OBS client only verifies the forward. The
-/// library skips the forward preflight in dry-run without one
-/// and fails closed live, so the absence is carried, not masked
-/// by a credential-less client. Only an absent
-/// resolution reads as absent: a credential resolution error
-/// still fails the merge, even in dry-run — a broken credential
-/// file is not an unconfigured arm.
-fn merge_obs_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, _, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let Some(credentials) = resolve? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
-    ))
 }
 
 /// Refuse an OBS handle for a Gitea-only staging read after
@@ -1852,7 +1831,7 @@ fn merge_gitea(
     // closed live. A credential resolution error still fails the
     // merge before anything runs.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let obs = merge_obs_client(&http, debug, instance)?;
+    let obs = crate::cli_arms::try_obs_client(&http, debug, instance)?;
     crate::cli_arms::with_gitea(debug, instance, |gitea| {
         // --force refuses after the client resolves: the merge
         // API takes no force flag — the library refuses again,
@@ -3177,13 +3156,13 @@ fn staging_payload(reference: &PullRequestRef, staging: &PrStaging) -> Result<Va
 
 /// The text for a staging read: one header line echoing the
 /// reference and the staging coordinates, then the results table.
-fn staging_text(reference: &PullRequestRef, staging: &PrStaging) -> String {
-    format!(
+fn staging_text(reference: &PullRequestRef, staging: &PrStaging) -> Result<String, GeectlError> {
+    Ok(format!(
         "staging project for {reference}: {}/{}\n{}",
         staging.coordinates.project,
         staging.coordinates.package,
-        crate::cli_build::render_results_text(&staging.results),
-    )
+        crate::cli_build::render_results_text(&staging.results)?,
+    ))
 }
 
 /// The payload for a tree validation: the reference, the head and
@@ -4873,7 +4852,7 @@ mod tests {
             coordinates: fixture_staging_coordinates(),
             results: fixture_staging_results(),
         };
-        let text = staging_text(&reference, &staging);
+        let text = staging_text(&reference, &staging).expect("table renders");
         assert!(
             text.starts_with(
                 "staging project for gitea:openSUSE/geectl#122: home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF\n"

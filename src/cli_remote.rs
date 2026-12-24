@@ -1318,32 +1318,6 @@ pub enum RemoteCommand {
         extend_package_names: bool,
     },
 }
-/// Run a `remote` command, returning the JSON payload and its text
-/// rendering. `live` performs the group's mutations; the reads
-/// ignore it.
-///
-/// Credentials resolve once, strictly: every remote command talks
-/// to OBS, so a missing credential fails closed with
-/// `MissingCredentials` before any backend is contacted. The
-/// instances table rides along for the owners reads, which resolve
-/// Gitea credentials per alias.
-/// An OBS client on `http` for one `run_remote` arm. Credentials
-/// resolve strictly ([`crate::cli_arms::resolve_obs`]): a
-/// half-configured, conflicting, or malformed set fails fast here,
-/// and a missing credential fails closed with `MissingCredentials`
-/// before any backend is contacted. `run_remote` builds it once,
-/// before any arm validates or plans, so a missing credential
-/// fails closed with `MissingCredentials` before any validation
-/// runs.
-fn obs_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
-    ObsClient::with_base_and_credentials(http, &base, credentials)
-        .map(|client| client.with_debug(debug.clone()))
-}
 
 pub fn run_remote(
     command: RemoteCommand,
@@ -1356,8 +1330,8 @@ pub fn run_remote(
     // auth precedes validation, in both modes. Every arm of the
     // remote group touches OBS, so none builds its own. The
     // instances table is read once here for the arms that need it.
-    let client = obs_client(&http, debug, instance)?;
-    let (_, _, instances) = obs_endpoint(instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
+    let (_, _, instances) = crate::cli_arms::obs_endpoint(instance)?;
     match command {
         RemoteCommand::Cat {
             project,
@@ -3155,26 +3129,6 @@ fn gitea_client_for_scmsync<'a>(
         },
     )?;
     Ok((client.with_debug(debug.clone()), parsed))
-}
-
-/// The OBS base URL and the config file's `[instances]` table, for
-/// credential resolution (see [`auth::resolve_obs_for_url`]).
-/// Credentials are NOT resolved here: they resolve per command in
-/// `run_remote` (see `docs/cli.md` for which commands those are).
-/// That resolution distinguishes absent from misconfigured: absent
-/// credentials fail closed with MissingCredentials, in dry-run as
-/// in live runs, while a half-configured pair is a configuration
-/// error at resolution.
-pub(crate) fn obs_endpoint(
-    instance: Option<&str>,
-) -> Result<crate::cli_build::ObsEndpoint, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    Ok((
-        config::obs_base_url(instance, &file_config)?,
-        config::obs_base_url(None, &file_config)?,
-        file_config.instances,
-    ))
 }
 
 // ---------------------------------------------------------------------

@@ -49,7 +49,9 @@
 
 use crate::auth::{EnvObsAuth, alias_for_url, dispatch_for_call, same_api_url};
 use crate::config;
-use crate::debug::{Debug, strip_terminal_controls, strip_terminal_controls_marked};
+use crate::debug::{
+    Debug, flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked,
+};
 use crate::download::{contained_dest, is_safe_download_name};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
@@ -65,7 +67,7 @@ use crate::obs::{
 use crate::obs_name::valid_obs_name;
 use crate::plan::mutation_result;
 use crate::rpm;
-use crate::table::with_header;
+use crate::table::{render_table_array, with_header};
 use clap::{Args, Subcommand};
 use fs2::FileExt;
 use regex::Regex;
@@ -105,7 +107,8 @@ pub enum BuildCommand {
         /// The build-results query filters.
         #[command(flatten)]
         query: ResultsQueryArgs,
-        /// Deadline in seconds: the wait fails with a timeout past it.
+        /// Deadline in seconds (at most 604800): the wait fails
+        /// with a timeout past it.
         #[arg(long)]
         deadline_secs: u64,
     },
@@ -172,9 +175,10 @@ pub enum BuildCommand {
         /// never applies.
         #[arg(long, conflicts_with_all = ["repo", "arch", "all"])]
         target: Option<String>,
-        /// Deadline in seconds: the wait fails with a timeout past
-        /// it while the verdict is PENDING. Zero judges once and
-        /// returns the outcome even when it is PENDING.
+        /// Deadline in seconds (at most 604800): the wait fails
+        /// with a timeout past it while the verdict is PENDING.
+        /// Zero judges once and returns the outcome even when it
+        /// is PENDING.
         #[arg(long, default_value_t = 80)]
         deadline_secs: u64,
         /// Wake the wait on the OBS event bus between polls.
@@ -715,7 +719,7 @@ pub fn run_build(
     let (base, default_url, instances) = if local_only {
         (String::new(), String::new(), Vec::new())
     } else {
-        obs_endpoint(instance)?
+        crate::cli_arms::obs_endpoint(instance)?
     };
     // The coordinate header (design rule 1) is computed from the
     // command: `check-sonames` and `results --all-instances` run
@@ -961,7 +965,7 @@ pub fn run_build(
             let results = client.results(&project, &query)?;
             Ok((
                 results_payload(&results),
-                with_header(&header, render_results_text(&results)),
+                with_header(&header, render_results_text(&results)?),
             ))
         }
         BuildCommand::WaitForResults {
@@ -969,6 +973,7 @@ pub fn run_build(
             query,
             deadline_secs,
         } => {
+            crate::cli::validate_timeout_secs("--deadline-secs", deadline_secs, true)?;
             let query = query.into_query(None);
             let results = client.wait_for_results(
                 &project,
@@ -979,7 +984,7 @@ pub fn run_build(
             )?;
             Ok((
                 results_payload(&results),
-                with_header(&header, render_results_text(&results)),
+                with_header(&header, render_results_text(&results)?),
             ))
         }
         BuildCommand::Verdict {
@@ -990,6 +995,7 @@ pub fn run_build(
             event_bus,
             ..
         } => {
+            crate::cli::validate_timeout_secs("--deadline-secs", deadline_secs, true)?;
             let mut scope = verdict_scope_hoisted.expect("verdict scope validates before dispatch");
             scope.require_all = require_all;
             let outcome =
@@ -1251,7 +1257,7 @@ pub fn run_build(
             let entries = client.build_history(&project, &package, &repository, &arch, limit)?;
             Ok((
                 history_payload(&project, &package, &repository, &arch, &entries),
-                with_header(&header, render_build_history_text(&entries)),
+                with_header(&header, render_build_history_text(&entries)?),
             ))
         }
         BuildCommand::JobHistory {
@@ -1272,7 +1278,7 @@ pub fn run_build(
             )?;
             Ok((
                 job_history_payload(&project, &repository, &arch, &entries),
-                with_header(&header, render_job_history_text(&entries)),
+                with_header(&header, render_job_history_text(&entries)?),
             ))
         }
         BuildCommand::ListBinaries {
@@ -1284,7 +1290,7 @@ pub fn run_build(
             let files = client.list_binaries(&project, package.as_deref(), &repository, &arch)?;
             Ok((
                 binaries_payload(&project, &repository, &arch, &files),
-                with_header(&header, render_binaries_text(&files)),
+                with_header(&header, render_binaries_text(&files)?),
             ))
         }
         BuildCommand::DownloadBinary {
@@ -1512,7 +1518,7 @@ pub fn run_build(
                 "arch": arch,
                 "workers": workers,
             });
-            let text = render_workers_text(&workers);
+            let text = render_workers_text(&workers)?;
             Ok((payload, with_header(&header, text)))
         }
         BuildCommand::ListRepositories { project } => {
@@ -2432,60 +2438,6 @@ fn write_downloaded(output: &PathBuf, bytes: &[u8]) -> Result<(), GeectlError> {
     })
 }
 
-/// The effective OBS base URL: env > config file > default, resolved
-/// once here — callers must not re-derive it by re-reading the
-/// environment.
-/// The configured OBS base URL and the config file's `[instances]`
-/// table, for credential resolution (see
-/// [`auth::dispatch_for_call`]). Credentials are NOT resolved here:
-/// they resolve once in `run_build`, the same in dry-run and live.
-/// The OBS endpoint triple: the call's base URL, the
-/// configured default URL (the plain credential scope's
-/// instance), and the `[instances]` table.
-pub(crate) type ObsEndpoint = (String, String, Vec<(String, String)>);
-
-pub(crate) fn obs_endpoint(instance: Option<&str>) -> Result<ObsEndpoint, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    Ok((
-        config::obs_base_url(instance, &file_config)?,
-        config::obs_base_url(None, &file_config)?,
-        file_config.instances,
-    ))
-}
-
-/// A left-aligned table: columns padded to their widest cell, joined
-/// with two spaces. The first row is the header; no separator line.
-fn table(rows: &[Vec<String>]) -> String {
-    if rows.is_empty() {
-        return String::new();
-    }
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0; cols];
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
-    }
-    let mut out = String::new();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ");
-            }
-            if i + 1 == row.len() {
-                out.push_str(cell);
-            } else {
-                out.push_str(cell);
-                out.push_str(&" ".repeat(widths[i] - cell.chars().count()));
-            }
-        }
-        out.push('\n');
-    }
-    out.pop();
-    out
-}
-
 /// One `label: value` line for a present option, nothing when absent.
 fn opt_line(label: &str, value: &Option<String>) -> Option<String> {
     value.as_ref().map(|v| format!("{label}: {v}"))
@@ -2656,16 +2608,11 @@ fn verdict_scope(
 /// row for the cell-level code/state — the per-package rows carry the
 /// codes, and the cell detail rides a note line. The cell-level
 /// code/state stay in the JSON payload.
-pub(crate) fn render_results_text(results: &BuildResults) -> String {
+pub(crate) fn render_results_text(results: &BuildResults) -> Result<String, GeectlError> {
     if results.results.is_empty() {
-        return "no results".to_string();
+        return Ok("no results".to_string());
     }
-    let mut rows = vec![vec![
-        "REPOSITORY".to_string(),
-        "ARCH".to_string(),
-        "PACKAGE".to_string(),
-        "CODE".to_string(),
-    ]];
+    let mut rows: Vec<[String; 4]> = Vec::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     // Cell-level detail text (e.g. why a repository is `broken`) has
     // no column in the design's four-column table. Cells without
@@ -2678,24 +2625,27 @@ pub(crate) fn render_results_text(results: &BuildResults) -> String {
         // the code cell — the table keeps the design's four columns.
         let dirty = if cell.dirty { " (dirty)" } else { "" };
         if cell.statuses.is_empty() {
-            rows.push(vec![
+            rows.push([
                 cell.repository.clone(),
                 cell.arch.clone(),
                 "-".to_string(),
                 format!("{}{dirty}", code_with_details(&cell.code, &cell.details)),
             ]);
-            *counts.entry(cell.code.clone()).or_insert(0) += 1;
+            *counts.entry(flatten_one_line(&cell.code)).or_insert(0) += 1;
         } else {
             if let Some(details) = &cell.details {
+                // The note is one line: coordinates and detail
+                // flatten like the table cells, so server text
+                // cannot inject escapes or forge a line.
                 cell_notes.push(format!(
                     "{} {}: {}",
-                    cell.repository,
-                    cell.arch,
-                    strip_terminal_controls_marked(details)
+                    flatten_one_line(&cell.repository),
+                    flatten_one_line(&cell.arch),
+                    flatten_one_line(details)
                 ));
             }
             for status in &cell.statuses {
-                rows.push(vec![
+                rows.push([
                     cell.repository.clone(),
                     cell.arch.clone(),
                     status.package.clone(),
@@ -2704,11 +2654,11 @@ pub(crate) fn render_results_text(results: &BuildResults) -> String {
                         code_with_details(&status.code, &status.details)
                     ),
                 ]);
-                *counts.entry(status.code.clone()).or_insert(0) += 1;
+                *counts.entry(flatten_one_line(&status.code)).or_insert(0) += 1;
             }
         }
     }
-    let mut text = table(&rows);
+    let mut text = render_table_array(["REPOSITORY", "ARCH", "PACKAGE", "CODE"], &rows)?;
     let summary = counts
         .iter()
         .map(|(code, n)| format!("{n} {code}"))
@@ -2719,16 +2669,17 @@ pub(crate) fn render_results_text(results: &BuildResults) -> String {
         text.push_str(&format!("\n{note}"));
     }
     if let Some(state) = &results.state {
-        text.push_str(&format!("\nstate: {state}"));
+        text.push_str(&format!("\nstate: {}", flatten_one_line(state)));
     }
-    text
+    Ok(text)
 }
 
 /// A code with its server detail text in parentheses, when present.
 fn code_with_details(code: &str, details: &Option<String>) -> String {
+    let code = flatten_one_line(code);
     match details {
         Some(details) => format!("{code} ({})", strip_terminal_controls_marked(details)),
-        None => code.to_string(),
+        None => code,
     }
 }
 
@@ -2870,7 +2821,7 @@ fn results_all_instances(
     )?;
     Ok((
         merged_results_payload(project, &outcomes),
-        with_header(header, render_merged_results_text(&outcomes)),
+        with_header(header, render_merged_results_text(&outcomes)?),
     ))
 }
 
@@ -3023,23 +2974,23 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
 /// carrying that instance's own table, summary, and state hash —
 /// or, for a failed instance, an `error:` line in place of its
 /// table, so the failure is visible, never dropped.
-fn render_merged_results_text(outcomes: &[InstanceBuildResults]) -> String {
-    outcomes
+fn render_merged_results_text(outcomes: &[InstanceBuildResults]) -> Result<String, GeectlError> {
+    let parts = outcomes
         .iter()
         .map(|outcome| match &outcome.outcome {
-            Ok(results) => format!(
+            Ok(results) => Ok(format!(
                 "instance: {} ({})\n{}",
                 outcome.alias,
                 outcome.api_url,
-                render_results_text(results)
-            ),
-            Err(err) => format!(
+                render_results_text(results)?
+            )),
+            Err(err) => Ok(format!(
                 "instance: {} ({}): error: {err}",
                 outcome.alias, outcome.api_url
-            ),
+            )),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect::<Result<Vec<_>, GeectlError>>()?;
+    Ok(parts.join("\n"))
 }
 
 /// A running job (or the absence of one) as JSON.
@@ -3192,20 +3143,13 @@ fn history_payload(
 }
 
 /// A build history as text: one row per completed build.
-fn render_build_history_text(entries: &[BuildHistoryEntry]) -> String {
+fn render_build_history_text(entries: &[BuildHistoryEntry]) -> Result<String, GeectlError> {
     if entries.is_empty() {
-        return "no builds".to_string();
+        return Ok("no builds".to_string());
     }
-    let mut rows = vec![vec![
-        "REV".to_string(),
-        "SRCMD5".to_string(),
-        "VERSREL".to_string(),
-        "BCNT".to_string(),
-        "TIME".to_string(),
-        "DURATION".to_string(),
-    ]];
+    let mut rows: Vec<[String; 6]> = Vec::new();
     for entry in entries {
-        rows.push(vec![
+        rows.push([
             entry.rev.clone(),
             entry.srcmd5.clone(),
             entry.versrel.clone(),
@@ -3217,7 +3161,10 @@ fn render_build_history_text(entries: &[BuildHistoryEntry]) -> String {
                 .unwrap_or_else(|| "-".to_string()),
         ]);
     }
-    table(&rows)
+    render_table_array(
+        ["REV", "SRCMD5", "VERSREL", "BCNT", "TIME", "DURATION"],
+        &rows,
+    )
 }
 
 /// A job history as JSON: one object per job that ran.
@@ -3257,25 +3204,13 @@ fn job_history_payload(
 /// rule 1; the worker and verification detail (starttime, uri,
 /// workerid, hostarch, verifymd5) is payload-only — a documented
 /// omission, not a gap.
-fn render_job_history_text(entries: &[JobHistoryEntry]) -> String {
+fn render_job_history_text(entries: &[JobHistoryEntry]) -> Result<String, GeectlError> {
     if entries.is_empty() {
-        return "no jobs".to_string();
+        return Ok("no jobs".to_string());
     }
-    let mut rows = vec![vec![
-        "PACKAGE".to_string(),
-        "CODE".to_string(),
-        "REPOSITORY".to_string(),
-        "ARCH".to_string(),
-        "VERSREL".to_string(),
-        "REV".to_string(),
-        "SRCMD5".to_string(),
-        "BCNT".to_string(),
-        "READYTIME".to_string(),
-        "ENDTIME".to_string(),
-        "REASON".to_string(),
-    ]];
+    let mut rows: Vec<[String; 11]> = Vec::new();
     for entry in entries {
-        rows.push(vec![
+        rows.push([
             entry.package.clone(),
             entry.code.clone(),
             entry.repository.clone().unwrap_or_else(|| "-".to_string()),
@@ -3298,7 +3233,22 @@ fn render_job_history_text(entries: &[JobHistoryEntry]) -> String {
             entry.reason.clone().unwrap_or_else(|| "-".to_string()),
         ]);
     }
-    table(&rows)
+    render_table_array(
+        [
+            "PACKAGE",
+            "CODE",
+            "REPOSITORY",
+            "ARCH",
+            "VERSREL",
+            "REV",
+            "SRCMD5",
+            "BCNT",
+            "READYTIME",
+            "ENDTIME",
+            "REASON",
+        ],
+        &rows,
+    )
 }
 
 /// Built files as JSON: one object per file.
@@ -3317,28 +3267,23 @@ fn binaries_payload(project: &str, repository: &str, arch: &str, files: &[Binary
 
 /// Worker ids satisfying a constraints document as text: a `WORKER`
 /// table, one row per worker id (rule 3: lists render as tables).
-fn render_workers_text(workers: &[String]) -> String {
+fn render_workers_text(workers: &[String]) -> Result<String, GeectlError> {
     if workers.is_empty() {
-        return "no workers".to_string();
+        return Ok("no workers".to_string());
     }
-    let mut rows = vec![vec!["WORKER".to_string()]];
-    rows.extend(workers.iter().map(|worker| vec![worker.clone()]));
-    table(&rows)
+    let rows: Vec<[String; 1]> = workers.iter().map(|worker| [worker.clone()]).collect();
+    render_table_array(["WORKER"], &rows)
 }
 
 /// Built files as text: the design's pinned `list_files` shape — a
 /// `NAME SIZE MTIME` table, `-` for an unknown size or mtime.
-fn render_binaries_text(files: &[BinaryFile]) -> String {
+fn render_binaries_text(files: &[BinaryFile]) -> Result<String, GeectlError> {
     if files.is_empty() {
-        return "no binaries".to_string();
+        return Ok("no binaries".to_string());
     }
-    let mut rows = vec![vec![
-        "NAME".to_string(),
-        "SIZE".to_string(),
-        "MTIME".to_string(),
-    ]];
+    let mut rows: Vec<[String; 3]> = Vec::new();
     for file in files {
-        rows.push(vec![
+        rows.push([
             file.name.clone(),
             file.size
                 .map(|size| size.to_string())
@@ -3348,7 +3293,7 @@ fn render_binaries_text(files: &[BinaryFile]) -> String {
                 .unwrap_or_else(|| "-".to_string()),
         ]);
     }
-    table(&rows)
+    render_table_array(["NAME", "SIZE", "MTIME"], &rows)
 }
 
 /// One `fileinfo_ext` dependency with its resolution as JSON.
@@ -3645,15 +3590,6 @@ mod tests {
     }
 
     #[test]
-    fn table_pads_columns() {
-        let text = table(&[
-            vec!["A".to_string(), "B".to_string()],
-            vec!["xx".to_string(), "y".to_string()],
-        ]);
-        assert_eq!(text, "A   B\nxx  y");
-    }
-
-    #[test]
     fn build_control_result_states_each_action_live_and_dry() {
         let header = "project: P package: k repository: standard arch: x86_64";
         for (action, live, planned) in [
@@ -3780,14 +3716,75 @@ mod tests {
     }
 
     #[test]
-    fn table_measures_widths_in_characters() {
-        // Widths are characters, not bytes: a two-byte `é` is one
-        // column wide, so the second column still aligns.
-        let text = table(&[
-            vec!["é".to_string(), "B".to_string()],
-            vec!["xx".to_string(), "y".to_string()],
-        ]);
-        assert_eq!(text, "é   B\nxx  y");
+    fn build_tables_sanitize_server_fields() {
+        // Every build table routes through the shared renderer:
+        // server text cannot carry terminal escapes or break the
+        // row layout with embedded newlines/tabs.
+        let mut results = results_fixture();
+        results.state = Some("abc\u{1b}[31m\ndef".to_string());
+        results.results[0].repository = "stan\u{1b}[31mdard".to_string();
+        results.results[0].arch = "x86\n_64\u{1b}[2J".to_string();
+        results.results[0].details = Some("repo\u{1b}[2J broken\nnote".to_string());
+        results.results[0].statuses[0].package = "fo\no\tbar".to_string();
+        results.results[0].statuses[0].code = "brok\u{1b}[31men\nx".to_string();
+        let text = render_results_text(&results).expect("table renders");
+        assert!(!text.contains('\u{1b}'), "results text: {text:?}");
+        assert!(text.contains("fo o bar"), "results text: {text:?}");
+        // The non-table lines carry server text too: the summary
+        // counts by code, the cell note coordinates and detail,
+        // and the state hash are flattened like the table cells,
+        // so no line is forged and no escape survives.
+        assert!(text.contains("1 brok…en x"), "results text: {text:?}");
+        assert!(
+            text.contains("stan…dard x86 _64…: repo… broken note"),
+            "results text: {text:?}"
+        );
+        assert!(text.contains("state: abc… def"), "results text: {text:?}");
+        assert_eq!(text.lines().count(), 6, "results text: {text:?}");
+        let history = render_build_history_text(&[BuildHistoryEntry {
+            rev: "1\u{1b}[2J".to_string(),
+            srcmd5: "dead\nbeef".to_string(),
+            versrel: "1.0-1".to_string(),
+            bcnt: 2,
+            time: 1_700_000_000,
+            duration: Some(120),
+        }])
+        .expect("table renders");
+        assert!(!history.contains('\u{1b}'), "history text: {history:?}");
+        assert_eq!(history.lines().count(), 2, "history text: {history:?}");
+        let jobs = render_job_history_text(&[JobHistoryEntry {
+            repository: Some("standard".to_string()),
+            arch: Some("x86_64".to_string()),
+            package: "fo\u{1b}[31mo".to_string(),
+            rev: Some("42".to_string()),
+            srcmd5: Some("deadbeef".to_string()),
+            versrel: Some("1.0-1".to_string()),
+            bcnt: Some(1),
+            readytime: Some(1_700_000_000),
+            starttime: None,
+            endtime: Some(1_700_000_100),
+            code: "succeeded".to_string(),
+            uri: None,
+            workerid: None,
+            hostarch: None,
+            reason: Some("source\nchange".to_string()),
+            verifymd5: None,
+        }])
+        .expect("table renders");
+        assert!(!jobs.contains('\u{1b}'), "job text: {jobs:?}");
+        assert_eq!(jobs.lines().count(), 2, "job text: {jobs:?}");
+        let workers = render_workers_text(&["worker\u{1b}[31m:1\nworker:2".to_string()])
+            .expect("table renders");
+        assert!(!workers.contains('\u{1b}'), "workers text: {workers:?}");
+        assert_eq!(workers.lines().count(), 2, "workers text: {workers:?}");
+        let binaries = render_binaries_text(&[BinaryFile {
+            name: "foo\u{1b}[31m.rpm\nbar.rpm".to_string(),
+            size: Some(1),
+            mtime: Some(2),
+        }])
+        .expect("table renders");
+        assert!(!binaries.contains('\u{1b}'), "binaries text: {binaries:?}");
+        assert_eq!(binaries.lines().count(), 2, "binaries text: {binaries:?}");
     }
 
     #[test]
@@ -3985,7 +3982,7 @@ mod tests {
         // shows no row for the cell-level code/state — the fixture
         // cell's code/state are both `published`, and neither may
         // appear in the text.
-        let text = render_results_text(&results_fixture());
+        let text = render_results_text(&results_fixture()).expect("table renders");
         assert!(!text.contains("published"));
     }
 
@@ -4004,8 +4001,8 @@ mod tests {
 
     #[test]
     fn results_text_has_table_and_summary() {
-        let text = render_results_text(&results_fixture());
-        assert!(text.contains("REPOSITORY  ARCH    PACKAGE  CODE"));
+        let text = render_results_text(&results_fixture()).expect("table renders");
+        assert!(text.contains("REPOSITORY ARCH   PACKAGE CODE"));
         assert!(text.contains("foo"));
         assert!(text.contains("bar"));
         assert!(text.contains("failed (missing foo)"));
@@ -4017,7 +4014,7 @@ mod tests {
     fn results_text_and_payload_agree() {
         let results = results_fixture();
         let payload = results_payload(&results);
-        let text = render_results_text(&results);
+        let text = render_results_text(&results).expect("table renders");
         for status in payload["results"][0]["statuses"].as_array().unwrap() {
             let package = status["package"].as_str().unwrap();
             let code = status["code"].as_str().unwrap();
@@ -4066,10 +4063,13 @@ mod tests {
                 ],
             }],
         };
-        let text = with_header("project: openSUSE:Factory", render_results_text(&results));
+        let text = with_header(
+            "project: openSUSE:Factory",
+            render_results_text(&results).expect("table renders"),
+        );
         assert_eq!(
             text,
-            "project: openSUSE:Factory\nREPOSITORY  ARCH    PACKAGE  CODE\nstandard    x86_64  foo      succeeded\nstandard    x86_64  bar      succeeded\nstandard    x86_64  baz      succeeded\nstandard    x86_64  qux      failed\n1 failed, 3 succeeded"
+            "project: openSUSE:Factory\nREPOSITORY ARCH   PACKAGE CODE\nstandard   x86_64 foo     succeeded\nstandard   x86_64 bar     succeeded\nstandard   x86_64 baz     succeeded\nstandard   x86_64 qux     failed\n1 failed, 3 succeeded"
         );
     }
 
@@ -4115,11 +4115,11 @@ mod tests {
     fn merged_results_text_sections_per_instance() {
         let text = with_header(
             "project: openSUSE:Factory package: foo",
-            render_merged_results_text(&merged_outcomes()),
+            render_merged_results_text(&merged_outcomes()).expect("table renders"),
         );
         assert_eq!(
             text,
-            "project: openSUSE:Factory package: foo\ninstance: factory (https://api.example.org)\nREPOSITORY  ARCH    PACKAGE  CODE\nstandard    x86_64  foo      succeeded\nstandard    x86_64  bar      failed (missing foo)\n1 failed, 1 succeeded\nstate: abc123\ninstance: local (http://127.0.0.1:3001)\nREPOSITORY  ARCH    PACKAGE  CODE\nstandard    x86_64  foo      failed (missing foo)\n1 failed\nstate: def456"
+            "project: openSUSE:Factory package: foo\ninstance: factory (https://api.example.org)\nREPOSITORY ARCH   PACKAGE CODE\nstandard   x86_64 foo     succeeded\nstandard   x86_64 bar     failed (missing foo)\n1 failed, 1 succeeded\nstate: abc123\ninstance: local (http://127.0.0.1:3001)\nREPOSITORY ARCH   PACKAGE CODE\nstandard   x86_64 foo     failed (missing foo)\n1 failed\nstate: def456"
         );
     }
 
@@ -4130,7 +4130,7 @@ mod tests {
             ErrorKind::NetworkError,
             "connection refused",
         ));
-        let text = render_merged_results_text(&outcomes);
+        let text = render_merged_results_text(&outcomes).expect("table renders");
         assert!(text.contains("instance: factory (https://api.example.org)"));
         assert!(text.contains("1 failed, 1 succeeded"));
         assert!(text.contains(
@@ -5289,8 +5289,8 @@ mod tests {
             duration: Some(120),
         }];
         assert_eq!(
-            render_build_history_text(&entries),
-            "REV  SRCMD5    VERSREL  BCNT  TIME        DURATION\n1    deadbeef  1.0-1    2     1700000000  120"
+            render_build_history_text(&entries).expect("table renders"),
+            "REV SRCMD5   VERSREL BCNT TIME       DURATION\n1   deadbeef 1.0-1   2    1700000000 120"
         );
     }
 
@@ -5300,7 +5300,10 @@ mod tests {
             state: None,
             results: vec![],
         };
-        assert_eq!(render_results_text(&empty), "no results");
+        assert_eq!(
+            render_results_text(&empty).expect("table renders"),
+            "no results"
+        );
         assert_eq!(results_payload(&empty)["results"], json!([]));
     }
 
@@ -5319,7 +5322,7 @@ mod tests {
                 statuses: vec![],
             }],
         };
-        let text = render_results_text(&results);
+        let text = render_results_text(&results).expect("table renders");
         assert!(text.contains("broken (no such repository)"));
         assert!(text.contains("1 broken"));
     }
@@ -5328,7 +5331,7 @@ mod tests {
     fn results_dirty_cell_marks_its_rows() {
         let mut results = results_fixture();
         results.results[0].dirty = true;
-        let text = render_results_text(&results);
+        let text = render_results_text(&results).expect("table renders");
         assert!(text.contains("succeeded (dirty)"));
         assert!(text.contains("failed (missing foo) (dirty)"));
     }
@@ -5337,7 +5340,7 @@ mod tests {
     fn results_cell_details_render_with_statuses() {
         let mut results = results_fixture();
         results.results[0].details = Some("repository is broken".to_string());
-        let text = render_results_text(&results);
+        let text = render_results_text(&results).expect("table renders");
         assert!(text.contains("standard x86_64: repository is broken"));
     }
 
@@ -5351,7 +5354,7 @@ mod tests {
         let mut results = results_fixture();
         results.results[0].details = Some("repo\u{1b}[2J broken".to_string());
         results.results[0].statuses[0].details = Some("miss\u{7}ing foo\u{202e}".to_string());
-        let text = render_results_text(&results);
+        let text = render_results_text(&results).expect("table renders");
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
@@ -5364,8 +5367,12 @@ mod tests {
 
     #[test]
     fn workers_empty_and_list() {
-        assert_eq!(render_workers_text(&[]), "no workers");
-        let text = render_workers_text(&["worker:1".to_string(), "worker:2".to_string()]);
+        assert_eq!(
+            render_workers_text(&[]).expect("table renders"),
+            "no workers"
+        );
+        let text = render_workers_text(&["worker:1".to_string(), "worker:2".to_string()])
+            .expect("table renders");
         assert!(text.contains("WORKER"));
         assert!(text.contains("worker:1"));
         assert!(text.contains("worker:2"));
@@ -5530,7 +5537,10 @@ mod tests {
 
     #[test]
     fn build_history_empty_and_entry() {
-        assert_eq!(render_build_history_text(&[]), "no builds");
+        assert_eq!(
+            render_build_history_text(&[]).expect("table renders"),
+            "no builds"
+        );
         let entries = vec![BuildHistoryEntry {
             rev: "1".to_string(),
             srcmd5: "deadbeef".to_string(),
@@ -5539,7 +5549,7 @@ mod tests {
             time: 1_700_000_000,
             duration: Some(120),
         }];
-        let text = render_build_history_text(&entries);
+        let text = render_build_history_text(&entries).expect("table renders");
         assert!(text.contains("1.0-1"));
         assert!(text.contains("deadbeef"));
         assert_eq!(
@@ -5550,7 +5560,10 @@ mod tests {
 
     #[test]
     fn job_history_empty_and_entry() {
-        assert_eq!(render_job_history_text(&[]), "no jobs");
+        assert_eq!(
+            render_job_history_text(&[]).expect("table renders"),
+            "no jobs"
+        );
         let entries = vec![JobHistoryEntry {
             repository: Some("standard".to_string()),
             arch: Some("x86_64".to_string()),
@@ -5569,7 +5582,7 @@ mod tests {
             reason: Some("source change".to_string()),
             verifymd5: Some("abcdef".to_string()),
         }];
-        let text = render_job_history_text(&entries);
+        let text = render_job_history_text(&entries).expect("table renders");
         let header = text.lines().next().unwrap();
         assert!(header.contains("REV"));
         assert!(header.contains("SRCMD5"));
@@ -5604,7 +5617,10 @@ mod tests {
 
     #[test]
     fn binaries_empty_and_sized() {
-        assert_eq!(render_binaries_text(&[]), "no binaries");
+        assert_eq!(
+            render_binaries_text(&[]).expect("table renders"),
+            "no binaries"
+        );
         let files = vec![
             BinaryFile {
                 name: "foo-1.0-1.x86_64.rpm".to_string(),
@@ -5627,7 +5643,7 @@ mod tests {
                 mtime: None,
             },
         ];
-        let text = render_binaries_text(&files);
+        let text = render_binaries_text(&files).expect("table renders");
         let header = text.lines().next().unwrap();
         assert!(header.contains("NAME"));
         assert!(header.contains("SIZE"));

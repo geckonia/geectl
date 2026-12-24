@@ -51,7 +51,7 @@
 use crate::auth::EnvObsAuth;
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
-use crate::cli_remote::obs_endpoint;
+use crate::cli_arms::obs_endpoint;
 use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};

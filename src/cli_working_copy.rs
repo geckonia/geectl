@@ -28,7 +28,7 @@ use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
-use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::http::{Timeout, UreqClient};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec};
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
@@ -59,25 +59,6 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
         instance: instance.map(str::to_string),
         config: effective.config,
     })
-}
-
-/// An OBS client on `http`: the endpoint's credentials,
-/// resolved strictly ([`cli_arms::resolve_obs`]) — a
-/// half-configured, conflicting, or malformed set fails fast
-/// here, in dry-run too, and a missing credential fails closed
-/// before any backend is contacted. Every working-copy leaf
-/// that touches OBS builds its client here, in both modes; a
-/// leaf that never touches OBS builds none. The client is built
-/// on the resolved base, so the credentials always match the
-/// URL they were resolved for.
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    endpoints: &Endpoints,
-    debug: &Debug,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = crate::cli_arms::resolve_obs(endpoints.instance.as_deref())?;
-    ObsClient::with_base_and_credentials(http, &base, credentials)
-        .map(|client| client.with_debug(debug.clone()))
 }
 
 /// The Gitea credentials for a git-backed operation: the token
@@ -312,24 +293,36 @@ fn gate_working_copy<'a>(
     pr_preflight_rev: Option<Option<&str>>,
 ) -> Result<WorkingCopyGate<'a>, GeectlError> {
     let wc = open_working_copy(live, None)?;
-    let (obs_base, _, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
+    let (obs_base, _, _) = crate::cli_arms::obs_endpoint(endpoints.instance.as_deref())?;
     let obs_base = ObsClient::normalize_base(&obs_base)?;
     // A checkout recorded under another instance refuses here,
     // before any client exists; the library re-checks the same
     // string once the call runs.
     wc.check_apiurl(&obs_base)?;
     let client = match obs_need {
-        ObsNeed::Always => Some(obs_client(http, endpoints, debug)?),
+        ObsNeed::Always => Some(crate::cli_arms::obs_client_from(
+            http,
+            debug,
+            endpoints.instance.as_deref(),
+        )?),
         ObsNeed::UnlessPr => {
             if working_copy::is_pull_request_checkout(&wc) {
                 None
             } else {
-                Some(obs_client(http, endpoints, debug)?)
+                Some(crate::cli_arms::obs_client_from(
+                    http,
+                    debug,
+                    endpoints.instance.as_deref(),
+                )?)
             }
         }
         ObsNeed::IfObsBackedOrPinned => {
             if working_copy::update_needs_obs_client(&wc) {
-                Some(obs_client(http, endpoints, debug)?)
+                Some(crate::cli_arms::obs_client_from(
+                    http,
+                    debug,
+                    endpoints.instance.as_deref(),
+                )?)
             } else {
                 None
             }
@@ -510,7 +503,7 @@ pub fn adopt(
     // The adopt clones from a public or ambient-agent origin
     // when no Gitea credential is configured, so the transport
     // credential stays lenient here.
-    let client = obs_client(&http, &endpoints, debug)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, endpoints.instance.as_deref())?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
     let dir = match dir {
@@ -518,7 +511,7 @@ pub fn adopt(
         None => current_dir()?,
     };
     if recursive {
-        let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
+        let (obs_base, _, _) = crate::cli_arms::obs_endpoint(instance)?;
         let obs_base = ObsClient::normalize_base(&obs_base)?;
         let report = working_copy::adopt_recursive(
             Some(&client),
@@ -673,7 +666,7 @@ pub fn checkout(
     // from a public or ambient-agent origin when no Gitea
     // credential is configured, so the transport credential
     // stays lenient here.
-    let client = obs_client(&http, &endpoints, debug)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, endpoints.instance.as_deref())?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
@@ -790,7 +783,7 @@ pub fn checkout_request(
     let endpoints = endpoints(instance)?;
     // The clients resolve before any validation runs: auth
     // precedes validation, in both modes, like `checkout`.
-    let client = obs_client(&http, &endpoints, debug)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, endpoints.instance.as_deref())?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
@@ -1013,7 +1006,7 @@ pub fn checkout_pr(
     // so the transport credential stays lenient here; the OBS
     // base only names the instance the record is associated
     // with, and needs no OBS credentials.
-    let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
+    let (obs_base, _, _) = crate::cli_arms::obs_endpoint(instance)?;
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
@@ -1476,7 +1469,7 @@ pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<(Value, String), Ge
     let (diff, note) = if working_copy::is_linked(&wc)? {
         let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
         let endpoints = endpoints(instance)?;
-        let client = obs_client(&http, &endpoints, debug)?;
+        let client = crate::cli_arms::obs_client_from(&http, debug, endpoints.instance.as_deref())?;
         working_copy::diff(&wc, Some(&client))?
     } else {
         working_copy::diff(&wc, None)?
@@ -1810,10 +1803,10 @@ pub fn import_srcpkg(
     // misconfigured Gitea token or SSH key refuses here, not
     // after the package creation it would leave empty behind
     // for an import that never ran.
-    let client = obs_client(&http, &endpoints, debug)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, endpoints.instance.as_deref())?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
-    let (obs_base, _, _) = crate::cli_build::obs_endpoint(instance)?;
+    let (obs_base, _, _) = crate::cli_arms::obs_endpoint(instance)?;
     let obs_base = ObsClient::normalize_base(&obs_base)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let dir = current_dir()?;
@@ -3422,7 +3415,12 @@ mod tests {
                 build_buildcrab_distro_release: None,
             },
         };
-        let client = obs_client(&http, &endpoints, &Debug::disabled()).unwrap();
+        let client = crate::cli_arms::obs_client_from(
+            &http,
+            &Debug::disabled(),
+            endpoints.instance.as_deref(),
+        )
+        .unwrap();
         assert_eq!(client.base, "https://api.example.org");
     }
 
@@ -3460,9 +3458,13 @@ mod tests {
                 build_buildcrab_distro_release: None,
             },
         };
-        let err = obs_client(&http, &endpoints, &Debug::disabled())
-            .err()
-            .expect("a credential-less client must refuse");
+        let err = crate::cli_arms::obs_client_from(
+            &http,
+            &Debug::disabled(),
+            endpoints.instance.as_deref(),
+        )
+        .err()
+        .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
@@ -3501,9 +3503,13 @@ mod tests {
             },
         };
         assert!(
-            obs_client(&http, &endpoints, &Debug::disabled())
-                .unwrap()
-                .has_auth()
+            crate::cli_arms::obs_client_from(
+                &http,
+                &Debug::disabled(),
+                endpoints.instance.as_deref()
+            )
+            .unwrap()
+            .has_auth()
         );
     }
 
@@ -3546,9 +3552,13 @@ mod tests {
                 build_buildcrab_distro_release: None,
             },
         };
-        let err = obs_client(&http, &endpoints, &Debug::disabled())
-            .err()
-            .expect("a credential-less client must refuse");
+        let err = crate::cli_arms::obs_client_from(
+            &http,
+            &Debug::disabled(),
+            endpoints.instance.as_deref(),
+        )
+        .err()
+        .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }

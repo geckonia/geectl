@@ -39,8 +39,8 @@
 
 use crate::debug::{Debug, strip_terminal_controls_marked};
 use crate::error::GeectlError;
-use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::{DryRun, ObsClient, ServiceDef, ServiceState, ServiceTrigger};
+use crate::http::{Timeout, UreqClient};
+use crate::obs::{DryRun, ServiceDef, ServiceState, ServiceTrigger};
 use crate::table::{render_table, with_header};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -103,7 +103,7 @@ pub fn run_service(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, instance)?;
+    let client = crate::cli_arms::obs_client_from(&http, debug, instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match command {
         ServiceCommand::List { project, package } => {
@@ -184,25 +184,6 @@ pub fn run_service(
             ))
         }
     }
-}
-
-/// An `ObsClient` for the effective OBS base (config file / env /
-/// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. Credentials resolve strictly
-/// through the shared resolver (`cli_arms::resolve_obs`): a
-/// half-configured pair fails fast here, even for the reads, and
-/// with `--instance`, a missing credential for the flagged
-/// instance fails fast here too. The operations fail closed
-/// themselves when they need credentials.
-fn obs_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
-
-    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
-        .map(|client| client.with_debug(debug.clone()))
 }
 
 fn service_json(service: &ServiceDef) -> Value {
