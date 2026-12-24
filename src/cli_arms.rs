@@ -33,7 +33,7 @@ use crate::obs::ObsClient;
 /// parse live in [`crate::backend`] so the library families can
 /// share them without importing the CLI layer; the CLI call sites
 /// keep spelling the path through here.
-pub use crate::backend::{Arm, parse_backend, unknown_value};
+pub use crate::backend::{Arm, parse_backend};
 
 /// The configured base URL, the configured default URL (the
 /// plain credential scope's instance; the Gitea arm carries

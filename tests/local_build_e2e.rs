@@ -341,7 +341,8 @@ fn real_podman_build_of_fixture_package_succeeds() {
     // container, and only the source dir itself is bind-mounted.
     let staged = stage_fixture_as_git_checkout();
     let source = staged.path().to_path_buf();
-    let mut request = BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH);
+    let mut request =
+        BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH).live();
     request.privileged = shape == Shape::Privileged;
     let record = LocalBuild::new(Some(&client), cache.path().to_path_buf())
         .with_debug(debug)
@@ -480,7 +481,7 @@ fn service_chain_of_checked_in_service_file_runs() {
     // services. disabledrun selects stored disabled only.
     let run = |service: &str| -> ServiceRunRecord {
         let mut request =
-            ServiceRunRequest::new(fixture.path().to_path_buf(), ServiceRunMode::ManualRun);
+            ServiceRunRequest::new(fixture.path().to_path_buf(), ServiceRunMode::ManualRun).live();
         request.service = Some(service.to_string());
         build
             .service_run(&request)
@@ -533,7 +534,8 @@ fn service_chain_of_checked_in_service_file_runs() {
         service.replace(&format!("geectl-{version}.tar.zst"), "geectl"),
     )
     .expect("write the bare _service");
-    let mut request = ServiceRunRequest::new(bare.path().to_path_buf(), ServiceRunMode::ManualRun);
+    let mut request =
+        ServiceRunRequest::new(bare.path().to_path_buf(), ServiceRunMode::ManualRun).live();
     request.service = Some("cargo_vendor".to_string());
     let err = build
         .service_run(&request)
@@ -573,7 +575,8 @@ fn service_chain_of_checked_in_service_file_runs() {
         ),
     )
     .expect("write the reduced _service");
-    let request = ServiceRunRequest::new(skewed.path().to_path_buf(), ServiceRunMode::ManualRun);
+    let request =
+        ServiceRunRequest::new(skewed.path().to_path_buf(), ServiceRunMode::ManualRun).live();
     let err = build
         .service_run(&request)
         .expect_err("service run succeeded with a renamed tarball");
@@ -622,7 +625,8 @@ fn service_chain_of_checked_in_service_file_runs() {
             "tar failed: {}",
             String::from_utf8_lossy(&tar.stderr)
         );
-        let request = ServiceRunRequest::new(rerun.path().to_path_buf(), ServiceRunMode::ManualRun);
+        let request =
+            ServiceRunRequest::new(rerun.path().to_path_buf(), ServiceRunMode::ManualRun).live();
         let record = build
             .service_run(&request)
             .unwrap_or_else(|err| panic!("chain pass {pass} failed: {err}"));
@@ -681,7 +685,8 @@ fn symlinked_srcdir_is_refused(build: &LocalBuild, staging: &Path, version: &str
         ),
     )
     .expect("write the linked _service");
-    let request = ServiceRunRequest::new(linked.path().to_path_buf(), ServiceRunMode::ManualRun);
+    let request =
+        ServiceRunRequest::new(linked.path().to_path_buf(), ServiceRunMode::ManualRun).live();
     let err = build
         .service_run(&request)
         .expect_err("service run succeeded with a symlinked srcdir");

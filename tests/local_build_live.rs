@@ -476,7 +476,7 @@ fn live_mode_filter_with_download_url() {
         let fixture = Fixture::new("mode-filter");
         fs::write(fixture.src().join("_service"), &xml).expect("write _service");
         with_vertical(|vertical| {
-            let req = ServiceRunRequest::new(fixture.src().to_path_buf(), *mode);
+            let req = ServiceRunRequest::new(fixture.src().to_path_buf(), *mode).live();
             let record = vertical
                 .service_run(&req)
                 .unwrap_or_else(|e| panic!("{label} service run failed: {e:?}"));
@@ -574,7 +574,7 @@ fn live_tar_scm_obs_scm_and_servicedata_advances() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         let record = vertical
             .service_run(&req)
             .unwrap_or_else(|e| panic!("scm service run failed: {e:?}"));
@@ -622,7 +622,8 @@ fn live_tar_scm_obs_scm_and_servicedata_advances() {
     let head2 = git_head(&upstream);
     assert_ne!(head1, head2);
     with_vertical(|vertical| {
-        let mut req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let mut req =
+            ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         req.service = Some("obs_scm".to_string());
         let record = vertical
             .service_run(&req)
@@ -658,7 +659,7 @@ fn live_set_version_recompress() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         vertical
             .service_run(&req)
             .unwrap_or_else(|e| panic!("set_version run failed: {e:?}"));
@@ -687,7 +688,7 @@ fn live_set_version_recompress() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         vertical
             .service_run(&req)
             .unwrap_or_else(|e| panic!("recompress run failed: {e:?}"));
@@ -722,7 +723,7 @@ fn live_source_validator() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         let record = vertical
             .service_run(&req)
             .unwrap_or_else(|e| panic!("source_validator run failed: {e:?}"));
@@ -751,7 +752,7 @@ fn live_source_validator() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         let err = vertical
             .service_run(&req)
             .expect_err("source_validator must fail on an empty patch");
@@ -779,7 +780,7 @@ fn live_format_spec_file_and_spec_cleaner() {
     )
     .expect("write _service");
     with_vertical(|vertical| {
-        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run);
+        let req = ServiceRunRequest::new(fixture.src().to_path_buf(), ServiceRunMode::Run).live();
         vertical
             .service_run(&req)
             .unwrap_or_else(|e| panic!("format_spec_file run failed: {e:?}"));
@@ -897,7 +898,8 @@ fn live_chroot_after_rootless_build() {
             "openSUSE:Leap:16.0",
             "standard",
             arch,
-        );
+        )
+        .live();
         let record = vertical.build(&req).expect("the hello spec builds green");
         assert_eq!(record.verdict, "green");
         assert!(
@@ -963,7 +965,8 @@ fn live_chroot_after_failed_build() {
             "openSUSE:Leap:15.6",
             "standard",
             arch,
-        );
+        )
+        .live();
         let err = vertical.build(&req).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BuildFailed, "{err}");
         let chroot = vertical

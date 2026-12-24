@@ -703,8 +703,8 @@ fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
 /// How the other groups handle a half-configured pair is stated
 /// in `docs/cli.md`.
 pub fn run_build(
-    debug: &Debug,
     command: BuildCommand,
+    debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
@@ -4424,12 +4424,12 @@ mod tests {
         )
         .unwrap();
         let (payload, text) = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![clean],
                 build_root: None,
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4449,12 +4449,12 @@ mod tests {
         let old = write_mupdf_rpm(&dir, "libmupdf28_0", "28.0");
         let new = write_mupdf_rpm(&dir, "libmupdf28_1", "28.1");
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![new],
                 build_root: None,
                 against: vec![old],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4485,12 +4485,12 @@ mod tests {
         let plain = dir.join("plain.txt");
         std::fs::write(&plain, b"not an rpm").unwrap();
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![plain],
                 build_root: None,
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4523,12 +4523,12 @@ mod tests {
         )
         .unwrap();
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![clean],
                 build_root: None,
                 against: vec![dir.join("does-not-exist.rpm")],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4557,12 +4557,12 @@ mod tests {
         let bad = dir.join("bad.rpm");
         std::fs::write(&bad, [0u8; 100]).unwrap();
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![hazard, bad],
                 build_root: None,
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4581,12 +4581,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![],
                 build_root: Some(dir.clone()),
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4604,12 +4604,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let error = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![dir.clone()],
                 build_root: None,
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )
@@ -4858,12 +4858,12 @@ mod tests {
         )
         .unwrap();
         let (payload, _) = run_build(
-            &Debug::disabled(),
             BuildCommand::CheckSonames {
                 rpms: vec![],
                 build_root: Some(root),
                 against: vec![],
             },
+            &Debug::disabled(),
             false,
             None,
         )

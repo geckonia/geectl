@@ -476,7 +476,7 @@ fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlErr
         }
         let directive = line.split_ascii_whitespace().next().unwrap_or_default();
         match directive {
-            "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos" => conditional_depth += 1,
+            _ if super::is_conditional_open(directive.as_bytes()) => conditional_depth += 1,
             "%endif" => conditional_depth = conditional_depth.saturating_sub(1),
             "%include" | "%patchlist" => {
                 return Err(invalid(

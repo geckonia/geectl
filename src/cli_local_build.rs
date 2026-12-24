@@ -458,8 +458,8 @@ fn validated_build_request(
 /// Run a `local-build` command, returning the JSON payload and its
 /// text rendering.
 pub fn run_local_build(
-    debug: &Debug,
     command: LocalBuildCommand,
+    debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
