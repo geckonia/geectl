@@ -413,7 +413,7 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
             })
             .unwrap_or(directive);
         match literal {
-            b"%if" | b"%ifarch" | b"%ifnarch" | b"%ifos" | b"%ifnos" => {
+            _ if is_conditional_open(literal) => {
                 conditional_depth += 1;
                 if directive == b"%if"
                     && line.trim_ascii_start()[3..].trim_ascii() == b"0"
@@ -490,6 +490,16 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
             "no Release: tag in the spec preamble",
         )
     })
+}
+
+/// Whether a directive opens a spec conditional. Shared by the
+/// Release scan here and the patch-placement scan in create.rs
+/// so the two preamble scanners cannot drift on the set.
+fn is_conditional_open(directive: &[u8]) -> bool {
+    matches!(
+        directive,
+        b"%if" | b"%ifarch" | b"%ifnarch" | b"%ifos" | b"%ifnos"
+    )
 }
 
 fn is_spec_section(directive: &[u8]) -> bool {

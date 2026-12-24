@@ -593,21 +593,6 @@ pub struct SearchArgs {
     target: Vec<String>,
 }
 
-/// Run a pull-request leaf, returning the JSON payload and the
-/// text rendering: the entry every other arm's shape matches.
-/// The validate arm's exit code rides only in
-/// [`run_pull_request_output`]; this entry reports the outcome
-/// in the payload and exits 0.
-pub fn run_pull_request(
-    command: PullRequestCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    let output = run_pull_request_output(command, debug, live, instance)?;
-    Ok((output.payload, output.text))
-}
-
 /// Run a pull-request leaf with its process exit code: the
 /// validate arm exits 24 on a failing verdict, every other leaf
 /// exits 0. A search with `--reviewer-group` filters on the flag
@@ -7788,7 +7773,7 @@ mod tests {
         let _guard = guard_loopback_obs(port);
         let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, false);
-        let (value, _text) = run_pull_request(
+        let output = run_pull_request_output(
             PullRequestCommand::Show {
                 reference: "obs:127".to_string(),
             },
@@ -7797,7 +7782,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(value["target"]["commit"].is_null());
+        assert!(output.payload["target"]["commit"].is_null());
         let lines = lines.lock().unwrap();
         assert!(
             lines.iter().any(|line| line == FAILED_LOOKUP_DIAGNOSTIC),
@@ -7821,7 +7806,7 @@ mod tests {
         let _guard = guard_loopback_obs(port);
         let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, true);
-        let (_value, _text) = run_pull_request(
+        let _output = run_pull_request_output(
             PullRequestCommand::Show {
                 reference: "obs:127".to_string(),
             },

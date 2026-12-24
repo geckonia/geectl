@@ -112,7 +112,7 @@ pub mod checkout_record;
 // where an enum-level allow does not reach.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli;
-pub mod cli_arms;
+pub(crate) mod cli_arms;
 pub mod cli_branch;
 // Derive parser frame; see the note above pub mod cli.
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]

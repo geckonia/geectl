@@ -133,8 +133,8 @@ pub enum CheckCommand {
 /// read uses them — listing and downloading built binaries require
 /// build credentials, and the library fails closed without them.
 pub fn run_check(
-    debug: &Debug,
     command: CheckCommand,
+    debug: &Debug,
     _live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {

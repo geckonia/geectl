@@ -293,7 +293,9 @@ impl BuildRequest {
     /// A request with the defaults: no flavor, no clean, no
     /// release, no trust flag, no refresh, no alternative project,
     /// no custom root, init on, no keep/prefer dirs, no
-    /// preinstall image, the default timeout, a real build.
+    /// preinstall image, the default timeout, and dry-run —
+    /// like the DryRun default, a library request touches
+    /// nothing until the caller explicitly opts into live.
     pub fn new(source_dir: PathBuf, project: &str, repo: &str, arch: &str) -> Self {
         BuildRequest {
             source_dir,
@@ -313,10 +315,17 @@ impl BuildRequest {
             keep_rpms: None,
             prefer_packages: None,
             timeout_secs: DEFAULT_BUILD_TIMEOUT_SECS,
-            dry_run: false,
+            dry_run: true,
             engine: BuildEngine::Stock,
             buildcrab: None,
         }
+    }
+
+    /// Opt into a live build: the default request is dry-run,
+    /// so touching anything is an explicit choice.
+    pub fn live(mut self) -> Self {
+        self.dry_run = false;
+        self
     }
 
     /// The project the server-side fetches run against: the
@@ -783,7 +792,9 @@ pub struct ServiceRunRequest {
 }
 
 impl ServiceRunRequest {
-    /// A request with the defaults: the default timeout, a real run.
+    /// A request with the defaults: the default timeout and
+    /// dry-run — like the DryRun default, a library request
+    /// touches nothing until the caller explicitly opts into live.
     pub fn new(source_dir: PathBuf, mode: ServiceRunMode) -> Self {
         ServiceRunRequest {
             source_dir,
@@ -791,8 +802,17 @@ impl ServiceRunRequest {
             service: None,
             project: None,
             timeout_secs: DEFAULT_BUILD_TIMEOUT_SECS,
-            dry_run: false,
+            dry_run: true,
         }
+    }
+}
+
+impl ServiceRunRequest {
+    /// Opt into a live run: the default request is dry-run, so
+    /// touching anything is an explicit choice.
+    pub fn live(mut self) -> Self {
+        self.dry_run = false;
+        self
     }
 }
 
@@ -15127,6 +15147,18 @@ mod tests {
         }
     }
 
+    /// Test requests opt into live explicitly: the library
+    /// default is dry-run, and these tests exercise the live
+    /// paths against stubs.
+    fn build_req(source_dir: PathBuf, project: &str, repo: &str, arch: &str) -> BuildRequest {
+        BuildRequest::new(source_dir, project, repo, arch).live()
+    }
+
+    #[cfg(unix)]
+    fn service_req(source_dir: PathBuf, mode: ServiceRunMode) -> ServiceRunRequest {
+        ServiceRunRequest::new(source_dir, mode).live()
+    }
+
     fn host_arch() -> &'static str {
         std::env::consts::ARCH
     }
@@ -15239,6 +15271,17 @@ mod tests {
                 .expect("a base view");
             assert_eq!(view.names(), vec!["_link"], "{body}");
         }
+    }
+
+    #[test]
+    fn request_defaults_are_dry_run() {
+        // Library defaults fail closed like DryRun::default: a
+        // request built with new() touches nothing until the
+        // caller explicitly opts into a live run.
+        let build = BuildRequest::new(PathBuf::from("source"), "testproject", "standard", "x86_64");
+        assert!(build.dry_run);
+        let service = ServiceRunRequest::new(PathBuf::from("source"), ServiceRunMode::Run);
+        assert!(service.dry_run);
     }
 
     #[test]
@@ -16415,8 +16458,7 @@ mod tests {
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let vertical = &vertical;
-            let mut req =
-                BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let mut req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             req.prefer_packages = Some(prefer.clone());
             let start = std::sync::Arc::new(std::sync::Barrier::new(2));
             let dead_mirrors = std::sync::Mutex::new(std::collections::HashSet::new());
@@ -16486,7 +16528,7 @@ mod tests {
             .with_get_bytes(&api_url(arch, "sccache.rpm"), &sccache_rpm);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let PreparedDeps {
             cache: stats,
             rpmlist,
@@ -16588,7 +16630,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let PreparedDeps {
             cache: stats,
             rpmlist,
@@ -16631,7 +16673,7 @@ mod tests {
         }
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap_err();
@@ -16687,7 +16729,7 @@ mod tests {
         });
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap_err();
@@ -16725,7 +16767,7 @@ mod tests {
         info.bdeps.push(api_dep("dep2", &binary2, hdrmd5_2));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap_err();
@@ -16763,7 +16805,7 @@ mod tests {
         info.bdeps[1].name = "bad/name".to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
             .unwrap_err();
@@ -16807,7 +16849,7 @@ mod tests {
         }
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let PreparedDeps {
             cache: stats,
             rpmlist: _,
@@ -16851,7 +16893,7 @@ mod tests {
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
-        let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+        let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
         let PreparedDeps {
             cache: stats,
             rpmlist,
@@ -17666,7 +17708,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "dry-run");
@@ -17691,7 +17733,7 @@ exit 0
         fn buildcrab_req(dir: &Path, source: PathBuf) -> BuildRequest {
             let binary = dir.join("buildcrab-bin");
             write_script(&binary, "#!/bin/sh\nexit 0\n");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.engine = BuildEngine::Buildcrab;
             req.buildcrab = Some(BuildcrabOptions {
                 binary,
@@ -17745,7 +17787,7 @@ exit 0
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
             // No options at all: the config keys are named.
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.engine = BuildEngine::Buildcrab;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -18254,7 +18296,7 @@ exit 0
         fn validate_build_request_rejects_a_bad_alternative_project() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.alternative_project = Some("bad name!".to_string());
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18266,8 +18308,7 @@ exit 0
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
             for alt in ["..", "."] {
-                let mut req =
-                    BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+                let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
                 req.alternative_project = Some(alt.to_string());
                 let err = validate_build_request(&req).unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18279,7 +18320,7 @@ exit 0
         fn validate_build_request_rejects_clean_with_noinit() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.clean = true;
             req.noinit = true;
             let err = validate_build_request(&req).unwrap_err();
@@ -18291,7 +18332,7 @@ exit 0
         fn validate_build_request_rejects_noinit_with_preinstall_image() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             req.preinstall_image = true;
             let err = validate_build_request(&req).unwrap_err();
@@ -18307,7 +18348,7 @@ exit 0
         fn validate_build_request_rejects_rootless_noinit() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18323,7 +18364,7 @@ exit 0
             // prescribing the refused flag.
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18340,7 +18381,7 @@ exit 0
         fn validate_build_request_accepts_privileged_noinit() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             req.privileged = true;
             validate_build_request(&req).unwrap();
@@ -18351,7 +18392,7 @@ exit 0
         fn validate_build_request_refuses_privileged_on_macos() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.privileged = true;
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18428,7 +18469,7 @@ exit 0
         fn validate_build_request_rejects_a_missing_prefer_dir() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.prefer_packages = Some(dir.path().join("no-such-dir"));
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18442,7 +18483,7 @@ exit 0
             let root = dir.path().join("custom-root");
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("some-file"), "user data").unwrap();
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.root = Some(root.clone());
             req.clean = true;
             let err = validate_build_request(&req).unwrap_err();
@@ -18459,7 +18500,7 @@ exit 0
             // wipe has nothing to destroy.
             let empty = dir.path().join("empty-root");
             fs::create_dir_all(&empty).unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(empty);
             req.clean = true;
             validate_build_request(&req).unwrap();
@@ -18501,7 +18542,7 @@ exit 0
             let source = write_source(dir.path(), "foo.spec");
             let prefer = dir.path().join("prefer");
             fs::create_dir_all(&prefer).unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             req.prefer_packages = Some(prefer);
             let err = validate_build_request(&req).unwrap_err();
@@ -18518,7 +18559,7 @@ exit 0
             let source = write_source(dir.path(), "foo.spec");
             let file = dir.path().join("not-a-dir");
             fs::write(&file, "x").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(file);
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18531,7 +18572,7 @@ exit 0
             let source = write_source(dir.path(), "foo.spec");
             let file = dir.path().join("not-a-dir");
             fs::write(&file, "x").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.keep_rpms = Some(file);
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18554,7 +18595,7 @@ exit 0
             let prefer = dir.path().join("prefer");
             fs::create_dir_all(&prefer).unwrap();
             let keep = dir.path().join("keep");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             req.trust_all_projects = true;
             // The plan's root is the host root only in the
@@ -18613,7 +18654,7 @@ exit 0
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join(RPMLIST), "").unwrap();
             fs::write(root.join(BUILDCONFIG), "").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             req.root = Some(root.clone());
             req.noinit = true;
@@ -18644,7 +18685,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             req.root = Some(dir.path().join("fresh-root"));
             req.noinit = true;
@@ -18669,7 +18710,7 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let root = dir.path().join("fresh-root");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(root.clone());
             req.noinit = true;
             req.privileged = true;
@@ -18743,7 +18784,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.alternative_project = Some("openSUSE:Factory".to_string());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -18794,7 +18835,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.alternative_project = Some("openSUSE:Factory".to_string());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -18879,7 +18920,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.prefer_packages = Some(prefer);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -18957,12 +18998,12 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             // First build, no prefer: the download is cached.
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "green");
             assert_eq!(first.cache.pkg_preferred, 0);
             // Second build, prefer set: the cached copy is not used.
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.prefer_packages = Some(prefer);
             let record = vertical.build(&second).unwrap();
             assert_eq!(record.verdict, "green");
@@ -18995,7 +19036,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.prefer_packages = Some(prefer);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CacheCorrupt);
@@ -19011,7 +19052,7 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let keep = dir.path().join("keep");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.keep_rpms = Some(keep.clone());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -19037,7 +19078,7 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let keep = dir.path().join("keep");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.keep_rpms = Some(keep.clone());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "failed");
@@ -19057,7 +19098,7 @@ exit 0
             // A directory where the RPM would be copied: the copy
             // fails, and the build fails with it.
             fs::create_dir_all(keep.join(format!("foo-1.0-1.{}.rpm", host_arch()))).unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.keep_rpms = Some(keep);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InternalError);
@@ -19076,7 +19117,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             // Both builds use the preserved root: --noinit builds
             // in the root the first build initialized.
             req.privileged = true;
@@ -19090,7 +19131,7 @@ exit 0
             fs::write(&rpmlist, "sentinel rpmlist").unwrap();
             fs::write(&buildconfig, "sentinel buildconfig").unwrap();
             let downloads_before = setup.http.get_bytes_calls().len();
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.noinit = true;
             second.privileged = true;
             let record = vertical.build(&second).unwrap();
@@ -19128,7 +19169,7 @@ exit 0
             )
             .unwrap();
             fs::write(root.join("stale-output"), b"stale").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(root.clone());
             req.clean = true;
             let record = vertical.build(&req).unwrap();
@@ -19151,7 +19192,7 @@ exit 0
             let source = write_source(dir.path(), "foo.spec");
             let root = dir.path().join("custom-root");
             fs::create_dir_all(&root).unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(root.clone());
             req.clean = true;
             let record = vertical.build(&req).unwrap();
@@ -19176,7 +19217,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "failed");
             assert!(!first.clean_forced);
@@ -19211,7 +19252,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "failed");
             assert!(!first.clean_forced);
@@ -19241,7 +19282,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "green");
             assert!(!first.clean_forced);
@@ -19274,11 +19315,11 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "failed");
             fs::write(first.root_path.join("stale-output"), b"stale").unwrap();
-            let mut dry = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut dry = build_req(source, "testproject", "standard", host_arch());
             dry.dry_run = true;
             let record = vertical.build(&dry).unwrap();
             assert_eq!(record.verdict, "dry-run");
@@ -19310,7 +19351,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.privileged = true;
             let first = vertical.build(&req).unwrap();
             assert_eq!(first.verdict, "failed");
@@ -19319,7 +19360,7 @@ exit 0
             let buildconfig = first.root_path.join(BUILDCONFIG);
             fs::write(&rpmlist, "sentinel rpmlist").unwrap();
             fs::write(&buildconfig, "sentinel buildconfig").unwrap();
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.noinit = true;
             second.privileged = true;
             let record = vertical.build(&second).unwrap();
@@ -19360,7 +19401,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", other_arch());
+            let req = build_req(source, "testproject", "standard", other_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UnsupportedArch);
             for leaf in [
@@ -19393,20 +19434,19 @@ exit 0
         fn validate_build_request_rejects_bad_coordinates() {
             let dir = TempDir::new();
             let source = dir.path().join("pkg");
-            let good = BuildRequest::new(
+            let good = build_req(
                 source.clone(),
                 "testproject",
                 "standard",
                 std::env::consts::ARCH,
             );
             assert!(validate_build_request(&good).is_ok());
-            let bad_arch =
-                BuildRequest::new(source.clone(), "testproject", "standard", other_arch());
+            let bad_arch = build_req(source.clone(), "testproject", "standard", other_arch());
             assert_eq!(
                 validate_build_request(&bad_arch).unwrap_err().kind(),
                 ErrorKind::UnsupportedArch
             );
-            let bad_project = BuildRequest::new(
+            let bad_project = build_req(
                 source.clone(),
                 "bad project",
                 "standard",
@@ -19416,7 +19456,7 @@ exit 0
                 validate_build_request(&bad_project).unwrap_err().kind(),
                 ErrorKind::InvalidInput
             );
-            let bad_repo = BuildRequest::new(
+            let bad_repo = build_req(
                 source.clone(),
                 "testproject",
                 "bad/repo",
@@ -19427,7 +19467,7 @@ exit 0
                 ErrorKind::InvalidInput
             );
             let mut zero_timeout =
-                BuildRequest::new(source, "testproject", "standard", std::env::consts::ARCH);
+                build_req(source, "testproject", "standard", std::env::consts::ARCH);
             zero_timeout.timeout_secs = 0;
             assert_eq!(
                 validate_build_request(&zero_timeout).unwrap_err().kind(),
@@ -19453,7 +19493,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UntrustedProject);
             assert!(err.to_string().contains("home:someoneelse"));
@@ -19483,7 +19523,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.to_string().contains("dependency project"));
@@ -19520,7 +19560,7 @@ exit 0
             .unwrap();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UntrustedProject);
             assert!(err.to_string().contains("home:scarabeus_iv"));
@@ -19575,7 +19615,7 @@ exit 0
             .unwrap();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UntrustedProject);
             assert!(err.to_string().contains("home:al:ice"), "{err}");
@@ -19624,7 +19664,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.trust_all_projects = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -19678,7 +19718,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.trust_all_projects = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -19714,11 +19754,11 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UntrustedProject);
             assert!(err.to_string().contains("home:someoneelse:branches:foo"));
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.trust_all_projects = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -19748,7 +19788,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.trust_all_projects = true;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19785,7 +19825,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
         }
@@ -19821,7 +19861,7 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.trust_all_projects = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -19847,7 +19887,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError);
             assert!(err.to_string().contains("DOES-NOT-EXIST"));
@@ -19866,10 +19906,10 @@ exit 0
                 "<multibuild><package>flavor-a</package><package>flavor-b</package></multibuild>",
             )
             .unwrap();
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MultibuildFlavorRequired);
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.flavor = Some("flavor-z".to_string());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19884,7 +19924,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             // Root reuse is a privileged-shape behavior: the
             // default rootless shape builds in a fresh
             // in-container root every run.
@@ -19968,7 +20008,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
 
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -20026,7 +20066,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert!(
@@ -20101,7 +20141,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert_eq!(record.cache.pkg_misses, 4);
@@ -20165,7 +20205,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             // No binary-versions stub: sccache is not resolved and
@@ -20223,7 +20263,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             // A prior store for a now-sccache-less package: the
             // derived root is known before the build.
             let derived = vertical.root_path("testproject", "foo", "standard", arch, &None);
@@ -20274,7 +20314,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
         }
@@ -20314,7 +20354,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "home:someoneelse", "standard", arch);
+            let req = build_req(source, "home:someoneelse", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
         }
@@ -20329,12 +20369,12 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.timeout_secs = 0;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(setup.http.get_calls().is_empty());
-            let req = BuildRequest::new(
+            let req = build_req(
                 write_source(dir.path(), "foo.spec"),
                 "testproject",
                 "standard",
@@ -20369,7 +20409,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             // Hold the derived root's lock before the build starts.
             let root = dir
                 .path()
@@ -20441,7 +20481,7 @@ exit 0
                 .open(custom.join(ROOT_LOCK))
                 .unwrap();
             lock_file.try_lock_exclusive().unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.root = Some(custom);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildInProgress);
@@ -20451,13 +20491,12 @@ exit 0
         fn allocates_on_contention_only_for_a_normal_derived_root_build() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             assert!(req.allocates_on_contention());
-            let mut custom =
-                BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut custom = build_req(source.clone(), "testproject", "standard", host_arch());
             custom.root = Some(dir.path().join("custom-root"));
             assert!(!custom.allocates_on_contention());
-            let mut noinit = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut noinit = build_req(source, "testproject", "standard", host_arch());
             noinit.noinit = true;
             assert!(!noinit.allocates_on_contention());
         }
@@ -20521,7 +20560,7 @@ exit 0
                 fs::write(stale.join("stale-output"), b"stale").unwrap();
             }
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let image = ImageInfo { digest: None };
             let (root, _lock) = vertical
                 .allocate_invocation_root(&derived, "foo", &req, &image)
@@ -20572,7 +20611,7 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.clean = true;
             let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             fs::create_dir_all(&derived).unwrap();
@@ -20622,7 +20661,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             fs::create_dir_all(&derived).unwrap();
             let _lock = match vertical.acquire_root_lock(&derived, "foo") {
@@ -20659,7 +20698,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             // The derived root keeps the derived store.
             assert_eq!(
@@ -21473,7 +21512,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
 
             // Unknown roots refuse before any build.
             let err = vertical
@@ -22357,7 +22396,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
             let shell = vertical
                 .build_shell(
@@ -22394,7 +22433,7 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
             let shell = vertical
                 .build_shell(
@@ -22439,7 +22478,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
             let shell = vertical
                 .build_shell(
@@ -22475,7 +22514,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
             let shell = vertical
                 .build_shell(
@@ -22511,7 +22550,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let chroot = vertical
@@ -22546,7 +22585,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let chroot = vertical
@@ -22582,7 +22621,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let chroot = vertical
@@ -22644,7 +22683,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let chroot = vertical
@@ -22681,7 +22720,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let preserved = record
@@ -22717,7 +22756,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let no_flavor: Option<String> = None;
@@ -22768,7 +22807,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
@@ -22814,7 +22853,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
@@ -22847,7 +22886,7 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
@@ -22878,7 +22917,7 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
@@ -22906,7 +22945,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
@@ -22953,7 +22992,7 @@ exit 0
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join(RPMLIST), "bash bash-5.2-1.x86_64.rpm\n").unwrap();
             fs::write(root.join(BUILDCONFIG), "").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.noinit = true;
             req.privileged = true;
             let err = vertical.build(&req).unwrap_err();
@@ -23202,7 +23241,7 @@ exit 0
             let root = dir.path().join("root");
             fs::create_dir_all(root.join(ROOT_MARKER)).unwrap();
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let image = ImageInfo { digest: None };
             let err = vertical
                 .ensure_marker(&root, &req, "foo", &image, &None, false)
@@ -23245,7 +23284,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.privileged = true;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
@@ -23255,7 +23294,7 @@ exit 0
             // The immediate `--no-init` rerun on the same root:
             // the rpmlist is the verified one, so the remedy fires
             // again instead of going silent.
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.noinit = true;
             second.privileged = true;
             let err = vertical.build(&second).unwrap_err();
@@ -23297,7 +23336,7 @@ exit 0
             let no_flavor: Option<String> = None;
             let root =
                 vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.privileged = true;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
@@ -23308,7 +23347,7 @@ exit 0
             // never verified, so the `--no-init` rerun must not
             // name the remedy for it.
             fs::write(root.join(RPMLIST), "bash bash-5.3-1.x86_64.rpm\n").unwrap();
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.noinit = true;
             second.privileged = true;
             let err = vertical.build(&second).unwrap_err();
@@ -23349,7 +23388,7 @@ exit 0
             let vertical_init = vertical(&client, dir.path(), podman.clone())
                 .with_selinux_enforce_path(enforce.clone());
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let mut req = build_req(source.clone(), "testproject", "standard", host_arch());
             req.privileged = true;
             let err = vertical_init.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
@@ -23372,7 +23411,7 @@ exit 0
             let client2 = client_with(&http);
             let vertical2 =
                 vertical(&client2, dir.path(), podman).with_selinux_enforce_path(enforce);
-            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut second = build_req(source, "testproject", "standard", host_arch());
             second.noinit = true;
             second.privileged = true;
             let err = vertical2.build(&second).unwrap_err();
@@ -23395,7 +23434,7 @@ exit 0
             let client = setup.client();
             let vertical1 = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical1.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let rpm = format!("foo-1.0-1.{}.rpm", host_arch());
@@ -23597,7 +23636,7 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert!(record.preserved_root_bytes.is_none());
@@ -23624,7 +23663,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let root_path = record.root_path.clone();
@@ -23664,7 +23703,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let mount = record.root_path.join(".mount");
@@ -23803,7 +23842,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -23867,7 +23906,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
             // The second run reuses the root: the privileged shape.
             req.privileged = true;
@@ -23902,7 +23941,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
 
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
@@ -23924,7 +23963,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -23945,7 +23984,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -23970,7 +24009,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24006,7 +24045,7 @@ exit 0
             fs::create_dir_all(&pkg_dir).unwrap();
             fs::write(pkg_dir.join("_preinstallimage.abc123"), fake_image_bytes()).unwrap();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24030,7 +24069,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24055,7 +24094,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24082,7 +24121,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24118,7 +24157,7 @@ exit 0
             )
             .unwrap();
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24161,7 +24200,7 @@ exit 0
                 drop(file);
             }
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
 
             let record = vertical.build(&req).unwrap();
@@ -24184,7 +24223,7 @@ exit 0
             let client = setup.client();
             let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
             let root = dir.path().join("root");
             let info = crate::obs::BuildInfo {
@@ -24238,7 +24277,7 @@ exit 0
             let client = setup.client();
             let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
             let root = dir.path().join("root");
             let mut stats = CacheStats::default();
@@ -24336,7 +24375,7 @@ exit 0
             let vertical =
                 LocalBuild::new(Some(&client), dir.path().join("cache")).with_podman(podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "dry-run");
@@ -24361,7 +24400,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert_eq!(record.engine_version, None);
@@ -24384,7 +24423,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
             assert!(err.to_string().contains("cannot install the build engine"));
@@ -24403,7 +24442,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let calls = fs::read_to_string(&call_log).unwrap();
@@ -24440,7 +24479,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
             assert!(err.to_string().contains("cannot install the build engine"));
@@ -24465,7 +24504,7 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
             assert!(err.to_string().contains("cannot install the build engine"));
@@ -24866,7 +24905,7 @@ exit 0
             let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
                 .with_podman(PathBuf::from("/nonexistent/podman"));
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
         }
@@ -24887,7 +24926,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.timeout_secs = 5;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildTimeout);
@@ -24920,7 +24959,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.timeout_secs = 5;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildTimeout);
@@ -24966,7 +25005,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.timeout_secs = 10;
             req.refresh_image = true;
             // The privileged shape: the hand-written slow-pull
@@ -25058,10 +25097,9 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
-            let mut service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut service_req = service_req(src.clone(), ServiceRunMode::Run);
             service_req.timeout_secs = 10;
-            let mut build_req =
-                BuildRequest::new(src.clone(), "testproject", "standard", host_arch());
+            let mut build_req = build_req(src.clone(), "testproject", "standard", host_arch());
             build_req.timeout_secs = 10;
             // The privileged shape: the slow-service stub plays no
             // `cp`, so the rootless patch-in-place has nothing to
@@ -25100,10 +25138,9 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
-            let mut service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut service_req = service_req(src.clone(), ServiceRunMode::Run);
             service_req.timeout_secs = 10;
-            let mut build_req =
-                BuildRequest::new(src.clone(), "testproject", "standard", host_arch());
+            let mut build_req = build_req(src.clone(), "testproject", "standard", host_arch());
             build_req.timeout_secs = 10;
             // The privileged shape: the slow-service stub plays no
             // `cp`, so the rootless patch-in-place has nothing to
@@ -25317,7 +25354,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), slow_podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             let err = vertical
                 .service_run_with_deadline(&req, deadline)
@@ -25335,7 +25372,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let past = std::time::Instant::now() - Duration::from_secs(1);
             let err = vertical
                 .resolve_image(req.refresh_image, req.timeout_secs, past)
@@ -25370,7 +25407,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
             let err = vertical
                 .resolve_image(req.refresh_image, req.timeout_secs, deadline)
@@ -25401,7 +25438,7 @@ exit 0
             );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(
+            let req = build_req(
                 dir.path().join("source"),
                 "testproject",
                 "standard",
@@ -25442,7 +25479,7 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(
+            let req = build_req(
                 dir.path().join("source"),
                 "testproject",
                 "standard",
@@ -25503,7 +25540,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert_eq!(record.cache.pkg_misses, 1);
@@ -25547,7 +25584,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let req = build_req(source, "testproject", "standard", arch);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
@@ -25589,7 +25626,7 @@ exit 0
                 .join("standard")
                 .join("evil.rpm");
             fs::write(&escaped, make_rpm(b"planted")).unwrap();
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "helper".to_string(),
                 project: Some("testproject".to_string()),
@@ -25658,7 +25695,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "bash".to_string(),
                 project: Some("testproject".to_string()),
@@ -25740,7 +25777,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "bash".to_string(),
                 project: Some("testproject".to_string()),
@@ -25808,7 +25845,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "bash".to_string(),
                 project: Some("testproject".to_string()),
@@ -25885,7 +25922,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "bash".to_string(),
                 project: Some("testproject".to_string()),
@@ -25982,7 +26019,7 @@ exit 0
                 .with_get_to_file(&download_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "kernel-obs-build".to_string(),
                 project: Some("testproject".to_string()),
@@ -26063,7 +26100,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "big".to_string(),
                 project: Some("testproject".to_string()),
@@ -26149,7 +26186,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26243,7 +26280,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman)
                 .with_warm_retry_delay(Duration::from_millis(1));
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26331,7 +26368,7 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman)
                 .with_warm_retry_delay(Duration::from_millis(1));
 
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26411,7 +26448,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman)
                 .with_warm_retry_delay(Duration::from_millis(1));
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26494,7 +26531,7 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman)
                 .with_warm_retry_delay(Duration::from_millis(1))
                 .with_warm_retry_budget(2);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let glibc = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26605,7 +26642,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26689,7 +26726,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26755,7 +26792,7 @@ exit 0
                 .with_get_error(&warm_url, ErrorKind::ServerError);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26824,7 +26861,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
 
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26886,7 +26923,7 @@ exit 0
             let http = FakeHttp::new().with_get_error(&download_url, ErrorKind::ServerError);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -26952,7 +26989,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
 
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27024,7 +27061,7 @@ exit 0
                 .with_get_to_file(&download_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27082,7 +27119,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27147,7 +27184,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27207,7 +27244,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27268,7 +27305,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27336,7 +27373,7 @@ exit 0
                 .with_mirror_file(&target_mirror, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("baseproject".to_string()),
@@ -27429,7 +27466,7 @@ exit 0
                 );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "bash".to_string(),
                 project: Some("testproject".to_string()),
@@ -27617,7 +27654,7 @@ exit 0
                 ObsClient::with_base_and_credentials(&http, &base, basic_credentials()).unwrap();
             let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let arch = host_arch();
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let deps: Vec<BuildDep> = (0..4)
                 .map(|i| BuildDep {
                     name: format!("dep{i}"),
@@ -27687,7 +27724,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27751,7 +27788,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27816,7 +27853,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27876,7 +27913,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -27932,7 +27969,7 @@ exit 0
             let http = FakeHttp::new().with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -28000,7 +28037,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -28067,7 +28104,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "helper".to_string(),
                 project: Some("testproject".to_string()),
@@ -28146,7 +28183,7 @@ exit 0
             let http = FakeHttp::new().with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(None);
             let DownloadedDep::InMemory(bytes, warmed) = vertical
                 .download_dep(
@@ -28183,7 +28220,7 @@ exit 0
             let http = FakeHttp::new().with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(DOD_PLACEHOLDER_HDRMD5.to_string()));
             let DownloadedDep::InMemory(bytes, warmed) = vertical
                 .download_dep(
@@ -28226,7 +28263,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let dl = dir.path().join("dl");
             fs::create_dir(&dl).unwrap();
@@ -28267,7 +28304,7 @@ exit 0
             let http = FakeHttp::new().with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let mut urls = HashMap::new();
             urls.insert(
@@ -28322,7 +28359,7 @@ exit 0
                 .with_mirror_file(&target_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let downloaded = vertical
                 .download_dep(
@@ -28371,7 +28408,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let DownloadedDep::InMemory(bytes, warmed) = vertical
                 .download_dep(
@@ -28414,7 +28451,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let DownloadedDep::InMemory(bytes, warmed) = vertical
                 .download_dep(
@@ -28460,7 +28497,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let dep = BuildDep {
                 arch: Some("noarch".to_string()),
@@ -28507,7 +28544,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let dead_mirrors: std::sync::Mutex<std::collections::HashSet<(String, String)>> =
                 std::sync::Mutex::new(std::collections::HashSet::new());
@@ -28567,7 +28604,7 @@ exit 0
                 .with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let dl = dir.path().join("dl");
             fs::create_dir(&dl).unwrap();
@@ -28609,7 +28646,7 @@ exit 0
             let http = FakeHttp::new().with_mirror_file(&mirror_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let downloaded = vertical
                 .download_dep(
@@ -28646,7 +28683,7 @@ exit 0
             let http = FakeHttp::new().with_get_bytes(&api_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = mirror_dep(Some(hdrmd5));
             let dep = BuildDep {
                 arch: Some(".".to_string()),
@@ -28691,7 +28728,7 @@ exit 0
                 .with_get_to_file(&download_url, &rpm);
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
+            let req = build_req(dir.path().join("source"), "testproject", "standard", arch);
             let dep = BuildDep {
                 name: "glibc".to_string(),
                 project: Some("testproject".to_string()),
@@ -28767,7 +28804,7 @@ exit 0
             );
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(
+            let req = build_req(
                 dir.path().join("source"),
                 "testproject",
                 "standard",
@@ -28833,7 +28870,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = BuildRequest::new(
+            let req = build_req(
                 dir.path().join("source"),
                 "testproject",
                 "standard",
@@ -28923,7 +28960,7 @@ exit 0
             fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
             fs::write(&cache_file, b"corrupt cached bytes").unwrap();
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CacheCorrupt);
             assert!(!cache_file.exists());
@@ -28950,7 +28987,7 @@ exit 0
             fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
             fs::write(&cache_file, b"corrupt cached bytes").unwrap();
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             assert_eq!(fs::read(&cache_file).unwrap(), good);
@@ -31267,7 +31304,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.mode, "run");
             assert!(!record.dry_run);
@@ -31322,7 +31359,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert!(
                 err.context.contains("cannot place service output"),
@@ -31533,7 +31570,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             assert_eq!(record.ran[0].name, "alpha");
@@ -31591,7 +31628,7 @@ exit 0
             let client = client_with(&http);
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServiceFailed);
             assert!(
@@ -31635,7 +31672,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.dry_run = true;
             let record = vertical.service_run(&req).unwrap();
             assert!(record.dry_run);
@@ -31679,7 +31716,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert!(record.ran.is_empty());
             assert!(
@@ -31704,7 +31741,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert!(record.ran.is_empty());
             assert!(!src.join("_service:alpha:old").exists());
@@ -31729,7 +31766,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -31823,7 +31860,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:alice".to_string());
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
@@ -31863,7 +31900,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -31892,7 +31929,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:alice".to_string());
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
@@ -31929,7 +31966,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:alice".to_string());
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
@@ -31975,7 +32012,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:alice".to_string());
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.project.as_deref(), Some("home:alice"));
@@ -32010,7 +32047,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.project.as_deref(), Some("home:alice"));
             let log = fs::read_to_string(&call_log).unwrap();
@@ -32054,7 +32091,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:bob".to_string());
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -32084,7 +32121,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("home:bob".to_string());
             req.dry_run = true;
             let err = vertical.service_run(&req).unwrap_err();
@@ -32105,7 +32142,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.project = Some("has space".to_string());
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -32129,7 +32166,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.project, None);
             let log = fs::read_to_string(&call_log).unwrap();
@@ -34137,7 +34174,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -34271,7 +34308,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34320,7 +34357,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34366,7 +34403,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34400,7 +34437,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34438,7 +34475,7 @@ exit 0
             let client = client_with(&http);
             let vertical =
                 vertical(&client, dir.path(), podman).with_memory_controller_available(true);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34486,7 +34523,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman).with_selinux_relabel(true);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34554,7 +34591,7 @@ exit 0
             let client = client_with(&http);
             let vertical =
                 vertical(&client, dir.path(), podman).with_memory_controller_available(false);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
             let log = fs::read_to_string(&call_log).unwrap_or_default();
@@ -34597,7 +34634,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(
@@ -34625,7 +34662,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
         }
@@ -34649,7 +34686,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(err.context.contains("pids"), "context: {}", err.context);
@@ -34673,7 +34710,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(err.context.contains("pids"), "context: {}", err.context);
@@ -34699,7 +34736,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(
@@ -34728,7 +34765,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(
@@ -34758,7 +34795,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
             assert!(
@@ -34784,7 +34821,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.timeout_secs = 2;
             let started = std::time::Instant::now();
             let err = vertical.service_run(&req).unwrap_err();
@@ -34817,7 +34854,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServiceFailed);
             assert!(err.context.contains("failme"), "got: {}", err.context);
@@ -34848,7 +34885,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.service = Some("beta".to_string());
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
@@ -34866,7 +34903,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let mut req = service_req(src.clone(), ServiceRunMode::Run);
             req.timeout_secs = 0;
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -34887,7 +34924,7 @@ exit 0
             let http = FakeHttp::new();
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
-            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let req = service_req(src.clone(), ServiceRunMode::Run);
             let err = vertical.service_run(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             // The refused run calls no podman: the call log does
@@ -34970,7 +35007,7 @@ exit 0
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
             // The run-mode step runs alpha and beta (gamma is
             // manual, so the run mode does not select it).
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -35029,7 +35066,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -35071,7 +35108,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -35111,7 +35148,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -35152,7 +35189,7 @@ exit 0
             let client = client_with(&http);
             let vertical = vertical(&client, dir.path(), podman);
             let deadline = std::time::Instant::now() + Duration::from_secs(3600);
-            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let service_req = service_req(src.clone(), ServiceRunMode::Run);
             let run = vertical
                 .service_run_with_deadline(&service_req, deadline)
                 .unwrap();
@@ -35646,7 +35683,7 @@ exit 0
                 }
             }
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let image = ImageInfo { digest: None };
             let (root, _lock) = vertical
                 .allocate_invocation_root(&derived, "foo", &req, &image)
@@ -35768,7 +35805,7 @@ exit 0
             let root = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join(BUILD_RECORD), b"{not json").unwrap();
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = build_req(source, "testproject", "standard", host_arch());
             req.dry_run = true;
             let record = vertical.build(&req).unwrap();
             assert!(record.clean_forced, "corrupt record must force clean");
@@ -35870,7 +35907,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let req = build_req(source.clone(), "testproject", "standard", host_arch());
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
             let mount = record.root_path.join(".mount");
@@ -36108,7 +36145,7 @@ exit 0
             // planted lock symlink at a minted name skips the name.
             let source_req = |dir: &TempDir| {
                 let source = write_source(dir.path(), "foo.spec");
-                BuildRequest::new(source, "testproject", "standard", host_arch())
+                build_req(source, "testproject", "standard", host_arch())
             };
             // Project component links to a sibling project.
             {
@@ -36316,7 +36353,7 @@ exit 0
             // mints (relative identity holds through the link).
             let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = build_req(source, "testproject", "standard", host_arch());
             let image = ImageInfo { digest: None };
             let (allocated, _lock) = vertical
                 .allocate_invocation_root(&derived, "foo", &req, &image)
@@ -36467,7 +36504,7 @@ exit 0
                 std::os::unix::fs::symlink(roots.join("otherproject"), roots.join("testproject"))
                     .unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let req = build_req(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
                 assert_eq!(err.kind(), ErrorKind::NotAGeectlBuildRoot);
@@ -36495,7 +36532,7 @@ exit 0
                 std::os::unix::fs::symlink(stores.join("otherproject"), stores.join("testproject"))
                     .unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let req = build_req(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
                 assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
@@ -36517,7 +36554,7 @@ exit 0
                 std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
                     .unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let req = build_req(source, "testproject", "standard", host_arch());
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
                 assert_eq!(err.kind(), ErrorKind::DerivedDirectoryRedirected);
@@ -36542,7 +36579,7 @@ exit 0
                 fs::create_dir_all(&outside).unwrap();
                 std::os::unix::fs::symlink(&outside, custom.join("sccache")).unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let mut req = build_req(source, "testproject", "standard", host_arch());
                 req.root = Some(custom);
                 let err = vertical.build(&req).unwrap_err();
                 assert!(err.to_string().contains("different"), "got: {err}");
@@ -36565,7 +36602,7 @@ exit 0
                     std::os::unix::fs::symlink(&elsewhere, cache.join(area)).unwrap();
                 }
                 let source = write_source(dir.path(), "foo.spec");
-                let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let req = build_req(source, "testproject", "standard", host_arch());
                 let record = vertical.build(&req).unwrap();
                 assert_eq!(record.verdict, "green");
             }
@@ -36582,7 +36619,7 @@ exit 0
                 let link = dir.path().join("custom-link");
                 std::os::unix::fs::symlink(&target, &link).unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let mut req = build_req(source, "testproject", "standard", host_arch());
                 req.root = Some(link);
                 let record = vertical.build(&req).unwrap();
                 assert_eq!(record.verdict, "green");
@@ -36749,7 +36786,7 @@ exit 0
                 std::os::unix::fs::symlink(pkg.join("otherproject"), pkg.join("testproject"))
                     .unwrap();
                 let source = write_source(dir.path(), "foo.spec");
-                let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+                let mut req = build_req(source, "testproject", "standard", host_arch());
                 req.preinstall_image = true;
                 let info = crate::obs::BuildInfo {
                     error: None,
