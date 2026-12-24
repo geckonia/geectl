@@ -468,7 +468,7 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
         .map(|line| strip_terminal_controls(line))
         .collect();
     let is_heading = |line: &str| -> bool {
-        let stripped = line.trim_start_matches(['#', ' ']);
+        let stripped = line.trim_start_matches(['#', ' ', '\t']);
         is_version_heading(stripped, version)
     };
     let start = cleaned.iter().position(|line| is_heading(line))?;
@@ -486,7 +486,7 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
         // A new section starts at a version heading for another
         // version (at any level), or at a markdown heading of equal
         // or higher level than the section heading.
-        let stripped = line.trim_start_matches(['#', ' ']);
+        let stripped = line.trim_start_matches(['#', ' ', '\t']);
         let hashes = line.chars().take_while(|c| *c == '#').count();
         if is_version_heading(stripped, "") {
             end = i;
@@ -576,9 +576,14 @@ fn heading_carries_body(line: &str, version: &str) -> bool {
         return false;
     }
     let stripped = line.trim_start_matches(['#', ' ', '\t']);
-    let rest = ["Version ", "version ", "Release ", "release "]
+    let rest = ["Version", "version", "Release", "release"]
         .iter()
-        .find_map(|prefix| stripped.strip_prefix(prefix))
+        .find_map(|word| {
+            stripped
+                .strip_prefix(word)
+                .filter(|rest| rest.starts_with([' ', '\t']))
+                .map(|rest| rest.trim_start_matches([' ', '\t']))
+        })
         .unwrap_or(stripped);
     let rest = rest
         .strip_prefix('v')
@@ -675,7 +680,7 @@ fn is_heading_dressing_word(word: &str) -> bool {
     )
 }
 
-/// True when `stripped` (a line with leading `#`s and space removed)
+/// True when `stripped` (a line with leading `#`s and whitespace removed)
 /// is a heading for `version`. With an empty `version`, any
 /// version-like heading matches.
 fn is_version_heading(stripped: &str, version: &str) -> bool {
@@ -685,8 +690,12 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
     // `Version 2.0`, `version 2.0`, `Release 2.0`, each with the
     // same dressing a bare heading carries (`Version 2.0: ...`,
     // `Version 2.0, January 2026`).
-    for prefix in ["Version ", "version ", "Release ", "release "] {
-        if let Some(rest) = stripped.strip_prefix(prefix) {
+    for word in ["Version", "version", "Release", "release"] {
+        if let Some(rest) = stripped
+            .strip_prefix(word)
+            .filter(|rest| rest.starts_with([' ', '\t']))
+            .map(|rest| rest.trim_start_matches([' ', '\t']))
+        {
             if version.is_empty() {
                 return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
             }
@@ -731,7 +740,7 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
 fn version_with_dressing(text: &str, version: &str) -> bool {
     match text.strip_prefix(version) {
         Some("") => true,
-        Some(rest) => rest.starts_with([' ', '(', ']', ':', '-', ',']),
+        Some(rest) => rest.starts_with([' ', '\t', '(', ']', ':', '-', ',']),
         None => false,
     }
 }
@@ -940,6 +949,21 @@ mod tests {
         assert!(!is_version_heading("2.1", "2.0"));
         assert!(!is_version_heading("Fix a crash", "2.0"));
         assert!(is_version_heading("3.0", ""));
+        // A tab is heading whitespace wherever a space is: after
+        // the hashes, after the Version word, and after the
+        // version itself.
+        for news in [
+            "\t2.0\n\n- Fix a crash\n",
+            "##\t2.0\n\n- Fix a crash\n",
+            "Version\t2.0\n\n- Fix a crash\n",
+            "2.0\t(2026-01-01)\n\n- Fix a crash\n",
+            "## 2.0\n\n- Fix a crash\n\n##\t3.0\n\n- Future news\n",
+        ] {
+            let section = extract_version_section(news, "2.0")
+                .unwrap_or_else(|| panic!("tab heading in {news:?} is a section"));
+            assert!(section.contains("Fix a crash"), "section: {section}");
+            assert!(!section.contains("Future news"), "section: {section}");
+        }
     }
 
     #[test]

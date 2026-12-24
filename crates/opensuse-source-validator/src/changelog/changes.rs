@@ -222,6 +222,17 @@ pub struct Entry {
     pub end_line: usize,
 }
 
+/// A bullet marker (`-`, `*`, `+`) followed by whitespace: the
+/// run after the marker is any whitespace, so `-\tTODO` heads the
+/// same bullet `- TODO` does and is never a continuation of the
+/// bullet above it. A marker glued to its word (`-foo`) is no
+/// bullet.
+fn starts_bullet(trimmed: &str, markers: &[char]) -> bool {
+    trimmed
+        .strip_prefix(markers)
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 impl Entry {
     /// Non-blank body lines.
     pub fn body_nonblank(&self) -> Vec<(usize, &str)> {
@@ -233,16 +244,17 @@ impl Entry {
     }
 
     /// Bullets joined over their continuation lines: (first line
-    /// number, joined text, indent). A line starting with `- `, `* `
-    /// or `+ ` starts a bullet; an indented line continues the
-    /// previous one; any other non-blank line starts a bullet of its
-    /// own so validation can flag it.
+    /// number, joined text, indent). A line starting with a `-`,
+    /// `*` or `+` marker and whitespace after it (a tab heads the
+    /// same bullet a space does) starts a bullet; an indented line
+    /// continues the previous one; any other non-blank line starts
+    /// a bullet of its own so validation can flag it.
     pub fn bullets(&self) -> Vec<(usize, String, usize)> {
         let mut bullets: Vec<(usize, String, usize)> = Vec::new();
         for (n, line) in self.body_nonblank() {
             let indent = line.len() - line.trim_start().len();
             let trimmed = line.trim_start();
-            if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            if starts_bullet(trimmed, &['-', '*', '+']) {
                 bullets.push((n, trimmed.to_string(), indent));
             } else if indent > 0 || line.starts_with('\t') {
                 match bullets.last_mut() {
@@ -268,7 +280,7 @@ impl Entry {
         let mut groups: Vec<(usize, String)> = Vec::new();
         for (n, line) in self.body_nonblank() {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("- ") || groups.is_empty() {
+            if starts_bullet(trimmed, &['-']) || groups.is_empty() {
                 groups.push((n, trimmed.to_string()));
             } else {
                 match groups.last_mut() {

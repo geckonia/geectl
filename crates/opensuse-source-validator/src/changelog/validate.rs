@@ -3245,6 +3245,13 @@ fn is_filename_words(words: &[&str]) -> bool {
     if words.len() > 2 {
         return false;
     }
+    // An article before the name is a sentence (`Add the
+    // Makefile`, `Add a fix.patch`), not the generated
+    // verb-plus-filename line — a filename carrying one space
+    // (`Add my fix.patch`) carries no article.
+    if words.len() == 2 && matches!(words[0], "a" | "an" | "the") {
+        return false;
+    }
     let Some(last) = words.last() else {
         return false;
     };
@@ -3304,6 +3311,19 @@ fn is_extensionless_filename(word: &str) -> bool {
         "manifest",
         "todo",
         "rpmlintrc",
+        // Build-system entry points with no extension: the
+        // autotools and SCons/Waf scripts a package dir carries.
+        "configure",
+        "sconstruct",
+        "sconscript",
+        "wscript",
+        "kbuild",
+        "kconfig",
+        "earthfile",
+        "brewfile",
+        "podfile",
+        "procfile",
+        "fastfile",
     ];
     EXTENSIONLESS.contains(&word)
         || (is_filename_token(word)
@@ -3382,13 +3402,15 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
     {
         return true;
     }
-    let mut parent_mechanical = false;
-    // The parent bullet joined over its continuations: a parent
-    // wrapped at the verb or inside its filename (`Add` /
-    // `fix.patch`, `Add fix-` / `crash.patch`) is still the
-    // mechanical line `generate` emitted, judged whole like
-    // every other bullet. The physical first line alone would
-    // lose it.
+    // The parent bullet joined over its continuations, judged
+    // whole like every other bullet: a parent wrapped at the
+    // verb or inside its filename (`Add` / `fix.patch`, `Add
+    // fix-` / `crash.patch`) is still the mechanical line
+    // `generate` emitted, and a prose parent whose first line
+    // alone is that shape (`Add fix.patch` / `handling for
+    // empty archives`) is a statement, not a slot's parent.
+    // The physical first line alone would lose the first and
+    // flag the second.
     let mut parent_text = String::new();
     for (_, line) in entry.body_nonblank() {
         let trimmed = line.trim_start();
@@ -3397,11 +3419,8 @@ pub fn entry_has_todo_slot(entry: &Entry) -> bool {
             // A new bullet (or an unbulleted top-level line, which
             // `bullets()` reads as a bullet of its own): it is the
             // parent any following continuation hangs under.
-            parent_mechanical = is_mechanical_bullet(trimmed);
             parent_text = trimmed.to_string();
-        } else if is_reason_todo(trimmed)
-            && (parent_mechanical || is_mechanical_bullet(&parent_text))
-        {
+        } else if is_reason_todo(trimmed) && is_mechanical_bullet(&parent_text) {
             return true;
         } else {
             parent_text.push(' ');
@@ -9991,6 +10010,10 @@ mod tests {
             "- Update to 2.0\n  * Drop _constraints",
             "- Update to 2.0\n  * Add foo-rpmlintrc",
             "- Update to 2.0\n  * Add check-version",
+            "- Update to 2.0\n  * Add SConstruct",
+            "- Update to 2.0\n  * Drop configure",
+            "- Update to 2.0\n  * Add SConscript",
+            "- Update to 2.0\n  * Add wscript",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -10075,6 +10098,15 @@ mod tests {
             "- Update to 2.0\n  * Add support for README\n    reason: TODO",
             "- Update to 2.0\n  * Add support for _service\n    reason: TODO",
             "- Update to 2.0\n  * Add parser\n    reason: TODO",
+            // An article makes it a sentence, not the generated
+            // verb-plus-filename line.
+            "- Update to 2.0\n  * Add the Makefile\n    reason: TODO",
+            "- Update to 2.0\n  * Add a fix.patch\n    reason: TODO",
+            "- Update to 2.0\n  * Drop the _service\n    reason: TODO",
+            // Wrapped prose parent: the first line alone is the
+            // mechanical shape, the joined bullet is a statement.
+            "- Update to 2.0\n  * Add fix.patch\n    handling for empty archives\n    reason: TODO",
+            "- Update to 2.0\n  * Drop _service\n    handling for offline builds\n    reason: TODO",
             "- Update to 2.0\n  * Explain the slot shape used by the generator\n    Reason: TODO is the marker",
         ] {
             let local = snapshot(&[
@@ -10150,6 +10182,14 @@ mod tests {
             "- Add foo-rpmlintrc\n    reason: TODO",
             "- Add Dockerfile\n    reason: TODO",
             "- Add my _service\n    reason: TODO",
+            "- Add SConstruct\n    reason: TODO",
+            "- Drop configure\n    reason: TODO",
+            // A tab after the sub-bullet marker still heads its
+            // own bullet: the slot is not a continuation of the
+            // parent above it.
+            "- Update to 2.0\n  *\tTODO: summarize the upstream changes",
+            "- Update to 2.0\n  *\treason: TODO",
+            "- Fix the crash on startup\n  *\tTODO",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
