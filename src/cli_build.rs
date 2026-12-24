@@ -690,8 +690,8 @@ fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
 /// Run one `build` subcommand: build the OBS client from the
 /// effective config and credentials, call the library operation, and
 /// return the `CommandOutput`. Every build command except
-/// `check-sonames` requires OBS credentials and fails loudly without
-/// them (the library's `require_build_credentials`); a dry-run
+/// `check-sonames` requires OBS credentials and fails loudly
+/// without them at resolution/client construction; a dry-run
 /// control preview fails closed without them, like a live run.
 /// Credentials resolve once, the same in dry-run and live (see
 /// `auth::dispatch_for_call`); the command decides only whether
@@ -2746,11 +2746,10 @@ pub(crate) fn read_results_across_instances(
         // own variables: the plain variables must not apply to it
         // just because it is the call's base. The other endpoints
         // resolve per URL as before. No absent-alias gate here:
-        // the results read itself requires OBS credentials
-        // (`require_build_credentials`), so an absent alias fails
-        // closed either way — and the strict resolve fails with
-        // the alias-specific guidance, which the generic read
-        // error would not name.
+        // resolution and client construction require OBS
+        // credentials, so an absent alias fails closed either
+        // way — and the strict resolve fails with the
+        // alias-specific guidance.
         // Only the flagged endpoint resolves strictly from the
         // alias's own variables: the filter keeps the per-endpoint
         // guard — any other endpoint resolves per URL as before.

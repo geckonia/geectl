@@ -1455,7 +1455,7 @@ pub type FileReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
 
 /// Open a secret file once and return its unix mode (or `None`
 /// where the platform has no unix modes) together with its contents.
-/// Production passes [`open_secret_file_production`]; tests pass a
+/// Production passes the production opener; tests pass a
 /// closure returning a fixed mode and contents, so the permission
 /// check is exercised without touching the filesystem.
 ///
@@ -1509,12 +1509,12 @@ fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>, Str
 /// Read a secret file in production: the contents, refused when
 /// the file is readable by group or other (unix mode `& 0o077`
 /// must be zero) — the same rule as the SSH key in
-/// [`resolve_gitea_ssh_key`] and the `.env` file in
+/// the Gitea SSH key resolution and the `.env` file in
 /// [`load_dotenv_at`]. A password or token other users can read
 /// is a misconfiguration, not a secret, so the refusal names the
 /// path, the mode, and the fix, never the content. On non-Unix
 /// there is no mode to check (`None`). See
-/// [`open_secret_file_production`] for the other guards.
+/// the production opener for the other guards.
 pub fn read_secret_file_production(path: &Path) -> std::io::Result<String> {
     let (mode, content) = open_secret_file_production(path)?;
     if let Some(mode) = mode
@@ -1675,13 +1675,21 @@ fn refuse_cross_scope_ssh_and_password(
     Ok(())
 }
 
-/// The same resolution as [`resolve_obs_basic`], but from the named
-/// variables: the plain names for the configured instance, the
-/// alias names (`GEECTL_OBS_USERNAME_<ALIAS>` and friends) for one
-/// other instance. The error messages name the variables actually
-/// read, so an alias misconfiguration points at the alias names.
-/// `scope` is the effective scope those variables belong to,
-/// carried into the descriptor.
+/// Resolve OBS Basic credentials from the named variables:
+/// the plain names for the configured instance, the alias
+/// names (`GEECTL_OBS_USERNAME_<ALIAS>` and friends) for one
+/// other instance. At most one password source (the password
+/// variable, or the password-file variable naming a file
+/// whose whole content is the password). Basic is a fallback
+/// only: a password source beside the SSH key variable is
+/// refused instead of handing back Basic, and an SSH key
+/// with no password source is refused naming the unset
+/// before any password. Returns the nothing-configured
+/// sentinel when nothing is set; a half-configured pair, both
+/// password sources, or a malformed value is a `ConfigError`
+/// naming the variable actually read. `scope` is the
+/// effective scope those variables belong to, carried into
+/// the descriptor.
 fn resolve_obs_basic_with(
     scope: &CredentialScope,
     login_var: &str,
@@ -1750,13 +1758,15 @@ fn resolve_obs_basic_with(
     }
 }
 
-/// The same resolution as [`resolve_obs_bearer`], but from the named
-/// variables: the plain names for the configured instance, the
-/// alias names (`GEECTL_OBS_APIKEY_<ALIAS>` and friends) for one
-/// other instance. The error messages name the variables actually
-/// read, so an alias misconfiguration points at the alias names.
-/// `scope` is the effective scope those variables belong to,
-/// carried into the descriptor.
+/// Resolve the OBS API token (Bearer) from the named
+/// variables: the plain names for the configured instance,
+/// the alias names (`GEECTL_OBS_APIKEY_<ALIAS>` and friends)
+/// for one other instance. At most one source (the token
+/// variable, or the token-file variable). Returns the
+/// nothing-configured sentinel when neither is set; both
+/// set, or a malformed token, is a `ConfigError` naming the
+/// variable actually read. `scope` is the effective scope
+/// those variables belong to, carried into the descriptor.
 fn resolve_obs_bearer_with(
     scope: &CredentialScope,
     bearer_var: &str,
@@ -2940,7 +2950,7 @@ fn resolve_obs_plain(
 /// a live run resolve the same environment the same way.
 ///
 /// With `--instance`, strictly the flagged alias's own variables
-/// (see [`resolve_obs_for_instance`]): a missing credential fails
+/// (the `--instance` resolution): a missing credential fails
 /// closed. Without it, the per-URL resolution (see
 /// [`resolve_obs_for_url`]): the matching alias's variables when
 /// one matches, else the plain variables when the call's URL
