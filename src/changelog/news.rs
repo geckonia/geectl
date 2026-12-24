@@ -3,20 +3,36 @@
 //! The tarball is on disk in the local checkout (the `changelog generate`
 //! / entry-needs-detail source), so the extraction reads it with the `tar` command
 //! instead of a new native dependency: `tar -tf` lists members,
-//! `tar -xOf` extracts one to stdout. Both run under a bounded
-//! timeout; a missing `tar`, a timeout, or an unreadable archive is
+//! `tar -xOf` extracts one to stdout. The whole lookup — the
+//! listing and every candidate extraction — runs under one shared
+//! time budget and a candidate cap, so hundreds of vendored
+//! CHANGELOG files cannot each start another full archive scan;
+//! a missing `tar`, a timeout, or an unreadable archive is
 //! an explicit error, never an empty section — a failed lookup must
 //! never read as good news (the caller reports entry-needs-detail as skipped with
 //! the reason, and `generate` notes the missing news).
 
 use crate::changelog::changes::ARCHIVE_SUFFIXES;
+use crate::changelog::validate::archive_stem;
+use crate::debug::{flatten_one_line, strip_terminal_controls};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
-/// How long a `tar` invocation may run.
+/// The shared time budget for one NEWS lookup: the listing and
+/// every candidate extraction together, never a fresh timeout
+/// per candidate.
 const TAR_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many NEWS candidates one lookup examines. Each extraction
+/// is another scan of the archive, so the count is capped as well
+/// as the time: an archive with hundreds of vendored CHANGELOG
+/// files is refused explicitly once the budget is spent without a
+/// section, never reported as carrying no NEWS. The preference
+/// order (name, then shallowness) puts a real top-level NEWS
+/// first, well inside the cap.
+const MAX_NEWS_CANDIDATES: usize = 32;
 
 /// Cap on a `tar` invocation's stdout/stderr: a hostile multi-GB
 /// member must not OOM the CLI while the section cap waits downstream.
@@ -33,15 +49,28 @@ pub enum NewsError {
     Unreadable(String),
     /// A `tar` invocation produced more than the output cap.
     OutputTooLarge,
+    /// More than one tarball carries the version exactly: picking
+    /// by directory order would read the wrong NEWS.
+    Ambiguous(String),
+    /// The candidate budget ran out with candidates still
+    /// unexamined and no section found: the archive may carry
+    /// NEWS past the budget, so this is an error, not "no NEWS".
+    BudgetExhausted(String),
 }
 
 impl std::fmt::Display for NewsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NewsError::NoTar => write!(f, "no tar command on PATH"),
-            NewsError::Timeout => write!(f, "tar timed out"),
+            NewsError::Timeout => {
+                write!(f, "tar timed out (shared NEWS extraction budget exhausted)")
+            }
             NewsError::Unreadable(detail) => write!(f, "tarball unreadable: {detail}"),
             NewsError::OutputTooLarge => write!(f, "tar output exceeded the 1 MiB cap"),
+            NewsError::Ambiguous(detail) => write!(f, "ambiguous tarballs: {detail}"),
+            NewsError::BudgetExhausted(detail) => {
+                write!(f, "NEWS extraction budget exhausted: {detail}")
+            }
         }
     }
 }
@@ -56,9 +85,18 @@ pub struct NewsSection {
 }
 
 /// Find the source tarball in a package directory: the `Source0`
-/// value when it names a tarball on disk, else a tarball whose name
-/// carries the version, else the only tarball in the directory.
-pub fn find_tarball(dir: &Path, version: &str, source0: Option<&str>) -> Option<PathBuf> {
+/// value when it names a tarball on disk, else the one tarball
+/// whose name carries the version as a whole component, else the
+/// only tarball in the directory. An unreadable directory or
+/// entry is an error, never "no tarball"; more than one exact
+/// version match is refused as ambiguous instead of picking by
+/// directory order. A substring is not a version: `1.0` matches
+/// neither `foo-11.0.tar.gz` nor `foo-1.0.1.tar.gz`.
+pub fn find_tarball(
+    dir: &Path,
+    version: &str,
+    source0: Option<&str>,
+) -> Result<Option<PathBuf>, NewsError> {
     // The shared archive list: a `.txz` / `.tbz2` / `.tar.lz` /
     // `.tar.lzma` source is a tarball here exactly as it is to the
     // changelog generator and the precommit gate, so its NEWS is
@@ -69,34 +107,101 @@ pub fn find_tarball(dir: &Path, version: &str, source0: Option<&str>) -> Option<
             .iter()
             .any(|suffix| lower.ends_with(suffix))
     };
-    let entries = std::fs::read_dir(dir).ok()?;
+    let entries = std::fs::read_dir(dir).map_err(|err| {
+        NewsError::Unreadable(format!(
+            "cannot list {}: {err}",
+            flatten_one_line(&dir.display().to_string())
+        ))
+    })?;
     let mut tarballs: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            NewsError::Unreadable(format!(
+                "cannot list {}: {err}",
+                flatten_one_line(&dir.display().to_string())
+            ))
+        })?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_tarball(&name) && entry.path().is_file() {
             tarballs.push(entry.path());
         }
     }
+    tarballs.sort();
     if let Some(source0) = source0 {
         let base = source0.rsplit('/').next().unwrap_or(source0);
         if let Some(found) = tarballs
             .iter()
             .find(|path| path.file_name().map(|name| name == base).unwrap_or(false))
         {
-            return Some(found.clone());
+            return Ok(Some(found.clone()));
         }
     }
-    if let Some(found) = tarballs.iter().find(|path| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().contains(version))
-            .unwrap_or(false)
-    }) {
-        return Some(found.clone());
+    let exact: Vec<&PathBuf> = tarballs
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name_carries_version(&name.to_string_lossy(), version))
+                .unwrap_or(false)
+        })
+        .collect();
+    match exact.len() {
+        1 => return Ok(Some(exact[0].clone())),
+        0 => {}
+        _ => {
+            let names: Vec<String> = exact
+                .iter()
+                .map(|path| {
+                    flatten_one_line(
+                        &path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            return Err(NewsError::Ambiguous(format!(
+                "{} tarballs carry version {} exactly ({}); name the source in Source0",
+                exact.len(),
+                flatten_one_line(version),
+                names.join(", ")
+            )));
+        }
     }
     if tarballs.len() == 1 {
-        return tarballs.into_iter().next();
+        return Ok(tarballs.into_iter().next());
     }
-    None
+    Ok(None)
+}
+
+/// Whether an archive name carries `version` exactly, as the
+/// stem's final component: bounded before by `-`, `_`, the
+/// stem's start, or a `v` prefix (`foo-v1.0.tar.gz`), and ending
+/// the stem. An extension is a different version: `11.0`,
+/// `1.0a`, `1.0.1`, `1.0-rc1`, `1.0.x`, and `1.0-src` are not
+/// `1.0`. The archive suffix is stripped first, so a version
+/// cannot match inside `.tar.gz`.
+fn name_carries_version(name: &str, version: &str) -> bool {
+    if version.is_empty() {
+        return false;
+    }
+    let stem = archive_stem(name);
+    let bytes = stem.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = stem[start..].find(version) {
+        let at = start + pos;
+        let before_ok = at == 0
+            || matches!(bytes[at - 1], b'-' | b'_')
+            || (bytes[at - 1] == b'v' && (at == 1 || matches!(bytes[at - 2], b'-' | b'_')));
+        let after = at + version.len();
+        if before_ok && after == stem.len() {
+            return true;
+        }
+        // Advance past the version's first character, never one
+        // byte: a non-ASCII version's first char is multi-byte,
+        // and slicing inside it panics.
+        start = at + version.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// The archive path as a `tar` argument: a path starting with `-`
@@ -112,9 +217,10 @@ fn tar_archive_arg(tarball: &Path) -> String {
     }
 }
 
-/// List the members of a tarball.
-fn tar_list(tarball: &Path) -> Result<Vec<String>, NewsError> {
-    let output = run_tar(&["-tf", &tar_archive_arg(tarball)])?;
+/// List the members of a tarball, under the lookup's shared
+/// deadline.
+fn tar_list(tarball: &Path, deadline: std::time::Instant) -> Result<Vec<String>, NewsError> {
+    let output = run_tar(&["-tf", &tar_archive_arg(tarball)], deadline)?;
     if !output.status.success() {
         return Err(NewsError::Unreadable(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -126,12 +232,17 @@ fn tar_list(tarball: &Path) -> Result<Vec<String>, NewsError> {
         .collect())
 }
 
-/// Extract one member of a tarball to a string.
-fn tar_extract(tarball: &Path, member: &str) -> Result<String, NewsError> {
+/// Extract one member of a tarball to a string, under the
+/// lookup's shared deadline.
+fn tar_extract(
+    tarball: &Path,
+    member: &str,
+    deadline: std::time::Instant,
+) -> Result<String, NewsError> {
     // The member comes from `tar -tf` output, so it is
     // attacker-controlled: `--` ends option parsing before it, or a
     // member starting with `-` would be parsed as a flag.
-    let output = run_tar(&["-xOf", &tar_archive_arg(tarball), "--", member])?;
+    let output = run_tar(&["-xOf", &tar_archive_arg(tarball), "--", member], deadline)?;
     if !output.status.success() {
         return Err(NewsError::Unreadable(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -143,12 +254,16 @@ fn tar_extract(tarball: &Path, member: &str) -> Result<String, NewsError> {
 /// Drain a pipe, keeping at most `MAX_TAR_OUTPUT` bytes: the kept
 /// bytes plus whether more arrived (the caller errors on that).
 /// Bytes past the cap are discarded but still read, so the child is
-/// never blocked on a full pipe.
-fn drain_capped<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
+/// never blocked on a full pipe. A pipe error is propagated: the
+/// partial bytes are never returned as a complete read.
+fn drain_capped<R: Read>(pipe: Option<R>) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut total: usize = 0;
     let Some(mut pipe) = pipe else {
-        return (buf, false);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "tar pipe is missing",
+        ));
     };
     let mut chunk = [0u8; 8192];
     loop {
@@ -161,16 +276,23 @@ fn drain_capped<R: Read>(pipe: Option<R>) -> (Vec<u8>, bool) {
                     buf.extend_from_slice(&chunk[..take]);
                 }
             }
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
-    (buf, total > MAX_TAR_OUTPUT)
+    Ok((buf, total > MAX_TAR_OUTPUT))
 }
 
-/// Run `tar` with the given arguments under the timeout. The output
-/// is drained on threads, capped at `MAX_TAR_OUTPUT`, so a large
-/// member cannot deadlock the caller on a full pipe or OOM it.
-fn run_tar(args: &[&str]) -> Result<std::process::Output, NewsError> {
+/// Run `tar` with the given arguments under the lookup's shared
+/// deadline: a candidate starting after the deadline is a timeout
+/// without spawning, and one still running at it is killed. The
+/// output is drained on threads, capped at `MAX_TAR_OUTPUT`, so a
+/// large member cannot deadlock the caller on a full pipe or OOM
+/// it.
+fn run_tar(args: &[&str], deadline: std::time::Instant) -> Result<std::process::Output, NewsError> {
+    if std::time::Instant::now() >= deadline {
+        return Err(NewsError::Timeout);
+    }
     let mut child: Child = match crate::env::command("tar")
         .args(args)
         .stdin(Stdio::null())
@@ -186,14 +308,28 @@ fn run_tar(args: &[&str]) -> Result<std::process::Output, NewsError> {
     let mut stderr = child.stderr.take();
     let stdout_drain = crate::env::spawn_thread(move || drain_capped(stdout.take()));
     let stderr_drain = crate::env::spawn_thread(move || drain_capped(stderr.take()));
-    let deadline = std::time::Instant::now() + TAR_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // A panicked stdout drain fails closed: the
-                // truncation signal is kept, never silently cleared.
-                let (stdout, stdout_truncated) = stdout_drain.join().unwrap_or((vec![], true));
-                let (stderr, _) = stderr_drain.join().unwrap_or_default();
+                // A panicked or failed stdout drain fails closed:
+                // the partial bytes are never read as complete.
+                let (stdout, stdout_truncated) = match stdout_drain.join() {
+                    Ok(Ok(drained)) => drained,
+                    Ok(Err(err)) => {
+                        return Err(NewsError::Unreadable(format!(
+                            "reading tar output failed: {err}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(NewsError::Unreadable(
+                            "reading tar output failed: the drain thread panicked".to_string(),
+                        ));
+                    }
+                };
+                let (stderr, _) = stderr_drain
+                    .join()
+                    .unwrap_or_else(|_| Ok((Vec::new(), false)))
+                    .unwrap_or_default();
                 // Only stdout is retained and parsed: a stderr flood
                 // must not fail an otherwise good extraction.
                 if stdout_truncated {
@@ -264,18 +400,50 @@ pub fn extract_news_section(
     tarball: &Path,
     version: &str,
 ) -> Result<Option<NewsSection>, NewsError> {
-    let members = tar_list(tarball)?;
-    let Some(member) = news_candidates(&members).into_iter().next() else {
-        return Ok(None);
-    };
-    let member = member.clone();
-    let text = tar_extract(tarball, &member)?;
-    Ok(
-        extract_version_section(&text, version).map(|section| NewsSection {
-            source_file: member,
-            text: section,
-        }),
+    extract_news_section_budgeted(
+        tarball,
+        version,
+        std::time::Instant::now() + TAR_TIMEOUT,
+        MAX_NEWS_CANDIDATES,
     )
+}
+
+/// `extract_news_section` under an explicit shared deadline and
+/// candidate cap: the listing and every extraction draw on the
+/// one deadline, and at most `max_candidates` candidates are
+/// examined. Candidates past the cap with no section found are a
+/// budget-exhaustion error, never a silent "no NEWS" — the section
+/// may sit in a candidate the budget never reached.
+fn extract_news_section_budgeted(
+    tarball: &Path,
+    version: &str,
+    deadline: std::time::Instant,
+    max_candidates: usize,
+) -> Result<Option<NewsSection>, NewsError> {
+    let members = tar_list(tarball, deadline)?;
+    // Every candidate in preference order, inside the budget: the
+    // preferred NEWS file may carry no section for this version
+    // while a later ChangeLog does. A candidate that cannot be
+    // extracted is an error, never skipped silently.
+    let candidates = news_candidates(&members);
+    for (examined, member) in candidates.iter().enumerate() {
+        if examined >= max_candidates {
+            return Err(NewsError::BudgetExhausted(format!(
+                "examined {max_candidates} of {} NEWS candidates without finding a section for version {}; refusing to scan the rest",
+                candidates.len(),
+                flatten_one_line(version)
+            )));
+        }
+        let member = (*member).clone();
+        let text = tar_extract(tarball, &member, deadline)?;
+        if let Some(section) = extract_version_section(&text, version) {
+            return Ok(Some(NewsSection {
+                source_file: member,
+                text: section,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The section of a NEWS text for `version`: from the heading that
@@ -339,13 +507,58 @@ fn extract_version_section(text: &str, version: &str) -> Option<String> {
         .rev()
         .copied()
         .collect();
-    if section.iter().all(|line| line.trim().is_empty()) {
-        return None;
-    }
     // Cap the section: the generator takes the first lines; a
     // runaway NEWS file must not flood the entry.
     let capped: Vec<&str> = section.into_iter().take(100).collect();
+    // A heading with no body is no section: it must not block a
+    // later candidate carrying the real text, and the generator
+    // would render a highlights header with no bullets from it.
+    // The body judgement is the generator's: a line it would
+    // render (controls stripped, not blank, not a heading, not
+    // a bare marker or underline), or a non-`#` heading line
+    // carrying its summary inline.
+    let has_body = capped.iter().enumerate().any(|(i, line)| {
+        if i == 0 {
+            return heading_carries_body(line, version);
+        }
+        let stripped = strip_terminal_controls(line);
+        let trimmed = stripped.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.chars().all(|c| c == '=')
+            && !trimmed
+                .trim_start_matches(['-', '*', ' '])
+                .trim()
+                .is_empty()
+    });
+    if !has_body {
+        return None;
+    }
     Some(capped.join("\n"))
+}
+
+/// True when a section heading line carries body text past the
+/// version itself (`2.0: Fix a crash`): the generator renders a
+/// non-`#` heading line as a bullet, so that text is the body.
+/// A `#` heading is skipped by the generator and never counts;
+/// a pure heading (`Version 2.0`, `2.0 (2026-01-01)`) has no
+/// alphabetic remainder once the version, date, and punctuation
+/// are removed.
+fn heading_carries_body(line: &str, version: &str) -> bool {
+    if line.trim_start().starts_with('#') {
+        return false;
+    }
+    let stripped = line.trim_start_matches(['#', ' ']);
+    let rest = ["Version ", "version ", "Release ", "release "]
+        .iter()
+        .find_map(|prefix| stripped.strip_prefix(prefix))
+        .unwrap_or(stripped);
+    let rest = rest
+        .strip_prefix('v')
+        .or_else(|| rest.strip_prefix('['))
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix(version).unwrap_or(rest);
+    rest.chars().any(|c| c.is_alphabetic())
 }
 
 /// True when `stripped` (a line with leading `#`s and space removed)
@@ -423,7 +636,9 @@ mod tests {
             "foo-2.0.tar.lz",
             "foo-2.0.tar.lzma",
         ] {
-            let found = find_tarball(&dir.0, "2.0", Some(name)).expect("tarball found");
+            let found = find_tarball(&dir.0, "2.0", Some(name))
+                .expect("lookup runs")
+                .expect("tarball found");
             assert_eq!(found.file_name().unwrap(), name);
         }
     }
@@ -434,8 +649,16 @@ mod tests {
         // it, so the lookup must not return it as the tarball.
         let dir = crate::obs::test_support::TestTempDir::new("geectl-news-zip");
         write_empty(&dir.0, "foo-2.0.zip");
-        assert!(find_tarball(&dir.0, "2.0", None).is_none());
-        assert!(find_tarball(&dir.0, "2.0", Some("foo-2.0.zip")).is_none());
+        assert!(
+            find_tarball(&dir.0, "2.0", None)
+                .expect("lookup runs")
+                .is_none()
+        );
+        assert!(
+            find_tarball(&dir.0, "2.0", Some("foo-2.0.zip"))
+                .expect("lookup runs")
+                .is_none()
+        );
     }
 
     #[test]
@@ -576,8 +799,10 @@ mod tests {
         for name in ["foo-1.0.tar.gz", "foo-2.0.tar.gz", "other.tar.gz"] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        let base =
-            |p: Option<PathBuf>| p.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        let base = |p: Result<Option<PathBuf>, NewsError>| {
+            p.expect("lookup runs")
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        };
         // Source0 names one outright.
         assert_eq!(
             base(find_tarball(&dir, "2.0", Some("other.tar.gz"))),
@@ -589,7 +814,7 @@ mod tests {
             Some("foo-2.0.tar.gz".to_string())
         );
         // With no version match and several tarballs, no pick.
-        assert_eq!(find_tarball(&dir, "9.9", None), None);
+        assert_eq!(find_tarball(&dir, "9.9", None), Ok(None));
         // A sole tarball is the pick whatever its name.
         std::fs::remove_file(dir.join("foo-1.0.tar.gz")).unwrap();
         std::fs::remove_file(dir.join("foo-2.0.tar.gz")).unwrap();
@@ -645,9 +870,11 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let members = tar_list(&tarball).expect("listing runs");
+        let members =
+            tar_list(&tarball, std::time::Instant::now() + TAR_TIMEOUT).expect("listing runs");
         assert!(members.iter().any(|m| m == "--weird"));
-        let text = tar_extract(&tarball, "--weird").expect("extraction runs");
+        let text = tar_extract(&tarball, "--weird", std::time::Instant::now() + TAR_TIMEOUT)
+            .expect("extraction runs");
         assert!(text.contains("Fix a crash"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -682,5 +909,269 @@ mod tests {
         let err = extract_news_section(&tarball, "2.0").expect_err("oversized member is refused");
         assert_eq!(err, NewsError::OutputTooLarge);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_tarball_exact_version_and_ambiguity_refusal() {
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-exact");
+        write_empty(&dir.0, "foo-11.0.tar.gz");
+        write_empty(&dir.0, "bar-1.0.1.tar.gz");
+        // 1.0 is a substring of both names, the version of neither.
+        assert_eq!(find_tarball(&dir.0, "1.0", None), Ok(None));
+        write_empty(&dir.0, "foo-1.0.tar.gz");
+        // One exact match wins over the substring names.
+        assert_eq!(
+            find_tarball(&dir.0, "1.0", None)
+                .expect("lookup runs")
+                .expect("exact tarball")
+                .file_name()
+                .unwrap(),
+            "foo-1.0.tar.gz"
+        );
+        write_empty(&dir.0, "bar-1.0.tar.xz");
+        // Two exact matches: directory order must not pick one.
+        let err = find_tarball(&dir.0, "1.0", None).expect_err("ambiguous tarballs refused");
+        assert!(matches!(err, NewsError::Ambiguous(_)), "{err}");
+        assert!(err.to_string().contains("foo-1.0.tar.gz"), "{err}");
+        // An unreadable directory is an error, never "no tarball".
+        let err = find_tarball(&dir.0.join("missing"), "1.0", None)
+            .expect_err("missing directory errors");
+        assert!(matches!(err, NewsError::Unreadable(_)), "{err}");
+    }
+
+    #[test]
+    fn extract_tries_later_candidates() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-candidates");
+        std::fs::create_dir_all(dir.0.join("foo-2.0")).unwrap();
+        std::fs::write(dir.0.join("foo-2.0/NEWS"), "## 1.0\n\n- Old\n").unwrap();
+        std::fs::write(dir.0.join("foo-2.0/ChangeLog"), "## 2.0\n\n- Fix a crash\n").unwrap();
+        let tarball = dir.0.join("foo-2.0.tar.gz");
+        let status = crate::env::command("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(&dir.0)
+            .arg("foo-2.0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let section = extract_news_section(&tarball, "2.0")
+            .expect("extraction runs")
+            .expect("section found in a later candidate");
+        assert_eq!(section.source_file, "foo-2.0/ChangeLog");
+        assert!(section.text.contains("Fix a crash"));
+    }
+
+    #[test]
+    fn find_tarball_extended_version_is_not_exact() {
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-extended");
+        write_empty(&dir.0, "foo-1.0-rc1.tar.gz");
+        write_empty(&dir.0, "foo-1.0.x.tar.gz");
+        write_empty(&dir.0, "foo-1.0-src.tar.gz");
+        write_empty(&dir.0, "bar-2.0.tar.gz");
+        // An extended version is a different version, never exact 1.0.
+        assert_eq!(find_tarball(&dir.0, "1.0", None), Ok(None));
+        write_empty(&dir.0, "foo-1.0.tar.gz");
+        // The exact tarball wins; the extended names do not make it
+        // ambiguous.
+        assert_eq!(
+            find_tarball(&dir.0, "1.0", None)
+                .expect("lookup runs")
+                .expect("exact tarball")
+                .file_name()
+                .unwrap(),
+            "foo-1.0.tar.gz"
+        );
+    }
+
+    #[test]
+    fn name_carries_version_non_ascii_version_does_not_panic() {
+        assert!(!name_carries_version("foo-\u{e9}1.0x.tar.gz", "\u{e9}1.0"));
+        assert!(name_carries_version("foo-\u{e9}1.0.tar.gz", "\u{e9}1.0"));
+        assert!(name_carries_version(
+            "x\u{e9}1.0-foo-\u{e9}1.0.tar.gz",
+            "\u{e9}1.0"
+        ));
+    }
+
+    #[test]
+    fn heading_only_section_is_no_section() {
+        assert_eq!(
+            extract_version_section("## 2.0\n\n## 1.0\n\n- Old\n", "2.0"),
+            None
+        );
+        // A subheading alone is not a body either.
+        assert_eq!(
+            extract_version_section("## 2.0\n\n### Added\n\n## 1.0\n\n- Old\n", "2.0"),
+            None
+        );
+        // Underline-style heading with no body.
+        assert_eq!(
+            extract_version_section("2.0\n===\n\n1.0\n===\n\n- Old\n", "2.0"),
+            None
+        );
+        // Control-only lines are not a body.
+        assert_eq!(
+            extract_version_section("## 2.0\n\n\u{202e}\u{200b}\n\n## 1.0\n\n- Old\n", "2.0"),
+            None
+        );
+        // A heading carrying its summary inline is a body.
+        let section = extract_version_section("2.0: Fix a crash\n\n1.0\n\n- Old\n", "2.0")
+            .expect("inline summary section");
+        assert!(section.contains("Fix a crash"), "{section}");
+    }
+
+    #[test]
+    fn extract_skips_heading_only_candidate() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-heading-only");
+        std::fs::create_dir_all(dir.0.join("foo-2.0")).unwrap();
+        std::fs::write(dir.0.join("foo-2.0/NEWS"), "## 2.0\n\n## 1.0\n\n- Old\n").unwrap();
+        std::fs::write(dir.0.join("foo-2.0/ChangeLog"), "## 2.0\n\n- Fix a crash\n").unwrap();
+        let tarball = dir.0.join("foo-2.0.tar.gz");
+        let status = crate::env::command("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(&dir.0)
+            .arg("foo-2.0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let section = extract_news_section(&tarball, "2.0")
+            .expect("extraction runs")
+            .expect("section found in a later candidate");
+        assert_eq!(section.source_file, "foo-2.0/ChangeLog");
+        assert!(section.text.contains("Fix a crash"));
+    }
+
+    #[test]
+    fn extract_candidate_budget_exhaustion_is_an_error_not_no_news() {
+        // Hundreds of vendored CHANGELOG files must not each start
+        // another full archive scan: the candidate budget bounds
+        // the work, and exhausting it without a section is an
+        // explicit error, never "no NEWS".
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-budget");
+        for i in 0..40 {
+            let vendored = dir.0.join(format!("foo-2.0/vendor{i}"));
+            std::fs::create_dir_all(&vendored).unwrap();
+            std::fs::write(vendored.join("CHANGELOG"), "## 1.0\n\n- Old\n").unwrap();
+        }
+        let tarball = dir.0.join("foo-2.0.tar.gz");
+        let status = crate::env::command("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(&dir.0)
+            .arg("foo-2.0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = extract_news_section(&tarball, "2.0")
+            .expect_err("budget exhaustion must not read as no NEWS");
+        assert!(
+            err.to_string().contains("budget"),
+            "error names the budget: {err}"
+        );
+        // A section inside the budget is still found however many
+        // candidates follow it: the preferred NEWS wins first.
+        std::fs::write(dir.0.join("foo-2.0/NEWS"), "## 2.0\n\n- Fix a crash\n").unwrap();
+        let status = crate::env::command("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(&dir.0)
+            .arg("foo-2.0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let section = extract_news_section(&tarball, "2.0")
+            .expect("extraction runs")
+            .expect("section found inside the budget");
+        assert_eq!(section.source_file, "foo-2.0/NEWS");
+    }
+
+    #[test]
+    fn extract_budget_boundaries_and_shared_deadline() {
+        if crate::env::command("tar")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-budget-bounds");
+        for i in 0..3 {
+            let vendored = dir.0.join(format!("foo-2.0/vendor{i}"));
+            std::fs::create_dir_all(&vendored).unwrap();
+            std::fs::write(vendored.join("CHANGELOG"), "## 1.0\n\n- Old\n").unwrap();
+        }
+        let tarball = dir.0.join("foo-2.0.tar.gz");
+        let status = crate::env::command("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(&dir.0)
+            .arg("foo-2.0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + TAR_TIMEOUT;
+        // Exactly at the cap every candidate was examined, so no
+        // section really is no NEWS.
+        assert_eq!(
+            extract_news_section_budgeted(&tarball, "2.0", deadline, 3),
+            Ok(None)
+        );
+        // One candidate past the cap: budget exhaustion, not None.
+        let err = extract_news_section_budgeted(&tarball, "2.0", deadline, 2)
+            .expect_err("one candidate past the cap is refused");
+        assert!(matches!(err, NewsError::BudgetExhausted(_)), "{err}");
+        // A deadline already spent is a timeout before any scan,
+        // never a fresh per-candidate timeout or a silent None.
+        let err = extract_news_section_budgeted(
+            &tarball,
+            "2.0",
+            std::time::Instant::now() - Duration::from_secs(1),
+            MAX_NEWS_CANDIDATES,
+        )
+        .expect_err("a spent deadline is refused");
+        assert_eq!(err, NewsError::Timeout);
+    }
+
+    #[test]
+    fn drain_capped_pipe_error_is_not_complete() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"))
+            }
+        }
+        let err =
+            drain_capped(Some(FailingReader)).expect_err("a pipe error must not read as complete");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

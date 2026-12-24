@@ -30,7 +30,7 @@ use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
     PackageSnapshot, archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling,
 };
-use crate::debug::strip_terminal_controls;
+use crate::debug::{flatten_one_line, strip_terminal_controls};
 use crate::error::{ErrorKind, GeectlError};
 use crate::text::has_suffix_ci;
 use std::collections::BTreeSet;
@@ -53,6 +53,8 @@ pub struct Generation {
 }
 
 /// Build the current UTC header for `author` (`Name <email>`).
+/// The author is flattened to one line: a newline or terminal
+/// control in it must not inject a line into the entry header.
 pub fn now_header(author: &str) -> Header {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -70,7 +72,7 @@ pub fn now_header(author: &str) -> Header {
         minute: dt.minute() as u32,
         second: dt.second() as u32,
         year: date.year(),
-        author: author.to_string(),
+        author: flatten_one_line(author),
         timestamp: secs,
     }
 }
@@ -79,6 +81,14 @@ pub fn now_header(author: &str) -> Header {
 /// prefix and continuation prefix. A word too long for the width
 /// stays on a line of its own.
 fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
+    // Every wrapped bullet is one entry line group: terminal
+    // controls and bidi marks in the text (an upstream NEWS line
+    // is attacker-controlled) never reach the entry.
+    let text = strip_terminal_controls(text);
+    if text.split_whitespace().next().is_none() {
+        // Nothing survives the strip: no bare marker bullet.
+        return Vec::new();
+    }
     let width = SEPARATOR_LEN;
     let mut lines = Vec::new();
     let mut current = first_prefix.to_string();
@@ -300,6 +310,64 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
     }
 }
 
+/// Whether a line's content is a TODO marker, in one of the
+/// shapes `generate` emits or a bare marker: `TODO`, `TODO: ...`,
+/// or `reason: TODO`. Ordinary prose mentioning TODO (`Remove
+/// stale TODO comments`, `Document the TODO: marker syntax`) is
+/// not a marker — a substring test discarded it as no detail.
+fn is_todo_marker(content: &str) -> bool {
+    content == "TODO" || content.starts_with("TODO:") || content == "reason: TODO"
+}
+
+/// Whether a rendered entry line is a TODO marker: the bullet
+/// marker is stripped, then the same marker-shaped predicate
+/// judges the content.
+fn is_todo_marker_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let content = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed)
+        .trim();
+    is_todo_marker(content)
+}
+
+/// The detail and slot counts of the `-m` messages, judged per
+/// physical message line with the one marker predicate: a line
+/// with non-marker content is detail, a marker line is a slot.
+/// Judging rendered lines instead would let a wrapped marker's
+/// continuation line read as detail, and a wrap landing `TODO:`
+/// at a continuation's start read as a slot.
+fn message_detail_and_slots(messages: &[String]) -> (bool, usize) {
+    let mut has_detail = false;
+    let mut slots = 0;
+    for message in messages {
+        let text = strip_terminal_controls(message);
+        for physical in text.lines() {
+            let trimmed = physical.trim();
+            let clean = if trimmed == "-" || trimmed == "*" || trimmed == "+" {
+                ""
+            } else {
+                trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix("* "))
+                    .or_else(|| trimmed.strip_prefix("+ "))
+                    .unwrap_or(trimmed)
+                    .trim()
+            };
+            if clean.is_empty() {
+                continue;
+            }
+            if is_todo_marker(clean) {
+                slots += 1;
+            } else {
+                has_detail = true;
+            }
+        }
+    }
+    (has_detail, slots)
+}
+
 /// Generate the skeleton entry for a local snapshot, optionally
 /// diffed against the target snapshot. `messages` are the `-m`
 /// custom-message bullets, one per occurrence, in order; each is
@@ -354,7 +422,10 @@ pub fn generate(
 
     // G1: the version line — the header the details nest under.
     if version_changed && let Some(version) = &new_version {
-        bullets.push(format!("- Update to version {version}:"));
+        bullets.push(format!(
+            "- Update to version {}:",
+            flatten_one_line(version)
+        ));
     }
 
     if let Some(target) = target {
@@ -390,12 +461,12 @@ pub fn generate(
             .map(String::as_str)
             .collect();
         for patch in new_patches.difference(&old_patches) {
-            bullets.push(format!("{detail_first}Add {patch}"));
+            bullets.push(format!("{detail_first}Add {}", flatten_one_line(patch)));
             bullets.push(format!("{reason_prefix}reason: TODO"));
             slots += 1;
         }
         for patch in old_patches.difference(&new_patches) {
-            bullets.push(format!("{detail_first}Drop {patch}"));
+            bullets.push(format!("{detail_first}Drop {}", flatten_one_line(patch)));
             bullets.push(format!("{reason_prefix}reason: TODO"));
             slots += 1;
         }
@@ -421,7 +492,7 @@ pub fn generate(
             {
                 continue; // the version line records the rename
             }
-            bullets.push(format!("{detail_first}Add {file}"));
+            bullets.push(format!("{detail_first}Add {}", flatten_one_line(file)));
         }
         for file in old_sources.difference(&new_sources) {
             if is_patch_file(file) {
@@ -432,7 +503,7 @@ pub fn generate(
             {
                 continue; // the version line records the rename
             }
-            bullets.push(format!("{detail_first}Drop {file}"));
+            bullets.push(format!("{detail_first}Drop {}", flatten_one_line(file)));
         }
         // G3: Requires/BuildRequires add/remove lines, names only.
         if let (Some(local_spec), Some(target_spec)) = (&local_spec, &target_spec) {
@@ -447,12 +518,18 @@ pub fn generate(
                 let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
                 let new_set: BTreeSet<&str> = new.iter().map(String::as_str).collect();
                 for value in new_set.difference(&old_set) {
-                    bullets.push(format!("{detail_first}Add {label}: {value}"));
+                    bullets.push(format!(
+                        "{detail_first}Add {label}: {}",
+                        flatten_one_line(value)
+                    ));
                     bullets.push(format!("{reason_prefix}reason: TODO"));
                     slots += 1;
                 }
                 for value in old_set.difference(&new_set) {
-                    bullets.push(format!("{detail_first}Drop {label}: {value}"));
+                    bullets.push(format!(
+                        "{detail_first}Drop {label}: {}",
+                        flatten_one_line(value)
+                    ));
                     bullets.push(format!("{reason_prefix}reason: TODO"));
                     slots += 1;
                 }
@@ -463,7 +540,9 @@ pub fn generate(
                 let old_license = target_spec.license.as_deref().unwrap_or("(none)");
                 let new_license = local_spec.license.as_deref().unwrap_or("(none)");
                 bullets.push(format!(
-                    "{detail_first}Change License: {old_license} -> {new_license}"
+                    "{detail_first}Change License: {} -> {}",
+                    flatten_one_line(old_license),
+                    flatten_one_line(new_license)
                 ));
             }
         }
@@ -477,23 +556,38 @@ pub fn generate(
     let news_found = news.is_some();
     let has_substantive_beyond_version = bullets.iter().any(|bullet| {
         !bullet.starts_with("- Update to")
-            && !bullet.contains("TODO")
+            && !is_todo_marker_line(bullet)
             && !is_mechanical_bullet(bullet)
     });
-    if !messages.is_empty() {
+    // Messages nest under the version header when there is one,
+    // and stay flat when the version is unchanged. A blank message
+    // (or a bare bullet marker) renders no bullet and is no detail
+    // at all — the CLI guards that, and the library must not clear
+    // entry-needs-detail for it either.
+    let rendered_messages: Vec<String> = messages
+        .iter()
+        .flat_map(|message| {
+            if version_changed {
+                message_bullets_nested(message)
+            } else {
+                message_bullets(message)
+            }
+        })
+        .collect();
+    // A message of TODO markers alone is not detail: it must not
+    // clear needs-detail or replace the highlights slot. Detail
+    // and slots share the one marker-shaped predicate, judged per
+    // physical message line.
+    let (has_message_detail, message_slots) = message_detail_and_slots(messages);
+    if has_message_detail {
+        // A TODO marker beside real detail is still an unfilled
+        // slot, so `--write` refuses until it is filled.
+        slots += message_slots;
         // A custom message is the human detail: it replaces the
         // TODO summary slot (the highlights slot below, or the
         // no-news summarize slot), so the extracted NEWS lines go
-        // with it — the message is the distilled summary. Messages
-        // nest under the version header when there is one, and
-        // stay flat when the version is unchanged.
-        for message in messages {
-            if version_changed {
-                bullets.extend(message_bullets_nested(message));
-            } else {
-                bullets.extend(message_bullets(message));
-            }
-        }
+        // with it — the message is the distilled summary.
+        bullets.extend(rendered_messages);
     } else if let Some(news) = news {
         bullets.push(format!(
             "{detail_first}Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):"
@@ -504,7 +598,11 @@ pub fn generate(
             if taken >= 15 {
                 break;
             }
-            let trimmed = line.trim();
+            // Strip before judging, like message bullets: a
+            // control-only line is empty, never a bare marker
+            // consuming the highlights cap.
+            let stripped = strip_terminal_controls(line);
+            let trimmed = stripped.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -535,17 +633,18 @@ pub fn generate(
             ErrorKind::InvalidInput,
             format!(
                 "nothing to generate: version {} is unchanged, no target diff and no -m message supplied — pass -m with the change description, or diff against a target",
-                new_version.as_deref().unwrap_or("(no version)")
+                flatten_one_line(new_version.as_deref().unwrap_or("(no version)"))
             ),
         ));
     }
 
     // entry-needs-detail: upstream news exists and the draft has no substantive line
-    // beyond the version line. A custom message is substantive
-    // human detail by definition: it satisfies the message part,
-    // so the flag clears whenever a message was supplied.
+    // beyond the version line. A custom message that renders a
+    // bullet is substantive human detail: it satisfies the
+    // message part, so the flag clears. A blank message renders
+    // nothing and clears nothing.
     let needs_detail =
-        news_found && version_changed && !has_substantive_beyond_version && messages.is_empty();
+        news_found && version_changed && !has_substantive_beyond_version && !has_message_detail;
 
     let header = now_header(author);
     let Some(rendered) = header.render() else {
@@ -2071,5 +2170,236 @@ mod tests {
         );
         assert!(!generated.entry.contains("Update to"));
         assert!(!generated.entry.contains("\n  * "));
+    }
+
+    #[test]
+    fn todo_message_does_not_clear_needs_detail() {
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix a crash\n".to_string(),
+        };
+        for message in ["TODO", "TODO: summarize the upstream changes"] {
+            let generated = generate(
+                &local,
+                Some(&target),
+                "Jane Packager <jane@example.com>",
+                Some(&news),
+                &[message.to_string()],
+            )
+            .expect("generation runs");
+            assert!(generated.needs_detail, "entry: {}", generated.entry);
+            assert!(generated.slots >= 1, "entry: {}", generated.entry);
+            assert!(
+                generated.entry.contains("Upstream highlights"),
+                "entry: {}",
+                generated.entry
+            );
+            assert!(
+                !generated.entry.lines().any(|line| line.trim() == "* TODO"),
+                "entry: {}",
+                generated.entry
+            );
+        }
+        // A TODO marker beside real detail still leaves a slot.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &["Fix a crash".to_string(), "TODO: fill in".to_string()],
+        )
+        .expect("generation runs");
+        assert!(!generated.needs_detail, "entry: {}", generated.entry);
+        assert!(generated.slots >= 1, "entry: {}", generated.entry);
+        assert!(generated.entry.contains("Fix a crash"));
+    }
+
+    #[test]
+    fn literal_todo_in_prose_is_detail_not_a_marker() {
+        // Ordinary message text mentioning TODO is the human detail:
+        // only a marker-shaped line (bare `TODO`, `TODO: ...`, or
+        // `reason: TODO`) is an unfilled slot. A substring test
+        // discarded `-m "Remove stale TODO comments ..."` outright.
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix a crash\n".to_string(),
+        };
+        for message in [
+            "Remove stale TODO comments from the spec",
+            "Document the TODO: marker syntax",
+            "Explain the reason: TODO slot shape",
+            "TODO comments are now documented",
+        ] {
+            let generated = generate(
+                &local,
+                Some(&target),
+                "Jane Packager <jane@example.com>",
+                Some(&news),
+                &[message.to_string()],
+            )
+            .expect("generation runs");
+            assert!(!generated.needs_detail, "entry: {}", generated.entry);
+            assert_eq!(generated.slots, 0, "entry: {}", generated.entry);
+            assert!(
+                generated.entry.contains(message),
+                "entry: {}",
+                generated.entry
+            );
+            assert!(
+                !generated.entry.contains("Upstream highlights"),
+                "entry: {}",
+                generated.entry
+            );
+        }
+        // A marker beside prose mentioning TODO is exactly one slot.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &[
+                "Remove stale TODO comments".to_string(),
+                "TODO: fill in".to_string(),
+            ],
+        )
+        .expect("generation runs");
+        assert!(!generated.needs_detail, "entry: {}", generated.entry);
+        assert_eq!(generated.slots, 1, "entry: {}", generated.entry);
+        // A marker long enough to wrap is still only a marker: its
+        // continuation line is not detail.
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &[
+                "TODO: fill in the upstream summary with the user-facing items before filing"
+                    .to_string(),
+            ],
+        )
+        .expect("generation runs");
+        assert!(generated.needs_detail, "entry: {}", generated.entry);
+        assert!(
+            generated.entry.contains("Upstream highlights"),
+            "entry: {}",
+            generated.entry
+        );
+        assert!(
+            !generated.entry.contains("fill in the upstream"),
+            "entry: {}",
+            generated.entry
+        );
+    }
+
+    #[test]
+    fn control_only_news_lines_do_not_consume_the_cap() {
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let mut text = "## 2.0\n\n".to_string();
+        for _ in 0..15 {
+            text.push_str("\u{1b}[31m\u{202e}\u{200b}\n- \u{202e}\n");
+        }
+        text.push_str("- Fix a crash\n");
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text,
+        };
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &[],
+        )
+        .expect("generation runs");
+        assert!(
+            generated.entry.contains("Fix a crash"),
+            "entry: {}",
+            generated.entry
+        );
+        assert!(
+            !generated.entry.lines().any(|line| line.trim() == "*"),
+            "entry: {}",
+            generated.entry
+        );
+        assert!(wrap_bullet("\u{202e}", "  * ", "    ").is_empty());
+    }
+
+    #[test]
+    fn blank_message_does_not_clear_needs_detail() {
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("Version:        1.0", "Version:        2.0");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix a crash\n".to_string(),
+        };
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            Some(&news),
+            &["  \n- \n".to_string()],
+        )
+        .expect("generation runs");
+        assert!(generated.needs_detail, "entry: {}", generated.entry);
+        assert!(
+            generated.entry.contains("Upstream highlights"),
+            "entry: {}",
+            generated.entry
+        );
+    }
+
+    #[test]
+    fn raw_fields_cannot_inject_entry_lines() {
+        let target = snapshot(&[("foo.spec", SPEC_V1), ("foo-1.0.tar.gz", "binary")]);
+        let local_spec = "Name:           foo\nVersion:        2.0\u{1b}[2J\nLicense:        MIT\u{1b}[2J\nSource0:        foo-2.0.tar.gz\nBuildRequires:  evil\u{1b}[2Jdep\n%changelog\n";
+        let local = snapshot(&[
+            ("foo.spec", local_spec),
+            ("foo-2.0.tar.gz", "binary"),
+            ("evil\n- injected.patch", "patch"),
+            ("evil\u{1b}[2J\n- injected.txt", "data"),
+        ]);
+        let news = NewsSection {
+            source_file: "NEWS".to_string(),
+            text: "## 2.0\n\n- Fix \u{1b}[2J crash\u{202e}evil\n".to_string(),
+        };
+        let generated = generate(
+            &local,
+            Some(&target),
+            "Evil\n- injected <evil@example.com>",
+            Some(&news),
+            &[],
+        )
+        .expect("generation runs");
+        assert!(
+            !generated.entry.contains('\u{1b}'),
+            "entry: {:?}",
+            generated.entry
+        );
+        assert!(
+            !generated.entry.contains('\u{202e}'),
+            "entry: {:?}",
+            generated.entry
+        );
+        assert!(
+            !generated
+                .entry
+                .lines()
+                .any(|line| line == "- injected" || line.starts_with("- injected ")),
+            "entry: {}",
+            generated.entry
+        );
+        // The header is one physical line.
+        let header = generated.entry.lines().nth(1).expect("header line");
+        assert!(header.contains("Evil"), "header: {header}");
+        assert!(header.contains("evil@example.com"), "header: {header}");
     }
 }

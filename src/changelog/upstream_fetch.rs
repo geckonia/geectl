@@ -3,6 +3,7 @@
 //! crate's `UpstreamReleases`. The types and `detect_source`
 //! live in the crate; this adapter stays in geectl.
 
+use crate::debug::flatten_one_line;
 use crate::error::ErrorKind;
 use crate::http::HttpClient;
 use crate::version::is_prerelease;
@@ -32,14 +33,15 @@ const UPSTREAM_USER_AGENT: &str = concat!(
 const UPSTREAM_ACCEPT: &str = "application/json";
 
 /// The most JSON requests one `list_releases` call may issue: the
-/// GitHub arm pages releases (10) then tags (20); the GitLab arm
-/// pages tags (20); every other arm issues one. The page caps
+/// GitHub arm pages releases (10) then tags (20), each with one
+/// proof page past the cap; the GitLab arm pages tags (20) plus
+/// its proof page; every other arm issues one. The page caps
 /// already bound it, but the number is explicit here so a cap
 /// change cannot silently raise it. It counts logical requests:
 /// each may still retry inside the shared client (up to
 /// `RETRY_POLICY.max_retries` retries on a transient status), so
 /// the attempt budget is four times this.
-const RELEASE_REQUEST_BUDGET: usize = RELEASE_PAGES + TAG_PAGES;
+const RELEASE_REQUEST_BUDGET: usize = RELEASE_PAGES + 1 + TAG_PAGES + 1;
 
 /// The requests one `list_releases` call has left.
 struct RequestBudget {
@@ -69,10 +71,14 @@ impl RequestBudget {
 }
 
 /// Every page `fetch(page)` returns, 100 entries per page;
-/// `None` when page 1 is a 404. A list longer than the cap is not
-/// returned cut short: a release beyond it could be the one the
-/// range needs. A page that is not a list is a malformed answer,
-/// not an empty one.
+/// `None` when page 1 is a 404. A 404 past page 1 is an error,
+/// never a silent truncation of the pages already read. A list
+/// longer than the cap is not returned cut short: a release
+/// beyond it could be the one the range needs. Exactly at the
+/// cap, one proof page past it decides: an empty proof page
+/// returns the list, anything on it fails. A page that is not a
+/// list, or holds more than a page, is a malformed answer, not
+/// an empty one.
 fn paged_json(
     mut fetch: impl FnMut(usize) -> Result<Option<serde_json::Value>, String>,
     cap: usize,
@@ -80,13 +86,25 @@ fn paged_json(
     let mut out = Vec::new();
     for page in 1..=cap {
         match fetch(page)? {
-            None => return Ok(if page == 1 { None } else { Some(out) }),
+            None if page == 1 => return Ok(None),
+            None => {
+                return Err(format!(
+                    "page {page} returned 404 after {} entries: the list would be incomplete",
+                    out.len()
+                ));
+            }
             Some(value) => {
                 let Some(items) = value.as_array() else {
                     return Err(format!(
                         "page {page} is not a list: the upstream answer is malformed"
                     ));
                 };
+                if items.len() > PAGE_SIZE {
+                    return Err(format!(
+                        "page {page} holds {} entries, more than the {PAGE_SIZE} asked for: the upstream answer is malformed",
+                        items.len()
+                    ));
+                }
                 let last = items.len() < PAGE_SIZE;
                 out.extend(items.iter().cloned());
                 if last {
@@ -95,10 +113,33 @@ fn paged_json(
             }
         }
     }
-    Err(format!(
-        "more than {} entries: the list would be incomplete",
-        cap * PAGE_SIZE
-    ))
+    // Exactly `cap` full pages: one more read proves the bound,
+    // like the Gitea client's `read_paged`. An empty proof page
+    // means exactly at the cap and is returned; anything on it,
+    // or a 404 where the empty page belongs, fails.
+    match fetch(cap + 1)? {
+        None => Err(format!(
+            "page {} returned 404 after {} entries: the list would be incomplete",
+            cap + 1,
+            out.len()
+        )),
+        Some(value) => {
+            let Some(items) = value.as_array() else {
+                return Err(format!(
+                    "page {} is not a list: the upstream answer is malformed",
+                    cap + 1
+                ));
+            };
+            if items.is_empty() {
+                Ok(Some(out))
+            } else {
+                Err(format!(
+                    "more than {} entries: the list would be incomplete",
+                    cap * PAGE_SIZE
+                ))
+            }
+        }
+    }
 }
 
 fn parse_json(body: &str, what: &str) -> Result<serde_json::Value, String> {
@@ -124,31 +165,69 @@ fn get_json(
     }
 }
 
-fn parse_date(value: &serde_json::Value) -> Option<String> {
-    value.as_str().and_then(normalize_date)
+/// A flag field (`draft`, `prerelease`, `yanked`): absent reads
+/// as false, but present and not a bool is a malformed answer —
+/// a shape-broken draft or yanked entry must not read as live.
+fn flag_field(entry: &serde_json::Value, field: &str, what: &str) -> Result<bool, String> {
+    match entry.get(field) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            format!("{what} {field} is not a bool: the upstream answer is malformed")
+        }),
+    }
+}
+
+/// A date field: absent or null is dateless, a string is
+/// normalized (an unrecognized format stays dateless), and any
+/// other type is a malformed answer.
+fn date_field(value: Option<&serde_json::Value>, what: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_str().map(normalize_date).ok_or_else(|| {
+            format!("{what} date is not a string: the upstream answer is malformed")
+        }),
+    }
+}
+
+/// An identity field (`tag_name`, `name`, `num`, a version key):
+/// empty or blank is a malformed answer, never a silently
+/// dropped or empty-version release.
+fn identity(value: &str, what: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{what} is empty: the upstream answer is malformed"));
+    }
+    Ok(())
 }
 
 /// GitHub releases plus the version tags that have no release
 /// object. Drafts and tags outside the scheme are dropped; a
-/// release GitHub flags as a pre-release keeps its flag.
+/// release GitHub flags as a pre-release keeps its flag. An
+/// entry without its tag name is a malformed answer, never a
+/// silently shortened list; an empty identity, a non-bool
+/// draft/prerelease flag, or a wrong-type date is malformed
+/// too, never a silently included or dropped release.
 fn parse_github(
     releases: &[serde_json::Value],
     tags: &[serde_json::Value],
     prefix: Option<&str>,
-) -> Vec<Release> {
+) -> Result<Vec<Release>, String> {
     let mut out = Vec::new();
     let mut objects = std::collections::HashSet::new();
     {
         for rel in releases {
-            let tag = rel
-                .get("tag_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !tag.is_empty() {
-                objects.insert(tag.clone());
-            }
-            if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else {
+                return Err(
+                    "github release entry has no tag_name: the upstream answer is malformed"
+                        .to_string(),
+                );
+            };
+            identity(tag, "github release tag_name")?;
+            let tag = tag.to_string();
+            objects.insert(tag.clone());
+            let draft = flag_field(rel, "draft", "github release")?;
+            let prerelease = flag_field(rel, "prerelease", "github release")?;
+            let date = date_field(rel.get("published_at"), "github release published_at")?;
+            if draft {
                 continue;
             }
             if !in_scheme(&tag, prefix) {
@@ -158,25 +237,19 @@ fn parse_github(
             if !is_numeric_version(version) {
                 continue;
             }
-            out.push(release(
-                version,
-                &tag,
-                parse_date(rel.get("published_at").unwrap_or(&serde_json::Value::Null)),
-                rel.get("prerelease")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                true,
-            ));
+            out.push(release(version, &tag, date, prerelease, true));
         }
     }
     {
         for item in tags {
-            let tag = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if tag.is_empty() || objects.contains(&tag) || !in_scheme(&tag, prefix) {
+            let Some(tag) = item.get("name").and_then(|v| v.as_str()) else {
+                return Err(
+                    "github tag entry has no name: the upstream answer is malformed".to_string(),
+                );
+            };
+            identity(tag, "github tag name")?;
+            let tag = tag.to_string();
+            if objects.contains(&tag) || !in_scheme(&tag, prefix) {
                 continue;
             }
             let version = tag_version(&tag, prefix);
@@ -185,19 +258,35 @@ fn parse_github(
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// GitLab tags.
-fn parse_gitlab(tags: &[serde_json::Value], prefix: Option<&str>) -> Vec<Release> {
+/// GitLab tags. An entry without its name is a malformed
+/// answer, never a silently shortened list; an empty name, a
+/// non-object commit, or a wrong-type date is malformed too.
+fn parse_gitlab(tags: &[serde_json::Value], prefix: Option<&str>) -> Result<Vec<Release>, String> {
     let mut out = Vec::new();
     {
         for item in tags {
-            let tag = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let Some(tag) = item.get("name").and_then(|v| v.as_str()) else {
+                return Err(
+                    "gitlab tag entry has no name: the upstream answer is malformed".to_string(),
+                );
+            };
+            identity(tag, "gitlab tag name")?;
+            let tag = tag.to_string();
+            let date = match item.get("commit") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(commit) if commit.is_object() => {
+                    date_field(commit.get("committed_date"), "gitlab tag committed_date")?
+                }
+                Some(_) => {
+                    return Err(
+                        "gitlab tag commit is not an object: the upstream answer is malformed"
+                            .to_string(),
+                    );
+                }
+            };
             if !in_scheme(&tag, prefix) {
                 continue;
             }
@@ -205,81 +294,136 @@ fn parse_gitlab(tags: &[serde_json::Value], prefix: Option<&str>) -> Vec<Release
             if !is_numeric_version(version) {
                 continue;
             }
-            let date = item
-                .get("commit")
-                .and_then(|c| c.get("committed_date"))
-                .and_then(parse_date);
             out.push(release(version, &tag, date, false, true));
         }
     }
-    out
+    Ok(out)
 }
 
 /// PyPI releases: yanked files and pre-releases are dropped; the
-/// date is the newest live file's upload.
-fn parse_pypi(doc: &serde_json::Value) -> Vec<Release> {
+/// date is the newest live file's upload. A document without the
+/// `releases` object, or a version whose files are not a list, is
+/// a malformed answer, never an empty release list; an empty
+/// version, a non-object file, a non-bool yanked flag, or a
+/// wrong-type upload date is malformed too.
+fn parse_pypi(doc: &serde_json::Value) -> Result<Vec<Release>, String> {
     let mut out = Vec::new();
-    if let Some(releases) = doc.get("releases").and_then(|v| v.as_object()) {
+    let Some(releases) = doc.get("releases").and_then(|v| v.as_object()) else {
+        return Err(
+            "pypi document has no releases object: the upstream answer is malformed".to_string(),
+        );
+    };
+    {
         for (version, files) in releases {
+            identity(version, "pypi version")?;
             let Some(files) = files.as_array() else {
-                continue;
+                return Err(format!(
+                    "pypi releases for {} are not a list: the upstream answer is malformed",
+                    flatten_one_line(version)
+                ));
             };
-            let live: Vec<&serde_json::Value> = files
-                .iter()
-                .filter(|f| !f.get("yanked").and_then(|v| v.as_bool()).unwrap_or(false))
-                .collect();
-            if live.is_empty() || is_prerelease(version) {
+            let mut live_dates = Vec::new();
+            let mut live = 0;
+            for file in files {
+                if !file.is_object() {
+                    return Err(format!(
+                        "pypi file entry for {} is not an object: the upstream answer is malformed",
+                        flatten_one_line(version)
+                    ));
+                }
+                let yanked = flag_field(file, "yanked", "pypi file")?;
+                let date = date_field(
+                    file.get("upload_time_iso_8601"),
+                    "pypi file upload_time_iso_8601",
+                )?;
+                if !yanked {
+                    live += 1;
+                    live_dates.extend(date);
+                }
+            }
+            if live == 0 || is_prerelease(version) {
                 continue;
             }
-            let date = live
-                .iter()
-                .filter_map(|f| f.get("upload_time_iso_8601").and_then(parse_date))
-                .max();
-            out.push(release(version, version, date, false, true));
+            out.push(release(
+                version,
+                version,
+                live_dates.into_iter().max(),
+                false,
+                true,
+            ));
         }
     }
-    out
+    Ok(out)
 }
 
 /// npm versions: anything after `-` is a pre-release
-/// (`15.0.0-canary.1`, `-next.0`).
-fn parse_npm_doc(doc: &serde_json::Value) -> Vec<Release> {
+/// (`15.0.0-canary.1`, `-next.0`). A document without the
+/// `versions` object is a malformed answer, never an empty
+/// release list; a `time` that is present but not an object is
+/// malformed too, as are an empty version, a non-object version
+/// entry, and a wrong-type time entry.
+fn parse_npm_doc(doc: &serde_json::Value) -> Result<Vec<Release>, String> {
     let mut out = Vec::new();
-    let times = doc.get("time").and_then(|v| v.as_object());
-    if let Some(versions) = doc.get("versions").and_then(|v| v.as_object()) {
-        for version in versions.keys() {
+    let times = match doc.get("time") {
+        None => None,
+        Some(value) => Some(value.as_object().ok_or_else(|| {
+            "npm time is not an object: the upstream answer is malformed".to_string()
+        })?),
+    };
+    let Some(versions) = doc.get("versions").and_then(|v| v.as_object()) else {
+        return Err(
+            "npm document has no versions object: the upstream answer is malformed".to_string(),
+        );
+    };
+    {
+        for (version, entry) in versions {
+            identity(version, "npm version")?;
+            if !entry.is_object() {
+                return Err(format!(
+                    "npm version entry for {} is not an object: the upstream answer is malformed",
+                    flatten_one_line(version)
+                ));
+            }
+            let date = date_field(times.and_then(|t| t.get(version)), "npm time entry")?;
             if version.contains('-') || is_prerelease(version) {
                 continue;
             }
-            let date = times.and_then(|t| t.get(version)).and_then(parse_date);
             out.push(release(version, version, date, false, true));
         }
     }
-    out
+    Ok(out)
 }
 
 /// crates.io versions: yanked and pre-release versions are dropped.
-fn parse_crates(doc: &serde_json::Value) -> Vec<Release> {
+/// A document without the `versions` list, or a version entry
+/// without its `num`, is a malformed answer, never an empty or
+/// shortened release list; an empty `num`, a non-bool yanked
+/// flag, or a wrong-type `created_at` is malformed too.
+fn parse_crates(doc: &serde_json::Value) -> Result<Vec<Release>, String> {
     let mut out = Vec::new();
-    if let Some(versions) = doc.get("versions").and_then(|v| v.as_array()) {
+    let Some(versions) = doc.get("versions").and_then(|v| v.as_array()) else {
+        return Err(
+            "crates.io document has no versions list: the upstream answer is malformed".to_string(),
+        );
+    };
+    {
         for item in versions {
             let Some(num) = item.get("num").and_then(|v| v.as_str()) else {
-                continue;
+                return Err(
+                    "crates.io version entry has no num: the upstream answer is malformed"
+                        .to_string(),
+                );
             };
-            if num.contains('-')
-                || item
-                    .get("yanked")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                || is_prerelease(num)
-            {
+            identity(num, "crates.io version num")?;
+            let yanked = flag_field(item, "yanked", "crates.io version")?;
+            let date = date_field(item.get("created_at"), "crates.io version created_at")?;
+            if num.contains('-') || yanked || is_prerelease(num) {
                 continue;
             }
-            let date = item.get("created_at").and_then(parse_date);
             out.push(release(num, num, date, false, true));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Percent-encode a URL path segment, keeping the unreserved set
@@ -337,8 +481,13 @@ fn list_releases_budgeted(
                 },
                 TAG_PAGES,
             )?
-            .unwrap_or_default();
-            Ok(parse_github(&releases, &tags, source.tag_prefix.as_deref()))
+            .ok_or_else(|| {
+                format!(
+                    "github {owner}/{}: tags returned 404 after releases answered: the upstream answer is malformed",
+                    source.name
+                )
+            })?;
+            parse_github(&releases, &tags, source.tag_prefix.as_deref())
         }
         UpstreamKind::GitLab => {
             let host = source.host.as_deref().unwrap_or("");
@@ -362,7 +511,7 @@ fn list_releases_budgeted(
                 TAG_PAGES,
             )?
             .ok_or_else(|| format!("gitlab {}: no such project", source.name))?;
-            Ok(parse_gitlab(&tags, source.tag_prefix.as_deref()))
+            parse_gitlab(&tags, source.tag_prefix.as_deref())
         }
         UpstreamKind::PyPI => {
             let doc = get_json(
@@ -371,7 +520,7 @@ fn list_releases_budgeted(
                 &budget,
             )?
             .ok_or_else(|| format!("pypi {}: no such project", source.name))?;
-            Ok(parse_pypi(&doc))
+            parse_pypi(&doc)
         }
         UpstreamKind::Npm => {
             // Scoped names keep the slash encoded (`@scope%2Fname`),
@@ -385,7 +534,7 @@ fn list_releases_budgeted(
                 &budget,
             )?
             .ok_or_else(|| format!("npm {}: no such package", source.name))?;
-            Ok(parse_npm_doc(&doc))
+            parse_npm_doc(&doc)
         }
         UpstreamKind::Crates => {
             let doc = get_json(
@@ -397,7 +546,7 @@ fn list_releases_budgeted(
                 &budget,
             )?
             .ok_or_else(|| format!("crates.io {}: no such crate", source.name))?;
-            Ok(parse_crates(&doc))
+            parse_crates(&doc)
         }
     }
 }
@@ -433,7 +582,8 @@ mod tests {
             releases.as_array().unwrap(),
             tags.as_array().unwrap(),
             Some("v"),
-        );
+        )
+        .expect("github doc");
         assert_eq!(out.len(), 3);
         assert!(out.iter().any(|r| r.version == "1.1.0" && !r.object));
         assert!(out.iter().any(|r| r.version == "1.2.0" && r.object));
@@ -447,7 +597,7 @@ mod tests {
             {"name": "v1.2.0", "commit": {"committed_date": "2026-01-02T03:04:05.000+00:00"}},
             {"name": "nightly-1", "commit": {"committed_date": "2026-01-03T03:04:05.000+00:00"}}
         ]);
-        let out = parse_gitlab(tags.as_array().unwrap(), Some("v"));
+        let out = parse_gitlab(tags.as_array().unwrap(), Some("v")).expect("gitlab doc");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].version, "1.2.0");
         assert_eq!(out[0].date.as_deref(), Some("2026-01-02T03:04:05+00:00"));
@@ -466,7 +616,7 @@ mod tests {
                 ]
             }
         });
-        let out = parse_pypi(&doc);
+        let out = parse_pypi(&doc).expect("pypi doc");
         assert_eq!(out.len(), 2);
         let v14 = out.iter().find(|r| r.version == "1.4").expect("1.4");
         assert_eq!(v14.date.as_deref(), Some("2026-01-05T00:00:00+00:00"));
@@ -478,7 +628,7 @@ mod tests {
             "versions": {"1.1": {}, "15.0.0-canary.1": {}, "1.2": {}},
             "time": {"1.1": "2026-01-01T00:00:00.000Z", "1.2": "2026-01-02T00:00:00.000Z"}
         });
-        let out = parse_npm_doc(&doc);
+        let out = parse_npm_doc(&doc).expect("npm doc");
         assert_eq!(out.len(), 2);
         let doc = serde_json::json!({
             "versions": [
@@ -487,7 +637,7 @@ mod tests {
                 {"num": "1.3", "yanked": true, "created_at": "2026-01-03T00:00:00.000000Z"}
             ]
         });
-        let out = parse_crates(&doc);
+        let out = parse_crates(&doc).expect("crates doc");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].version, "1.1");
     }
@@ -603,5 +753,166 @@ mod tests {
         .expect_err("no budget");
         assert!(err.contains("request budget"), "{err}");
         assert!(client.get_with_headers_calls().is_empty());
+    }
+
+    #[test]
+    fn malformed_registry_docs_are_errors() {
+        for (kind, url, body) in [
+            (UpstreamKind::PyPI, "https://pypi.org/pypi/thing/json", "{}"),
+            (
+                UpstreamKind::PyPI,
+                "https://pypi.org/pypi/thing/json",
+                r#"{"releases": []}"#,
+            ),
+            (UpstreamKind::Npm, "https://registry.npmjs.org/thing", "{}"),
+            (
+                UpstreamKind::Npm,
+                "https://registry.npmjs.org/thing",
+                r#"{"versions": []}"#,
+            ),
+            (
+                UpstreamKind::Crates,
+                "https://crates.io/api/v1/crates/thing",
+                "{}",
+            ),
+            (
+                UpstreamKind::Crates,
+                "https://crates.io/api/v1/crates/thing",
+                r#"{"versions": {}}"#,
+            ),
+        ] {
+            let client = FakeHttp::new().with_get(url, body);
+            let err = list_releases(&client, &source(kind, None, "thing"))
+                .expect_err("malformed registry doc must error");
+            assert!(err.contains("malformed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn malformed_forge_entries_are_errors() {
+        let err = parse_github(&[serde_json::json!({"draft": false})], &[], None)
+            .expect_err("release without tag_name");
+        assert!(err.contains("malformed"), "{err}");
+        let err = parse_github(&[], &[serde_json::json!({})], None).expect_err("tag without name");
+        assert!(err.contains("malformed"), "{err}");
+        let err = parse_gitlab(&[serde_json::json!({})], None).expect_err("tag without name");
+        assert!(err.contains("malformed"), "{err}");
+    }
+
+    #[test]
+    fn malformed_inner_shapes_are_errors() {
+        // Empty identity fields.
+        for err in [
+            parse_github(&[serde_json::json!({"tag_name": ""})], &[], None),
+            parse_github(&[], &[serde_json::json!({"name": ""})], None),
+            parse_gitlab(&[serde_json::json!({"name": " "})], None),
+            parse_pypi(&serde_json::json!({"releases": {"": [{"yanked": false}]}})),
+            parse_npm_doc(&serde_json::json!({"versions": {"": {}}})),
+            parse_crates(&serde_json::json!({"versions": [{"num": ""}]})),
+        ] {
+            let err = err.expect_err("empty identity must error");
+            assert!(err.contains("malformed"), "{err}");
+        }
+        // Non-bool flag fields.
+        for err in [
+            parse_github(
+                &[serde_json::json!({"tag_name": "v1.0", "draft": "yes"})],
+                &[],
+                None,
+            ),
+            parse_github(
+                &[serde_json::json!({"tag_name": "v1.0", "prerelease": 1})],
+                &[],
+                None,
+            ),
+            parse_pypi(&serde_json::json!({"releases": {"1.0": [{"yanked": "no"}]}})),
+            parse_crates(&serde_json::json!({"versions": [{"num": "1.0", "yanked": "no"}]})),
+        ] {
+            let err = err.expect_err("non-bool flag must error");
+            assert!(err.contains("malformed"), "{err}");
+        }
+        // Non-object container entries.
+        for err in [
+            parse_pypi(&serde_json::json!({"releases": {"1.0": [42]}})),
+            parse_npm_doc(&serde_json::json!({"versions": {"1.0": 42}})),
+            parse_gitlab(&[serde_json::json!({"name": "v1.0", "commit": 42})], None),
+        ] {
+            let err = err.expect_err("non-object entry must error");
+            assert!(err.contains("malformed"), "{err}");
+        }
+        // Wrong-type date fields.
+        for err in [
+            parse_github(
+                &[serde_json::json!({"tag_name": "v1.0", "published_at": 42})],
+                &[],
+                None,
+            ),
+            parse_pypi(
+                &serde_json::json!({"releases": {"1.0": [{"yanked": false, "upload_time_iso_8601": 42}]}}),
+            ),
+            parse_npm_doc(&serde_json::json!({"versions": {"1.0": {}}, "time": {"1.0": 42}})),
+            parse_crates(&serde_json::json!({"versions": [{"num": "1.0", "created_at": 42}]})),
+        ] {
+            let err = err.expect_err("wrong-type date must error");
+            assert!(err.contains("malformed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn paged_404_after_page_one_and_exact_cap_proof() {
+        let full = serde_json::Value::Array((0..100).map(serde_json::Value::from).collect());
+        // 404 on page 2 after a full page 1: silent truncation today.
+        let err = paged_json(
+            |page| Ok(if page == 1 { Some(full.clone()) } else { None }),
+            10,
+        )
+        .expect_err("404 past page 1 must error");
+        assert!(err.contains("404"), "{err}");
+        // Exactly cap*100 entries: the proof page is empty, list returns.
+        let out = paged_json(
+            |page| {
+                Ok(Some(if page <= 2 {
+                    full.clone()
+                } else {
+                    serde_json::json!([])
+                }))
+            },
+            2,
+        )
+        .expect("exactly at cap")
+        .expect("some");
+        assert_eq!(out.len(), 200);
+        // One entry on the proof page: over the cap.
+        let err = paged_json(
+            |page| {
+                Ok(Some(if page <= 2 {
+                    full.clone()
+                } else {
+                    serde_json::json!([1])
+                }))
+            },
+            2,
+        )
+        .expect_err("past the cap");
+        assert!(err.contains("more than 200 entries"), "{err}");
+    }
+
+    #[test]
+    fn github_tags_404_is_an_error() {
+        let client = FakeHttp::new()
+            .with_get(
+                "https://api.github.com/repos/someone/thing/releases?per_page=100&page=1",
+                r#"[{"tag_name": "v1.2.0", "published_at": "2026-01-02T03:04:05Z", "prerelease": false, "draft": false}]"#,
+            )
+            .with_get_error(
+                "https://api.github.com/repos/someone/thing/tags?per_page=100&page=1",
+                ErrorKind::NotFound,
+            );
+        let err = list_releases(
+            &client,
+            &source(UpstreamKind::GitHub, Some("someone"), "thing"),
+        )
+        .expect_err("tags 404 must error");
+        assert!(err.contains("tags"), "{err}");
     }
 }

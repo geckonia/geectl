@@ -874,8 +874,10 @@ fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Opt
         return (None, None);
     };
     let source0 = spec.sources.first().map(String::as_str);
-    let Some(tarball) = find_tarball(dir, &version, source0) else {
-        return (None, None);
+    let tarball = match find_tarball(dir, &version, source0) {
+        Ok(Some(tarball)) => tarball,
+        Ok(None) => return (None, None),
+        Err(err) => return (None, Some(err.to_string())),
     };
     match extract_news_section(&tarball, &version) {
         Ok(section) => (section, None),
