@@ -16,6 +16,8 @@
 //!   items for this crate, not stable API.
 
 pub mod changelog;
+#[doc(hidden)]
+pub mod check;
 pub mod error;
 pub use opensuse_spec_model::spec;
 pub use opensuse_spec_model::text;

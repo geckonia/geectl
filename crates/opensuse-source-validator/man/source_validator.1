@@ -1,0 +1,61 @@
+.TH source_validator 1 "" "source_validator"
+.SH NAME
+source_validator \- OBS source service running the openSUSE source validators
+.SH SYNOPSIS
+.B source_validator
+[\fB\-\-outdir\fR \fIDIR\fR]
+.SH DESCRIPTION
+The OBS source service entry over the
+.B opensuse-source-validator
+registry: the same typed checks
+.BR geectl (1)
+and
+.BR opensuse-source-check (1)
+run, without geectl, an OBS client, or auth.
+Installed as
+.I /usr/lib/obs/service/source_validator
+beside
+.IR source_validator.service ,
+so
+.I _service
+entries naming
+.B source_validator
+run it unchanged.
+.PP
+The working directory is the package sources; the validators
+run over it in place and nothing is written.
+Findings print one per line as
+\fIseverity\fR\fB:\fR \fIrule\fR\fB:\fR \fImessage\fR;
+rules that could not run print as
+.B skipped:
+lines, so a clean pass never hides them.
+The working directory must hold a
+.B .spec
+file.
+.SH OPTIONS
+.TP
+\fB\-\-outdir\fR \fIDIR\fR
+The service output directory the runner passes.
+A validator produces no service output files, so the directory
+is otherwise ignored; it must exist.
+No other parameters are declared or accepted: any other
+argument is refused.
+.SH "EXIT STATUS"
+.TP
+.B 0
+No error findings.
+.TP
+.B 1
+Error findings, an unreadable or spec-less package directory,
+or a refused argument.
+.SH LIMITS
+No network, no auth, no base package: URL sources are not
+downloaded, referenced archives are not read or
+digest-checked, and the base-comparison checks have no base.
+For downloadable HTTP(S) sources this is reported as skipped;
+a plain local archive source emits no such notice.
+A clean pass does not establish that referenced archives can
+be read or match upstream.
+.SH "SEE ALSO"
+.BR opensuse-source-check (1),
+.BR geectl (1)

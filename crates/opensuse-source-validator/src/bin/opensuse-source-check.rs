@@ -2,9 +2,11 @@
 //!
 //! Runs the validator registry over a local package directory
 //! before submission: the same typed checks geectl and freshcrab
-//! run, without geectl, the OBS client, or auth. This is a
-//! pre-submission check, not a server-side service: it reads one
-//! directory (and optionally a base directory to compare against),
+//! run, without geectl, the OBS client, or auth. This is the
+//! packager-facing pre-submission check; the OBS source service
+//! entry over the same registry is the sibling source_validator
+//! binary. It reads one directory (and optionally a base
+//! directory to compare against),
 //! prints one finding per line, and exits non-zero when an error
 //! finding fires. Fetching checks never run here: no downloader
 //! and no committed side are injected, so URL sources are not
@@ -18,14 +20,12 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use opensuse_source_validator::changelog::validate::PackageSnapshot;
+use opensuse_source_validator::check::{CheckError, CheckOptions, run_check};
 use opensuse_source_validator::support::flatten_one_line;
-use opensuse_source_validator::validators::{
-    EffectivePackage, Severity, TargetKind, ValidationCtx, ValidatorRegistry,
-};
+use opensuse_source_validator::validators::TargetKind;
 
 const USAGE: &str = "\
 usage: opensuse-source-check [--base DIR] [--entries N] [--force]
@@ -157,73 +157,6 @@ fn is_option_like(arg: &OsStr) -> bool {
     arg.to_str().is_some_and(|text| text.starts_with('-'))
 }
 
-/// Read one package directory into the effective-package view via
-/// the crate's hardened snapshot load: bounded, symlink-safe
-/// `.spec`/`.changes` content reads with the shared decode policy
-/// (`.changes` normalized, `.spec` UTF-8-lossy), every other file
-/// present by name only. How the listing binds to the reads is
-/// the loader's platform guarantee (see
-/// `PackageSnapshot::from_dir`): only Linux binds both to the
-/// opened handle; elsewhere an identity re-check leaves a
-/// check/use window.
-fn read_package(dir: &Path) -> Result<EffectivePackage, String> {
-    let snapshot = PackageSnapshot::from_dir(dir)
-        .map_err(|err| format!("cannot read package directory {}: {err}", dir.display()))?;
-    Ok(EffectivePackage::new(snapshot.files.into_iter().collect()))
-}
-
-enum RunError {
-    Message(String),
-    Write(io::Error, bool),
-}
-
-impl From<String> for RunError {
-    fn from(message: String) -> Self {
-        RunError::Message(message)
-    }
-}
-
-fn run(args: Args, out: &mut impl Write) -> Result<bool, RunError> {
-    let package = read_package(&args.dir)?;
-    // The no-spec gate is head-only, as in the geectl
-    // comparison: a head with no `.spec` is not a package (a
-    // `_link`-only or stray directory must not pass as clean),
-    // but a spec-less base still compares — a submission adding
-    // the first spec compares against the existing `.changes`.
-    if !package.has_spec() {
-        return Err(format!("{} holds no .spec file", args.dir.display()).into());
-    }
-    let base = args
-        .base
-        .as_deref()
-        .map(read_package)
-        .transpose()?
-        // An empty base directory is a first submission: there
-        // is no base to compare against.
-        .filter(|base| !base.files().is_empty());
-    let mut registry = ValidatorRegistry::new().with_force(args.force);
-    if let Some(entries) = args.entries {
-        registry = registry.with_entries(entries);
-    }
-    let ctx = ValidationCtx {
-        target_kind: args.target,
-        ..ValidationCtx::default()
-    };
-    let findings = registry.run(&package, base.as_ref(), ctx);
-    let failed = findings
-        .iter()
-        .any(|finding| finding.severity == Severity::Error);
-    for finding in &findings {
-        writeln!(out, "{}", flatten_one_line(&finding.render()))
-            .map_err(|err| RunError::Write(err, failed))?;
-    }
-    for skipped in registry.skipped(&package, base.as_ref(), ctx) {
-        writeln!(out, "{}", flatten_one_line(&skipped))
-            .map_err(|err| RunError::Write(err, failed))?;
-    }
-    Ok(failed)
-}
-
 fn main() -> ExitCode {
     let argv: Vec<OsString> = env::args_os().skip(1).collect();
     if argv.len() == 1 && (argv[0] == "-h" || argv[0] == "--help") {
@@ -258,24 +191,30 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let options = CheckOptions {
+        base: args.base,
+        entries: args.entries,
+        force: args.force,
+        target: args.target,
+    };
     let mut out = io::stdout().lock();
-    match run(args, &mut out) {
+    match run_check(&args.dir, &options, &mut out) {
         Ok(true) => ExitCode::from(1),
         Ok(false) => ExitCode::SUCCESS,
         // A closed pipe (head, grep -q) is the reader's choice,
         // not a check failure.
-        Err(RunError::Write(err, failed)) if err.kind() == io::ErrorKind::BrokenPipe => {
+        Err(CheckError::Write(err, failed)) if err.kind() == io::ErrorKind::BrokenPipe => {
             if failed {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
             }
         }
-        Err(RunError::Write(err, _)) => {
+        Err(CheckError::Write(err, _)) => {
             let _ = writeln!(io::stderr(), "opensuse-source-check: {err}");
             ExitCode::from(2)
         }
-        Err(RunError::Message(message)) => {
+        Err(CheckError::Message(message)) => {
             let _ = writeln!(
                 io::stderr(),
                 "opensuse-source-check: {}",
