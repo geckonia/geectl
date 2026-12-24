@@ -5,7 +5,10 @@ edition = "2024"
 rust-version = "1.100.1"
 description = "Geeko Controller — a CLI for openSUSE packaging workflows"
 license = "Apache-2.0"
-repository = "https://github.com/scarabeusiv/geectl"
+repository = "https://github.com/geckonia/geectl"
+documentation = "https://docs.rs/geectl"
+keywords = ["opensuse", "rpm", "packaging", "obs", "cli"]
+categories = ["command-line-utilities"]
 
 [lib]
 name = "geectl"

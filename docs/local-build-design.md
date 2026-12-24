@@ -1,6 +1,6 @@
 # geectl local-build vertical — design
 
-Issue: https://github.com/scarabeusiv/geectl/issues/43
+Issue: https://github.com/geckonia/geectl/issues/43
 Depends on: #17 (working-copy layer — the build takes a checkout directory),
 the `_buildinfo` read, #23 (git vs OBS abstraction).
 

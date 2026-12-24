@@ -5,7 +5,10 @@ edition = "2024"
 rust-version = "1.100.1"
 description = "The RPM spec text model for openSUSE packaging: spec parsing, EVR ordering, and mixed-encoding text decoding"
 license = "Apache-2.0"
-repository = "https://github.com/scarabeusiv/geectl"
+repository = "https://github.com/geckonia/geectl"
+documentation = "https://docs.rs/opensuse-spec-model"
+keywords = ["opensuse", "rpm", "packaging", "spec", "parser"]
+categories = ["parsing"]
 readme = "README.md"
 
 [lib]
