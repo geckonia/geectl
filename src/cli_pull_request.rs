@@ -144,10 +144,12 @@ pub enum PullRequestCommand {
     },
     /// Validate a Gitea pull request's git trees with the
     /// source-vs-base validator registry: the head tree against
-    /// the base tree. Copyright, changelog, and source-files run
-    /// fully; version-downgrade runs when the target is known;
-    /// the source-URL check runs scan-only, with no downloads on
-    /// a tree. A read, always live. An OBS handle is refused: the
+    /// the base tree. Copyright, changelog, source-files,
+    /// patches-applied, and spec-shape run fully;
+    /// version-downgrade runs when the target is known;
+    /// source-urls runs scan-only, with no downloader on a tree
+    /// (the `http:` URL warning still fires). A read, always
+    /// live. An OBS handle is refused: the
     /// tree check is a Gitea pull-request read. The filing check
     /// stays authoritative — this run never gates a merge. A
     /// failing run still emits the JSON report and exits 24.

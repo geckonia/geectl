@@ -13705,6 +13705,10 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
     let dir = TempDir::new();
     let addr = serve_routes(&[
         (
+            "/source/home:alice/foo/foo.spec",
+            "Name: foo\nVersion: 1.1\n",
+        ),
+        (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
@@ -13860,6 +13864,10 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
     let dir = TempDir::new();
     let addr = serve_routes(&[
         (
+            "/source/home:alice/foo/foo.spec",
+            "Name: foo\nVersion: 1.1\n",
+        ),
+        (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
@@ -13920,6 +13928,10 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
 fn pull_request_submit_obs_text_dry_run_prints_plan() {
     let dir = TempDir::new();
     let addr = serve_routes(&[
+        (
+            "/source/home:alice/foo/foo.spec",
+            "Name: foo\nVersion: 1.1\n",
+        ),
         (
             "/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\

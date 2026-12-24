@@ -11242,6 +11242,11 @@ mod tests {
         // listing reads, on top of the filing's own reads.
         assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            filing.validator_findings().is_empty(),
+            "clean fixture files with no validator findings: {:?}",
+            filing.validator_findings()
+        );
     }
 
     #[test]
@@ -11395,12 +11400,12 @@ mod tests {
         assert!(filing.file(&payload()).unwrap().is_some());
         assert_eq!(http.post_calls().len(), 1);
         let findings = filing.validator_findings();
-        assert!(
-            findings.iter().any(|finding| {
-                finding.rule == "version-downgrade" && finding.severity.as_str() == "warning"
-            }),
-            "downgrade reported as warning"
-        );
+        // Pin the findings exactly: force converts every error,
+        // so the downgrade warning must be the only finding —
+        // any other masked error would show up here.
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule, "version-downgrade");
+        assert_eq!(findings[0].severity.as_str(), "warning");
     }
 
     #[test]
@@ -11430,6 +11435,10 @@ mod tests {
         );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(
+            filing.validator_findings().is_empty(),
+            "refused before the validators ran"
+        );
     }
 
     #[test]
@@ -11475,6 +11484,11 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            filing.validator_findings().is_empty(),
+            "clean fixture files with no validator findings: {:?}",
+            filing.validator_findings()
+        );
     }
 
     #[test]
@@ -11520,6 +11534,11 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            filing.validator_findings().is_empty(),
+            "clean fixture files with no validator findings: {:?}",
+            filing.validator_findings()
+        );
     }
 
     #[test]
@@ -11839,8 +11858,10 @@ mod tests {
     #[test]
     fn file_live_files_a_dash_rc_version_over_the_release() {
         // A `-rc.1` without a tilde is a further segment to rpm,
-        // so `1.0.1-rc.1` files over `1.0.1` — the opposite of the
-        // changelog validator's ordering.
+        // so `1.0.1-rc.1` orders over `1.0.1` — the opposite of
+        // the changelog validator's ordering. The spec-shape rule
+        // refuses a dashed Version:, so the filing runs forced:
+        // the ordering claim is what this test pins.
         let http = file_http_with_versions("1.0.1-rc.1", "1.0.1")
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo",
@@ -11868,7 +11889,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
+        let registry = ValidatorRegistry::new().with_force(true);
         let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
@@ -11880,6 +11901,21 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+        // Force masks every validator error, so pin the findings
+        // exactly: the dashed Version: shape warning is the only
+        // one — in particular no version-downgrade, which a
+        // reversed comparison would add here while the POST
+        // still succeeded.
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule, "spec-version-dash");
+        assert_eq!(findings[0].severity.as_str(), "warning");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "version-downgrade"),
+            "1.0.1-rc.1 orders over 1.0.1, not a downgrade: {findings:?}"
+        );
     }
 
     #[test]
@@ -11923,6 +11959,11 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+        assert!(
+            filing.validator_findings().is_empty(),
+            "clean fixture files with no validator findings: {:?}",
+            filing.validator_findings()
+        );
     }
 
     #[test]
@@ -12512,10 +12553,11 @@ mod tests {
 
     #[test]
     fn file_forward_dry_run_refusal_flattens_a_finding_to_one_line() {
-        // A tab inside an unreferenced file name reaches the
+        // A tab inside an invalid file name reaches the
         // refusal error flattened to one terminal-safe line: the
         // error context is printed verbatim and into error JSON,
-        // so a raw tab must never survive in it.
+        // so a raw tab must never survive in it. The invalid
+        // name is the one voice; no unreferenced repeat.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "home:scarabeus_iv",
@@ -12549,7 +12591,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
-                .contains("evil file.tar.gz is not referenced by any Source: or Patch: entry"),
+                .contains("evil\\tfile.tar.gz\" is not a valid package file name"),
             "{}",
             err.context
         );
@@ -15175,10 +15217,14 @@ mod tests {
         assert!(!request.contains("authorization:"));
         assert!(!request.contains("cookie:"));
         let findings = filing.validator_findings();
-        assert_eq!(findings.len(), 2);
+        // The loopback source is plain http, so the http warning
+        // rides with the mismatch; errors render before warnings.
+        assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].rule, "source-url-mismatch");
-        assert_eq!(findings[1].rule, "fake-warning");
+        assert_eq!(findings[1].rule, "source-url-http");
         assert_eq!(findings[1].severity.as_str(), "warning");
+        assert_eq!(findings[2].rule, "fake-warning");
+        assert_eq!(findings[2].severity.as_str(), "warning");
     }
 
     #[test]
