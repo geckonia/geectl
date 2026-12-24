@@ -1,0 +1,36 @@
+# Narrow cleartext-logging barriers for geectl credential
+# metadata accessors (16 rows). Each modeled accessor
+# returns credential metadata only -- a variable or login
+# name, a secret-file or companion-key path, a key
+# fingerprint, the credential scope, or the passthrough
+# variable names -- never a secret value:
+# SecretValue has no Display and its Debug is redacted, and
+# error contexts are built from these names only. Without
+# these rows, struct-level taint from the secret-carrying
+# types makes every test assert printing an error context a
+# rust/cleartext-logging alert (150 dismissed false
+# positives before this pack). The barrier kind is
+# log-injection, the kind the cleartext-logging query
+# consumes for its barriers. Logging an actual secret value
+# still alerts: no row models expose() or the value fields.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: barrierModel
+    data:
+      - ["<geectl::auth::SecretSource>::source_var", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::SecretSource>::file_path", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::source_var", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::username_var", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::source_vars", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::file_path", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::key_fingerprint", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::agent_socket_var", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::companion_private_key_path", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::passthrough_vars", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::ResolvedCredential>::effective_scope", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::CredentialSourceVar>::name", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::CredentialScope>::alias", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::Credentials>::username", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::SignatureKey>::describe", "ReturnValue", "log-injection", "manual"]
+      - ["<geectl::auth::EnvVarName>::as_str", "ReturnValue", "log-injection", "manual"]
