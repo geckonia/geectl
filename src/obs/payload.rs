@@ -4001,9 +4001,11 @@ pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
 /// target package records no devel project at all and the submit
 /// proceeds — a Factory target with the change-devel command
 /// named — or the check was skipped: a home/branch source filing
-/// to a non-Factory target is never the recorded devel, and a
-/// non-Factory dry-run without credentials has no authenticated
-/// read to verify with. The Factory-record check reuses the same outcome: it verifies the target against the Factory record instead, and a target that can never be a devel project skips it. A skip is recorded in the dry-run plan,
+/// to a non-Factory target is never the recorded devel. The
+/// Factory-record check reuses the same outcome: it verifies
+/// the target against the Factory record instead, and a target
+/// that can never be a devel project skips it. A skip is
+/// recorded in the dry-run plan,
 /// not only on the debug channel.
 enum TargetDevelCheck {
     /// The target package records the source as its devel project and package.
@@ -5130,8 +5132,7 @@ impl<'a> SrFiling<'a> {
     /// path too, when the check applies: the authenticated read
     /// runs before the plan prints, a refusal errors out, and the
     /// plan records the outcome — or the skip, for a home/branch
-    /// source to a non-Factory target and for a non-Factory
-    /// dry-run without credentials. A non-Factory target that
+    /// source to a non-Factory target. A non-Factory target that
     /// could be a devel project is also verified against the
     /// Factory record, which must name the target as the
     /// package's devel when it records one; a target that can
@@ -5196,9 +5197,8 @@ impl<'a> SrFiling<'a> {
         // change-devel command, any other target proceeds with
         // nothing to verify against. A home/branch source files
         // to a non-Factory target without verification — it can
-        // never equal a recorded devel — and a non-Factory
-        // dry-run without credentials plans with a note instead
-        // of verifying. The check runs here, before the dry-run
+        // never equal a recorded devel. The check runs here,
+        // before the dry-run
         // branch, so a dry-run plan never prints "would file"
         // for a submission the check refuses; the outcome is
         // recorded in the plan.
