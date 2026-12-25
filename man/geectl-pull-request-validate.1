@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-pull-request-validate 1  "geectl-pull-request-validate 0.5.0" 
+.TH geectl-pull-request-validate 1  "geectl-pull-request-validate 0.5.1" 
 .SH NAME
 geectl\-pull\-request\-validate \- Validate a Gitea pull request\*(Aqs git trees with the source\-vs\-base validator registry: the head tree against the base tree. Copyright, changelog, source\-files, patches\-applied, and spec\-shape run fully; version\-downgrade runs when the target is known; source\-urls runs scan\-only, with no downloader on a tree (the `http:` URL warning still fires). A read, always live. An OBS handle is refused: the tree check is a Gitea pull\-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24
 .SH SYNOPSIS
@@ -15,4 +15,4 @@ Print help
 <\fIREFERENCE\fR>
 The pull\-request handle: `gitea:<owner>/<repo>#<number>`
 .SH VERSION
-v0.5.0
+v0.5.1
