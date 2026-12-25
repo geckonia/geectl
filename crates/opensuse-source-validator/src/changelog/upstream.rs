@@ -502,13 +502,25 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
                 i += 2;
                 continue;
             }
+            while span_at < spans.len() && spans[span_at].span.start < i {
+                span_at += 1;
+            }
+            if spans
+                .get(span_at)
+                .is_some_and(|span| span.span.start == i && !span.exact)
+            {
+                // An inexact span and everything after it
+                // stays literal: expanding a macro inside
+                // or after the fallback boundary would pin
+                // an identity the exact boundary might
+                // place inside the macro.
+                out.push_str(rest);
+                break;
+            }
             if after_pct.starts_with('{') {
                 // One macro span under the shared span
                 // contract: nested macros and balanced
                 // quoted closers end nothing early.
-                while span_at < spans.len() && spans[span_at].span.start < i {
-                    span_at += 1;
-                }
                 let span = spans
                     .get(span_at)
                     .filter(|span| span.span.start == i && span.closed);
@@ -597,6 +609,13 @@ fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>>
     let mut defs: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     for line in crate::document::parse_document(text).lines {
+        if !line.context_exact {
+            // Definitions past the taint stand in fallback
+            // context: collecting one would expand an
+            // identity the exact boundary might place in a
+            // macro body or changelog prose.
+            break;
+        }
         if line.macro_depth > 0 {
             continue;
         }
@@ -1025,6 +1044,31 @@ mod tests {
         // per pass however many nest.
         let unterminated = "%{scope".repeat(200);
         assert_eq!(expand_macros(&unterminated, &defs), unterminated);
+    }
+
+    #[test]
+    fn expand_macros_inexact_span_stays_literal() {
+        // Repeated reactive quotes exhaust the quote
+        // budget; the inexact span and the macro after it
+        // stay literal instead of expanding by the
+        // fallback boundary.
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("scope".to_string(), Some("openai".to_string()));
+        let repeated = "'{'".repeat(100);
+        let value = format!("%{{expand:{repeated}'}} ; echo '}}/%{{scope}}");
+        assert_eq!(expand_macros(&value, &defs), value);
+        // A definition past an inexact macro body is not
+        // collected.
+        let text = format!(
+            "%define before kept\n%{{expand:{repeated}'}} ; echo '\n}}\n%define after dropped\n"
+        );
+        let defs = collect_defs(&text);
+        assert_eq!(
+            defs.get("before"),
+            Some(&Some("kept".to_string())),
+            "{defs:?}"
+        );
+        assert!(!defs.contains_key("after"), "{defs:?}");
     }
 
     #[test]

@@ -6098,6 +6098,19 @@ impl<'a> SrFiling<'a> {
         let target_spec = self
             .spec_requires(&payload.target_project, &payload.target_package)?
             .unwrap_or_default();
+        if source_spec.context_inexact || target_spec.context_inexact {
+            // A spec whose context went inexact partway
+            // collected only its exact prefix: a hard dep
+            // past the taint is unjudged, never read as no
+            // new dep (source) or as a dep the target lacks
+            // (target).
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: a spec macro body reads under the exotic fallback, so its hard dependencies cannot be judged exactly"
+                ),
+            ));
+        }
         let new = new_hard_dep_names(&source_spec, &target_spec);
         if new.is_empty() {
             self.debug.emit(&format!(

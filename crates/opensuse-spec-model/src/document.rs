@@ -96,6 +96,18 @@ impl MacroKind {
 /// - An unterminated span runs to the end of the text with
 ///   [`MacroSpan::closed`] false: fail-closed and visible,
 ///   never silently dropped or truncated at a guessed closer.
+/// - A span whose boundary was read under the scanner's
+///   exotic fallback — quote simulation past its work budget
+///   judging later quote pairs inert, or another exotic
+///   construct inside the span — carries
+///   [`MacroSpan::exact`] false: `span` and `closed` are the
+///   fallback reading (the span only reads longer), never an
+///   exact boundary a consumer may judge by. Every span open
+///   when the fallback starts, every span opened later on
+///   that line, and every span opened inside an inexact span
+///   on a later line is inexact; the uncertainty persists
+///   across the newline and to the end of the text, where a
+///   per-line scanner renewal would otherwise discard it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MacroSpan {
@@ -109,6 +121,12 @@ pub struct MacroSpan {
     pub depth: usize,
     /// Whether the span's closer stands in the text.
     pub closed: bool,
+    /// Whether `span` and `closed` are the exact boundary:
+    /// false when the boundary was read under the exotic
+    /// fallback (see the type contract), so a consumer that
+    /// judges by the boundary must fail closed instead of
+    /// reading the fallback end as exact.
+    pub exact: bool,
 }
 
 impl MacroSpan {
@@ -134,6 +152,8 @@ pub fn macro_spans(text: &str) -> Vec<MacroSpan> {
 /// whole remaining suffix per macro, quadratic in adjacent
 /// references. An unterminated first span runs to the end
 /// of the text with [`MacroSpan::closed`] false, as in
+/// [`macro_spans`]; a first span read under the exotic
+/// fallback carries [`MacroSpan::exact`] false, as in
 /// [`macro_spans`].
 pub fn first_macro_span(text: &str) -> Option<MacroSpan> {
     scan_macro_spans(text, true).into_iter().next()
@@ -147,8 +167,29 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     // boundary are body state. Outside a span the scanner
     // is macro-text blind, so comment and changelog spans
     // are recorded raw.
-    let mut open: Vec<MacroSpan> = Vec::new();
+    //
+    // Uncertainty propagates with the spans, never with the
+    // per-line scanner: when the scanner flags an exotic
+    // construct (quote simulation past its budget judging
+    // later pairs inert, or kin), every span open at that
+    // point and every span opened later on the line is
+    // inexact, and a span opened inside an inexact span on
+    // a later line is inexact too — renewing the scanner at
+    // the newline resets its budget and its exotic flag,
+    // but the open spans keep the taint to their closer or
+    // the end of the text. The taint is an epoch compared
+    // at close, not a mark walked over the open stack per
+    // line, so deep nesting over many tainted lines stays
+    // linear.
+    struct OpenSpan {
+        span: MacroSpan,
+        taint_epoch: u64,
+    }
+    let mut open: Vec<OpenSpan> = Vec::new();
     let mut spans: Vec<MacroSpan> = Vec::new();
+    let mut taint_epoch = 0u64;
+    let mut line_tainted = false;
+    let mut inexact_open = 0usize;
     // Single lazy pass, scanner renewed per line: splitting
     // the text into lines first scans to end-of-line per
     // call, which makes a first-span walk over adjacent
@@ -159,6 +200,7 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
     while let Some((at, c)) = chars.next() {
         if c == '\n' {
             scanner = ScannerState::document(scanner.into_closers());
+            line_tainted = false;
             continue;
         }
         let next = chars.peek().map(|(_, next)| *next);
@@ -166,15 +208,23 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
         match scanner.step(c, &text[at + c.len_utf8()..], next) {
             ScanStep::MacroOpen | ScanStep::PlainMacroOpen => {
                 let opener = next.expect("macro opener");
-                open.push(MacroSpan {
-                    span: at..at,
-                    kind: if opener == '{' {
-                        MacroKind::Brace
-                    } else {
-                        MacroKind::Paren
+                let exact = !line_tainted && inexact_open == 0;
+                if !exact {
+                    inexact_open += 1;
+                }
+                open.push(OpenSpan {
+                    span: MacroSpan {
+                        span: at..at,
+                        kind: if opener == '{' {
+                            MacroKind::Brace
+                        } else {
+                            MacroKind::Paren
+                        },
+                        depth: open.len(),
+                        closed: false,
+                        exact,
                     },
-                    depth: open.len(),
-                    closed: false,
+                    taint_epoch,
                 });
                 chars.next();
             }
@@ -183,12 +233,25 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
             }
             _ => {}
         }
+        if scanner.exotic_construct() && !line_tainted {
+            // The fallback starts here: every open span's
+            // boundary is now read under it, and the rest of
+            // the line's spans open under it too.
+            line_tainted = true;
+            taint_epoch += 1;
+            inexact_open = open.len();
+        }
         // A delimiter that popped macro frames closes
         // those spans here; shell frames popped along
         // the way were never spans.
         let after = scanner.macro_frame_count();
         for _ in after..before {
-            let mut span = open.pop().expect("a popped frame has an open span");
+            let open_span = open.pop().expect("a popped frame has an open span");
+            let mut span = open_span.span;
+            span.exact = span.exact && open_span.taint_epoch == taint_epoch;
+            if !span.exact {
+                inexact_open -= 1;
+            }
             span.span.end = at + c.len_utf8();
             span.closed = true;
             spans.push(span);
@@ -209,8 +272,10 @@ fn scan_macro_spans(text: &str, first_only: bool) -> Vec<MacroSpan> {
         }
     }
     // Unterminated spans run to the end of the text, visibly
-    // unclosed.
-    for mut span in open {
+    // unclosed, carrying any taint they opened or met.
+    for open_span in open {
+        let mut span = open_span.span;
+        span.exact = span.exact && open_span.taint_epoch == taint_epoch;
         span.span.end = text.len();
         spans.push(span);
     }
@@ -761,6 +826,18 @@ pub struct SpecLine<'a> {
     /// state. Spans opening in a `#`/`%dnl` comment or at
     /// or after the top-level `%changelog` do not count.
     pub macro_depth: usize,
+    /// Whether this line's context — [`SpecLine::macro_depth`],
+    /// [`SpecLine::section`], [`SpecLine::conditionals`],
+    /// [`SpecLine::comment_block`], and the `%changelog` stop
+    /// behind [`SpecLine::kind`] — is exact. False from the
+    /// first line an inexact counted span covers to the end
+    /// of the document: the fallback boundary may have
+    /// swallowed or released lines the exact boundary would
+    /// not, so the context after it is the fallback reading,
+    /// never a fact a consumer may judge by. A consumer
+    /// reading tags, definitions, or guards stops or fails
+    /// closed at the first inexact line.
+    pub context_exact: bool,
 }
 
 impl<'a> SpecLine<'a> {
@@ -836,16 +913,21 @@ impl<'a> SpecDocument<'a> {
     /// (`Patch(post):`) is no definition — rpm reads no
     /// qualifier there — and a definition-shaped line
     /// inside a macro body is body text, so neither is
-    /// yielded. The tag's [`TagLine::value`] is the full
+    /// yielded, and neither is a definition-shaped line
+    /// whose context is inexact
+    /// ([`SpecLine::context_exact`] false): its top-level
+    /// standing is the fallback reading, so it is not
+    /// presented as a definition a consumer may judge by.
+    /// The tag's [`TagLine::value`] is the full
     /// remainder; the judged first-token file value is
     /// [`crate::spec::numbered_tag_definition`] over the
-    /// line's text, and on top-level lines the two agree on
-    /// which lines are definitions. Filter on
+    /// line's text, and on top-level exact lines the two
+    /// agree on which lines are definitions. Filter on
     /// [`SpecLine::in_preamble`] for the definitions rpm
     /// reads.
     pub fn numbered_tags(&self, name: &str) -> impl Iterator<Item = (&SpecLine<'a>, &TagLine<'a>)> {
         self.tags().filter(move |(line, tag)| {
-            line.macro_depth == 0 && tag.qualifier.is_none() && tag.is(name)
+            line.macro_depth == 0 && line.context_exact && tag.qualifier.is_none() && tag.is(name)
         })
     }
 }
@@ -903,7 +985,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     let preliminary = covering_depths(&raw, &spans, &counted);
     let changelog_at = raw
         .iter()
-        .zip(&preliminary)
+        .zip(&preliminary.0)
         .find(|(range, depth)| {
             **depth == 0
                 && first_token(&text[range.start..range.end]).is_some_and(|(token, _)| {
@@ -912,9 +994,10 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
         })
         .map(|(range, _)| range.start);
     // Without a top-level `%changelog` the counted set
-    // never changes, so the preliminary sweep is the
-    // final one; only a changelog exclusion re-sweeps.
-    let depths = match changelog_at {
+    // never changes, so the preliminary sweep — depths and
+    // context exactness together — is the final one; only a
+    // changelog exclusion re-sweeps.
+    let (depths, context_exact) = match changelog_at {
         Some(at) => {
             for (span, counts) in spans.iter().zip(&mut counted) {
                 *counts = *counts && span.span.start < at;
@@ -1068,6 +1151,7 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
             conditional_issue,
             comment_block,
             macro_depth,
+            context_exact: context_exact[index],
         });
     }
 
@@ -1080,16 +1164,27 @@ pub fn parse_document(text: &str) -> SpecDocument<'_> {
     }
 }
 
-/// Macro depth of every raw line: counted spans that opened
-/// before the line and still cover its start. One sweep —
-/// span starts arrive sorted, span ends are sorted once —
-/// so the cost is linearithmic in spans, never lines ×
-/// spans.
-fn covering_depths(raw: &[Range<usize>], spans: &[MacroSpan], counted: &[bool]) -> Vec<usize> {
+/// Macro depth of every raw line — counted spans that opened
+/// before the line and still cover its start — and whether
+/// each line's context is exact: from the first line an
+/// inexact counted span covers, the context is the fallback
+/// reading and stays inexact to the end of the document,
+/// because lines the fallback swallowed or released may
+/// have mutated section, conditional, changelog, or
+/// comment-block state the exact boundary would not. One
+/// sweep — span starts arrive sorted, span ends are sorted
+/// once — so the cost is linearithmic in spans, never
+/// lines × spans.
+fn covering_depths(
+    raw: &[Range<usize>],
+    spans: &[MacroSpan],
+    counted: &[bool],
+) -> (Vec<usize>, Vec<bool>) {
     // Spans arrive ordered by start, so the counted starts
-    // are consumed through a peekable iterator during the
+    // are consumed through peekable iterators during the
     // sweep; only the ends, unordered under nesting, need
-    // a sorted buffer.
+    // sorted buffers. The inexact counted spans sweep the
+    // same way beside the counted ones.
     let mut starts = spans
         .iter()
         .zip(counted)
@@ -1103,9 +1198,26 @@ fn covering_depths(raw: &[Range<usize>], spans: &[MacroSpan], counted: &[bool]) 
         .map(|(span, _)| span.span.end)
         .collect();
     ends.sort_unstable();
+    let mut inexact_starts = spans
+        .iter()
+        .zip(counted)
+        .filter(|(span, counts)| **counts && !span.exact)
+        .map(|(span, _)| span.span.start)
+        .peekable();
+    let mut inexact_ends: Vec<usize> = spans
+        .iter()
+        .zip(counted)
+        .filter(|(span, counts)| **counts && !span.exact)
+        .map(|(span, _)| span.span.end)
+        .collect();
+    inexact_ends.sort_unstable();
     let mut depths = Vec::with_capacity(raw.len());
+    let mut context_exact = Vec::with_capacity(raw.len());
     let mut started = 0;
     let mut ended = 0;
+    let mut inexact_started = 0;
+    let mut inexact_ended = 0;
+    let mut tainted = false;
     for range in raw {
         while starts.peek().is_some_and(|start| *start < range.start) {
             starts.next();
@@ -1115,8 +1227,22 @@ fn covering_depths(raw: &[Range<usize>], spans: &[MacroSpan], counted: &[bool]) 
             ended += 1;
         }
         depths.push(started - ended);
+        while inexact_starts
+            .peek()
+            .is_some_and(|start| *start < range.start)
+        {
+            inexact_starts.next();
+            inexact_started += 1;
+        }
+        while inexact_ended < inexact_ends.len() && inexact_ends[inexact_ended] <= range.start {
+            inexact_ended += 1;
+        }
+        if inexact_started > inexact_ended {
+            tainted = true;
+        }
+        context_exact.push(!tainted);
     }
-    depths
+    (depths, context_exact)
 }
 
 /// Join a comment line to the open comment block when it is
@@ -1760,6 +1886,99 @@ Prose Name: not a tag read
         );
         #[cfg(debug_assertions)]
         let _ = started;
+    }
+
+    #[test]
+    fn macro_spans_budget_exhaustion_is_inexact_across_lines() {
+        // Repeated reactive quote pairs exhaust the quote
+        // simulation budget; the final straddling quote then
+        // judges inert, so the fallback span reads past the
+        // quoted closer to the `}` on the next line and
+        // closes there. That end is the fallback reading,
+        // never an exact boundary: the span, the first-span
+        // read, and the document context from the covered
+        // line on all carry the uncertainty, across the
+        // newline the per-line scanner renewal discards.
+        let repeated = "'{'".repeat(100);
+        let text = format!("%{{expand:{repeated}'}} ; echo '\n}}\nName: foo\n");
+        let spans = macro_spans(&text);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(spans[0].closed, "{spans:?}");
+        assert!(!spans[0].exact, "{spans:?}");
+        assert!(spans[0].text(&text).ends_with("\n}"), "{spans:?}");
+        assert_eq!(first_macro_span(&text), spans.into_iter().next());
+        // The same shape inside the budget judges exactly:
+        // the straddling quote is plain macro text and the
+        // span ends at the quoted closer.
+        let small = format!("%{{expand:{}'}} ; echo '\n}}\n", "'{'".repeat(2));
+        let spans = macro_spans(&small);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(spans[0].closed && spans[0].exact, "{spans:?}");
+        assert!(spans[0].text(&small).ends_with("'}"), "{spans:?}");
+        // At the end of the text the fallback span is
+        // unclosed and inexact, never exact-looking.
+        let eof = format!("%{{expand:{repeated}'}} ; echo '");
+        let spans = macro_spans(&eof);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(!spans[0].closed && !spans[0].exact, "{spans:?}");
+        assert_eq!(spans[0].span.end, eof.len());
+        // A span opened later on the tainted line is
+        // inexact; a span on the next line, after the
+        // tainted span closed, judges with a fresh budget
+        // and is exact. A span closed before the taint
+        // starts stays exact.
+        let text =
+            format!("%{{before}} %{{expand:{repeated}'}} ; echo '}} %{{later}}\n%{{next}}\n");
+        let spans = macro_spans(&text);
+        assert_eq!(spans.len(), 4, "{spans:?}");
+        assert!(spans[0].exact, "{spans:?}");
+        assert!(!spans[1].exact && spans[1].closed, "{spans:?}");
+        assert!(!spans[2].exact, "{spans:?}");
+        assert!(spans[3].exact, "{spans:?}");
+        // A span opened inside an inexact span on a later
+        // line inherits the uncertainty: the stack it
+        // opened in is the fallback reading.
+        let text = format!("%{{expand:{repeated}'}} ; echo '\n%{{inner}}\n}}\n");
+        let spans = macro_spans(&text);
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert!(spans.iter().all(|span| !span.exact), "{spans:?}");
+        assert_eq!(spans[1].depth, 1);
+    }
+
+    #[test]
+    fn parse_document_context_inexact_from_covered_line() {
+        // The covered line and every line after it carry
+        // inexact context, however the fallback depth reads;
+        // a definition after the taint is not presented as
+        // a numbered tag, one before it still is.
+        let repeated = "'{'".repeat(100);
+        let text =
+            format!("Patch0: a.patch\n%{{expand:{repeated}'}} ; echo '\n}}\nPatch1: b.patch\n");
+        let doc = parse_document(&text);
+        assert!(doc.line(1).expect("line").context_exact);
+        assert!(doc.line(2).expect("line").context_exact);
+        assert_eq!(doc.line(3).expect("line").macro_depth, 1);
+        assert!(!doc.line(3).expect("line").context_exact);
+        assert_eq!(doc.line(4).expect("line").macro_depth, 0);
+        assert!(!doc.line(4).expect("line").context_exact);
+        let numbers: Vec<usize> = doc
+            .numbered_tags("Patch")
+            .map(|(line, _)| line.number)
+            .collect();
+        assert_eq!(numbers, vec![1]);
+        // An inexact span spelled in a comment or in
+        // changelog prose counts for no depth and taints no
+        // context: the span is inexact, the lines are not.
+        for text in [
+            format!("# %{{expand:{repeated}'}} ; echo '\n}}\nName: foo\n"),
+            format!("%changelog\n- %{{expand:{repeated}'}} ; echo '\n}}\n"),
+        ] {
+            let doc = parse_document(&text);
+            assert_eq!(doc.macro_spans.len(), 1, "{text}");
+            assert!(!doc.macro_spans[0].exact, "{text}");
+            assert!(doc.lines.iter().all(|line| line.context_exact), "{text}");
+            assert!(doc.lines.iter().all(|line| line.macro_depth == 0), "{text}");
+        }
     }
 
     #[test]
